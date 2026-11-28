@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import _paths
 from ..desktop_auth import require_desktop_instance
-from ..services import update_download, update_release
+from ..services import download_proxy, update_download, update_release
 from ..services.self_update import DATA_EPOCH, UpdateStore
 
 router = APIRouter(prefix="/api/updates", tags=["updates"])
@@ -40,6 +40,16 @@ class UpdatePlanResp(BaseModel):
     commit: str | None = None
     error: str | None = None
     switch_started: bool | None = None
+
+
+class DownloadProxyReq(BaseModel):
+    proxy: str = ""
+
+
+class DownloadProxyResp(BaseModel):
+    proxy: str = ""
+    effective_proxy: str = ""
+    env_override: bool = False
 
 
 class UpdateReleaseResp(BaseModel):
@@ -181,3 +191,18 @@ def cancel_update(body: UpdateIdentity) -> dict:
         return store().cancel(body.id)
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/proxy", response_model=DownloadProxyResp)
+def get_download_proxy() -> dict:
+    """Return locally configured dedicated proxy for updates and mykey sync."""
+    return download_proxy.get_download_proxy_config()
+
+
+@router.put("/proxy", response_model=DownloadProxyResp, dependencies=[Depends(require_desktop_instance)])
+def save_download_proxy(body: DownloadProxyReq) -> dict:
+    """Persist optional dedicated download proxy to local config.json."""
+    try:
+        return download_proxy.save_download_proxy_config(body.proxy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc

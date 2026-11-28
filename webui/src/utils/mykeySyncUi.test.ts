@@ -5,6 +5,7 @@ import {
   getMyKeyShowUpload,
   MYKEY_SHOW_UPLOAD_EVENT,
   MYKEY_SHOW_UPLOAD_KEY,
+  myKeyUploadPendingConfirmation,
   setMyKeyShowUpload,
 } from './mykeySyncUi'
 
@@ -50,5 +51,13 @@ describe('mykeySyncUi visibility flag', () => {
     } finally {
       Storage.prototype.getItem = getItem
     }
+  })
+})
+
+describe('myKeyUploadPendingConfirmation', () => {
+  it('distinguishes accepted-but-unconfirmed uploads from ordinary success', () => {
+    expect(myKeyUploadPendingConfirmation('[upload] 云端已接收（状态：待确认）version=2')).toBe(true)
+    expect(myKeyUploadPendingConfirmation('[upload] OK version=2 size=300B source_sha256=abc')).toBe(false)
+    expect(myKeyUploadPendingConfirmation('[fetch] 云端配置已同步')).toBe(false)
   })
 })

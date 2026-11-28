@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from .. import _paths, constants
 from ..process_utils import hidden_process_kwargs
+from . import mykey_sync_client
 from .llm_registry import LlmRegistry
 from .mykey_codec import (
     AssignmentConflictError,
@@ -626,18 +627,39 @@ def _run_mykey_sync(args: list[str]) -> dict[str, Any]:
     return result
 
 
+_subprocess_run_mykey_sync = _run_mykey_sync
+
+
+def get_sync_key_status() -> dict[str, Any]:
+    return mykey_sync_client.get_sync_key_status()
+
+
+def save_sync_key(sync_key: str, *, clear: bool = False) -> dict[str, Any]:
+    try:
+        return mykey_sync_client.save_sync_key(sync_key, clear=clear)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+
 def sync_upload() -> dict:
     """Encrypt and upload current GA_ROOT/mykey.py to the configured sync server."""
     p = _mykey_path()
     if not p.is_file():
         raise MykeyHttpError(404, "mykey.py 不存在")
-    # 加密为单容器后一次 PUT 到远端（脚本内含回读字节级校验），
-    # --base-url 由环境变量 GA_MYKEY_SYNC_URL 或本地 config.json 的 mykey_sync_url 提供。
-    result = _run_mykey_sync([
-        "upload",
-        "--base-url", _sync_base_url(),
-        "--source", str(p),
-    ])
+    base_url = _sync_base_url()
+    if _run_mykey_sync is _subprocess_run_mykey_sync:
+        try:
+            result = mykey_sync_client.upload_mykey(base_url, p)
+        except mykey_sync_client.SyncClientError as exc:
+            raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    else:
+        # 加密为单容器后一次 PUT 到远端（脚本内含回读字节级校验），
+        # --base-url 由环境变量 GA_MYKEY_SYNC_URL 或本地 config.json 的 mykey_sync_url 提供。
+        result = _run_mykey_sync([
+            "upload",
+            "--base-url", base_url,
+            "--source", str(p),
+        ])
     return {"ok": True, "action": "upload", "path": str(p), **result}
 
 
@@ -647,9 +669,16 @@ def sync_fetch(*, expected_sha256: str | None = None) -> dict:
     _paths.ADMIN_DATA.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mykey-fetch-", dir=_paths.ADMIN_DATA) as staging:
         target = Path(staging) / "mykey.py"
-        result = _run_mykey_sync([
-            "fetch", "--base-url", _sync_base_url(), "--target", str(target), "--force",
-        ])
+        base_url = _sync_base_url()
+        if _run_mykey_sync is _subprocess_run_mykey_sync:
+            try:
+                result = mykey_sync_client.fetch_mykey(base_url, target)
+            except mykey_sync_client.SyncClientError as exc:
+                raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+        else:
+            result = _run_mykey_sync([
+                "fetch", "--base-url", base_url, "--target", str(target), "--force",
+            ])
         if not target.is_file():
             raise MykeyHttpError(500, {"error": "sync_output_missing"})
         with target.open(encoding="utf-8", newline="") as source:

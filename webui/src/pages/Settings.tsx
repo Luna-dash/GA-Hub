@@ -10,6 +10,7 @@ import { ArrowDown, ArrowUp, BellOff, Eye, EyeOff, FolderOpen, RefreshIcon, Rota
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 import { AgyAcpPanel } from '@/components/AgyAcpPanel'
+import { DownloadProxyCard } from '@/components/DownloadProxyCard'
 import { NovaSettingsPanel } from '@/components/NovaSettingsPanel'
 import { StorageSettingsPanel } from '@/components/StorageSettingsPanel'
 import { UpdateSettingsPanel } from '@/components/UpdateSettingsPanel'
@@ -50,9 +51,9 @@ const SETTINGS_TABS = [
   { id: 'navigation', label: '侧栏导航', description: '勾选要显示的页面入口并调整排序', icon: PanelLeft },
   { id: 'chat', label: '自动重试', description: '配置实时会话与定时任务的网络异常重试策略', icon: MessagesSquare },
   { id: 'remote', label: '远程连接', description: '关联 Nova 账号与查看本机设备码', icon: Globe },
-  { id: 'updates', label: '程序更新', description: '检查版本、校验安装包并安全切换升级', icon: Download },
+  { id: 'updates', label: '程序更新', description: '检查版本、校验安装包，并可配置更新与同步下载代理', icon: Download },
   { id: 'storage', label: '存储与缓存', description: '查看本机缓存占用并按需手动清理临时文件', icon: HardDrive },
-  { id: 'sync', label: '密钥同步', description: '配置云端同步域名并控制 LLM 管理页上传按钮显示开关', icon: KeyRound },
+  { id: 'sync', label: '密钥同步', description: '管理同步域名、内置/自定义密钥、下载代理及上传入口开关', icon: KeyRound },
   { id: 'notifications', label: '桌面通知', description: '管理后台完成或需要互动时的桌面消息提醒', icon: Bell },
 ] as const
 
@@ -374,8 +375,9 @@ function SettingsInner({
             <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" tabIndex={0} hidden={activeTab !== 'remote'}>
               <NovaSettingsPanel active={!inSetup && activeTab === 'remote'} />
             </div>
-            <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'}>
+            <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'} className="space-y-4">
               <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />
+              <DownloadProxyCard />
             </div>
             <div id="settings-panel-storage" role="tabpanel" aria-labelledby="settings-tab-storage" tabIndex={0} hidden={activeTab !== 'storage'}>
               <StorageSettingsPanel active={!inSetup && activeTab === 'storage'} />
@@ -447,12 +449,26 @@ function NavManagementPanel() {
 }
 
 
+function syncKeySourceLabel(source?: string): string {
+  switch (source) {
+    case 'env': return '环境变量覆盖'
+    case 'config': return '已自定义覆盖'
+    case 'builtin': return '已内置'
+    case 'local_secrets': return '本地密钥文件'
+    case 'keychain': return '本机 Keychain'
+    default: return '未配置'
+  }
+}
+
 function MyKeySyncPanel() {
   const qc = useQueryClient()
   const [showUpload, setShowUpload] = useState(getMyKeyShowUpload)
   const syncConfigQuery = useQuery({ queryKey: queryKeys.mykey.syncConfig, queryFn: api.myKeySyncConfig })
+  const syncKeyQuery = useQuery({ queryKey: queryKeys.mykey.syncKey, queryFn: api.myKeySyncKey })
   const [syncUrl, setSyncUrl] = useState('')
   const [savingUrl, setSavingUrl] = useState(false)
+  const [syncKeyInput, setSyncKeyInput] = useState('')
+  const [savingKey, setSavingKey] = useState(false)
   const syncUrlDirtyRef = useRef(false)
   const lastSyncedUrlRef = useRef<string | null>(null)
 
@@ -505,7 +521,24 @@ function MyKeySyncPanel() {
     toast.success('已显示上传按钮')
   }
 
+  const saveSyncKey = async (nextKey: string, clear = false) => {
+    setSavingKey(true)
+    try {
+      const saved = await api.saveMyKeySyncKey(clear ? { clear: true } : { sync_key: nextKey.trim() })
+      qc.setQueryData(queryKeys.mykey.syncKey, saved)
+      setSyncKeyInput('')
+      await qc.invalidateQueries({ queryKey: ['mykey', 'auto-sync'] })
+      toast.success(clear ? '已清除自定义密钥' : '同步密钥已保存')
+    } catch (e: any) {
+      toast.error(`保存密钥失败：${extractErrorMessage(e)}`)
+    } finally {
+      setSavingKey(false)
+    }
+  }
+
   const configured = Boolean(syncConfigQuery.data?.effective_url)
+  const keyStatus = syncKeyQuery.data
+  const keyConfigured = Boolean(keyStatus?.key_configured)
 
   return (
     <div className="space-y-4">
@@ -576,6 +609,68 @@ function MyKeySyncPanel() {
           )}
         </QueryLoadState>
       </div>
+
+      <div className="ga-paper-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <div className="text-sm font-semibold text-ink">同步密钥</div>
+              {keyStatus && (
+                <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${keyConfigured ? 'border-line/60 bg-bg-soft text-ink' : 'border-status-warning-line bg-status-warning-soft text-status-warning'}`}>
+                  {syncKeySourceLabel(keyStatus.key_source)}
+                </span>
+              )}
+              {keyStatus?.key_preview && (
+                <span className="font-mono text-[11px] text-ink-faint">{keyStatus.key_preview}</span>
+              )}
+            </div>
+            <div className="text-xs text-ink-faint mt-1">
+              内置加解密引擎直接使用内置密钥、本机 Keychain 或此处自定义密钥（无需额外安装 Python 依赖）。
+            </div>
+          </div>
+        </div>
+
+        <QueryLoadState query={syncKeyQuery} label="同步密钥状态" showDetail>
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (syncKeyInput.trim()) void saveSyncKey(syncKeyInput, false)
+            }}
+          >
+            <input
+              type="password"
+              value={syncKeyInput}
+              onChange={(e) => setSyncKeyInput(e.target.value)}
+              placeholder="输入新的同步密钥（留空不修改）"
+              aria-label="同步密钥"
+              disabled={savingKey}
+              autoComplete="off"
+              className="ga-input min-w-[16rem] flex-1 font-mono text-sm"
+            />
+            <button
+              type="submit"
+              disabled={savingKey || !syncKeyInput.trim()}
+              className="ga-btn-primary shrink-0"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{savingKey ? '保存中…' : '保存密钥'}</span>
+            </button>
+            {keyStatus?.has_custom_key && (
+              <button
+                type="button"
+                disabled={savingKey}
+                onClick={() => void saveSyncKey('', true)}
+                className="ga-btn shrink-0"
+              >
+                <span>恢复默认</span>
+              </button>
+            )}
+          </form>
+        </QueryLoadState>
+      </div>
+
+      <DownloadProxyCard />
 
       <div className="ga-paper-card p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="min-w-0 flex-1">

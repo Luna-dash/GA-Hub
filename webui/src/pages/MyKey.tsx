@@ -31,7 +31,7 @@ import { toast } from '@/stores/toastStore'
 import { queryKeys } from '@/queries/queryKeys'
 import { useDirtyClose } from '@/hooks/useDirtyClose'
 import { usePageState } from '@/utils/pageState'
-import { getMyKeyShowUpload, MYKEY_SHOW_UPLOAD_EVENT, MYKEY_SYNC_CONFIRM, myKeySyncSuccess, myKeySyncFailure } from '@/utils/mykeySyncUi'
+import { getMyKeyShowUpload, MYKEY_SHOW_UPLOAD_EVENT, MYKEY_SYNC_CONFIRM, myKeySyncSuccess, myKeySyncFailure, myKeyUploadPendingConfirmation } from '@/utils/mykeySyncUi'
 import { extractErrorMessage } from '@/utils/errors'
 import { errorMessageFromError, myKeyParseErrorFromError } from '@/utils/sessionUi'
 import { handleTabListKeyDown } from '@/utils/tabListA11y'
@@ -175,7 +175,15 @@ export default function MyKey() {
       setSyncBusy('upload')
       try {
         const r = await api.uploadMyKeySync()
-        toast.success(myKeySyncSuccess('upload', r.stdout))
+        if (myKeyUploadPendingConfirmation(r.stdout)) {
+          void dialog.alert(
+            '配置已提交，回读暂未确认',
+            '云端已接收这次上传，但同步服务还没有回读到新版本。这不代表写入失败，请勿立即重复上传；稍后可在其他设备下载验证。',
+            { detail: r.stdout },
+          )
+        } else {
+          toast.success(myKeySyncSuccess('upload', r.stdout))
+        }
       } catch (e: any) {
         const feedback = myKeySyncFailure('upload', e)
         void dialog.alert(feedback.title, feedback.message, { detail: feedback.detail })

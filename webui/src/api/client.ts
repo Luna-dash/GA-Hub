@@ -36,8 +36,10 @@ import type {
   MyKeySession,
   MyKeySessionTestResult,
   MyKeySyncConfig,
+  MyKeySyncKeyStatus,
   MyKeySyncResult,
   MyKeyWriteResult,
+  DownloadProxyConfig,
   ProjectItem,
   RevealFileResponse,
   ResolveFileResponse,
@@ -101,7 +103,7 @@ export class HttpTimeoutError extends Error {
 }
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 30_000
-export const MYKEY_SYNC_HTTP_TIMEOUT_MS = 100_000
+export const MYKEY_SYNC_HTTP_TIMEOUT_MS = 240_000
 
 type HttpOptions = RequestInit & {
   timeoutMs?: number
@@ -328,6 +330,9 @@ export const api = {
   myKeySyncConfig: () => http<MyKeySyncConfig>('GET', '/api/mykey/sync/config'),
   saveMyKeySyncConfig: (sync_url: string) =>
     http<MyKeySyncConfig>('PUT', '/api/mykey/sync/config', { sync_url }),
+  myKeySyncKey: () => http<MyKeySyncKeyStatus>('GET', '/api/mykey/sync/key'),
+  saveMyKeySyncKey: (payload: { sync_key?: string; clear?: boolean }) =>
+    http<MyKeySyncKeyStatus>('PUT', '/api/mykey/sync/key', payload),
   openMyKeyFile: () => http<MyKeyOpenResponse>('POST', '/api/mykey/open'),
   uploadMyKeySync: () => http<MyKeySyncResult>(
     'POST', '/api/mykey/sync/upload', undefined, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },
@@ -612,6 +617,8 @@ export const updateApi = {
     }, { timeoutMs: 180000 }),
   apply: (id: string) => http<UpdatePlan>('POST', '/api/updates/apply', { id }),
   cancel: (id: string) => http<UpdatePlan>('POST', '/api/updates/cancel', { id }),
+  proxy: () => http<DownloadProxyConfig>('GET', '/api/updates/proxy'),
+  saveProxy: (proxy: string) => http<DownloadProxyConfig>('PUT', '/api/updates/proxy', { proxy }),
 }
 
 export type FontSettings = ApiComponents['schemas']['FontSettingsResp']

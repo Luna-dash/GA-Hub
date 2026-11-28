@@ -12,9 +12,10 @@ from datetime import datetime, timedelta
 
 from .. import _paths
 from ..process_utils import hidden_process_kwargs
-from . import mykey_service
+from . import mykey_service, mykey_sync_client
 
 log = logging.getLogger(__name__)
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 # Run in the same real GA Python as the existing sync helper (also in frozen builds).
 # Only metadata is read; neither a full-container status nor a dry-run fetch is used.
@@ -74,10 +75,16 @@ def fingerprint(path: Path) -> str:
 
 
 def remote_fingerprint() -> str:
+    base_url = mykey_service._sync_base_url()
+    if subprocess.run is _ORIGINAL_SUBPROCESS_RUN:
+        try:
+            return mykey_sync_client.probe_remote_sha256(base_url)
+        except mykey_sync_client.SyncClientError as exc:
+            raise mykey_service.MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
     script = _paths.ga_mykey_sync_script()
     if not script.is_file():
         raise RuntimeError("同步脚本不可用")
-    base_url = mykey_service._sync_base_url()
     env = dict(os.environ, GA_MYKEY_BASE_URL=base_url)
     command = [mykey_service._mykey_sync_python(), "-X", "utf8", "-c", PROBE_CODE, str(script), base_url]
     # Do not log the command, exception, or captured output: they can include
@@ -189,11 +196,21 @@ class MykeyAutoSync:
                 self.state.update(result=outcome, message=message)
                 if outcome == "updated":
                     self.state["last_updated"] = self.now().isoformat()
-        except Exception:
-            # Do not persist paths, subprocess output or credential-bearing diagnostics.
+        except Exception as exc:
+            # Only display fixed text or sanitized transport messages from the
+            # built-in client. Never persist arbitrary exception/subprocess text.
+            message = "自动同步未完成，请检查本机配置状态与同步设置"
+            detail = exc.detail if isinstance(exc, mykey_service.MykeyHttpError) else None
+            if isinstance(detail, dict) and detail.get("error") in {
+                "sync_timeout", "sync_network_error", "sync_tls_error", "sync_proxy_error",
+                "sync_http_error", "sync_remote_not_found", "sync_key_not_configured", "sync_url_not_configured",
+            } and isinstance(detail.get("message"), str):
+                message = f"自动同步未完成：{detail['message']}"
+            elif isinstance(detail, dict) and detail.get("error") == "sync_decrypt_failed":
+                message = "自动同步未完成：云端配置未通过解密校验，请检查同步密钥"
             log.warning("daily model sync failed")
             with self.lock:
-                self.state.update(result="error", message="同步失败；本地配置已保留，请检查网络与同步设置")
+                self.state.update(result="error", message=message)
         finally:
             with self.lock:
                 self.running = False

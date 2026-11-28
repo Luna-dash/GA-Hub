@@ -56,6 +56,10 @@ export const queryKeys = {
     data: ['mykey'] as const,
     backups: ['mykey.backups'] as const,
     syncConfig: ['mykey.syncConfig'] as const,
+    syncKey: ['mykey.syncKey'] as const,
+  },
+  updates: {
+    downloadProxy: ['updates.downloadProxy'] as const,
   },
   anti: {
     acpConfig: ['anti.acpConfig'] as const,

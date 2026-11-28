@@ -312,6 +312,68 @@
         }
       }
     },
+    "/api/updates/proxy": {
+      "get": {
+        "tags": [
+          "updates"
+        ],
+        "summary": "Get Download Proxy",
+        "description": "Return locally configured dedicated proxy for updates and mykey sync.",
+        "operationId": "get_download_proxy_api_updates_proxy_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadProxyResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "updates"
+        ],
+        "summary": "Save Download Proxy",
+        "description": "Persist optional dedicated download proxy to local config.json.",
+        "operationId": "save_download_proxy_api_updates_proxy_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DownloadProxyReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadProxyResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/appearance/fonts": {
       "get": {
         "tags": [
@@ -3525,6 +3587,68 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MyKeySyncConfigResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mykey/sync/key": {
+      "get": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Get Mykey Sync Key",
+        "description": "Return non-secret status of the active mykey sync passphrase.",
+        "operationId": "get_mykey_sync_key_api_mykey_sync_key_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeySyncKeyResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Save Mykey Sync Key",
+        "description": "Persist or clear a local override for the mykey sync passphrase.",
+        "operationId": "save_mykey_sync_key_api_mykey_sync_key_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyKeySyncKeyReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeySyncKeyResp"
                 }
               }
             }
@@ -14024,6 +14148,38 @@
         ],
         "title": "ConversationUpdateResp"
       },
+      "DownloadProxyReq": {
+        "properties": {
+          "proxy": {
+            "type": "string",
+            "title": "Proxy",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "DownloadProxyReq"
+      },
+      "DownloadProxyResp": {
+        "properties": {
+          "proxy": {
+            "type": "string",
+            "title": "Proxy",
+            "default": ""
+          },
+          "effective_proxy": {
+            "type": "string",
+            "title": "Effective Proxy",
+            "default": ""
+          },
+          "env_override": {
+            "type": "boolean",
+            "title": "Env Override",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "DownloadProxyResp"
+      },
       "EventBusEnvelope": {
         "properties": {
           "topic": {
@@ -15242,6 +15398,53 @@
         },
         "type": "object",
         "title": "MyKeySyncConfigResp"
+      },
+      "MyKeySyncKeyReq": {
+        "properties": {
+          "sync_key": {
+            "type": "string",
+            "title": "Sync Key",
+            "default": ""
+          },
+          "clear": {
+            "type": "boolean",
+            "title": "Clear",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MyKeySyncKeyReq"
+      },
+      "MyKeySyncKeyResp": {
+        "properties": {
+          "key_configured": {
+            "type": "boolean",
+            "title": "Key Configured",
+            "default": false
+          },
+          "key_source": {
+            "type": "string",
+            "title": "Key Source",
+            "default": "none"
+          },
+          "key_preview": {
+            "type": "string",
+            "title": "Key Preview",
+            "default": ""
+          },
+          "has_custom_key": {
+            "type": "boolean",
+            "title": "Has Custom Key",
+            "default": false
+          },
+          "has_builtin_key": {
+            "type": "boolean",
+            "title": "Has Builtin Key",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MyKeySyncKeyResp"
       },
       "MyKeySyncResultResp": {
         "properties": {

@@ -88,6 +88,7 @@ ENV_GAHUB_MEI_SWEEP_DRY_RUN = "GAHUB_MEI_SWEEP_DRY_RUN"
 ENV_MYKEY_SYNC_URL = "GA_MYKEY_SYNC_URL"
 ENV_MYKEY_SYNC_PASSPHRASE = "GA_MYKEY_SYNC_PASSPHRASE"
 ENV_MYKEY_UPLOAD_TOKEN = "GA_MYKEY_UPLOAD_TOKEN"
+ENV_DOWNLOAD_PROXY = "GA_HUB_DOWNLOAD_PROXY"
 # gahub_app engine overrides (conductor_client): config keys gahub_python/
 # gahub_port/gahub_token resolve to env GAHUB_<KEY.upper()> — the doubled
 # prefix is historical and wire-compatible. Built dynamically by

@@ -16,6 +16,13 @@ const apiMock = vi.hoisted(() => ({
   saveChatRetryConfig: vi.fn(),
   myKeySyncConfig: vi.fn(),
   saveMyKeySyncConfig: vi.fn(),
+  myKeySyncKey: vi.fn(),
+  saveMyKeySyncKey: vi.fn(),
+}))
+
+const updateApiMock = vi.hoisted(() => ({
+  proxy: vi.fn(),
+  saveProxy: vi.fn(),
 }))
 
 const antiApiMock = vi.hoisted(() => ({
@@ -24,7 +31,7 @@ const antiApiMock = vi.hoisted(() => ({
   saveAcpConfig: vi.fn(),
 }))
 
-vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock }))
+vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock, updateApi: updateApiMock }))
 vi.mock('@/utils/notify', () => ({
   notify: vi.fn(async () => true),
   useNotifyStore: (sel: (s: { optedIn: boolean; backendName: string; setOptIn: () => void; refresh: () => void }) => unknown) =>
@@ -54,6 +61,40 @@ describe('Settings sync domain panel', () => {
     apiMock.saveMyKeySyncConfig.mockImplementation(async (url: string) => ({
       sync_url: url ? `https://${url.replace(/^https?:\/\//, '').replace(/\/+$/, '')}` : '',
       effective_url: url ? `https://${url.replace(/^https?:\/\//, '').replace(/\/+$/, '')}` : '',
+      env_override: false,
+    }))
+    apiMock.myKeySyncKey.mockResolvedValue({
+      key_configured: true,
+      key_source: 'builtin',
+      key_preview: 'demo***key1',
+      has_custom_key: false,
+      has_builtin_key: true,
+    })
+    apiMock.saveMyKeySyncKey.mockImplementation(async (payload: { sync_key?: string; clear?: boolean }) => (
+      payload.clear
+        ? {
+            key_configured: true,
+            key_source: 'builtin',
+            key_preview: 'demo***key1',
+            has_custom_key: false,
+            has_builtin_key: true,
+          }
+        : {
+            key_configured: true,
+            key_source: 'config',
+            key_preview: 'cust***9999',
+            has_custom_key: true,
+            has_builtin_key: true,
+          }
+    ))
+    updateApiMock.proxy.mockResolvedValue({
+      proxy: '',
+      effective_proxy: '',
+      env_override: false,
+    })
+    updateApiMock.saveProxy.mockImplementation(async (proxy: string) => ({
+      proxy: proxy ? (proxy.includes('://') ? proxy : `http://${proxy}`) : '',
+      effective_proxy: proxy ? (proxy.includes('://') ? proxy : `http://${proxy}`) : '',
       env_override: false,
     }))
     antiApiMock.acpConfig.mockResolvedValue({
@@ -159,6 +200,53 @@ describe('Settings sync domain panel', () => {
     await act(async () => { clearBtn.click(); await settle() })
     expect(apiMock.saveMyKeySyncConfig).toHaveBeenLastCalledWith('')
     expect(panel.textContent).toContain('未配置')
+  })
+
+  it('shows built-in sync key status, allows custom key override, and configures dedicated download proxy', async () => {
+    client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Settings />
+        </QueryClientProvider>,
+      )
+      await settle()
+    })
+
+    await act(async () => { (host.querySelector('#settings-tab-sync') as HTMLButtonElement).click(); await settle() })
+    const syncPanel = host.querySelector('#settings-panel-sync')!
+    expect(syncPanel.textContent).toContain('已内置')
+    expect(syncPanel.textContent).toContain('demo***key1')
+
+    const keyInput = syncPanel.querySelector('input[aria-label="同步密钥"]') as HTMLInputElement
+    const proxyInput = syncPanel.querySelector('input[aria-label="下载专属代理"]') as HTMLInputElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(keyInput, 'custom-secret-9999')
+      keyInput.dispatchEvent(new Event('input', { bubbles: true }))
+      setter.call(proxyInput, 'http://127.0.0.1:7890')
+      proxyInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    await act(async () => {
+      keyInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      proxyInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+
+    expect(apiMock.saveMyKeySyncKey).toHaveBeenCalledWith({ sync_key: 'custom-secret-9999' })
+    expect(updateApiMock.saveProxy).toHaveBeenCalledWith('http://127.0.0.1:7890')
+    expect(syncPanel.textContent).toContain('已自定义覆盖')
+    expect(syncPanel.textContent).toContain('已启用专属代理')
+
+    const restoreDefaultBtn = Array.from(syncPanel.querySelectorAll('button')).find((b) => b.textContent === '恢复默认')!
+    await act(async () => { restoreDefaultBtn.click(); await settle() })
+    expect(apiMock.saveMyKeySyncKey).toHaveBeenLastCalledWith({ clear: true })
+
+    await act(async () => { (host.querySelector('#settings-tab-updates') as HTMLButtonElement).click(); await settle() })
+    const updatesPanel = host.querySelector('#settings-panel-updates')!
+    expect(updatesPanel.textContent).toContain('下载专属代理')
+    expect((updatesPanel.querySelector('input[aria-label="下载专属代理"]') as HTMLInputElement).value).toBe('http://127.0.0.1:7890')
   })
 
   it('discovers, records, and clears Agy ACP executable from general settings', async () => {

@@ -8,14 +8,15 @@ from __future__ import annotations
 import json
 import re
 import sys
-import uuid
 import urllib.request as proxy_settings
-from sys import platform
+import uuid
 from pathlib import Path
+from sys import platform
 from urllib.parse import urlsplit
 
 import requests
 
+from . import download_proxy
 from .self_update import MAX_ARCHIVE_BYTES, UpdateStore, digest, atomic_json
 from .update_lock import FileMutex
 
@@ -75,21 +76,17 @@ def fetch(url: str, destination: Path, limit: int, progress=None) -> None:
     """Bounded streaming with TLS and restricted HTTPS redirect hosts."""
     allowed = {"github.com", "api.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
     session = requests.Session()
-    # requests/urllib choose environment OR registry, not a per-scheme merge.
-    # A lone HTTP_PROXY can therefore hide Windows' HTTPS system proxy.
-    # Use the enabled Windows proxy for this download, including every redirect;
-    # without a static system proxy, retain requests' normal environment behavior.
-    system_proxies = proxy_settings.getproxies_registry() if platform == "win32" else {}
-    if system_proxies:
-        session.trust_env = False
     try:
         for _ in range(6):
             parsed = urlsplit(url)
             if parsed.scheme != "https" or parsed.hostname not in allowed or parsed.username or parsed.password or parsed.port not in (None, 443):
                 raise ValueError("Untrusted release download location")
-            proxy_options = {}
-            if system_proxies:
-                proxy_options["proxies"] = {} if proxy_settings.proxy_bypass_registry(parsed.hostname) else system_proxies
+            proxy_options = download_proxy.apply_requests_proxy(
+                session,
+                url,
+                platform_name=platform,
+                proxy_settings_mod=proxy_settings,
+            )
             with session.get(url, headers=SESSION_HEADERS, timeout=(15, 60), stream=True, allow_redirects=False, **proxy_options) as response:
                 if response.is_redirect:
                     from urllib.parse import urljoin

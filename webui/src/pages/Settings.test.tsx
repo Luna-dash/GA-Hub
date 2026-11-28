@@ -10,7 +10,17 @@ import { dialog } from '@/stores/dialogStore'
 import { useToastStore } from '@/stores/toastStore'
 
 vi.mock('@/api/client', () => ({
-  api: { setupStatus: vi.fn(), setupValidate: vi.fn(), setupSave: vi.fn(), chatRetryConfig: vi.fn(), saveChatRetryConfig: vi.fn() },
+  api: {
+    setupStatus: vi.fn(),
+    setupValidate: vi.fn(),
+    setupSave: vi.fn(),
+    chatRetryConfig: vi.fn(),
+    saveChatRetryConfig: vi.fn(),
+    myKeySyncConfig: vi.fn(),
+    saveMyKeySyncConfig: vi.fn(),
+    myKeySyncKey: vi.fn(),
+    saveMyKeySyncKey: vi.fn(),
+  },
   fontApi: {
     settings: vi.fn(),
     download: vi.fn(),
@@ -22,7 +32,7 @@ vi.mock('@/api/client', () => ({
   },
   novaApi: { status: vi.fn(), action: vi.fn() },
   storageApi: { summary: vi.fn(), agyGcPolicy: vi.fn(), updateAgyGcPolicy: vi.fn(), cleanup: vi.fn() },
-  updateApi: { status: vi.fn(), release: vi.fn(), download: vi.fn(), prepare: vi.fn(), apply: vi.fn(), cancel: vi.fn() },
+  updateApi: { status: vi.fn(), release: vi.fn(), download: vi.fn(), prepare: vi.fn(), apply: vi.fn(), cancel: vi.fn(), proxy: vi.fn(), saveProxy: vi.fn() },
 }))
 vi.mock('@/utils/notify', () => {
   const state = { optedIn: false, backendName: 'test', setOptIn: vi.fn(), refresh: vi.fn() }
@@ -54,7 +64,10 @@ beforeEach(() => {
   localStorage.clear()
   vi.mocked(api.setupStatus).mockResolvedValue({ configured: true, ga_root: 'D:/GA', admin_data: 'D:/data' } as any)
   vi.mocked(api.chatRetryConfig).mockResolvedValue({ enabled: true, max_attempts: 2 } as any)
+  vi.mocked(api.myKeySyncConfig).mockResolvedValue({ sync_url: '', effective_url: '', env_override: false } as any)
+  vi.mocked(api.myKeySyncKey).mockResolvedValue({ key_configured: false, key_source: 'none', key_preview: '', has_custom_key: false, has_builtin_key: false } as any)
   vi.mocked(updateApi.status).mockResolvedValue({ plan: { state: 'idle' }, supported: true, sources: ['github_release', 'trusted_local_archive'], data_epoch: 2 })
+  vi.mocked(updateApi.proxy).mockResolvedValue({ proxy: '', effective_proxy: '', env_override: false })
   vi.mocked(storageApi.summary).mockResolvedValue({ total_bytes: 0, categories: [] } as never)
   vi.mocked(storageApi.agyGcPolicy).mockRejectedValue(new Error('policy unavailable'))
   vi.mocked(novaApi.status).mockResolvedValue({ device: 'device-test', paired: false, running: false, connected: false, paused: false })

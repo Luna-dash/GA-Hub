@@ -177,6 +177,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/updates/proxy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Download Proxy
+         * @description Return locally configured dedicated proxy for updates and mykey sync.
+         */
+        get: operations["get_download_proxy_api_updates_proxy_get"];
+        /**
+         * Save Download Proxy
+         * @description Persist optional dedicated download proxy to local config.json.
+         */
+        put: operations["save_download_proxy_api_updates_proxy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/appearance/fonts": {
         parameters: {
             query?: never;
@@ -1730,6 +1754,30 @@ export interface paths {
          * @description Persist the mykey sync server URL to local config.json.
          */
         put: operations["save_mykey_sync_config_api_mykey_sync_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mykey/sync/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Mykey Sync Key
+         * @description Return non-secret status of the active mykey sync passphrase.
+         */
+        get: operations["get_mykey_sync_key_api_mykey_sync_key_get"];
+        /**
+         * Save Mykey Sync Key
+         * @description Persist or clear a local override for the mykey sync passphrase.
+         */
+        put: operations["save_mykey_sync_key_api_mykey_sync_key_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -5337,6 +5385,32 @@ export interface components {
             /** Title */
             title: string;
         };
+        /** DownloadProxyReq */
+        DownloadProxyReq: {
+            /**
+             * Proxy
+             * @default
+             */
+            proxy: string;
+        };
+        /** DownloadProxyResp */
+        DownloadProxyResp: {
+            /**
+             * Proxy
+             * @default
+             */
+            proxy: string;
+            /**
+             * Effective Proxy
+             * @default
+             */
+            effective_proxy: string;
+            /**
+             * Env Override
+             * @default false
+             */
+            env_override: boolean;
+        };
         /** EventBusEnvelope */
         EventBusEnvelope: {
             /** Topic */
@@ -5794,6 +5868,47 @@ export interface components {
              * @default false
              */
             env_override: boolean;
+        };
+        /** MyKeySyncKeyReq */
+        MyKeySyncKeyReq: {
+            /**
+             * Sync Key
+             * @default
+             */
+            sync_key: string;
+            /**
+             * Clear
+             * @default false
+             */
+            clear: boolean;
+        };
+        /** MyKeySyncKeyResp */
+        MyKeySyncKeyResp: {
+            /**
+             * Key Configured
+             * @default false
+             */
+            key_configured: boolean;
+            /**
+             * Key Source
+             * @default none
+             */
+            key_source: string;
+            /**
+             * Key Preview
+             * @default
+             */
+            key_preview: string;
+            /**
+             * Has Custom Key
+             * @default false
+             */
+            has_custom_key: boolean;
+            /**
+             * Has Builtin Key
+             * @default false
+             */
+            has_builtin_key: boolean;
         };
         /** MyKeySyncResultResp */
         MyKeySyncResultResp: {
@@ -7345,6 +7460,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpdatePlanResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_download_proxy_api_updates_proxy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloadProxyResp"];
+                };
+            };
+        };
+    };
+    save_download_proxy_api_updates_proxy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DownloadProxyReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloadProxyResp"];
                 };
             };
             /** @description Validation Error */
@@ -9966,6 +10134,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MyKeySyncConfigResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mykey_sync_key_api_mykey_sync_key_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeySyncKeyResp"];
+                };
+            };
+        };
+    };
+    save_mykey_sync_key_api_mykey_sync_key_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyKeySyncKeyReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeySyncKeyResp"];
                 };
             };
             /** @description Validation Error */

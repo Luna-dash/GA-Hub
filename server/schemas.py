@@ -1059,6 +1059,19 @@ class MyKeySyncConfigResp(BaseModel):
     env_override: bool = False
 
 
+class MyKeySyncKeyReq(BaseModel):
+    sync_key: str = ""
+    clear: bool = False
+
+
+class MyKeySyncKeyResp(BaseModel):
+    key_configured: bool = False
+    key_source: str = "none"
+    key_preview: str = ""
+    has_custom_key: bool = False
+    has_builtin_key: bool = False
+
+
 class MyKeyAutoSyncStatus(BaseModel):
     enabled: bool
     running: bool

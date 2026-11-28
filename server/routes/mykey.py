@@ -21,6 +21,8 @@ from ..schemas import (
     MyKeySessionTestResp,
     MyKeySyncConfigReq,
     MyKeySyncConfigResp,
+    MyKeySyncKeyReq,
+    MyKeySyncKeyResp,
     MyKeySyncResultResp,
     MyKeyWriteResp,
     MyKeyMutationReq,
@@ -138,6 +140,20 @@ async def get_mykey_sync_config() -> MyKeySyncConfigResp:
 async def save_mykey_sync_config(req: MyKeySyncConfigReq) -> MyKeySyncConfigResp:
     """Persist the mykey sync server URL to local config.json."""
     return await asyncio.to_thread(mykey_service.save_sync_config, req.sync_url)
+
+
+@router.get("/sync/key", response_model=MyKeySyncKeyResp)
+@_translated
+async def get_mykey_sync_key() -> MyKeySyncKeyResp:
+    """Return non-secret status of the active mykey sync passphrase."""
+    return await asyncio.to_thread(mykey_service.get_sync_key_status)
+
+
+@router.put("/sync/key", response_model=MyKeySyncKeyResp)
+@_translated
+async def save_mykey_sync_key(req: MyKeySyncKeyReq) -> MyKeySyncKeyResp:
+    """Persist or clear a local override for the mykey sync passphrase."""
+    return await asyncio.to_thread(mykey_service.save_sync_key, req.sync_key, clear=req.clear)
 
 
 @router.get("/sync/auto", response_model=MyKeyAutoSyncStatus)

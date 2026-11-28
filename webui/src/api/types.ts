@@ -144,8 +144,10 @@ export type MyKeyBackup = ApiSchemas['MyKeyBackup']
 export type MyKeyBackupListResponse = ApiSchemas['MyKeyBackupListResp']
 export type MyKeyAutoSyncStatus = ApiSchemas['MyKeyAutoSyncStatus']
 export type MyKeySyncConfig = ApiSchemas['MyKeySyncConfigResp']
+export type MyKeySyncKeyStatus = ApiSchemas['MyKeySyncKeyResp']
 export type MyKeySyncResult = ApiSchemas['MyKeySyncResultResp']
 export type MyKeyOpenResponse = ApiSchemas['MyKeyOpenResp']
+export type DownloadProxyConfig = ApiSchemas['DownloadProxyResp']
 
 // ── Chat WS protocol ─────────────────────────────────────
 export type ChatWSIn =

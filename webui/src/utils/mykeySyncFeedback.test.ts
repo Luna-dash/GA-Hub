@@ -37,4 +37,20 @@ describe('human-friendly MyKey sync feedback', () => {
     expect(myKeySyncFailure('fetch', new Error('解密失败')).message).toContain('相同的同步密钥')
     expect(myKeySyncFailure('fetch', new Error('unexpected failure')).message).toContain('本机配置状态')
   })
+  it('explains missing key, remote 404, and proxy connection failures', () => {
+    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_key_not_configured' } } }).message).toContain('同步密钥')
+    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_remote_not_found' } } }).message).toContain('404')
+    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_proxy_error' } } }).message).toContain('下载专属代理')
+  })
+  it('shows unknown upload status even when the readback returned 404', () => {
+    const feedback = myKeySyncFailure('upload', { body: { detail: {
+      error: 'sync_write_unconfirmed', message: '上传写入结果未知：回读 HTTP 404',
+    } } })
+    expect(feedback.title).toBe('上传结果暂未确认')
+    expect(feedback.message).toContain('请勿立即重复上传')
+    expect(feedback.detail).toContain('HTTP 404')
+  })
+  it('distinguishes TLS validation failures from a generic timeout', () => {
+    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_tls_error' } } }).message).toContain('证书')
+  })
 })
