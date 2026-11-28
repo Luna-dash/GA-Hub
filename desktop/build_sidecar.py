@@ -20,10 +20,6 @@ from desktop.runtime_dependencies import (
     hidden_import_args, conda_runtime_binary_args, runtime_binary_args,
 )
 from desktop.sidecar_archive import EXCLUDED_MODULES, verify_sidecar_archive
-from server.services.mykey_sync_client import (
-    encode_builtin_payload,
-    resolve_sync_key,
-)
 
 # Desktop Nova only needs the shared gateway core. Standalone deployment/UI,
 # tests, build scripts, docs and caches remain in the source/connector package.
@@ -60,28 +56,15 @@ def stage_assets(staging_root: Path) -> dict[str, Path]:
     return staged
 
 
-def _stage_builtin_sync_key(staging_root: Path) -> Path | None:
-    """Bundle local/env sync key into temporary sidecar assets when available."""
-    key, _source = resolve_sync_key()
-    if not key:
-        return None
-    target = staging_root / "mykey_sync_builtin.json"
-    target.write_text(encode_builtin_payload(key), encoding="utf-8")
-    return target
-
-
 def _add_data_args(
     staged: dict[str, Path],
     sentinel: Path | None = None,
-    builtin_sync_key: Path | None = None,
 ) -> list[str]:
     args: list[str] = []
     for name, path in staged.items():
         args.extend(["--add-data", f"{path};assets/{name}"])
     if sentinel is not None:
         args.extend(["--add-data", f"{sentinel};."])
-    if builtin_sync_key is not None:
-        args.extend(["--add-data", f"{builtin_sync_key};assets"])
     pricing_catalog = ROOT / "server" / "services" / "agy_pricing_catalog.json"
     if not pricing_catalog.is_file():
         raise RuntimeError(f"Missing pricing catalog: {pricing_catalog}")
@@ -119,7 +102,6 @@ def main() -> int:
         *(_add_data_args(
             stage_assets(workspace / "assets-stage"),
             write_bundle_sentinel(workspace),
-            _stage_builtin_sync_key(workspace),
         )),
         "--noconsole",
         "--add-data", f"{ROOT / 'webui' / 'dist'};webui/dist",

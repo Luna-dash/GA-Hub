@@ -23,7 +23,10 @@ def normalize_download_proxy(raw: str | None) -> str:
         raise ValueError("代理地址不能包含空格或控制字符")
     if "://" not in value:
         value = f"http://{value}"
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError("请输入有效的代理地址（例如 http://127.0.0.1:7890）") from exc
     scheme = parts.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
         raise ValueError("代理协议仅支持 http://、https:// 或 socks5://")
@@ -38,8 +41,8 @@ def normalize_download_proxy(raw: str | None) -> str:
     return f"{scheme}://{parts.netloc}"
 
 
-def get_download_proxy_config() -> dict[str, Any]:
-    """Return local download_proxy configuration and effective runtime proxy."""
+def _load_download_proxy_config() -> dict[str, Any]:
+    """Load local and effective runtime URLs (these may contain credentials)."""
     raw_env = os.environ.get(constants.ENV_DOWNLOAD_PROXY, "").strip()
     env_proxy = ""
     if raw_env:
@@ -53,6 +56,26 @@ def get_download_proxy_config() -> dict[str, Any]:
         "proxy": config_proxy,
         "effective_proxy": env_proxy or config_proxy,
         "env_override": bool(env_proxy),
+    }
+
+
+def _display_proxy(raw: str) -> str:
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(normalize_download_proxy(raw))
+    except ValueError:
+        return "代理地址无效"
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"
+
+
+def get_download_proxy_config() -> dict[str, Any]:
+    """Return display-only URLs; credentials never leave through this API."""
+    config = _load_download_proxy_config()
+    return {
+        "proxy": _display_proxy(config["proxy"]),
+        "effective_proxy": _display_proxy(config["effective_proxy"]),
+        "env_override": config["env_override"],
     }
 
 
@@ -72,7 +95,7 @@ def save_download_proxy_config(proxy: str) -> dict[str, Any]:
 
 def effective_download_proxy() -> str:
     """Return configured download proxy if any, else empty string."""
-    return str(get_download_proxy_config().get("effective_proxy") or "")
+    return str(_load_download_proxy_config().get("effective_proxy") or "")
 
 
 def apply_requests_proxy(

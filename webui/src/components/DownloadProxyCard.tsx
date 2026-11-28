@@ -59,7 +59,7 @@ export function DownloadProxyCard() {
             )}
           </div>
           <div className="text-xs text-ink-faint mt-1">
-            仅作用于程序更新与 mykey 同步（如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7890）；留空则沿用系统或环境变量代理。
+            仅用于程序更新与 MyKey 同步。已保存的认证信息不会显示；更换认证代理时，请重新输入完整地址。清空后沿用系统或环境变量代理。
           </div>
         </div>
       </div>
@@ -69,7 +69,7 @@ export function DownloadProxyCard() {
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
             e.preventDefault()
-            void saveProxy(proxyInput)
+            if (proxyInput.trim() !== (proxyQuery.data?.proxy ?? '')) void saveProxy(proxyInput)
           }}
         >
           <input
@@ -86,13 +86,13 @@ export function DownloadProxyCard() {
           />
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || proxyInput.trim() === (proxyQuery.data?.proxy ?? '')}
             className="ga-btn-primary shrink-0"
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{saving ? '保存中…' : '保存'}</span>
           </button>
-          {proxyInput.trim() && (
+          {proxyQuery.data?.proxy && (
             <button
               type="button"
               disabled={saving}

@@ -91,6 +91,30 @@ def test_sync_key_resolution_priority_and_status_masking(monkeypatch, tmp_path):
     mykey_sync_client._paths.reset_config_cache()
 
 
+def test_proxy_api_omits_credentials_without_changing_runtime_proxy(monkeypatch):
+    from server.desktop_auth import require_desktop_instance
+
+    local = "http://local-user:local-placeholder@127.0.0.1:16981"
+    env = "socks5h://env-user:env-placeholder@[::1]:16982"
+    cfg = {"download_proxy": local}
+    monkeypatch.setattr(download_proxy._paths, "load_config", lambda: cfg)
+    monkeypatch.setattr(download_proxy._paths, "update_config", lambda mutate: mutate(cfg))
+    monkeypatch.setenv(download_proxy.constants.ENV_DOWNLOAD_PROXY, env)
+    route = next(r for r in updates_routes.router.routes if r.path == "/api/updates/proxy" and "GET" in r.methods)
+    assert any(d.call is require_desktop_instance for d in route.dependant.dependencies)
+    assert route.endpoint() == {
+        "proxy": "http://127.0.0.1:16981",
+        "effective_proxy": "socks5h://[::1]:16982",
+        "env_override": True,
+    }
+    assert download_proxy.effective_download_proxy() == env
+    replacement = "http://next-user:next-placeholder@127.0.0.1:16983"
+    assert download_proxy.save_download_proxy_config(replacement)["proxy"] == "http://127.0.0.1:16983"
+    assert cfg["download_proxy"] == replacement
+    monkeypatch.delenv(download_proxy.constants.ENV_DOWNLOAD_PROXY)
+    assert download_proxy.effective_download_proxy() == replacement
+
+
 def test_download_proxy_validation_and_update_release_override(monkeypatch, tmp_path):
     cfg = tmp_path / "config.json"
     cfg.write_text("{}", encoding="utf-8")

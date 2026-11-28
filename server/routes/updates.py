@@ -193,7 +193,7 @@ def cancel_update(body: UpdateIdentity) -> dict:
         raise HTTPException(409, str(exc)) from exc
 
 
-@router.get("/proxy", response_model=DownloadProxyResp)
+@router.get("/proxy", response_model=DownloadProxyResp, dependencies=[Depends(require_desktop_instance)])
 def get_download_proxy() -> dict:
     """Return locally configured dedicated proxy for updates and mykey sync."""
     return download_proxy.get_download_proxy_config()

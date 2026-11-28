@@ -267,6 +267,25 @@ class CommonDependencyTests(unittest.TestCase):
             self.assertEqual(sidecar.run_selftest(), 1)
 
 
+    def test_sidecar_build_does_not_stage_local_sync_credentials(self) -> None:
+        from unittest.mock import patch
+
+        build_sidecar = _load("build_sidecar_sync_credential_test", "desktop/build_sidecar.py")
+        with tempfile.TemporaryDirectory() as work, patch.multiple(
+            build_sidecar,
+            stage_assets=lambda root: {},
+            hidden_import_args=lambda platform: [],
+            runtime_binary_args=lambda python_root: [],
+        ), patch.object(build_sidecar.tempfile, "gettempdir", return_value=work), patch.object(
+            build_sidecar.sys, "argv", ["build_sidecar.py", "--target", "x86_64-pc-windows-msvc"]
+        ), patch.dict("os.environ", {"GA_MYKEY_SYNC_PASSPHRASE": "synthetic-build-placeholder"}), patch.object(
+            build_sidecar.subprocess, "run"
+        ) as run:
+            run.return_value.returncode = 19
+            self.assertEqual(build_sidecar.main(), 19)
+            self.assertNotIn("mykey_sync_builtin", str(run.call_args.args[0]))
+            self.assertFalse(list(Path(work).rglob("mykey_sync_builtin.json")))
+
     def test_pricing_catalog_is_bundled_with_sidecar(self) -> None:
         build_sidecar = _load("build_sidecar_pricing_test", "desktop/build_sidecar.py")
         args = build_sidecar._add_data_args({})
