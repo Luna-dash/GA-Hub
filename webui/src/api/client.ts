@@ -645,6 +645,9 @@ export const fontApi = {
 }
 
 export type AntiDaemonStatus = ApiComponents['schemas']['AntiDaemonStatus']
+export type AgyAcpCandidate = ApiComponents['schemas']['AgyAcpCandidate']
+export type AgyAcpConfig = ApiComponents['schemas']['AgyAcpConfigResp']
+export type AgyAcpDiscoverResponse = ApiComponents['schemas']['AgyAcpDiscoverResp']
 export type AntiSession = ApiComponents['schemas']['AntiSessionResp']
 export type AntiRun = ApiComponents['schemas']['AntiRunResp']
 export type AntiApprovalPrompt = ApiComponents['schemas']['AntiApprovalPrompt']
@@ -729,6 +732,16 @@ export const antiApi = {
     }),
   daemonLogs: (lines = 80, signal?: AbortSignal) =>
     antiHttp<AntiDaemonLogs>('GET', `/api/anti/logs?lines=${lines}`, undefined, { signal }),
+  acpConfig: (signal?: AbortSignal) =>
+    antiHttp<AgyAcpConfig>('GET', '/api/anti/acp/config', undefined, { signal }),
+  discoverAcp: (autoRecord = false) =>
+    antiHttp<AgyAcpDiscoverResponse>('POST', '/api/anti/acp/discover', { auto_record: autoRecord }, {
+      headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' },
+    }),
+  saveAcpConfig: (agyPath: string) =>
+    antiHttp<AgyAcpConfig>('PUT', '/api/anti/acp/config', { agy_path: agyPath }, {
+      headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' },
+    }),
   workers: (signal?: AbortSignal) =>
     antiHttp<AntiWorkerList>('GET', '/api/anti/workers', undefined, { signal }),
   profiles: (signal?: AbortSignal) =>

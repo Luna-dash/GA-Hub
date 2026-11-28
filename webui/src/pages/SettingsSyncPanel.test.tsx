@@ -18,7 +18,13 @@ const apiMock = vi.hoisted(() => ({
   saveMyKeySyncConfig: vi.fn(),
 }))
 
-vi.mock('@/api/client', () => ({ api: apiMock }))
+const antiApiMock = vi.hoisted(() => ({
+  acpConfig: vi.fn(),
+  discoverAcp: vi.fn(),
+  saveAcpConfig: vi.fn(),
+}))
+
+vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock }))
 vi.mock('@/utils/notify', () => ({
   notify: vi.fn(async () => true),
   useNotifyStore: (sel: (s: { optedIn: boolean; backendName: string; setOptIn: () => void; refresh: () => void }) => unknown) =>
@@ -50,6 +56,49 @@ describe('Settings sync domain panel', () => {
       effective_url: url ? `https://${url.replace(/^https?:\/\//, '').replace(/\/+$/, '')}` : '',
       env_override: false,
     }))
+    antiApiMock.acpConfig.mockResolvedValue({
+      saved_path: null,
+      saved_exists: true,
+      resolved_path: 'C:/bin/agy.exe',
+      resolved_source: 'home',
+      env_override: false,
+      version: '1.5.18',
+      supports_steering: true,
+      recorded: null,
+    })
+    antiApiMock.discoverAcp.mockResolvedValue({
+      candidates: [
+        {
+          path: 'C:/bin/agy.exe',
+          source: 'home',
+          exists: true,
+          valid: true,
+          version: '1.5.18',
+          supports_steering: true,
+          error: null,
+        },
+      ],
+      config: {
+        saved_path: 'C:/bin/agy.exe',
+        saved_exists: true,
+        resolved_path: 'C:/bin/agy.exe',
+        resolved_source: 'config',
+        env_override: false,
+        version: '1.5.18',
+        supports_steering: true,
+        recorded: { version: '1.5.18', supports_steering: true, checked_at: '2026-11-28T05:30:00Z' },
+      },
+    })
+    antiApiMock.saveAcpConfig.mockImplementation(async (agyPath: string) => ({
+      saved_path: agyPath || null,
+      saved_exists: true,
+      resolved_path: agyPath || 'C:/bin/agy.exe',
+      resolved_source: agyPath ? 'config' : 'home',
+      env_override: false,
+      version: '1.5.18',
+      supports_steering: true,
+      recorded: agyPath ? { version: '1.5.18', supports_steering: true, checked_at: '2026-11-28T05:30:00Z' } : null,
+    }))
     host = document.createElement('div')
     document.body.appendChild(host)
     root = createRoot(host)
@@ -64,6 +113,12 @@ describe('Settings sync domain panel', () => {
   })
 
   const settle = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 40)) }) }
+  const waitUntil = async (check: () => boolean) => {
+    for (let i = 0; i < 30; i += 1) {
+      if (check()) return
+      await settle()
+    }
+  }
 
   it('loads, saves, and clears the local sync domain from Settings', async () => {
     client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
@@ -104,5 +159,34 @@ describe('Settings sync domain panel', () => {
     await act(async () => { clearBtn.click(); await settle() })
     expect(apiMock.saveMyKeySyncConfig).toHaveBeenLastCalledWith('')
     expect(panel.textContent).toContain('未配置')
+  })
+
+  it('discovers, records, and clears Agy ACP executable from general settings', async () => {
+    client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Settings />
+        </QueryClientProvider>,
+      )
+      await settle()
+    })
+
+    const panel = host.querySelector('#settings-panel-general')!
+    await waitUntil(() => panel.textContent?.includes('自动发现') ?? false)
+    expect(panel.textContent).toContain('Agy ACP 可执行文件')
+    expect(panel.textContent).toContain('自动发现')
+    expect(panel.textContent).toContain('v1.5.18')
+
+    const scanBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.includes('扫描发现'))!
+    await act(async () => { scanBtn.click(); await settle() })
+    await waitUntil(() => panel.textContent?.includes('本机扫描结果') ?? false)
+    expect(antiApiMock.discoverAcp).toHaveBeenCalledWith(true)
+    expect(panel.textContent).toContain('已记录')
+    expect(panel.textContent).toContain('本机扫描结果（1 项）')
+
+    const clearBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent === '清除记录')!
+    await act(async () => { clearBtn.click(); await settle() })
+    expect(antiApiMock.saveAcpConfig).toHaveBeenLastCalledWith('')
   })
 })

@@ -5161,6 +5161,114 @@
         }
       }
     },
+    "/api/anti/acp/config": {
+      "get": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Get Acp Config",
+        "operationId": "get_acp_config_api_anti_acp_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyAcpConfigResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Update Acp Config",
+        "operationId": "update_acp_config_api_anti_acp_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgyAcpConfigUpdateReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyAcpConfigResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/anti/acp/discover": {
+      "post": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Discover Acp Candidates",
+        "operationId": "discover_acp_candidates_api_anti_acp_discover_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgyAcpDiscoverReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyAcpDiscoverResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/workers": {
       "get": {
         "tags": [
@@ -7800,6 +7908,229 @@
         },
         "type": "object",
         "title": "AgentTitleReq"
+      },
+      "AgyAcpCandidate": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "exists": {
+            "type": "boolean",
+            "title": "Exists",
+            "default": true
+          },
+          "valid": {
+            "type": "boolean",
+            "title": "Valid",
+            "default": false
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "supports_steering": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supports Steering"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "source"
+        ],
+        "title": "AgyAcpCandidate"
+      },
+      "AgyAcpConfigResp": {
+        "properties": {
+          "saved_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Saved Path"
+          },
+          "saved_exists": {
+            "type": "boolean",
+            "title": "Saved Exists",
+            "default": true
+          },
+          "resolved_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Path"
+          },
+          "resolved_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Source"
+          },
+          "env_override": {
+            "type": "boolean",
+            "title": "Env Override",
+            "default": false
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "supports_steering": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supports Steering"
+          },
+          "recorded": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgyAcpRecordedMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "AgyAcpConfigResp"
+      },
+      "AgyAcpConfigUpdateReq": {
+        "properties": {
+          "agy_path": {
+            "type": "string",
+            "maxLength": 4096,
+            "title": "Agy Path",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "AgyAcpConfigUpdateReq"
+      },
+      "AgyAcpDiscoverReq": {
+        "properties": {
+          "auto_record": {
+            "type": "boolean",
+            "title": "Auto Record",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "AgyAcpDiscoverReq"
+      },
+      "AgyAcpDiscoverResp": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/AgyAcpCandidate"
+            },
+            "type": "array",
+            "title": "Candidates"
+          },
+          "config": {
+            "$ref": "#/components/schemas/AgyAcpConfigResp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "config"
+        ],
+        "title": "AgyAcpDiscoverResp"
+      },
+      "AgyAcpRecordedMeta": {
+        "properties": {
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "supports_steering": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supports Steering"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          }
+        },
+        "type": "object",
+        "title": "AgyAcpRecordedMeta"
       },
       "AgyCodeLoginState": {
         "properties": {

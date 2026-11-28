@@ -9,6 +9,7 @@ import { ALargeSmall, Bell, Download, Globe, HardDrive, KeyRound, MessagesSquare
 import { ArrowDown, ArrowUp, BellOff, Eye, EyeOff, FolderOpen, RefreshIcon, RotateCcw, Save, SendHorizontal } from '@/components/ActionIcons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
+import { AgyAcpPanel } from '@/components/AgyAcpPanel'
 import { NovaSettingsPanel } from '@/components/NovaSettingsPanel'
 import { StorageSettingsPanel } from '@/components/StorageSettingsPanel'
 import { UpdateSettingsPanel } from '@/components/UpdateSettingsPanel'
@@ -353,6 +354,8 @@ function SettingsInner({
                   : '✓ 配置已保存，请重启后端以进入正常模式。'}
               </div>
             )}
+
+            {!inSetup && <AgyAcpPanel />}
           </div>
           {!inSetup && <>
             <div id="settings-panel-display" role="tabpanel" aria-labelledby="settings-tab-display" tabIndex={0} hidden={activeTab !== 'display'} className="space-y-4">

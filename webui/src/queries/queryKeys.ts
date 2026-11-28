@@ -57,4 +57,7 @@ export const queryKeys = {
     backups: ['mykey.backups'] as const,
     syncConfig: ['mykey.syncConfig'] as const,
   },
+  anti: {
+    acpConfig: ['anti.acpConfig'] as const,
+  },
 } as const

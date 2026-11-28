@@ -2281,6 +2281,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/acp/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Acp Config */
+        get: operations["get_acp_config_api_anti_acp_config_get"];
+        /** Update Acp Config */
+        put: operations["update_acp_config_api_anti_acp_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/anti/acp/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Discover Acp Candidates */
+        post: operations["discover_acp_candidates_api_anti_acp_discover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/workers": {
         parameters: {
             query?: never;
@@ -3201,6 +3236,84 @@ export interface components {
              * @default
              */
             title: string;
+        };
+        /** AgyAcpCandidate */
+        AgyAcpCandidate: {
+            /** Path */
+            path: string;
+            /** Source */
+            source: string;
+            /**
+             * Exists
+             * @default true
+             */
+            exists: boolean;
+            /**
+             * Valid
+             * @default false
+             */
+            valid: boolean;
+            /** Version */
+            version?: string | null;
+            /** Supports Steering */
+            supports_steering?: boolean | null;
+            /** Error */
+            error?: string | null;
+        };
+        /** AgyAcpConfigResp */
+        AgyAcpConfigResp: {
+            /** Saved Path */
+            saved_path?: string | null;
+            /**
+             * Saved Exists
+             * @default true
+             */
+            saved_exists: boolean;
+            /** Resolved Path */
+            resolved_path?: string | null;
+            /** Resolved Source */
+            resolved_source?: string | null;
+            /**
+             * Env Override
+             * @default false
+             */
+            env_override: boolean;
+            /** Version */
+            version?: string | null;
+            /** Supports Steering */
+            supports_steering?: boolean | null;
+            recorded?: components["schemas"]["AgyAcpRecordedMeta"] | null;
+        };
+        /** AgyAcpConfigUpdateReq */
+        AgyAcpConfigUpdateReq: {
+            /**
+             * Agy Path
+             * @default
+             */
+            agy_path: string;
+        };
+        /** AgyAcpDiscoverReq */
+        AgyAcpDiscoverReq: {
+            /**
+             * Auto Record
+             * @default false
+             */
+            auto_record: boolean;
+        };
+        /** AgyAcpDiscoverResp */
+        AgyAcpDiscoverResp: {
+            /** Candidates */
+            candidates?: components["schemas"]["AgyAcpCandidate"][];
+            config: components["schemas"]["AgyAcpConfigResp"];
+        };
+        /** AgyAcpRecordedMeta */
+        AgyAcpRecordedMeta: {
+            /** Version */
+            version?: string | null;
+            /** Supports Steering */
+            supports_steering?: boolean | null;
+            /** Checked At */
+            checked_at?: string | null;
         };
         /** AgyCodeLoginState */
         AgyCodeLoginState: {
@@ -11092,6 +11205,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiDaemonLogsResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_acp_config_api_anti_acp_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyAcpConfigResp"];
+                };
+            };
+        };
+    };
+    update_acp_config_api_anti_acp_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgyAcpConfigUpdateReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyAcpConfigResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    discover_acp_candidates_api_anti_acp_discover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["AgyAcpDiscoverReq"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyAcpDiscoverResp"];
                 };
             };
             /** @description Validation Error */

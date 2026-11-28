@@ -1940,6 +1940,13 @@ class AgyRuntimeManager:
         self._model_sync_thread: threading.Thread | None = None
         self._storage_gc_thread: threading.Thread | None = None
 
+    def invalidate_executable_cache(self) -> None:
+        """Drop cached CLI version metadata after agy_path changes."""
+        with self._lock:
+            self._cached_version = None
+            self._version_checked = False
+            self._version_epoch += 1
+
     def _probe_version_once(self, executable: str) -> str | None:
         with self._lock:
             if self._version_checked:

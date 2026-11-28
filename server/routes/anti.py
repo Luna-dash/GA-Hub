@@ -67,6 +67,46 @@ class AntiDaemonLogsResp(BaseModel):
     log_path: str
 
 
+class AgyAcpCandidate(BaseModel):
+    path: str
+    source: str
+    exists: bool = True
+    valid: bool = False
+    version: str | None = None
+    supports_steering: bool | None = None
+    error: str | None = None
+
+
+class AgyAcpRecordedMeta(BaseModel):
+    version: str | None = None
+    supports_steering: bool | None = None
+    checked_at: str | None = None
+
+
+class AgyAcpConfigResp(BaseModel):
+    saved_path: str | None = None
+    saved_exists: bool = True
+    resolved_path: str | None = None
+    resolved_source: str | None = None
+    env_override: bool = False
+    version: str | None = None
+    supports_steering: bool | None = None
+    recorded: AgyAcpRecordedMeta | None = None
+
+
+class AgyAcpDiscoverReq(BaseModel):
+    auto_record: bool = False
+
+
+class AgyAcpDiscoverResp(BaseModel):
+    candidates: list[AgyAcpCandidate] = Field(default_factory=list)
+    config: AgyAcpConfigResp
+
+
+class AgyAcpConfigUpdateReq(BaseModel):
+    agy_path: str = Field(default="", max_length=4096)
+
+
 class AntiAccountQuotaRow(BaseModel):
     model: str = Field(min_length=1, max_length=128)
     limit: str = Field(min_length=1, max_length=128)
@@ -483,6 +523,37 @@ def restart_daemon(request: Request, force: bool = Query(default=False)):
 def daemon_logs(lines: int = Query(default=80, ge=1, le=500)):
     tail, log_path = daemon.tail_logs(lines)
     return {"lines": tail, "log_path": log_path}
+
+
+@router.get("/acp/config", response_model=AgyAcpConfigResp)
+def get_acp_config():
+    try:
+        return agy_profile.get_agy_acp_config(probe=True)
+    except AntiError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.post("/acp/discover", response_model=AgyAcpDiscoverResp)
+def discover_acp_candidates(request: Request, body: AgyAcpDiscoverReq | None = None):
+    _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
+    try:
+        res = agy_profile.discover_and_record_agy_acp(auto_record=bool(body and body.auto_record))
+        if body and body.auto_record:
+            daemon.invalidate_executable_cache()
+        return res
+    except AntiError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.put("/acp/config", response_model=AgyAcpConfigResp)
+def update_acp_config(body: AgyAcpConfigUpdateReq, request: Request):
+    _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
+    try:
+        res = agy_profile.save_agy_acp_config(body.agy_path)
+        daemon.invalidate_executable_cache()
+        return res
+    except AntiError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 @router.get("/workers", response_model=AntiWorkerList)

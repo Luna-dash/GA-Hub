@@ -704,35 +704,283 @@ def record_usage(
 
 
 
-def agy_executable_or_none() -> str | None:
+def _parse_agy_version(text: str | None) -> str | None:
+    if not text:
+        return None
+    match = re.search(r"(\d+\.\d+\.\d+)", text)
+    return match.group(1) if match else None
+
+
+def _supports_steering(version: str | None) -> bool | None:
+    if not version:
+        return None
+    try:
+        parts = tuple(int(p) for p in version.split(".")[:3])
+    except ValueError:
+        return None
+    return parts >= (1, 5, 0) if len(parts) == 3 else None
+
+
+def _saved_agy_path() -> str | None:
+    raw = _paths.load_config().get("agy_path")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _saved_agy_record() -> dict[str, Any] | None:
+    raw = _paths.load_config().get("agy_acp")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(raw.get("version"), str) and raw["version"].strip():
+        out["version"] = raw["version"].strip()
+    if isinstance(raw.get("supports_steering"), bool):
+        out["supports_steering"] = raw["supports_steering"]
+    if isinstance(raw.get("checked_at"), str) and raw["checked_at"].strip():
+        out["checked_at"] = raw["checked_at"].strip()
+    return out or None
+
+
+def _agy_candidate_entries(*, include_saved: bool = True) -> list[tuple[str, str]]:
     name = "agy.exe" if os.name == "nt" else "agy"
-    candidates: list[str | None] = [
-        os.environ.get(ENV_AGY_PATH),
-        os.environ.get("ANTICLI_AGY_PATH"),
-        shutil.which(name),
-        str(Path.home() / ".gemini" / "bin" / name),
+    raw_entries: list[tuple[str | None, str]] = [
+        (os.environ.get(ENV_AGY_PATH), "env"),
+        (os.environ.get("ANTICLI_AGY_PATH"), "env"),
     ]
+    if include_saved:
+        raw_entries.append((_saved_agy_path(), "config"))
+    raw_entries.extend([
+        (shutil.which(name), "path"),
+        (str(Path.home() / ".gemini" / "bin" / name), "home"),
+    ])
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA")
         prog_files = os.environ.get("ProgramFiles")
         if local_app:
-            candidates.extend([
-                str(Path(local_app) / "Programs" / "Antigravity" / "bin" / name),
-                str(Path(local_app) / "Antigravity" / "bin" / name),
+            raw_entries.extend([
+                (str(Path(local_app) / "Programs" / "Antigravity" / "bin" / name), "install"),
+                (str(Path(local_app) / "Antigravity" / "bin" / name), "install"),
             ])
         if prog_files:
-            candidates.append(str(Path(prog_files) / "Antigravity" / "bin" / name))
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(Path(candidate).resolve())
-    return None
+            raw_entries.append((str(Path(prog_files) / "Antigravity" / "bin" / name), "install"))
+    return [(val.strip(), src) for val, src in raw_entries if isinstance(val, str) and val.strip()]
+
+
+def resolve_agy_executable_with_source() -> tuple[str | None, str | None]:
+    """Resolve the active agy CLI binary path and where it came from."""
+    for raw_env in (os.environ.get(ENV_AGY_PATH), os.environ.get("ANTICLI_AGY_PATH")):
+        if isinstance(raw_env, str) and raw_env.strip():
+            candidate = Path(raw_env.strip()).expanduser()
+            if candidate.is_file():
+                return str(candidate.resolve()), "env"
+    saved = _saved_agy_path()
+    if saved is not None:
+        candidate = Path(saved).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve()), "config"
+        return None, "config_missing"
+    for raw_path, source in _agy_candidate_entries(include_saved=False):
+        if source == "env":
+            continue
+        candidate = Path(raw_path).expanduser()
+        if candidate.is_file():
+            return str(candidate.resolve()), source
+    return None, None
+
+
+def agy_executable_or_none() -> str | None:
+    return resolve_agy_executable_with_source()[0]
 
 
 def agy_executable() -> str:
-    found = agy_executable_or_none()
+    found, source = resolve_agy_executable_with_source()
     if found is None:
+        if source == "config_missing":
+            saved = _saved_agy_path() or ""
+            raise AgyProfileError(503, f"已记录的 agy CLI 路径不存在：{saved}，请在设置中重新扫描或清除")
         raise AgyProfileError(503, "找不到官方 agy CLI，请先安装")
     return found
+
+
+def probe_agy_executable(path: str, *, source: str = "custom") -> dict[str, Any]:
+    """Check whether `path` points to a runnable agy CLI and read its version."""
+    raw = (path or "").strip()
+    if not raw:
+        return {
+            "path": "",
+            "source": source,
+            "exists": False,
+            "valid": False,
+            "version": None,
+            "supports_steering": None,
+            "error": "路径不能为空",
+        }
+    try:
+        candidate = Path(raw).expanduser()
+        exists = candidate.is_file()
+        resolved = str(candidate.resolve()) if exists else str(candidate)
+    except OSError as exc:
+        return {
+            "path": raw,
+            "source": source,
+            "exists": False,
+            "valid": False,
+            "version": None,
+            "supports_steering": None,
+            "error": f"路径无效: {exc}",
+        }
+    if not exists:
+        return {
+            "path": resolved,
+            "source": source,
+            "exists": False,
+            "valid": False,
+            "version": None,
+            "supports_steering": None,
+            "error": "文件不存在",
+        }
+    try:
+        proc = subprocess.run(
+            [resolved, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            check=False,
+            **hidden_process_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "path": resolved,
+            "source": source,
+            "exists": True,
+            "valid": False,
+            "version": None,
+            "supports_steering": None,
+            "error": "探测超时",
+        }
+    except OSError as exc:
+        return {
+            "path": resolved,
+            "source": source,
+            "exists": True,
+            "valid": False,
+            "version": None,
+            "supports_steering": None,
+            "error": f"无法启动进程: {exc}",
+        }
+    version = _parse_agy_version(proc.stdout) or _parse_agy_version(proc.stderr)
+    valid = proc.returncode == 0 and version is not None
+    error = None
+    if not valid:
+        error = "无法识别 agy 版本输出" if proc.returncode == 0 else f"进程退出码 {proc.returncode}"
+    return {
+        "path": resolved,
+        "source": source,
+        "exists": True,
+        "valid": valid,
+        "version": version,
+        "supports_steering": _supports_steering(version),
+        "error": error,
+    }
+
+
+def discover_agy_candidates() -> list[dict[str, Any]]:
+    """Scan local locations for runnable agy executables without mutating config."""
+    seen: set[str] = set()
+    results: list[dict[str, Any]] = []
+    for raw_path, source in _agy_candidate_entries(include_saved=True):
+        try:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_file():
+                continue
+            resolved = str(candidate.resolve())
+        except OSError:
+            continue
+        key = resolved.lower() if os.name == "nt" else resolved
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(probe_agy_executable(resolved, source=source))
+    return results
+
+
+def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
+    """Return persisted config.json Agy ACP path/record and active resolution."""
+    saved_path = _saved_agy_path()
+    saved_exists = True
+    if saved_path is not None:
+        try:
+            saved_exists = Path(saved_path).expanduser().is_file()
+        except OSError:
+            saved_exists = False
+    recorded = _saved_agy_record()
+    env_override = any(
+        isinstance(os.environ.get(name), str) and os.environ.get(name, "").strip()
+        for name in (ENV_AGY_PATH, "ANTICLI_AGY_PATH")
+    )
+    resolved_path, resolved_source = resolve_agy_executable_with_source()
+    version = recorded.get("version") if recorded else None
+    supports_steering = recorded.get("supports_steering") if recorded else None
+    if probe and resolved_path:
+        probed = probe_agy_executable(resolved_path, source=resolved_source or "custom")
+        if probed["valid"]:
+            version = probed["version"]
+            supports_steering = probed["supports_steering"]
+    return {
+        "saved_path": saved_path,
+        "saved_exists": saved_exists,
+        "resolved_path": resolved_path,
+        "resolved_source": resolved_source,
+        "env_override": env_override,
+        "version": version,
+        "supports_steering": supports_steering,
+        "recorded": recorded,
+    }
+
+
+def save_agy_acp_config(agy_path: str) -> dict[str, Any]:
+    """Validate and persist `agy_path` + probe snapshot in local config.json."""
+    raw = (agy_path or "").strip()
+    if not raw:
+        def _clear(cfg: dict[str, Any]) -> None:
+            cfg.pop("agy_path", None)
+            cfg.pop("agy_acp", None)
+
+        _paths.update_config(_clear)
+        return get_agy_acp_config(probe=True)
+
+    probed = probe_agy_executable(raw, source="config")
+    if not probed["exists"]:
+        raise AgyProfileError(400, f"找不到 agy 可执行文件：{probed['path'] or raw}")
+    if not probed["valid"]:
+        raise AgyProfileError(400, f"所选文件不是可用的 agy CLI：{probed['error'] or '校验失败'}")
+
+    record = {
+        "version": probed["version"],
+        "supports_steering": probed["supports_steering"],
+        "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+    }
+
+    def _save_entry(cfg: dict[str, Any]) -> None:
+        cfg["agy_path"] = probed["path"]
+        cfg["agy_acp"] = record
+
+    _paths.update_config(_save_entry)
+    return get_agy_acp_config(probe=False)
+
+
+def discover_and_record_agy_acp(*, auto_record: bool = False) -> dict[str, Any]:
+    """Scan local Agy ACP candidates and optionally persist the best valid match."""
+    candidates = discover_agy_candidates()
+    if auto_record:
+        first_valid = next((item for item in candidates if item["valid"]), None)
+        if first_valid is not None:
+            config = save_agy_acp_config(first_valid["path"])
+            return {"candidates": candidates, "config": config}
+    return {"candidates": candidates, "config": get_agy_acp_config(probe=True)}
 
 
 def _parse_proxy_url(value: str) -> str | None:

@@ -60,6 +60,20 @@ export async function selectDirectory(): Promise<DesktopDirectorySelection> {
   return { ok: true, path: selected }
 }
 
+/** Select an executable file through the desktop shell's native dialog. */
+export async function selectExecutable(): Promise<DesktopDirectorySelection> {
+  if (!isTauriDesktop()) return { ok: false, error: 'not-desktop' }
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const isWin = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent)
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    filters: isWin ? [{ name: 'Executable', extensions: ['exe', 'cmd', 'bat'] }] : undefined,
+  })
+  if (selected === null) return { ok: false, cancelled: true }
+  return { ok: true, path: selected }
+}
+
 /** Save text through the desktop shell's native save dialog. */
 export async function saveTextExport(
   filename: string,
