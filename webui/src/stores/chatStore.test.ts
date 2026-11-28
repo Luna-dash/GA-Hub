@@ -1102,6 +1102,188 @@ describe('chatStore viewport resume handoff', () => {
     expect(settled.streaming).toBe(false)
     expect(settled.msgs.find((message) => message.runId === 's4-run')).toMatchObject({ streaming: false })
   })
+
+  it('accepts replayed chat:done conclusion after a parked session finishes in the background', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockImplementation(async (sessionId) => ({
+      session_id: sessionId,
+      archive_bound: true,
+      revision: `${sessionId}-rev`,
+      items: [],
+    }))
+
+    useChatStore.getState().start('s1')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+    const s1Sock = FakeWebSocket.instances.at(-1)!
+    s1Sock.emit({ type: 'replay_done', session_id: 's1', event_id: 10, epoch: 'e1' })
+    s1Sock.emit({
+      type: 'started',
+      stream_id: 'st-1',
+      run_id: 'run-1',
+      logical_id: 'st-1',
+      source: 'webui',
+      query: '文件在哪里',
+      event_id: 11,
+      epoch: 'e1',
+    })
+    s1Sock.emit({
+      type: 'next',
+      stream_id: 'st-1',
+      run_id: 'run-1',
+      logical_id: 'st-1',
+      source: 'webui',
+      content: '\n**LLM Running (Turn 1) ...**\n\n',
+      event_id: 12,
+      epoch: 'e1',
+    })
+    await vi.waitFor(() => expect(useChatStore.getState().streaming).toBe(true))
+
+    // User switches away before the reply finishes, parking s1 in sessionViews.
+    useChatStore.getState().start('s2')
+    await vi.waitFor(() => expect(useChatStore.getState().sessionId).toBe('s2'))
+    expect(useChatStore.getState().sessionViews.s1?.streaming).toBe(true)
+
+    // The background run finishes and broadcasts global session:runtime (idle).
+    useChatStore.getState().settleInactiveSessionView({
+      type: 'session_runtime',
+      session_id: 's1',
+      status: 'idle',
+      run_id: null,
+      stream_id: null,
+      completed_run_id: 'run-1',
+      outcome: 'completed',
+    })
+    const parked = useChatStore.getState().sessionViews.s1
+    expect(parked.streaming).toBe(false)
+    expect(parked.msgs.find((m) => m.runId === 'run-1' && m.role === 'assistant')?.outcome).toBeUndefined()
+
+    // Switching back resumes the cached view and replays chat:done before snapshot.
+    useChatStore.getState().start('s1')
+    const s1Reconnect = FakeWebSocket.instances.at(-1)!
+    const finalText = '\n**LLM Running (Turn 1) ...**\n\n <summary>已定位文件。</summary>\n\n完整路径：`D:\\study\\GA\\temp\\pelican.html`\n\n'
+    s1Reconnect.emit({
+      type: 'done',
+      stream_id: 'st-1',
+      run_id: 'run-1',
+      logical_id: 'st-1',
+      source: 'webui',
+      content: finalText,
+      turn_segs: [finalText],
+      event_id: 15,
+      epoch: 'e1',
+    })
+    s1Reconnect.emit({
+      type: 'snapshot',
+      session_id: 's1',
+      status: 'idle',
+      run_id: null,
+      stream_id: null,
+      completed_run_id: 'run-1',
+      outcome: 'completed',
+      runtime: {
+        session_id: 's1',
+        status: 'idle',
+        run_id: null,
+        stream_id: null,
+        completed_run_id: 'run-1',
+        outcome: 'completed',
+      },
+      streams: [],
+      active_message: null,
+      epoch: 'e1',
+    })
+    s1Reconnect.emit({ type: 'replay_done', session_id: 's1', event_id: 16, epoch: 'e1' })
+
+    const assistant = useChatStore.getState().msgs.find((m) => m.runId === 'run-1' && m.role === 'assistant')
+    expect(assistant).toMatchObject({
+      content: finalText,
+      turnSegments: [finalText],
+      streaming: false,
+      outcome: 'completed',
+      stopped: false,
+    })
+  })
+
+  it('preserves partial replayed chat:done content when a parked run is cancelled in the background', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockImplementation(async (sessionId) => ({
+      session_id: sessionId,
+      archive_bound: true,
+      revision: `${sessionId}-rev`,
+      items: [],
+    }))
+
+    useChatStore.getState().start('s1')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+    const s1Sock = FakeWebSocket.instances.at(-1)!
+    s1Sock.emit({ type: 'replay_done', session_id: 's1', event_id: 20, epoch: 'e1' })
+    s1Sock.emit({
+      type: 'started',
+      stream_id: 'st-cancel',
+      run_id: 'run-cancel',
+      logical_id: 'st-cancel',
+      source: 'webui',
+      query: '长任务',
+      event_id: 21,
+      epoch: 'e1',
+    })
+    await vi.waitFor(() => expect(useChatStore.getState().streaming).toBe(true))
+
+    useChatStore.getState().start('s2')
+    await vi.waitFor(() => expect(useChatStore.getState().sessionId).toBe('s2'))
+
+    useChatStore.getState().settleInactiveSessionView({
+      type: 'session_runtime',
+      session_id: 's1',
+      status: 'idle',
+      run_id: null,
+      stream_id: null,
+      completed_run_id: 'run-cancel',
+      outcome: 'cancelled',
+    })
+
+    useChatStore.getState().start('s1')
+    const s1Reconnect = FakeWebSocket.instances.at(-1)!
+    const partialText = '\n**LLM Running (Turn 1) ...**\n\n <summary>已中断前完成第一步。</summary>\n\n部分结果'
+    s1Reconnect.emit({
+      type: 'done',
+      stream_id: 'st-cancel',
+      run_id: 'run-cancel',
+      logical_id: 'st-cancel',
+      source: 'webui',
+      content: partialText,
+      turn_segs: [partialText],
+      event_id: 22,
+      epoch: 'e1',
+    })
+    s1Reconnect.emit({
+      type: 'snapshot',
+      session_id: 's1',
+      status: 'idle',
+      run_id: null,
+      stream_id: null,
+      completed_run_id: 'run-cancel',
+      outcome: 'cancelled',
+      runtime: {
+        session_id: 's1',
+        status: 'idle',
+        run_id: null,
+        stream_id: null,
+        completed_run_id: 'run-cancel',
+        outcome: 'cancelled',
+      },
+      streams: [],
+      active_message: null,
+      epoch: 'e1',
+    })
+
+    const assistant = useChatStore.getState().msgs.find((m) => m.runId === 'run-cancel' && m.role === 'assistant')
+    expect(assistant).toMatchObject({
+      content: partialText,
+      turnSegments: [partialText],
+      streaming: false,
+      outcome: 'cancelled',
+      stopped: true,
+    })
+  })
 })
 
 

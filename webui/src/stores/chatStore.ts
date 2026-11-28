@@ -831,7 +831,24 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     if (st.sessionId === sessionId || runtime.status !== 'idle' || !runtime.completed_run_id || !runtime.outcome) return st
     const view = st.sessionViews[sessionId]
     if (!view || !view.msgs.some((message) => message.runId === runtime.completed_run_id && message.role === 'assistant')) return st
-    const messages = applyMessageEvent(view.msgs, runtime)
+    // Clear streaming protection for LRU eviction without stamping `outcome`:
+    // this parked view has not received the run's terminal `chat:done` yet,
+    // and marking `outcome` early causes `updateLogicalReply`/`mergeLive` to
+    // drop the replayed `chat:done` conclusion when the user switches back.
+    const finishedAt = Date.now()
+    const messages = view.msgs.map((message) => (
+      message.role === 'assistant' && message.runId === runtime.completed_run_id
+        ? {
+            ...message,
+            streaming: false,
+            recoveryNotice: undefined,
+            recoveryOffset: undefined,
+            recoveryStreamId: undefined,
+            stopped: message.stopped || runtime.outcome === 'cancelled',
+            finishedAt: message.finishedAt ?? finishedAt,
+          }
+        : message
+    ))
     return {
       sessionViews: pruneSessionViews({
         ...st.sessionViews,
