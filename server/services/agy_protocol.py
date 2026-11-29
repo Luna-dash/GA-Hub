@@ -56,6 +56,9 @@ _MAX_TERMINAL_OUTPUT_BYTES = 128 * 1024
 _MAX_TERMINAL_FRAME_BYTES = 4 * 1024 * 1024
 _TERMINAL_EMIT_INTERVAL = 0.25
 _BACKGROUND_TOOL_MARKERS = ("invoke_subagent", "subagent", "schedule", "monitor", "background", "command_status")
+_MAX_SCHEDULE_WAIT_WINDOW_SECONDS = 7200.0
+_DEFAULT_CRON_WAIT_WINDOW_SECONDS = 1800.0
+_SCHEDULE_WAIT_GRACE_SECONDS = 60.0
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_TEXT_ATTACHMENT_BYTES = 1024 * 1024
 _MAX_AUDIO_ATTACHMENT_BYTES = 20 * 1024 * 1024
@@ -704,6 +707,38 @@ def _is_mcp_tool_call(snapshot: dict[str, Any], update: dict[str, Any] | None = 
     return False
 
 
+def _parse_positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _is_schedule_tool(snapshot: dict[str, Any]) -> bool:
+    if _is_mcp_tool_call(snapshot):
+        return False
+    raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
+    title_low = str(snapshot.get("title") or "").strip().lower()
+    raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
+    if raw_tool == "schedule" or "schedule" in title_low:
+        return True
+    return any(key in raw_input for key in ("DurationSeconds", "durationSeconds", "CronExpression", "cronExpression"))
+
+
+def _is_manage_task_tool(snapshot: dict[str, Any]) -> bool:
+    if _is_mcp_tool_call(snapshot):
+        return False
+    raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
+    title_low = str(snapshot.get("title") or "").strip().lower()
+    raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
+    return raw_tool == "manage_task" or "manage_task" in title_low
+
+
 def is_background_outliving_tool(
     snapshot: dict[str, Any],
     terminals: dict[str, dict[str, Any]] | None = None,
@@ -960,6 +995,8 @@ class SessionUpdateNormalizer:
         self._gen_burst_start: float | None = None
         self._gen_last_chunk: float | None = None
         self._gen_active_seconds: float = 0.0
+        self._scheduled_waits: dict[str, dict[str, Any]] = {}
+        self._wait_heartbeat_idx: int | None = None
 
     def _touch_generation_burst(self) -> None:
         now = float(self._clock())
@@ -1008,6 +1045,99 @@ class SessionUpdateNormalizer:
         self._next_step_idx += 1
         return idx
 
+    def _prune_expired_waits(self, now: float | None = None) -> None:
+        cur = float(self._clock()) if now is None else float(now)
+        for key, entry in list(self._scheduled_waits.items()):
+            if cur > float(entry["deadline"]) + float(entry.get("grace", _SCHEDULE_WAIT_GRACE_SECONDS)):
+                self._scheduled_waits.pop(key, None)
+
+    def clear_scheduled_waits(self, *, kind: str | None = None) -> None:
+        if kind is None:
+            self._scheduled_waits.clear()
+            return
+        for key, entry in list(self._scheduled_waits.items()):
+            if entry.get("kind") == kind:
+                self._scheduled_waits.pop(key, None)
+
+    def has_active_scheduled_wait(self, now: float | None = None) -> bool:
+        self._prune_expired_waits(now)
+        return bool(self._scheduled_waits)
+
+    def next_wait_deadline(self, now: float | None = None) -> float | None:
+        self._prune_expired_waits(now)
+        if not self._scheduled_waits:
+            return None
+        return max(float(entry["deadline"]) for entry in self._scheduled_waits.values())
+
+    def scheduled_wait_summary(self, now: float | None = None) -> str | None:
+        cur = float(self._clock()) if now is None else float(now)
+        deadline = self.next_wait_deadline(cur)
+        if deadline is None:
+            return None
+        rem = max(0, int(round(deadline - cur)))
+        if rem > 0:
+            return f"正在等待后台任务或定时检查（预计剩余约 {rem}s）"
+        return "正在等待后台定时检查唤醒"
+
+    def _sync_scheduled_wait(
+        self,
+        tid: str,
+        merged: dict[str, Any],
+        mapped_status: str,
+        output_text: str | None,
+    ) -> None:
+        if _is_mcp_tool_call(merged):
+            return
+        now = float(self._clock())
+        raw_input = merged.get("rawInput") if isinstance(merged.get("rawInput"), dict) else {}
+        if _is_manage_task_tool(merged):
+            # Waking up to inspect/manage background tasks supersedes prior timer waits.
+            self.clear_scheduled_waits(kind="schedule")
+            return
+        if _is_schedule_tool(merged):
+            is_daemon = bool(raw_input.get("IsDaemon") or raw_input.get("isDaemon"))
+            out_low = output_text.lower() if isinstance(output_text, str) else ""
+            if (
+                is_daemon
+                or mapped_status == "FAILED"
+                or "wait cancelled" in out_low
+                or "wait canceled" in out_low
+            ):
+                self._scheduled_waits.pop(tid, None)
+                return
+            dur = _parse_positive_float(raw_input.get("DurationSeconds") or raw_input.get("durationSeconds"))
+            cron_expr = str(raw_input.get("CronExpression") or raw_input.get("cronExpression") or "").strip()
+            if dur is not None or cron_expr or mapped_status == "ACTIVE":
+                window = min(dur, _MAX_SCHEDULE_WAIT_WINDOW_SECONDS) if dur is not None else _DEFAULT_CRON_WAIT_WINDOW_SECONDS
+                existing = self._scheduled_waits.get(tid)
+                started_at = float(existing["started_at"]) if existing else now
+                self._scheduled_waits[tid] = {
+                    "kind": "schedule",
+                    "started_at": started_at,
+                    "deadline": started_at + window,
+                    "duration": window,
+                    "grace": _SCHEDULE_WAIT_GRACE_SECONDS,
+                }
+            return
+        cmd_key = f"cmd:{tid}"
+        if mapped_status == "ACTIVE":
+            notif = _parse_positive_float(
+                raw_input.get("NotificationTimeoutSeconds") or raw_input.get("notificationTimeoutSeconds")
+            )
+            if notif is not None:
+                window = min(notif, _MAX_SCHEDULE_WAIT_WINDOW_SECONDS)
+                existing = self._scheduled_waits.get(cmd_key)
+                started_at = float(existing["started_at"]) if existing else now
+                self._scheduled_waits[cmd_key] = {
+                    "kind": "command_notify",
+                    "started_at": started_at,
+                    "deadline": started_at + window,
+                    "duration": window,
+                    "grace": _SCHEDULE_WAIT_GRACE_SECONDS,
+                }
+        else:
+            self._scheduled_waits.pop(cmd_key, None)
+
     def has_active_tools(self) -> bool:
         for snap in self._tool_snapshots.values():
             if _map_tool_status(snap.get("status")) == "ACTIVE":
@@ -1017,14 +1147,14 @@ class SessionUpdateNormalizer:
                 return True
         return False
 
-    def has_outliving_background_work(self) -> bool:
+    def has_outliving_background_work(self, now: float | None = None) -> bool:
         for snap in self._tool_snapshots.values():
             if is_background_outliving_tool(snap, self._terminals):
                 return True
         for term_id, term in self._terminals.items():
             if term.get("exit_status") is None and not self._terminal_to_tools.get(term_id):
                 return True
-        return False
+        return self.has_active_scheduled_wait(now)
 
     def collect_subagent_tool_ids(self) -> list[str]:
         """Return toolCallIds of non-MCP subagent launches observed during this turn."""
@@ -1045,7 +1175,9 @@ class SessionUpdateNormalizer:
 
     def emit_steer(self, prompt_text: str) -> list[dict[str, Any]]:
         self._flush_generation_burst()
+        self.clear_scheduled_waits(kind="schedule")
         events: list[dict[str, Any]] = []
+        self._close_wait_heartbeat(events)
         if self._thought_idx is not None:
             events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
             self._thought_idx = None
@@ -1184,9 +1316,40 @@ class SessionUpdateNormalizer:
             },
         )
 
+    def emit_wait_heartbeat(self, detail: str) -> dict[str, Any]:
+        if self._wait_heartbeat_idx is None:
+            self._wait_heartbeat_idx = self._alloc_idx()
+        return self._emit(
+            "step.update",
+            step={
+                "index": self._wait_heartbeat_idx,
+                "kind": "tool_call",
+                "state": "ACTIVE",
+                "tool": "agy_wait",
+                "detail": _bound_text(detail, 512),
+            },
+        )
+
+    def _close_wait_heartbeat(self, events: list[dict[str, Any]]) -> None:
+        if self._wait_heartbeat_idx is not None:
+            events.append(
+                self._emit(
+                    "step.update",
+                    step={
+                        "index": self._wait_heartbeat_idx,
+                        "kind": "tool_call",
+                        "state": "DONE",
+                        "tool": "agy_wait",
+                        "detail": "后台等待阶段结束，继续执行",
+                    },
+                )
+            )
+            self._wait_heartbeat_idx = None
+
     def finish_turn(self) -> list[dict[str, Any]]:
         self._flush_generation_burst()
         events: list[dict[str, Any]] = []
+        self._close_wait_heartbeat(events)
         self.flush_pending_terminals(events)
         if self._thought_idx is not None:
             events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
@@ -1204,6 +1367,7 @@ class SessionUpdateNormalizer:
             content = update.get("content")
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
             if isinstance(text, str) and text:
+                self._close_wait_heartbeat(events)
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
@@ -1227,6 +1391,7 @@ class SessionUpdateNormalizer:
             content = update.get("content")
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
             if isinstance(text, str) and text:
+                self._close_wait_heartbeat(events)
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
@@ -1378,6 +1543,8 @@ class SessionUpdateNormalizer:
             tid = str(update.get("toolCallId") or "")
             if not tid:
                 return events
+            if kind == "tool_call":
+                self._close_wait_heartbeat(events)
             if self.prompt_settled and kind == "tool_call":
                 self.reply_open = True
             if kind == "tool_call" or tid not in self._tool_indices:
@@ -1439,6 +1606,7 @@ class SessionUpdateNormalizer:
                 output_text = merged["_chunk_output"]
 
             mapped_status = _map_tool_status(merged.get("status"))
+            self._sync_scheduled_wait(tid, merged, mapped_status, output_text)
             if mapped_status != "ACTIVE":
                 for term_id, linked_tools in self._terminal_to_tools.items():
                     if tid in linked_tools:
@@ -2917,3 +3085,248 @@ def read_detached_children_at_work(
                 if isinstance(call_id, str) and call_id in target_ids:
                     at_work.append(call_id)
     return at_work
+
+
+_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*([\w-]+)/(task-\d+)")
+_BG_TIMER_DESC_RE = re.compile(r"Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)s\b")
+_BG_TASK_FINISH_MSG_RE = re.compile(r'Task id\s+"([\w-]+)/(task-\d+)"\s+(?:finished|was canceled|was cancelled|failed)', re.IGNORECASE)
+_BG_TASK_DONE_TEXT_RE = re.compile(r'Task(?::|\s+")([\w-]+)/(task-\d+)"?\s+(?:completed|canceled|cancelled|finished)', re.IGNORECASE)
+_BG_SENDER_RE = re.compile(r"\bsender=([\w-]+)/(task-\d+)\b")
+_MAX_DISK_TASKS_FILES = 256
+_MAX_TRACKED_DESCENDANTS = 64
+
+
+@dataclass(frozen=True)
+class DiskActivitySnapshot:
+    progressed: bool
+    has_running_tasks: bool
+    wait_remaining_seconds: float | None = None
+    running_task_count: int = 0
+
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+class DiskTaskActivityTracker:
+    """Tracks Agy `.system_generated` task logs, timers, messages, and subagent progress."""
+
+    def __init__(self, app_data_dir: Path, session_id: str, *, wall_clock: Any = None) -> None:
+        self.app_data_dir = app_data_dir
+        self.session_id = session_id
+        self._wall_clock = wall_clock or time.time
+        self._valid_session = bool(_NATIVE_ID_RE.fullmatch(session_id))
+        self._baseline_ready = False
+        self._file_sigs: dict[str, tuple[int, int]] = {}
+        self._transcript_offset = 0
+        self._partial_line = b""
+        self._tasks: dict[str, dict[str, Any]] = {}
+        self._descendants: list[str] = []
+        self._last_descendant_scan = -1e9
+
+    def prepare(self) -> None:
+        self._baseline_ready = False
+        self._file_sigs.clear()
+        self._tasks.clear()
+        self._partial_line = b""
+        self._transcript_offset = 0
+        self._descendants = []
+        self._last_descendant_scan = -1e9
+        if not self._valid_session:
+            return
+        t_res = _resolve_managed_path(
+            self.app_data_dir,
+            ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
+            "file",
+        )
+        if t_res is not None:
+            self._transcript_offset = int(t_res[1].st_size)
+        self.poll()
+
+    def _collect_dir_sigs(self, segs: tuple[str, ...], suffix: str, out: dict[str, tuple[int, int]]) -> None:
+        resolved = _resolve_managed_path(self.app_data_dir, segs, "directory")
+        if resolved is None:
+            return
+        dir_path, _ = resolved
+        try:
+            names = sorted(e for e in os.listdir(dir_path) if e.endswith(suffix))
+        except OSError:
+            return
+        prefix = "/".join(segs)
+        for name in names[:_MAX_DISK_TASKS_FILES]:
+            f_res = _resolve_managed_path(self.app_data_dir, (*segs, name), "file")
+            if f_res is None:
+                continue
+            _, st = f_res
+            out[f"{prefix}/{name}"] = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+
+    def _ingest_transcript_line(self, line: str, now_wall: float) -> None:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+        step_type = str(obj.get("type") or "")
+        status = str(obj.get("status") or "").upper()
+        content = str(obj.get("content") or "")
+        created_ts = _parse_iso_epoch(obj.get("created_at")) or now_wall
+
+        if step_type == "GENERIC" and status == "RUNNING":
+            match = _BG_TASK_START_RE.search(content)
+            if match and match.group(1) == self.session_id:
+                task_id = match.group(2)
+                timer_match = _BG_TIMER_DESC_RE.search(content)
+                if timer_match:
+                    dur = _parse_positive_float(timer_match.group(1))
+                    if dur is not None:
+                        window = min(dur, _MAX_SCHEDULE_WAIT_WINDOW_SECONDS)
+                        self._tasks[task_id] = {
+                            "kind": "timer",
+                            "created_ts": created_ts,
+                            "deadline_wall": created_ts + window,
+                        }
+                else:
+                    self._tasks[task_id] = {"kind": "command", "created_ts": created_ts}
+            return
+
+        if step_type == "GENERIC" and status in ("DONE", "ERROR", "INVALID"):
+            done_match = _BG_TASK_DONE_TEXT_RE.search(content)
+            if done_match and done_match.group(1) == self.session_id:
+                self._tasks.pop(done_match.group(2), None)
+            return
+
+        if step_type == "SYSTEM_MESSAGE":
+            for m in _BG_SENDER_RE.finditer(content):
+                if m.group(1) == self.session_id:
+                    self._tasks.pop(m.group(2), None)
+            for m in _BG_TASK_FINISH_MSG_RE.finditer(content):
+                if m.group(1) == self.session_id:
+                    self._tasks.pop(m.group(2), None)
+            # High-priority wake / timer expiration supersedes prior timer waits.
+            if _HIGH_PRIORITY_MESSAGE in content or "timer has expired" in content.lower():
+                for tid, info in list(self._tasks.items()):
+                    if info.get("kind") == "timer" and float(info.get("created_ts", 0.0)) <= created_ts:
+                        self._tasks.pop(tid, None)
+            return
+
+        if step_type == "PLANNER_RESPONSE":
+            for call in obj.get("tool_calls") or ():
+                if isinstance(call, dict) and call.get("name") == "manage_task":
+                    for tid, info in list(self._tasks.items()):
+                        if info.get("kind") == "timer":
+                            self._tasks.pop(tid, None)
+                    break
+
+    def _poll_transcript(self, now_wall: float) -> None:
+        t_res = _resolve_managed_path(
+            self.app_data_dir,
+            ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
+            "file",
+        )
+        if t_res is None:
+            return
+        path, st = t_res
+        size = int(st.st_size)
+        if size < self._transcript_offset:
+            self._transcript_offset = 0
+            self._partial_line = b""
+        if size == self._transcript_offset:
+            return
+        try:
+            with path.open("rb") as fh:
+                if self._transcript_offset > 0:
+                    fh.seek(self._transcript_offset)
+                chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
+                self._transcript_offset += len(chunk)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf = self._partial_line + chunk
+        lines = buf.splitlines(keepends=True)
+        if lines and not lines[-1].endswith((b"\n", b"\r")):
+            self._partial_line = lines.pop()
+        else:
+            self._partial_line = b""
+        for raw_line in lines:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text:
+                self._ingest_transcript_line(text, now_wall)
+
+    def poll(self) -> DiskActivitySnapshot:
+        if not self._valid_session:
+            return DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+        now_wall = float(self._wall_clock())
+        self._poll_transcript(now_wall)
+
+        # Prune expired timer markers after grace window so stale entries cannot hold indefinitely.
+        for tid, info in list(self._tasks.items()):
+            if info.get("kind") == "timer" and now_wall > float(info["deadline_wall"]) + _SCHEDULE_WAIT_GRACE_SECONDS:
+                self._tasks.pop(tid, None)
+
+        cur_sigs: dict[str, tuple[int, int]] = {}
+        self._collect_dir_sigs(("brain", self.session_id, ".system_generated", "tasks"), ".log", cur_sigs)
+        self._collect_dir_sigs(("brain", self.session_id, ".system_generated", "messages"), ".json", cur_sigs)
+        root_t = _resolve_managed_path(
+            self.app_data_dir,
+            ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
+            "file",
+        )
+        if root_t is not None:
+            _, st = root_t
+            cur_sigs["root/transcript.jsonl"] = (
+                int(st.st_size),
+                int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            )
+
+        if not self._descendants or (now_wall - self._last_descendant_scan) >= 5.0:
+            self._descendants = discover_descendant_conversations(
+                self.app_data_dir,
+                self.session_id,
+                max_descendants=_MAX_TRACKED_DESCENDANTS,
+            )
+            self._last_descendant_scan = now_wall
+        for cid in self._descendants:
+            c_t = _resolve_managed_path(
+                self.app_data_dir,
+                ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
+                "file",
+            )
+            if c_t is not None:
+                _, st = c_t
+                cur_sigs[f"child/{cid}/transcript.jsonl"] = (
+                    int(st.st_size),
+                    int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+                )
+            self._collect_dir_sigs(("brain", cid, ".system_generated", "tasks"), ".log", cur_sigs)
+
+        progressed = self._baseline_ready and cur_sigs != self._file_sigs
+        self._file_sigs = cur_sigs
+        self._baseline_ready = True
+
+        wait_rem: float | None = None
+        for info in self._tasks.values():
+            if info.get("kind") == "timer":
+                rem = float(info["deadline_wall"]) - now_wall
+                if wait_rem is None or rem > wait_rem:
+                    wait_rem = rem
+
+        return DiskActivitySnapshot(
+            progressed=progressed,
+            has_running_tasks=bool(self._tasks),
+            wait_remaining_seconds=wait_rem,
+            running_task_count=len(self._tasks),
+        )
+

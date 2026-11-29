@@ -3764,3 +3764,210 @@ def test_fetch_acp_models_reads_curated_session_new_catalog(tmp_path, monkeypatc
     assert [m["id"] for m in items] == ["gemini-4-neon", "gemini-4-hydrogen"]
     assert items[0]["efforts"] == ["low", "high"]
     assert items[0].get("is_default") is True
+
+
+def test_schedule_wait_survives_inactivity_and_holds_post_settle(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.12)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.18)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.06)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 0.12)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 0.18)
+    monkeypatch.setattr(agy_runtime, "SCHEDULE_WAIT_GRACE", 0.25)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.04)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 0.08)
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-sched", tmp_path)
+    worker.acp_session_id = "acp-sched"
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": "acp-sched"}
+    worker.proc = SimpleNamespace(pid=7401, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-sched")
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-sched", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-sched", prompt_text="wait on build", model="gemini-4-hydrogen-high",
+            effort="high", mode="plan", permission_mode="approval-required",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=events.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        # Schedule immediately finishes as `completed`, followed by status prose and prompt end_turn.
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sched",
+                "kind": "other",
+                "title": "Run schedule",
+                "status": "in_progress",
+                "rawInput": {"DurationSeconds": "0.5", "TimerCondition": "any", "Prompt": "check"},
+            }
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-sched", "status": "completed"}
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "正在等待后台检查"}}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+
+        # Wait past INACTIVITY_TIMEOUT (0.12s), POST_SETTLE_DEBOUNCE (0.06s), and ACTIVE_TOOL_SILENT_TIMEOUT (0.18s).
+        time.sleep(0.24)
+        assert t.is_alive()
+
+        # Timer wakes up -> agent inspects task and emits final conclusion.
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-manage",
+                "kind": "other",
+                "title": "Run manage_task",
+                "status": "completed",
+                "rawInput": {"Action": "status", "TaskId": "task-1"},
+            }
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "全部校验已通过"}}
+        })
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-sched")
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "全部校验已通过"
+    assert any(e.get("type") == "step.update" and e.get("step", {}).get("tool") == "agy_wait" and e["step"]["state"] == "ACTIVE" for e in events)
+    assert any(e.get("type") == "step.update" and e.get("step", {}).get("tool") == "agy_wait" and e["step"]["state"] == "DONE" for e in events)
+    mgr.shutdown()
+
+
+def test_disk_task_log_growth_prevents_silent_tool_timeout(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.12)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.18)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.04)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 10.0)
+
+    tasks_dir = tmp_path / "agy-profiles" / "workspace" / "home" / ".gemini" / "antigravity-cli" / "brain" / "acp-disk-log" / ".system_generated" / "tasks"
+    tasks_dir.mkdir(parents=True)
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-disk", tmp_path)
+    worker.acp_session_id = "acp-disk-log"
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": "acp-disk-log"}
+    worker.proc = SimpleNamespace(pid=7501, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-disk-log")
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-disk", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-disk", prompt_text="long cmd", model="gemini-4-hydrogen-high",
+            effort="high", mode="plan", permission_mode="approval-required",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-cmd-disk",
+                "kind": "execute",
+                "title": "run_command",
+                "status": "in_progress",
+            }
+        })
+        task_log = tasks_dir / "task-99.log"
+        # Appending log chunks on disk across 0.35s (> 0.18s ACTIVE_TOOL_SILENT_TIMEOUT) prevents timeout.
+        for idx in range(5):
+            time.sleep(0.07)
+            with task_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"tick {idx}\n")
+        assert t.is_alive()
+
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-cmd-disk", "status": "completed"}
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "命令完成"}}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-disk")
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "命令完成"
+    mgr.shutdown()
+

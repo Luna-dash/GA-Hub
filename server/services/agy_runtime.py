@@ -28,6 +28,8 @@ from . import agy_models, agy_pricing, agy_profile, agy_usage, child_job
 from .agy_profile import AgyProfileError, CodeLoginFlow
 from .agy_protocol import (
     AgyModelSelectionError,
+    DiskActivitySnapshot,
+    DiskTaskActivityTracker,
     PROMPT_ACTIVITY_UPDATES,
     RuntimeGrants,
     ReadRepair,
@@ -67,6 +69,10 @@ ACTIVE_TOOL_SILENT_TIMEOUT = 1800.0
 POST_SETTLE_DEBOUNCE = 3.0
 POST_SETTLE_REPLY_QUIET_LIMIT = 120.0
 POST_SETTLE_COMMAND_HOLD_TIMEOUT = 1800.0
+SCHEDULE_WAIT_GRACE = 120.0
+MAX_BACKGROUND_WAIT_TIMEOUT = 14400.0
+DISK_PROGRESS_POLL_INTERVAL = 1.0
+WAIT_HEARTBEAT_INTERVAL = 60.0
 APPROVAL_TIMEOUT = 900.0
 INIT_TIMEOUT = 120.0
 IDLE_SESSION_TTL = 600.0
@@ -79,6 +85,61 @@ _SYSTEM_PROMPT_APPEND = (
     "You are running inside GA-Hub via Antigravity ACP. "
     "Use workspace tools cleanly and respect user permission confirmations."
 )
+
+
+def _compute_background_timeout(
+    base_timeout: float,
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+) -> float:
+    """Extend silent-wait budget cleanly across explicit `schedule` / notification deadlines."""
+    budget = float(base_timeout)
+    ext_deadline = turn.normalizer.next_wait_deadline(now_mono)
+    if disk_state.wait_remaining_seconds is not None:
+        disk_deadline = now_mono + max(0.0, float(disk_state.wait_remaining_seconds))
+        ext_deadline = disk_deadline if ext_deadline is None else max(ext_deadline, disk_deadline)
+    if ext_deadline is not None:
+        required = (ext_deadline - turn.last_progress_at) + SCHEDULE_WAIT_GRACE
+        if required > budget:
+            budget = min(MAX_BACKGROUND_WAIT_TIMEOUT, required)
+    return budget
+
+
+def _format_wait_heartbeat(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, now_mono: float) -> str:
+    summary = turn.normalizer.scheduled_wait_summary(now_mono)
+    if summary:
+        return summary
+    if disk_state.wait_remaining_seconds is not None:
+        rem = max(0, int(round(disk_state.wait_remaining_seconds)))
+        if rem > 0:
+            return f"正在等待后台定时检查（预计剩余约 {rem}s）"
+        return "正在等待后台定时检查唤醒"
+    elapsed = max(0, int(round(now_mono - turn.last_progress_at)))
+    if disk_state.has_running_tasks:
+        return f"后台任务运行中（{disk_state.running_task_count} 项，已静默 {elapsed}s）"
+    return f"正在等待后台工具执行（已等待 {elapsed}s）"
+
+
+def _emit_wait_heartbeat_if_due(
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+    last_heartbeat: float,
+) -> float:
+    if (
+        now_mono - turn.last_progress_at < WAIT_HEARTBEAT_INTERVAL
+        or now_mono - last_heartbeat < WAIT_HEARTBEAT_INTERVAL
+    ):
+        return last_heartbeat
+    detail = _format_wait_heartbeat(turn, disk_state, now_mono)
+    evt = turn.normalizer.emit_wait_heartbeat(detail)
+    with turn.event_lock:
+        try:
+            turn.on_event(evt)
+        except Exception:
+            log.debug("Failed to deliver Agy wait heartbeat", exc_info=True)
+    return now_mono
 
 
 def _merge_prompt_usage(acc: dict[str, int], payload: Any) -> None:
@@ -1331,19 +1392,25 @@ class AgySessionWorker:
             app_data_dir = agy_profile.workspace_app_data_dir()
             outcome_watcher = PromptOutcomeWatcher(app_data_dir, acp_sid)
             outcome_watcher.prepare()
+            disk_tracker = DiskTaskActivityTracker(app_data_dir, acp_sid)
+            disk_tracker.prepare()
+            disk_state = DiskActivitySnapshot(progressed=False, has_running_tasks=False)
             outcome_resumed = False
             hidden_outcome: dict[str, Any] | None = None
 
-            def _disk_post_settle_state() -> tuple[bool, bool]:
+            def _disk_post_settle_state() -> tuple[bool, bool, DiskActivitySnapshot]:
                 sub_ids = turn.normalizer.collect_subagent_tool_ids()
                 child_working = bool(sub_ids and read_detached_children_at_work(app_data_dir, acp_sid, sub_ids))
                 pending_reply = has_pending_reply_on_disk(app_data_dir, acp_sid)
-                return child_working, pending_reply
+                d_state = disk_tracker.poll()
+                return child_working, pending_reply, d_state
 
             self._dispatch_prompt(turn, acp_sid, blocks)
 
             timed_out = False
             wall_mono_gap = time.time() - time.monotonic()
+            last_disk_poll = time.monotonic()
+            last_heartbeat = turn.last_progress_at
             while True:
                 req_id, ev, box, cur_seq = turn.current_prompt_state()
                 assert req_id is not None and ev is not None
@@ -1371,16 +1438,39 @@ class AgySessionWorker:
                     if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
                         turn.touch()
                     wall_mono_gap = cur_gap
-                    if turn.inactivity_paused():
+                    if now_mono - last_disk_poll >= DISK_PROGRESS_POLL_INTERVAL:
+                        disk_state = disk_tracker.poll()
+                        last_disk_poll = now_mono
+                        if disk_state.progressed:
+                            turn.touch_progress()
+                            turn.last_activity = now_mono
+                    has_bg_wait = (
+                        turn.inactivity_paused()
+                        or disk_state.has_running_tasks
+                        or turn.normalizer.has_active_scheduled_wait(now_mono)
+                    )
+                    if has_bg_wait:
                         turn.last_activity = now_mono
                         silent_tool = now_mono - turn.last_progress_at
-                        if silent_tool > ACTIVE_TOOL_SILENT_TIMEOUT:
+                        wait_budget = _compute_background_timeout(
+                            ACTIVE_TOOL_SILENT_TIMEOUT,
+                            turn,
+                            disk_state,
+                            now_mono,
+                        )
+                        if silent_tool > wait_budget:
                             timed_out = True
                             self._dirty = True
                             turn.cancel_pending(force=True)
                             break
-                        remaining = ACTIVE_TOOL_SILENT_TIMEOUT - silent_tool
-                        turn.wake_event.wait(min(1.0, max(0.05, remaining)))
+                        last_heartbeat = _emit_wait_heartbeat_if_due(
+                            turn,
+                            disk_state,
+                            now_mono,
+                            last_heartbeat,
+                        )
+                        remaining = wait_budget - silent_tool
+                        turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, WAIT_HEARTBEAT_INTERVAL, max(0.02, remaining)))
                         continue
                     elapsed = now_mono - turn.last_activity
                     if elapsed > INACTIVITY_TIMEOUT:
@@ -1389,7 +1479,7 @@ class AgySessionWorker:
                         turn.cancel_pending(force=True)
                         break
                     remaining = INACTIVITY_TIMEOUT - elapsed
-                    turn.wake_event.wait(min(1.0, max(0.05, remaining)))
+                    turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, max(0.05, remaining)))
 
                 _, _, _, latest_seq = turn.current_prompt_state()
                 if not timed_out and not turn.cancelled and not self._abort_event.is_set() and latest_seq != cur_seq:
@@ -1422,8 +1512,9 @@ class AgySessionWorker:
                         continue
                     break
 
-                disk_child_working, disk_pending_reply = _disk_post_settle_state()
-                if not turn.has_post_settle_work() and not disk_child_working and not disk_pending_reply:
+                disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
+                has_disk_bg = disk_child_working or disk_state.has_running_tasks
+                if not turn.has_post_settle_work() and not has_disk_bg and not disk_pending_reply:
                     break
 
                 turn.normalizer.prompt_settled = True
@@ -1447,9 +1538,11 @@ class AgySessionWorker:
                     wall_mono_gap = cur_gap
 
                     if now_mono - last_disk_check >= 0.4:
-                        disk_child_working, disk_pending_reply = _disk_post_settle_state()
+                        disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
                         if disk_pending_reply:
                             turn.normalizer.reply_open = True
+                        if disk_state.progressed:
+                            turn.touch_progress()
                         last_disk_check = now_mono
 
                     with turn._perm_lock:
@@ -1457,11 +1550,27 @@ class AgySessionWorker:
                     if has_open_req:
                         turn.touch_progress()
                         wait_for = 0.25
-                    elif turn.normalizer.has_outliving_background_work() or disk_child_working:
+                    elif (
+                        turn.normalizer.has_outliving_background_work(now_mono)
+                        or disk_child_working
+                        or disk_state.has_running_tasks
+                    ):
                         silent = now_mono - turn.last_progress_at
-                        if silent >= POST_SETTLE_COMMAND_HOLD_TIMEOUT:
+                        hold_budget = _compute_background_timeout(
+                            POST_SETTLE_COMMAND_HOLD_TIMEOUT,
+                            turn,
+                            disk_state,
+                            now_mono,
+                        )
+                        if silent >= hold_budget:
                             break
-                        wait_for = min(0.25, max(0.05, POST_SETTLE_COMMAND_HOLD_TIMEOUT - silent))
+                        last_heartbeat = _emit_wait_heartbeat_if_due(
+                            turn,
+                            disk_state,
+                            now_mono,
+                            last_heartbeat,
+                        )
+                        wait_for = min(0.25, WAIT_HEARTBEAT_INTERVAL, max(0.02, hold_budget - silent))
                     else:
                         debounce = (
                             POST_SETTLE_REPLY_QUIET_LIMIT

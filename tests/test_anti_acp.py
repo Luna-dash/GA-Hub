@@ -1165,3 +1165,159 @@ def test_extract_enriched_model_catalog_filters_internal_and_respects_config_opt
     assert hydrogen["efforts"] == ["low", "high"]
     assert hydrogen.get("is_default") is True
     assert enriched[2].get("deprecated") is True
+
+
+def test_scheduled_wait_and_notification_timeout_normalizer():
+    now = [100.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: now[0])
+
+    # `schedule` returns `completed` immediately after registering a timer, yet must keep wait alive.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-1",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "in_progress",
+        "rawInput": {"DurationSeconds": "120", "TimerCondition": "any", "Prompt": "check task"},
+    })
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sched-1",
+        "status": "completed",
+        "rawOutput": "Background timer scheduled",
+    })
+    assert norm.has_active_tools() is False
+    assert norm.has_active_scheduled_wait() is True
+    assert norm.has_outliving_background_work() is True
+    assert norm.next_wait_deadline() == 220.0
+    assert "120s" in (norm.scheduled_wait_summary() or "")
+
+    # Heartbeat reuses a single synthetic index and closes when agent resumes or turn finishes.
+    hb1 = norm.emit_wait_heartbeat("waiting 1")
+    hb2 = norm.emit_wait_heartbeat("waiting 2")
+    assert hb1["step"]["index"] == hb2["step"]["index"]
+    assert hb1["step"]["state"] == "ACTIVE"
+
+    resumed_evts = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-manage-1",
+        "kind": "other",
+        "title": "Run manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "status", "TaskId": "task-1"},
+    })
+    assert any(e["step"]["index"] == hb1["step"]["index"] and e["step"]["state"] == "DONE" for e in resumed_evts)
+    assert norm.has_active_scheduled_wait() is False
+
+    # Wait cancelled immediately and standing IsDaemon=True cron must not hold the turn.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-cancel",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "completed",
+        "rawInput": {"DurationSeconds": 60},
+        "rawOutput": "Wait cancelled (agent already has undelivered messages).",
+    })
+    assert norm.has_active_scheduled_wait() is False
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-daemon",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "completed",
+        "rawInput": {"CronExpression": "*/5 * * * *", "IsDaemon": True},
+    })
+    assert norm.has_active_scheduled_wait() is False
+
+    # Active run_command with NotificationTimeoutSeconds tracks deadline until command finishes.
+    now[0] = 200.0
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-cmd-1",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "in_progress",
+        "rawInput": {"CommandLine": "pytest", "NotificationTimeoutSeconds": 300},
+    })
+    assert norm.next_wait_deadline() == 500.0
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-cmd-1",
+        "status": "completed",
+    })
+    assert norm.next_wait_deadline() is None
+
+
+def test_disk_task_activity_tracker_progress_and_timers(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "sess-disk-1"
+    child = "sess-child-1"
+    tasks_dir = app_dir / "brain" / root / ".system_generated" / "tasks"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    child_logs = app_dir / "brain" / child / ".system_generated" / "logs"
+    for d in (tasks_dir, logs_dir, child_logs):
+        d.mkdir(parents=True)
+
+    # Pre-existing turn task before prepare() must not trigger a hold.
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-11-29T00:00:00Z",
+            "content": f"Tool is running as a background task with task id: {root}/task-1\nTask Description: old",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    wall = [1_000_000.0]
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+    snap0 = tracker.poll()
+    assert snap0.progressed is False
+    assert snap0.has_running_tasks is False
+
+    # Appending task log output reports disk progress.
+    task_log = tasks_dir / "task-2.log"
+    task_log.write_text("step 1...\n", encoding="utf-8")
+    snap1 = tracker.poll()
+    assert snap1.progressed is True
+
+    # Appending a running Timer step in transcript exposes active wait remaining seconds.
+    wall[0] = 1_764_000_010.0
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-2\nTask Description: Timer: 300s, Prompt: recheck",
+        }) + "\n")
+    snap2 = tracker.poll()
+    assert snap2.progressed is True
+    assert snap2.has_running_tasks is True
+    assert snap2.wait_remaining_seconds is not None and snap2.wait_remaining_seconds > 200.0
+
+    # Timer firing clears active disk wait.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2025-11-24T17:51:40+00:00",
+            "content": f"sender={root}/task-2 priority=MESSAGE_PRIORITY_HIGH",
+        }) + "\n")
+    snap3 = tracker.poll()
+    assert snap3.has_running_tasks is False
+    assert snap3.wait_remaining_seconds is None
+
+    # Invalid/traversal session IDs fail closed.
+    bad = proto.DiskTaskActivityTracker(app_dir, "../escape")
+    bad.prepare()
+    assert bad.poll() == proto.DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+
