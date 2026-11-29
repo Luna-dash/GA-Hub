@@ -167,6 +167,43 @@ _QUOTA_KEYS = ('model_group', 'display_name', 'status', 'cooldown_remaining_seco
                'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct')
 
 
+_SAFE_ANTI_DETAIL_PREFIXES = (
+    '请输入', '所选文件', '项目外引用文件', '每条消息最多引用', '一次最多添加',
+    '一次最多', '附件暂存目录', '上传附件路径无效', '无法读取所选文件', '只能引用本地文件',
+    '不支持的', '当前', '该排队消息', '该审批请求', '找不到指定的 Agy 账号',
+    '请先结束这条', '请选择已登记项目',
+)
+_SAFE_ANTI_DETAIL_MAP = {
+    'Another Anti run is already active for this session': '当前会话已有任务正在运行，请等待完成或停止后再试',
+    'Operation already exists with different parameters': '该请求编号已被用于不同内容，请重新发送',
+    'Project directory is unavailable': '项目目录不可用，请检查本机项目路径',
+    'Project artifact directory must not redirect': '项目产物目录不可重定向，请检查本机目录设置',
+    'Registered project not found': '找不到已登记项目，请刷新列表重试',
+}
+
+
+def _safe_anti_error_detail(payload) -> str:
+    raw = None
+    if isinstance(payload, dict):
+        detail = payload.get('detail')
+        if isinstance(detail, str):
+            raw = detail.strip()
+        elif isinstance(detail, list):
+            for item in detail:
+                if isinstance(item, dict) and isinstance(item.get('msg'), str):
+                    candidate = item['msg'].removeprefix('Value error, ').strip()
+                    if candidate:
+                        raw = candidate
+                        break
+    if not raw or len(raw) > 200 or any(c in raw for c in ('\\', '/', '\r', '\n')):
+        return '本机 Agy 未接受此操作'
+    if raw in _SAFE_ANTI_DETAIL_MAP:
+        return _SAFE_ANTI_DETAIL_MAP[raw]
+    if raw.startswith(_SAFE_ANTI_DETAIL_PREFIXES):
+        return raw
+    return '本机 Agy 未接受此操作'
+
+
 def _public_dict(raw, keys):
     return {k: raw[k] for k in keys if k in raw} if isinstance(raw, dict) else None
 
@@ -259,8 +296,9 @@ class LocalGateway(gateway.Gateway):
             if not isinstance(raw_name, str) or not isinstance(total_size, int) or isinstance(total_size, bool):
                 raise web.HTTPBadRequest(text='Invalid upload metadata')
             name = raw_name.replace('\\', '/').rsplit('/', 1)[-1][:255]
-            if not name or not gateway.allowed_file(name):
-                raise web.HTTPUnsupportedMediaType(text='File type not allowed')
+            reason = gateway.upload_rejection_reason(name)
+            if not name or reason:
+                raise web.HTTPUnsupportedMediaType(text=reason or 'File type not allowed')
             if total_size <= 0 or total_size > gateway.MAX_FILE:
                 raise web.HTTPRequestEntityTooLarge(max_size=gateway.MAX_FILE, actual_size=max(0, total_size))
             if len(self.chunked_uploads) >= 16:
@@ -413,7 +451,10 @@ class LocalGateway(gateway.Gateway):
                 failure = {400:web.HTTPBadRequest, 404:web.HTTPNotFound, 409:web.HTTPConflict,
                            422:web.HTTPBadRequest, 429:web.HTTPTooManyRequests}.get(response.status)
                 if failure:
-                    raise failure(text='本机 Agy 未接受此操作')
+                    err_payload = None
+                    with contextlib.suppress(ValueError, aiohttp.ContentTypeError):
+                        err_payload = await response.json(content_type=None)
+                    raise failure(text=_safe_anti_error_detail(err_payload))
                 if not 200 <= response.status < 300:
                     raise web.HTTPBadGateway(text='本机 Agy 请求未完成')
                 return await response.json()

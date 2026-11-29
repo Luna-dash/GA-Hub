@@ -51,6 +51,16 @@ def allowed_file(name):
             and Path(name).suffix.lower() in ALLOWED_EXT)
 
 
+def upload_rejection_reason(name):
+    if not isinstance(name, str) or not name.strip():
+        return '无效文件名'
+    if SENSITIVE.search(name):
+        return '文件名包含敏感词，出于安全限制禁止远程传输'
+    if Path(name).suffix.lower() not in ALLOWED_EXT:
+        return '不支持此文件类型（仅支持文档、图片、文本源码和压缩包）'
+    return None
+
+
 class ArtifactStore:
     def __init__(self, roots=None):
         self.roots = tuple(Path(root).resolve() for root in (DEFAULT_ROOTS if roots is None else roots))

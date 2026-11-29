@@ -127,6 +127,8 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
                                            'status': 'normal', 'cooldown_remaining_seconds': 0}])
             if resource == 'sessions/a1/runs' and r.method == 'POST':
                 body = await r.json()
+                if body.get('prompt') == 'trigger-ref-422':
+                    return web.json_response({'detail': '项目外引用文件合计不能超过 50 MiB'}, status=422)
                 self.assertEqual((body['model'], body['effort']), ('model-1', 'high'))
                 self.assertEqual(body['attachments'], [{'path': str(report), 'name': 'note.txt',
                                                         'size': 4, 'source': 'managed_upload'}])
@@ -282,6 +284,14 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
                             'mode': 'accept-edits', 'permission_mode': 'auto-accept-edits'}
                     r = await client.post(agy + '/sessions/other/runs', json=body, headers=auth)
                     self.assertEqual(r.status, 400, await r.text())
+                    r = await client.post(agy + '/sessions/a1/runs', json={**body, 'text': 'trigger-ref-422', 'request_id': str(uuid.uuid4())}, headers=auth)
+                    self.assertEqual(r.status, 400)
+                    self.assertEqual(await r.text(), '项目外引用文件合计不能超过 50 MiB')
+                    sens_form = FormData()
+                    sens_form.add_field('file', b'{"k":1}', filename='my_token.json')
+                    sens_resp = await asyncio.wait_for(client.post(agy + '/sessions/a1/upload', data=sens_form, headers=auth), timeout=5)
+                    self.assertEqual(sens_resp.status, 415)
+                    self.assertIn('敏感词', await sens_resp.text())
                     r = await client.post(agy + '/sessions/a1/runs', json=body, headers=auth)
                     self.assertEqual(r.status, 200, await r.text())
                     run_path = agy + '/sessions/a1/runs/run-1'

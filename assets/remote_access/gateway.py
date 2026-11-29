@@ -8,7 +8,7 @@ from remote_progress import ProgressHub
 import aiohttp
 from aiohttp import web
 import psutil, win32cred
-from artifacts import ArtifactStore, allowed_file, file_references, MAX_FILE, TTL
+from artifacts import ArtifactStore, allowed_file, file_references, upload_rejection_reason, MAX_FILE, TTL
 PUBLIC='gahub.lunadash.me'
 PORT,ADMIN_PORT=47831,47832
 CRED='GA-Hub/remote-access/password'
@@ -129,7 +129,8 @@ class Gateway:
                 reader=await r.multipart();part=await reader.next()
                 if part is None or part.name!='file' or not part.filename:raise web.HTTPBadRequest(text='One file required')
                 name=part.filename.replace('\\','/').rsplit('/',1)[-1][:255]
-                if not allowed_file(name): raise web.HTTPUnsupportedMediaType(text='File type not allowed')
+                reason = upload_rejection_reason(name)
+                if reason: raise web.HTTPUnsupportedMediaType(text=reason)
                 size=0
                 with tempfile.SpooledTemporaryFile(max_size=1024*1024) as spool:
                     while True:

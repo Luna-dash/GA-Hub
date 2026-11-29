@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 from contextlib import closing
 from stat import S_ISREG
@@ -10,7 +11,14 @@ from stat import S_ISREG
 from .. import _paths
 from .file_transfer import FileTransfer
 
-MAX_EXTERNAL_BYTES = 32 * 1024 * 1024
+MAX_EXTERNAL_BYTES = 50 * 1024 * 1024
+_SAFE_STAGED_PATH_MAX = 240
+_WIN_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
 
 
 class ReferenceError(ValueError):
@@ -18,14 +26,41 @@ class ReferenceError(ValueError):
 
 
 def staged_path(directory: Path, index: int, source: str) -> Path:
-    return directory / f"{index:02d}-{Path(source).name}"
+    return _stage_target_name(directory, f"{index:02d}-", Path(source).name, f"reference-{index}")
 
 
-def _safe_file_name(raw_name: str, fallback: str) -> str:
+def _safe_file_name(raw_name: str, fallback: str, *, max_len: int = 120) -> str:
+    """Normalize an external/uploaded filename for safe cross-platform staging."""
     leaf = Path(raw_name.replace("\\", "/")).name
-    if not leaf or leaf in {".", ".."}:
-        return fallback
-    return leaf
+    cleaned = _WIN_INVALID_CHARS.sub("_", leaf).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        cleaned = fallback
+
+    parsed = Path(cleaned)
+    ext = parsed.suffix.rstrip(" .")
+    stem = parsed.stem.rstrip(" .")
+    if not stem or len(ext) > 24:
+        stem, ext = cleaned, ""
+
+    if stem.upper() in _WIN_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    cap = max(8, max_len)
+    if len(stem) + len(ext) > cap:
+        stem_budget = max(1, cap - len(ext))
+        stem = stem[:stem_budget].rstrip(" .")
+        if not stem:
+            stem = fallback[:stem_budget] or "file"
+    candidate = f"{stem}{ext}"
+    if len(candidate) > cap:
+        candidate = candidate[:cap].rstrip(" .") or "file"
+    return candidate
+
+
+def _stage_target_name(directory: Path, prefix: str, raw_name: str, fallback: str) -> Path:
+    budget = max(12, min(120, _SAFE_STAGED_PATH_MAX - len(str(directory)) - 1 - len(prefix)))
+    leaf = _safe_file_name(raw_name, fallback, max_len=budget)
+    return directory / f"{prefix}{leaf}"
 
 
 def _validate_local_source(raw: str, *, require_unredirected: bool = True) -> Path:
@@ -57,12 +92,12 @@ def _stage_external_file(
         if require_unredirected and source.resolve(strict=True) != source:
             raise ReferenceError("所选文件在读取时发生变更，请重新选择")
         if stat.st_size > remaining:
-            raise ReferenceError("项目外引用文件合计不能超过 32 MiB")
+            raise ReferenceError("项目外引用文件合计不能超过 50 MiB")
         with target.open("xb") as outgoing:
             while block := incoming.read(1024 * 1024):
                 remaining -= len(block)
                 if remaining < 0:
-                    raise ReferenceError("项目外引用文件合计不能超过 32 MiB")
+                    raise ReferenceError("项目外引用文件合计不能超过 50 MiB")
                 outgoing.write(block)
     return remaining
 
@@ -144,11 +179,21 @@ def prepare_inputs(
                 staged_attachments.append({**attachment, "path": str(source)})
                 continue
             created = _ensure_staging_dir(directory, created)
-            fallback = f"attachment-{index}"
-            leaf = _safe_file_name(str(attachment.get("name") or "") or source.name, fallback)
-            target = directory / f"att-{index:02d}-{leaf}"
+            safe_ext = source.suffix if len(source.suffix) <= 24 else ""
+            fallback = f"attachment-{index}{safe_ext}"
+            target = _stage_target_name(
+                directory,
+                f"att-{index:02d}-",
+                str(attachment.get("name") or "") or source.name,
+                fallback,
+            )
             if target.exists():
-                target = directory / f"att-{index:02d}-{Path(source.name).stem}-{index}{source.suffix}"
+                target = _stage_target_name(
+                    directory,
+                    f"att-{index:02d}-{index}-",
+                    source.name,
+                    fallback,
+                )
             remaining = _stage_external_file(
                 source, target, remaining, require_unredirected=(kind != "managed_upload")
             )

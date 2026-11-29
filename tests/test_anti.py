@@ -1297,6 +1297,57 @@ def test_pre_cancel_before_register_turn_aborts_without_running_worker(tmp_path,
     assert (sessions._db_key, rid) not in sessions._cancel_requested
 
 
+def test_managed_upload_staging_sanitizes_windows_names_and_truncates_long_paths(tmp_path, monkeypatch):
+    from server.services.anti_references import prepare_inputs
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    uploaded = uploads / "deadbeef0123456789abcdef01234567.md"
+    uploaded.write_text("# sample\n", encoding="utf-8")
+
+    monkeypatch.setattr(engine._paths, "admin_uploads_dir", lambda: uploads)
+    deep_staging = tmp_path / "references" / ("run_20261129_080000_" + "a" * 20)
+    long_name = ("谷_反重力?" + "a" * 220) + ".html"
+    attachments = [
+        {"path": str(uploaded), "name": 'bad?name*with"quotes<and>|chars:1.md', "source": "managed_upload", "size": 9},
+        {"path": str(uploaded), "name": "CON.md", "source": "managed_upload", "size": 9},
+        {"path": str(uploaded), "name": long_name, "source": "managed_upload", "size": 9},
+    ]
+
+    staged, dirs, staged_attachments = prepare_inputs([], attachments, workspace, deep_staging)
+    assert len(dirs) == 1
+    assert len(staged) == 1  # Same underlying uploaded file deduplicates by source path.
+    staged_file = staged[0]
+    assert staged_file.exists()
+    assert len(str(staged_file)) <= 240
+    assert staged_file.suffix == ".md"
+    assert all(ch not in staged_file.name for ch in '<>:"/\\|?*')
+    assert staged_attachments[0]["name"] == 'bad?name*with"quotes<and>|chars:1.md'
+
+    # Test distinct uploaded files for reserved name and ultra-long name truncation.
+    uploaded_con = uploads / "con_file.md"
+    uploaded_con.write_text("con", encoding="utf-8")
+    uploaded_long = uploads / "long_file.html"
+    uploaded_long.write_text("<html></html>", encoding="utf-8")
+    staged2, _, staged_att2 = prepare_inputs(
+        [],
+        [
+            {"path": str(uploaded_con), "name": "CON.md", "source": "managed_upload", "size": 3},
+            {"path": str(uploaded_long), "name": long_name, "source": "managed_upload", "size": 13},
+        ],
+        workspace,
+        deep_staging.parent / ("run_20261129_080001_" + "b" * 20),
+    )
+    assert len(staged2) == 2
+    assert staged2[0].name.startswith("att-01-_CON") and staged2[0].suffix == ".md"
+    assert len(str(staged2[1])) <= 240
+    assert staged2[1].suffix == ".html"
+    assert staged_att2[1]["name"] == long_name
+
+
+
 
 
 
