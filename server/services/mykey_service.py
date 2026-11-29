@@ -19,9 +19,9 @@ GA 已经支持 mykey.py 热更新；GA-Hub 通过稳定 model bridge 触发刷�
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -51,12 +51,7 @@ log = logging.getLogger(__name__)
 
 
 class MykeyHttpError(Exception):
-    """HTTP-shaped domain failure; routes translate it to HTTPException.
-
-    mykey 的失败大多是「状态码 + 结构化 detail」的表单（语法诊断行号列号、
-    同步子进程 stdout/stderr、候选解释器探测清单）。把 (status, detail) 一起
-    放在领域层，路由只做一对一翻译，避免 payload 在两层间漂移。
-    """
+    """HTTP-shaped domain failure; routes translate it to HTTPException."""
 
     def __init__(self, status_code: int, detail: str | dict):
         super().__init__(detail.get("error", "mykey error") if isinstance(detail, dict) else str(detail))
@@ -72,8 +67,6 @@ def _mykey_path() -> Path:
 
 
 def _backup_dir() -> Path:
-    # Pure lookup: readers (list_backups) must not create the directory as
-    # a side effect. Writers go through _ensure_backup_dir.
     return _paths.ADMIN_DATA / "mykey-backups"
 
 
@@ -85,7 +78,8 @@ def _ensure_backup_dir() -> Path:
 
 def _backup_current(path: Path) -> str | None:
     """Snapshot the current file before overwrite. Returns backup name or None."""
-    if not path.is_file(): return None
+    if not path.is_file():
+        return None
     name = f"mykey.py.{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}.bak"
     try:
         bdir = _ensure_backup_dir()
@@ -100,11 +94,12 @@ def _backup_current(path: Path) -> str | None:
             "error": "backup_failed",
             "message": "备份失败，配置未保存；请检查磁盘空间和备份目录权限。",
         }) from e
-    # keep last 10
     snapshots = sorted(bdir.glob("mykey.py.*.bak"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in snapshots[10:]:
-        try: old.unlink()
-        except Exception: pass
+        try:
+            old.unlink()
+        except Exception:
+            pass
     return name
 
 
@@ -122,14 +117,7 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _trigger_reload() -> tuple[list[dict], list[str]]:
-    """Force GA to re-read mykey.py + return resulting llm list + warnings.
-
-    GA's model bridge preserves native per-config load isolation, so individual
-    failures do not abort the whole reload. We reconstruct warnings by diffing
-    intent vs result: every var that
-    looks like a session config but doesn't appear in the resulting llm
-    names is reported.
-    """
+    """Force GA to re-read mykey.py + return resulting llm list + warnings."""
     try:
         from .agent_service import get_agent_service
     except Exception as e:
@@ -251,12 +239,7 @@ def mutate_mykey(
 
 
 def test_session_sync(var: str) -> dict:
-    """Ping a single mykey session by variable name.
-
-    This avoids fragile /api/llms index mapping: mykey cards know their
-    assignment variable, so resolve a fresh client directly from mykey.py.
-    Mixin routes are intentionally not tested here.
-    """
+    """Ping a single mykey session by variable name."""
     if _classify(var) == "mixin":
         return {"ok": False, "error": "mixin session cannot be ping-tested here"}
 
@@ -272,8 +255,6 @@ def test_session_sync(var: str) -> dict:
 
     saved_history = list(getattr(backend, "history", []))
     saved_tools = getattr(backend, "tools", None)
-    # Silence the archive logger: a ping must not append to / create
-    # model_responses_{pid}.txt (that file *is* the 历史对话 session list).
     saved_log = getattr(client, "log_path", None)
     try:
         if hasattr(backend, "history"):
@@ -345,16 +326,7 @@ def restore_backup(name: str) -> dict:
         return _commit_text(p, text, "backup_invalid")
 
 
-# ── encrypted sync via GA assets/mykey_sync.py ─────────────────────────
-def _mykey_sync_script() -> Path:
-    if _paths.GA_ROOT is None:
-        raise MykeyHttpError(503, "GA_ROOT 未配置")
-    script = _paths.ga_mykey_sync_script()
-    if not script.is_file():
-        raise MykeyHttpError(500, f"同步脚本不存在: {script}")
-    return script
-
-
+# ── built-in encrypted sync configuration & actions ─────────────────────
 def _normalize_sync_url(raw: str | None) -> str:
     """Validate and normalize a user-configured sync service URL or domain."""
     value = (raw or "").strip()
@@ -415,221 +387,6 @@ def _sync_base_url() -> str:
     })
 
 
-_MYKEY_MIN_PYTHON = (3, 11)
-_MYKEY_PYTHON_PROBE_TIMEOUT = 4
-_MYKEY_PYTHON_PROBE = (
-    "import sys\n"
-    "try:\n"
-    " from cryptography.hazmat.primitives import hashes\n"
-    " from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
-    " from cryptography.hazmat.primitives.kdf.hkdf import HKDF\n"
-    "except Exception:\n"
-    " cryptography_ok = 0\n"
-    "else:\n"
-    " cryptography_ok = 1\n"
-    "sys.stdout.write('GA_HUB_MYKEY_PYTHON=%d.%d;CRYPTOGRAPHY=%d' % "
-    "(sys.version_info[0], sys.version_info[1], cryptography_ok))\n"
-)
-
-
-def _is_packaged_process() -> bool:
-    return any((
-        bool(getattr(sys, "frozen", False)),
-        hasattr(sys, "_MEIPASS"),
-        "__compiled__" in globals(),
-    ))
-
-
-def _mykey_python_candidates() -> list[tuple[str, str]]:
-    """Use shared discovery, excluding this executable in packaged builds."""
-    return _paths.user_python_candidates(
-        _paths.GA_ROOT,
-        allow_current_process=not _is_packaged_process(),
-    )
-
-
-def _probe_mykey_python(python: str) -> tuple[tuple[int, int], bool] | None:
-    """Read the candidate version and verify the sync script's crypto imports."""
-    env = os.environ.copy()
-    env.pop(constants.ENV_MYKEY_SYNC_PASSPHRASE, None)
-    env.pop(constants.ENV_MYKEY_UPLOAD_TOKEN, None)
-    try:
-        proc = subprocess.run(
-            [python, "-c", _MYKEY_PYTHON_PROBE],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="ascii",
-            errors="replace",
-            timeout=_MYKEY_PYTHON_PROBE_TIMEOUT,
-            check=False,
-            **hidden_process_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    if proc.returncode != 0:
-        return None
-    match = re.search(
-        r"GA_HUB_MYKEY_PYTHON=(\d+)\.(\d+);CRYPTOGRAPHY=([01])",
-        proc.stdout or "",
-    )
-    if not match:
-        return None
-    try:
-        version = int(match.group(1)), int(match.group(2))
-    except (TypeError, ValueError):
-        return None
-    return version, match.group(3) == "1"
-
-
-def _mykey_python_error(failures: list[dict[str, str]]) -> MykeyHttpError:
-    reasons = {failure["reason"] for failure in failures}
-    if "missing_cryptography" in reasons and "python_too_old" in reasons:
-        message = (
-            "未找到可运行 mykey 同步脚本的 Python：候选解释器要么低于 Python 3.11，"
-            "要么缺少 cryptography。请在设置中选择安装了 cryptography 的 Python 3.11+，"
-            "或修复 GA 虚拟环境。"
-        )
-    elif "missing_cryptography" in reasons:
-        message = (
-            "找到了 Python 3.11 或更高版本，但其中缺少 mykey 同步依赖 cryptography。"
-            "请为该解释器安装 cryptography，或在设置中选择已安装该依赖的 GA Python。"
-        )
-    elif "python_too_old" in reasons:
-        message = (
-            "找到的 Python 解释器版本低于 3.11，无法运行 mykey 同步脚本。"
-            "请在设置中配置 Python 3.11 或更高版本，或升级 GA 虚拟环境。"
-        )
-    else:
-        message = (
-            "未找到可运行 mykey 同步脚本的兼容 Python 解释器。"
-            "请在设置中配置安装了 cryptography 的 Python 3.11+，"
-            "或安装/选择 GA 虚拟环境。"
-        )
-    return MykeyHttpError(503, {
-        "error": "mykey_python_unavailable",
-        "message": message,
-        "required_python": ">=3.11",
-        "required_module": "cryptography",
-        "candidate_failures": failures,
-    })
-
-
-def _mykey_sync_python() -> str:
-    """Return a real interpreter for GA's external sync script.
-
-    In a packaged desktop build ``sys.executable`` is the PyInstaller sidecar,
-    not Python.  Re-launching it with ``mykey_sync.py`` argv only starts the
-    sidecar argument parser and exits.  The sync script also uses
-    ``datetime.UTC``, so Python 3.11 is the minimum supported version.  Keep
-    searching after an unsuitable configured candidate instead of treating it
-    as authoritative.
-    """
-    failures: list[dict[str, str]] = []
-    for python, source in _mykey_python_candidates():
-        if _is_packaged_process() and _paths._same_as_current_process(python):
-            failures.append({"source": source, "reason": "frozen_sidecar"})
-            continue
-        capability = _probe_mykey_python(python)
-        if capability is None:
-            failures.append({"source": source, "reason": "probe_failed"})
-            continue
-        version, has_cryptography = capability
-        version_text = f"{version[0]}.{version[1]}"
-        if version < _MYKEY_MIN_PYTHON:
-            failures.append({
-                "source": source,
-                "reason": "python_too_old",
-                "version": version_text,
-            })
-            continue
-        if not has_cryptography:
-            failures.append({
-                "source": source,
-                "reason": "missing_cryptography",
-                "version": version_text,
-            })
-            continue
-        return python
-
-    raise _mykey_python_error(failures)
-
-
-def _run_mykey_sync(args: list[str]) -> dict[str, Any]:
-    """Run mykey_sync.py without passing secrets on argv.
-
-    凭证不进 argv，也不进 env：脚本自身从 GA keychain 读取唯一凭证
-    ``ga_mykey_sync_key``（同时用于服务端路径派生、AES-256-GCM 加解密与
-    Bearer 写入口令派生），本函数只负责透传环境。
-
-    历史遗留的 GA_MYKEY_SYNC_PASSPHRASE / GA_MYKEY_UPLOAD_TOKEN 仍会被
-    原样透传（外部注入时），探测子进程则显式 pop 掉它们
-    （见 _probe_mykey_python）。KV 方案下无需设置这两个变量。
-    """
-    script = _mykey_sync_script()
-    if _paths.GA_ROOT is None:
-        raise MykeyHttpError(503, "GA_ROOT 未配置")
-    python = _mykey_sync_python()
-    cmd = [python, "-X", "utf8", str(script), *args]
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["GA_ROOT"] = str(_paths.GA_ROOT)
-    env["GA_PYTHON"] = python
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(_paths.GA_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            timeout=90,
-            check=False,
-            **hidden_process_kwargs(),
-        )
-    except subprocess.TimeoutExpired as e:
-        raise MykeyHttpError(504, {
-            "error": "mykey_sync_timeout",
-            "message": "mykey 同步超时",
-            "stdout": e.stdout or "",
-            "stderr": e.stderr or "",
-        })
-    except OSError as e:
-        raise MykeyHttpError(503, {
-            "error": "mykey_sync_start_failed",
-            "message": f"无法启动 mykey 同步 Python：{type(e).__name__}: {e}",
-        })
-    except Exception as e:
-        raise MykeyHttpError(500, f"启动 mykey 同步失败: {type(e).__name__}: {e}")
-
-    result = {
-        "returncode": proc.returncode,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
-    }
-    if proc.returncode != 0:
-        message = f"mykey_sync.py 退出码 {proc.returncode}"
-        if "No module named 'cryptography'" in proc.stderr:
-            message = (
-                f"Python 解释器缺少 mykey 同步依赖 cryptography：{python}。"
-                "请为该解释器安装依赖，或在设置中选择已安装该依赖的 GA Python"
-            )
-        raise MykeyHttpError(500, {
-            "error": "mykey_sync_failed",
-            "message": message,
-            **result,
-        })
-    return result
-
-
-_subprocess_run_mykey_sync = _run_mykey_sync
-
-
 def get_sync_key_status() -> dict[str, Any]:
     return mykey_sync_client.get_sync_key_status()
 
@@ -641,51 +398,95 @@ def save_sync_key(sync_key: str, *, clear: bool = False) -> dict[str, Any]:
         raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
 
 
-def sync_upload() -> dict:
+def save_write_token(write_token: str, *, clear: bool = False) -> dict[str, Any]:
+    try:
+        return mykey_sync_client.save_write_token(write_token, clear=clear)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+
+def export_onboarding_code() -> dict[str, str]:
+    base_url = _sync_base_url()
+    try:
+        code = mykey_sync_client.export_onboarding_code(base_url)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    return {"code": code}
+
+
+def import_onboarding_code(raw_code: str) -> dict[str, Any]:
+    try:
+        raw_url, read_key = mykey_sync_client.parse_onboarding_code(raw_code)
+        normalized_url = _normalize_sync_url(raw_url)
+        if not normalized_url:
+            raise MykeyHttpError(400, "接入码缺少有效的同步域名")
+        key_status = mykey_sync_client.save_sync_key(read_key, clear=False)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    config_status = save_sync_config(normalized_url)
+    return {"config": config_status, "key": key_status}
+
+
+def sync_status() -> dict[str, Any]:
+    p = _mykey_path()
+    base_url = _sync_base_url()
+    try:
+        return mykey_sync_client.inspect_sync_status(base_url, p)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+
+def test_sync_connection() -> dict[str, Any]:
+    base_url = _sync_base_url()
+    try:
+        return mykey_sync_client.test_sync_connection(base_url)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+
+def sync_upload(*, expected_etag: str | None = None, force: bool = False) -> dict:
     """Encrypt and upload current GA_ROOT/mykey.py to the configured sync server."""
     p = _mykey_path()
     if not p.is_file():
         raise MykeyHttpError(404, "mykey.py 不存在")
     base_url = _sync_base_url()
-    if _run_mykey_sync is _subprocess_run_mykey_sync:
-        try:
-            result = mykey_sync_client.upload_mykey(base_url, p)
-        except mykey_sync_client.SyncClientError as exc:
-            raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
-    else:
-        # 加密为单容器后一次 PUT 到远端（脚本内含回读字节级校验），
-        # --base-url 由环境变量 GA_MYKEY_SYNC_URL 或本地 config.json 的 mykey_sync_url 提供。
-        result = _run_mykey_sync([
-            "upload",
-            "--base-url", base_url,
-            "--source", str(p),
-        ])
+    try:
+        result = mykey_sync_client.upload_mykey(
+            base_url,
+            p,
+            expected_etag=expected_etag,
+            force=force,
+        )
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
     return {"ok": True, "action": "upload", "path": str(p), **result}
 
 
-def sync_fetch(*, expected_sha256: str | None = None) -> dict:
-    """Download into staging; only the shared transaction can replace mykey.py."""
+def sync_fetch(*, expected_sha256: str | None = None, check_only_if_unchanged: bool = True) -> dict:
+    """Single-round fetch into staging; only the shared transaction can replace mykey.py."""
     p = _mykey_path()
+    local_sha = None if expected_sha256 in (None, "missing") else expected_sha256
+    if local_sha is None and expected_sha256 is None and check_only_if_unchanged:
+        local_sha = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+
     _paths.ADMIN_DATA.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mykey-fetch-", dir=_paths.ADMIN_DATA) as staging:
         target = Path(staging) / "mykey.py"
         base_url = _sync_base_url()
-        if _run_mykey_sync is _subprocess_run_mykey_sync:
-            try:
-                result = mykey_sync_client.fetch_mykey(base_url, target)
-            except mykey_sync_client.SyncClientError as exc:
-                raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
-        else:
-            result = _run_mykey_sync([
-                "fetch", "--base-url", base_url, "--target", str(target), "--force",
-            ])
+        try:
+            result = mykey_sync_client.fetch_mykey(base_url, target, local_sha256=local_sha)
+        except mykey_sync_client.SyncClientError as exc:
+            raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+        if result.get("changed") is False:
+            return {"ok": True, "action": "fetch", "path": str(p), **result}
         if not target.is_file():
             raise MykeyHttpError(500, {"error": "sync_output_missing"})
+
         with target.open(encoding="utf-8", newline="") as source:
             raw = source.read()
         with LlmRegistry.synchronized():
             if expected_sha256 is not None:
-                import hashlib
                 current = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "missing"
                 if current != expected_sha256:
                     raise MykeyHttpError(409, {"error": "sync_local_changed"})
@@ -703,10 +504,6 @@ def open_mykey_file() -> dict:
 
     try:
         if sys.platform == "win32":
-            # Always use the explicit "edit" verb on Windows: the default "open"
-            # verb on .py files runs python.exe/py.exe in a flashing console.
-            # When no "edit" verb is registered, fall back to GUI Notepad
-            # (with CREATE_NO_WINDOW and without SW_HIDE so Notepad is visible).
             try:
                 os.startfile(str(p), "edit")  # type: ignore[attr-defined]
             except OSError:

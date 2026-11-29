@@ -7,7 +7,7 @@ import { queryKeys } from '@/queries/queryKeys'
 import { toast } from '@/stores/toastStore'
 import { extractErrorMessage } from '@/utils/errors'
 
-/** Shared settings card for configuring dedicated proxy for updates and mykey sync. */
+/** Shared settings card for configuring dedicated proxy for GitHub app updates. */
 export function DownloadProxyCard() {
   const qc = useQueryClient()
   const proxyQuery = useQuery({
@@ -59,7 +59,7 @@ export function DownloadProxyCard() {
             )}
           </div>
           <div className="text-xs text-ink-faint mt-1">
-            仅用于程序更新与 MyKey 同步。已保存的认证信息不会显示；更换认证代理时，请重新输入完整地址。清空后沿用系统或环境变量代理。
+            仅用于 GitHub 程序更新下载（MyKey 同步走自有服务直连，不使用此代理）。已保存的认证信息不会显示；更换认证代理时，请重新输入完整地址。
           </div>
         </div>
       </div>

@@ -115,19 +115,18 @@ def test_all_text_writes_share_one_commit(transaction, tmp_path, operation):
     path, backup, reload = transaction
     replacement = "oai_config_new = {'name': 'new'}\r\n"
     staged = []
-    def fetch(args):
-        target = svc.Path(args[args.index('--target') + 1])
+    def fetch(base_url, target, **kwargs):
         assert target != path and not target.exists()
         assert path.read_text(encoding='utf-8') == RAW
         target.write_bytes(replacement.encode('utf-8'))
         staged.append(target)
-        return {'returncode': 0, 'stdout': 'fixture', 'stderr': ''}
+        return {'returncode': 0, 'changed': True, 'stdout': 'fixture', 'stderr': ''}
     (tmp_path / 'mykey.py.fixture.bak').write_bytes(replacement.encode('utf-8'))
     with (
         mock.patch.object(svc, '_backup_dir', return_value=tmp_path),
         mock.patch.object(svc._paths, 'ADMIN_DATA', tmp_path),
         mock.patch.object(svc, '_sync_base_url', return_value='https://synthetic.invalid'),
-        mock.patch.object(svc, '_run_mykey_sync', side_effect=fetch),
+        mock.patch.object(svc.mykey_sync_client, 'fetch_mykey', side_effect=fetch),
     ):
         if operation == 'raw':
             result = svc.write_raw(replacement)
@@ -147,19 +146,18 @@ def test_all_text_writes_share_one_commit(transaction, tmp_path, operation):
 def test_fetch_failure_preserves_live_file_and_cleans_staging(transaction, tmp_path, failure):
     path, backup, reload = transaction
     staged = []
-    def fetch(args):
-        target = svc.Path(args[args.index('--target') + 1])
+    def fetch(base_url, target, **kwargs):
         staged.append(target)
         if failure == 'runner':
             target.write_text('partial', encoding='utf-8')
-            raise svc.MykeyHttpError(502, 'download_failed')
+            raise svc.mykey_sync_client.SyncClientError(502, 'download_failed', 'download_failed')
         if failure == 'invalid':
             target.write_text('broken = {', encoding='utf-8')
-        return {}
+        return {'returncode': 0, 'changed': True, 'stdout': '', 'stderr': ''}
     with (
         mock.patch.object(svc._paths, 'ADMIN_DATA', tmp_path),
         mock.patch.object(svc, '_sync_base_url', return_value='https://synthetic.invalid'),
-        mock.patch.object(svc, '_run_mykey_sync', side_effect=fetch),
+        mock.patch.object(svc.mykey_sync_client, 'fetch_mykey', side_effect=fetch),
         pytest.raises(svc.MykeyHttpError),
     ):
         svc.sync_fetch()

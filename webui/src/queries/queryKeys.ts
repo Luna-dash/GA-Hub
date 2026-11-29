@@ -57,6 +57,7 @@ export const queryKeys = {
     backups: ['mykey.backups'] as const,
     syncConfig: ['mykey.syncConfig'] as const,
     syncKey: ['mykey.syncKey'] as const,
+    syncStatus: ['mykey.syncStatus'] as const,
   },
   updates: {
     downloadProxy: ['updates.downloadProxy'] as const,

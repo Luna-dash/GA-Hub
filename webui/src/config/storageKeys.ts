@@ -50,8 +50,6 @@ export const storageKeys = {
   uiTheme: 'gahub.uiTheme.v1',
   /** themeAppearance: selected paper texture mode ('fiber' | 'cotton' | 'none'). */
   uiPaperTexture: 'gahub.uiPaperTexture.v1',
-  /** mykeySyncUi: '1'/'0' upload hint visibility. */
-  mykeyShowUpload: 'gahub.mykey-show-upload',
   /** chatPerformance: '1' = performance mode enabled. */
   chatPerformance: 'gahub.chatPerformance',
   /** ThemeTasks: per-session report expanded state ('open'/'closed'). */

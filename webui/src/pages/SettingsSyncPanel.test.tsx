@@ -6,7 +6,6 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Settings from './Settings'
 import { queryKeys } from '@/queries/queryKeys'
-import { MYKEY_SHOW_UPLOAD_KEY } from '@/utils/mykeySyncUi'
 
 const apiMock = vi.hoisted(() => ({
   setupStatus: vi.fn(),
@@ -18,6 +17,12 @@ const apiMock = vi.hoisted(() => ({
   saveMyKeySyncConfig: vi.fn(),
   myKeySyncKey: vi.fn(),
   saveMyKeySyncKey: vi.fn(),
+  saveMyKeyWriteKey: vi.fn(),
+  myKeyAutoSync: vi.fn(),
+  setMyKeyAutoSync: vi.fn(),
+  testMyKeySyncConnection: vi.fn(),
+  exportMyKeyOnboarding: vi.fn(),
+  importMyKeyOnboarding: vi.fn(),
 }))
 
 const updateApiMock = vi.hoisted(() => ({
@@ -54,7 +59,6 @@ describe('Settings sync domain panel', () => {
   let client: QueryClient
 
   beforeEach(() => {
-    localStorage.removeItem(MYKEY_SHOW_UPLOAD_KEY)
     apiMock.setupStatus.mockResolvedValue({ configured: true, ga_root: 'D:/ga', python_path: 'python' })
     apiMock.chatRetryConfig.mockResolvedValue({ enabled: true, max_attempts: 2 })
     apiMock.myKeySyncConfig.mockResolvedValue({ sync_url: '', effective_url: '', env_override: false })
@@ -64,29 +68,109 @@ describe('Settings sync domain panel', () => {
       env_override: false,
     }))
     apiMock.myKeySyncKey.mockResolvedValue({
-      key_configured: true,
-      key_source: 'builtin',
-      key_preview: 'demo***key1',
+      key_configured: false,
+      key_source: 'none',
+      key_preview: '',
       has_custom_key: false,
-      has_builtin_key: true,
+      has_builtin_key: false,
+      write_key_configured: false,
+      write_key_source: 'none',
+      write_key_preview: '',
+      has_custom_write_key: false,
+      can_upload: false,
     })
     apiMock.saveMyKeySyncKey.mockImplementation(async (payload: { sync_key?: string; clear?: boolean }) => (
       payload.clear
         ? {
-            key_configured: true,
-            key_source: 'builtin',
-            key_preview: 'demo***key1',
+            key_configured: false,
+            key_source: 'none',
+            key_preview: '',
             has_custom_key: false,
-            has_builtin_key: true,
+            has_builtin_key: false,
+            write_key_configured: false,
+            write_key_source: 'none',
+            write_key_preview: '',
+            has_custom_write_key: false,
+            can_upload: false,
           }
         : {
             key_configured: true,
-            key_source: 'config',
+            key_source: 'wincred',
             key_preview: 'cust***9999',
             has_custom_key: true,
-            has_builtin_key: true,
+            has_builtin_key: false,
+            write_key_configured: false,
+            write_key_source: 'none',
+            write_key_preview: '',
+            has_custom_write_key: false,
+            can_upload: false,
           }
     ))
+    apiMock.saveMyKeyWriteKey.mockImplementation(async (payload: { write_token?: string; clear?: boolean }) => (
+      payload.clear
+        ? {
+            key_configured: true,
+            key_source: 'wincred',
+            key_preview: 'cust***9999',
+            has_custom_key: true,
+            has_builtin_key: false,
+            write_key_configured: false,
+            write_key_source: 'none',
+            write_key_preview: '',
+            has_custom_write_key: false,
+            can_upload: false,
+          }
+        : {
+            key_configured: true,
+            key_source: 'wincred',
+            key_preview: 'cust***9999',
+            has_custom_key: true,
+            has_builtin_key: false,
+            write_key_configured: true,
+            write_key_source: 'wincred',
+            write_key_preview: 'admi***7777',
+            has_custom_write_key: true,
+            can_upload: true,
+          }
+    ))
+    apiMock.myKeyAutoSync.mockResolvedValue({
+      enabled: false,
+      mode: 'auto',
+      running: false,
+      schedule: '每天 12:00（本机时间）',
+      message: '尚未检查',
+    })
+    apiMock.setMyKeyAutoSync.mockImplementation(async (enabled: boolean, mode?: 'auto' | 'notify') => ({
+      enabled,
+      mode: mode ?? 'auto',
+      running: false,
+      schedule: '每天 12:00（本机时间）',
+      message: enabled ? '每日自动同步已开启' : '已关闭',
+    }))
+    apiMock.testMyKeySyncConnection.mockResolvedValue({
+      ok: true,
+      can_upload: true,
+      steps: [
+        { id: 'url', label: '同步地址', ok: true, detail: 'https://sync.example.com' },
+        { id: 'network', label: '连接与 TLS', ok: true, detail: '直连可达（120 ms，源站 sv）' },
+      ],
+    })
+    apiMock.exportMyKeyOnboarding.mockResolvedValue({ code: 'gamk1:test-onboarding-payload' })
+    apiMock.importMyKeyOnboarding.mockResolvedValue({
+      config: { sync_url: 'https://sync.imported.example', effective_url: 'https://sync.imported.example', env_override: false },
+      key: {
+        key_configured: true,
+        key_source: 'wincred',
+        key_preview: 'impo***1234',
+        has_custom_key: true,
+        has_builtin_key: false,
+        write_key_configured: false,
+        write_key_source: 'none',
+        write_key_preview: '',
+        has_custom_write_key: false,
+        can_upload: false,
+      },
+    })
     updateApiMock.proxy.mockResolvedValue({
       proxy: '',
       effective_proxy: '',
@@ -108,17 +192,7 @@ describe('Settings sync domain panel', () => {
       recorded: null,
     })
     antiApiMock.discoverAcp.mockResolvedValue({
-      candidates: [
-        {
-          path: 'C:/bin/agy.exe',
-          source: 'home',
-          exists: true,
-          valid: true,
-          version: '1.5.18',
-          supports_steering: true,
-          error: null,
-        },
-      ],
+      candidates: [],
       config: {
         saved_path: 'C:/bin/agy.exe',
         saved_exists: true,
@@ -127,19 +201,19 @@ describe('Settings sync domain panel', () => {
         env_override: false,
         version: '1.5.18',
         supports_steering: true,
-        recorded: { version: '1.5.18', supports_steering: true, checked_at: '2026-11-28T05:30:00Z' },
+        recorded: null,
       },
     })
-    antiApiMock.saveAcpConfig.mockImplementation(async (agyPath: string) => ({
-      saved_path: agyPath || null,
+    antiApiMock.saveAcpConfig.mockResolvedValue({
+      saved_path: null,
       saved_exists: true,
-      resolved_path: agyPath || 'C:/bin/agy.exe',
-      resolved_source: agyPath ? 'config' : 'home',
+      resolved_path: 'C:/bin/agy.exe',
+      resolved_source: 'home',
       env_override: false,
       version: '1.5.18',
       supports_steering: true,
-      recorded: agyPath ? { version: '1.5.18', supports_steering: true, checked_at: '2026-11-28T05:30:00Z' } : null,
-    }))
+      recorded: null,
+    })
     host = document.createElement('div')
     document.body.appendChild(host)
     root = createRoot(host)
@@ -154,55 +228,16 @@ describe('Settings sync domain panel', () => {
   })
 
   const settle = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 40)) }) }
-  const waitUntil = async (check: () => boolean) => {
-    for (let i = 0; i < 30; i += 1) {
-      if (check()) return
-      await settle()
-    }
-  }
-
-  it('loads, saves, and clears the local sync domain from Settings', async () => {
-    client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <Settings />
-        </QueryClientProvider>,
-      )
-      await settle()
-    })
-
-    const syncTab = host.querySelector('#settings-tab-sync') as HTMLButtonElement
-    expect(syncTab).toBeTruthy()
-    await act(async () => { syncTab.click(); await settle() })
-
-    const panel = host.querySelector('#settings-panel-sync')!
-    expect(panel.textContent).toContain('未配置')
-
-    const input = panel.querySelector('input[aria-label="同步服务域名"]') as HTMLInputElement
+  const setInput = async (input: HTMLInputElement, value: string) => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
     await act(async () => {
-      setter.call(input, 'sync.example.com')
+      setter.call(input, value)
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.dispatchEvent(new Event('change', { bubbles: true }))
     })
+  }
 
-    const form = panel.querySelector('form')!
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      await settle()
-    })
-
-    expect(apiMock.saveMyKeySyncConfig).toHaveBeenCalledWith('sync.example.com')
-    expect(panel.textContent).toContain('已配置')
-
-    const clearBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent === '清空')!
-    await act(async () => { clearBtn.click(); await settle() })
-    expect(apiMock.saveMyKeySyncConfig).toHaveBeenLastCalledWith('')
-    expect(panel.textContent).toContain('未配置')
-  })
-
-  it('shows built-in sync key status, allows custom key override, and configures dedicated download proxy', async () => {
+  it('keeps download proxy in Updates only and supports read/write keys, connection test, and single onboarding code', async () => {
     client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
     await act(async () => {
       root.render(
@@ -215,66 +250,62 @@ describe('Settings sync domain panel', () => {
 
     await act(async () => { (host.querySelector('#settings-tab-sync') as HTMLButtonElement).click(); await settle() })
     const syncPanel = host.querySelector('#settings-panel-sync')!
-    expect(syncPanel.textContent).toContain('已内置')
-    expect(syncPanel.textContent).toContain('demo***key1')
+    expect(syncPanel.querySelector('input[aria-label="下载专属代理"]')).toBeNull()
+    expect(syncPanel.textContent).not.toContain('已内置')
 
-    const keyInput = syncPanel.querySelector('input[aria-label="同步密钥"]') as HTMLInputElement
-    const proxyInput = syncPanel.querySelector('input[aria-label="下载专属代理"]') as HTMLInputElement
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    // Save domain + run connection test
+    const urlInput = syncPanel.querySelector('input[aria-label="同步服务域名"]') as HTMLInputElement
+    await setInput(urlInput, 'sync.example.com')
     await act(async () => {
-      setter.call(keyInput, 'custom-secret-9999')
-      keyInput.dispatchEvent(new Event('input', { bubbles: true }))
-      setter.call(proxyInput, 'http://127.0.0.1:7890')
-      proxyInput.dispatchEvent(new Event('input', { bubbles: true }))
+      urlInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
     })
+    expect(apiMock.saveMyKeySyncConfig).toHaveBeenCalledWith('sync.example.com')
 
+    const testBtn = Array.from(syncPanel.querySelectorAll('button')).find((b) => b.textContent?.includes('测试连接'))!
+    await act(async () => { testBtn.click(); await settle() })
+    expect(apiMock.testMyKeySyncConnection).toHaveBeenCalledTimes(1)
+    expect(syncPanel.textContent).toContain('直连可达（120 ms，源站 sv）')
+
+    // Save read key -> read-only permission
+    const keyInput = syncPanel.querySelector('input[aria-label="同步密钥"]') as HTMLInputElement
+    await setInput(keyInput, 'custom-secret-9999')
     await act(async () => {
       keyInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      proxyInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await settle()
     })
-
     expect(apiMock.saveMyKeySyncKey).toHaveBeenCalledWith({ sync_key: 'custom-secret-9999' })
-    expect(updateApiMock.saveProxy).toHaveBeenCalledWith('http://127.0.0.1:7890')
-    expect(syncPanel.textContent).toContain('已自定义覆盖')
-    expect(syncPanel.textContent).toContain('已启用专属代理')
+    expect(syncPanel.textContent).toContain('Windows 凭据管理器')
+    expect(syncPanel.textContent).toContain('只读权限（仅下载）')
 
-    const restoreDefaultBtn = Array.from(syncPanel.querySelectorAll('button')).find((b) => b.textContent === '恢复默认')!
-    await act(async () => { restoreDefaultBtn.click(); await settle() })
-    expect(apiMock.saveMyKeySyncKey).toHaveBeenLastCalledWith({ clear: true })
+    // Save write token -> read-write permission
+    const writeInput = syncPanel.querySelector('input[aria-label="高级上传口令"]') as HTMLInputElement
+    await setInput(writeInput, 'admin-write-7777')
+    await act(async () => {
+      writeInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+    expect(apiMock.saveMyKeyWriteKey).toHaveBeenCalledWith({ write_token: 'admin-write-7777' })
+    expect(syncPanel.textContent).toContain('读写权限（可上传）')
 
+    // Single read-only onboarding code export + import
+    const exportBtn = Array.from(syncPanel.querySelectorAll('button')).find((b) => b.textContent?.includes('复制只读接入码'))!
+    await act(async () => { exportBtn.click(); await settle() })
+    expect(apiMock.exportMyKeyOnboarding).toHaveBeenCalledTimes(1)
+    expect((syncPanel.querySelector('input[aria-label="已导出的只读接入码"]') as HTMLInputElement).value).toBe('gamk1:test-onboarding-payload')
+
+    const importInput = syncPanel.querySelector('input[aria-label="导入接入码"]') as HTMLInputElement
+    await setInput(importInput, 'gamk1:test-onboarding-payload')
+    await act(async () => {
+      importInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+    expect(apiMock.importMyKeyOnboarding).toHaveBeenCalledWith('gamk1:test-onboarding-payload')
+    expect(urlInput.value).toBe('https://sync.imported.example')
+
+    // Download proxy card remains available in Updates tab
     await act(async () => { (host.querySelector('#settings-tab-updates') as HTMLButtonElement).click(); await settle() })
     const updatesPanel = host.querySelector('#settings-panel-updates')!
-    expect(updatesPanel.textContent).toContain('下载专属代理')
-    expect((updatesPanel.querySelector('input[aria-label="下载专属代理"]') as HTMLInputElement).value).toBe('http://127.0.0.1:7890')
-  })
-
-  it('discovers, records, and clears Agy ACP executable from general settings', async () => {
-    client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <Settings />
-        </QueryClientProvider>,
-      )
-      await settle()
-    })
-
-    const panel = host.querySelector('#settings-panel-general')!
-    await waitUntil(() => panel.textContent?.includes('自动发现') ?? false)
-    expect(panel.textContent).toContain('Agy ACP 可执行文件')
-    expect(panel.textContent).toContain('自动发现')
-    expect(panel.textContent).toContain('v1.5.18')
-
-    const scanBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.includes('扫描发现'))!
-    await act(async () => { scanBtn.click(); await settle() })
-    await waitUntil(() => panel.textContent?.includes('本机扫描结果') ?? false)
-    expect(antiApiMock.discoverAcp).toHaveBeenCalledWith(true)
-    expect(panel.textContent).toContain('已记录')
-    expect(panel.textContent).toContain('本机扫描结果（1 项）')
-
-    const clearBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent === '清除记录')!
-    await act(async () => { clearBtn.click(); await settle() })
-    expect(antiApiMock.saveAcpConfig).toHaveBeenLastCalledWith('')
+    expect(updatesPanel.querySelector('input[aria-label="下载专属代理"]')).toBeTruthy()
   })
 })

@@ -1631,10 +1631,6 @@ export interface paths {
         /**
          * Test Session
          * @description Ping a single mykey session by variable name.
-         *
-         *     This avoids fragile /api/llms index mapping: mykey cards know their
-         *     assignment variable, so resolve a fresh client directly from mykey.py.
-         *     Mixin routes are intentionally not tested here.
          */
         post: operations["test_session_api_mykey_sessions__var__test_post"];
         delete?: never;
@@ -1677,6 +1673,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mykey/sync/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Mykey Sync Status
+         * @description Inspect remote vs local sync state and masked structured diff.
+         */
+        get: operations["get_mykey_sync_status_api_mykey_sync_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mykey/sync/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Mykey Sync Connection
+         * @description Run read-only connection, TLS, decryption, and permission diagnostics.
+         */
+        post: operations["test_mykey_sync_connection_api_mykey_sync_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mykey/sync/upload": {
         parameters: {
             query?: never;
@@ -1708,7 +1744,7 @@ export interface paths {
         put?: never;
         /**
          * Sync Fetch Mykey
-         * @description Compare metadata, then fetch only if the cloud configuration differs.
+         * @description Fetch remote config in one round-trip and apply only if changed.
          */
         post: operations["sync_fetch_mykey_api_mykey_sync_fetch_post"];
         delete?: never;
@@ -1770,15 +1806,75 @@ export interface paths {
         };
         /**
          * Get Mykey Sync Key
-         * @description Return non-secret status of the active mykey sync passphrase.
+         * @description Return non-secret status of read key & upload token.
          */
         get: operations["get_mykey_sync_key_api_mykey_sync_key_get"];
         /**
          * Save Mykey Sync Key
-         * @description Persist or clear a local override for the mykey sync passphrase.
+         * @description Persist or clear the read-only sync passphrase in OS credential storage.
          */
         put: operations["save_mykey_sync_key_api_mykey_sync_key_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mykey/sync/write-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save Mykey Write Key
+         * @description Persist or clear the independent upload token in OS credential storage.
+         */
+        put: operations["save_mykey_write_key_api_mykey_sync_write_key_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mykey/sync/onboarding/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Export Mykey Onboarding
+         * @description Export a single read-only onboarding code (URL + read key only).
+         */
+        post: operations["export_mykey_onboarding_api_mykey_sync_onboarding_export_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mykey/sync/onboarding/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Mykey Onboarding
+         * @description Import a read-only onboarding code into config + OS credential storage.
+         */
+        post: operations["import_mykey_onboarding_api_mykey_sync_onboarding_import_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5714,11 +5810,18 @@ export interface components {
         MyKeyAutoSyncSettings: {
             /** Enabled */
             enabled: boolean;
+            /** Mode */
+            mode?: ("auto" | "notify") | null;
         };
         /** MyKeyAutoSyncStatus */
         MyKeyAutoSyncStatus: {
             /** Enabled */
             enabled: boolean;
+            /**
+             * Mode
+             * @default auto
+             */
+            mode: string;
             /** Running */
             running: boolean;
             /** Schedule */
@@ -5787,6 +5890,21 @@ export interface components {
             } | null;
             /** Expected Raw */
             expected_raw?: string | null;
+        };
+        /** MyKeyOnboardingExportResp */
+        MyKeyOnboardingExportResp: {
+            /** Code */
+            code: string;
+        };
+        /** MyKeyOnboardingImportReq */
+        MyKeyOnboardingImportReq: {
+            /** Code */
+            code: string;
+        };
+        /** MyKeyOnboardingImportResp */
+        MyKeyOnboardingImportResp: {
+            config: components["schemas"]["MyKeySyncConfigResp"];
+            key: components["schemas"]["MyKeySyncKeyResp"];
         };
         /** MyKeyOpenResp */
         MyKeyOpenResp: {
@@ -5869,6 +5987,38 @@ export interface components {
              */
             env_override: boolean;
         };
+        /** MyKeySyncDiffItem */
+        MyKeySyncDiffItem: {
+            /** Var */
+            var: string;
+            /** Type */
+            type: string;
+            /** Name */
+            name: string;
+            /** Model */
+            model?: string | null;
+            /** Changed Fields */
+            changed_fields?: string[];
+        };
+        /** MyKeySyncDiffSummary */
+        MyKeySyncDiffSummary: {
+            /** Added */
+            added?: components["schemas"]["MyKeySyncDiffItem"][];
+            /** Removed */
+            removed?: components["schemas"]["MyKeySyncDiffItem"][];
+            /** Modified */
+            modified?: components["schemas"]["MyKeySyncDiffItem"][];
+            /**
+             * Unchanged Count
+             * @default 0
+             */
+            unchanged_count: number;
+            /**
+             * Proxy Changed
+             * @default false
+             */
+            proxy_changed: boolean;
+        };
         /** MyKeySyncKeyReq */
         MyKeySyncKeyReq: {
             /**
@@ -5909,6 +6059,48 @@ export interface components {
              * @default false
              */
             has_builtin_key: boolean;
+            /**
+             * Write Key Configured
+             * @default false
+             */
+            write_key_configured: boolean;
+            /**
+             * Write Key Source
+             * @default none
+             */
+            write_key_source: string;
+            /**
+             * Write Key Preview
+             * @default
+             */
+            write_key_preview: string;
+            /**
+             * Has Custom Write Key
+             * @default false
+             */
+            has_custom_write_key: boolean;
+            /**
+             * Can Upload
+             * @default false
+             */
+            can_upload: boolean;
+        };
+        /** MyKeySyncRemoteMeta */
+        MyKeySyncRemoteMeta: {
+            /** Version */
+            version: number;
+            /** Ts */
+            ts?: string | null;
+            /** Size */
+            size?: number | null;
+            /** Device */
+            device?: string | null;
+            /** Client */
+            client?: string | null;
+            /** Sha256 Short */
+            sha256_short?: string | null;
+            /** Etag */
+            etag?: string | null;
         };
         /** MyKeySyncResultResp */
         MyKeySyncResultResp: {
@@ -5939,6 +6131,97 @@ export interface components {
              */
             warnings: string[];
             structured?: components["schemas"]["MyKeyStructured"] | null;
+        };
+        /** MyKeySyncStatusResp */
+        MyKeySyncStatusResp: {
+            /** State */
+            state: string;
+            /** In Sync */
+            in_sync: boolean;
+            /** Local Exists */
+            local_exists: boolean;
+            /** Local Sha256 Short */
+            local_sha256_short?: string | null;
+            /** Remote Exists */
+            remote_exists: boolean;
+            remote_meta?: components["schemas"]["MyKeySyncRemoteMeta"] | null;
+            /**
+             * Can Upload
+             * @default false
+             */
+            can_upload: boolean;
+            /**
+             * Latency Ms
+             * @default 0
+             */
+            latency_ms: number;
+            /** Origin */
+            origin?: string | null;
+            /** Request Id */
+            request_id?: string | null;
+            fetch_diff?: components["schemas"]["MyKeySyncDiffSummary"] | null;
+            upload_diff?: components["schemas"]["MyKeySyncDiffSummary"] | null;
+        };
+        /** MyKeySyncTestResp */
+        MyKeySyncTestResp: {
+            /** Ok */
+            ok: boolean;
+            /** Remote Exists */
+            remote_exists?: boolean | null;
+            remote_meta?: components["schemas"]["MyKeySyncRemoteMeta"] | null;
+            /**
+             * Can Upload
+             * @default false
+             */
+            can_upload: boolean;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Request Id */
+            request_id?: string | null;
+            /** Steps */
+            steps?: components["schemas"]["MyKeySyncTestStep"][];
+        };
+        /** MyKeySyncTestStep */
+        MyKeySyncTestStep: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Ok */
+            ok: boolean;
+            /** Detail */
+            detail: string;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Origin */
+            origin?: string | null;
+            /** Request Id */
+            request_id?: string | null;
+        };
+        /** MyKeySyncUploadReq */
+        MyKeySyncUploadReq: {
+            /** Expected Etag */
+            expected_etag?: string | null;
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+        };
+        /** MyKeySyncWriteKeyReq */
+        MyKeySyncWriteKeyReq: {
+            /**
+             * Write Token
+             * @default
+             */
+            write_token: string;
+            /**
+             * Clear
+             * @default false
+             */
+            clear: boolean;
         };
         /** MyKeyWriteResp */
         MyKeyWriteResp: {
@@ -10034,7 +10317,7 @@ export interface operations {
             };
         };
     };
-    sync_upload_mykey_api_mykey_sync_upload_post: {
+    get_mykey_sync_status_api_mykey_sync_status_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -10049,7 +10332,60 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
+                    "application/json": components["schemas"]["MyKeySyncStatusResp"];
+                };
+            };
+        };
+    };
+    test_mykey_sync_connection_api_mykey_sync_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeySyncTestResp"];
+                };
+            };
+        };
+    };
+    sync_upload_mykey_api_mykey_sync_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["MyKeySyncUploadReq"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
                     "application/json": components["schemas"]["MyKeySyncResultResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -10187,6 +10523,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MyKeySyncKeyResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_mykey_write_key_api_mykey_sync_write_key_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyKeySyncWriteKeyReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeySyncKeyResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_mykey_onboarding_api_mykey_sync_onboarding_export_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeyOnboardingExportResp"];
+                };
+            };
+        };
+    };
+    import_mykey_onboarding_api_mykey_sync_onboarding_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MyKeyOnboardingImportReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyKeyOnboardingImportResp"];
                 };
             };
             /** @description Validation Error */

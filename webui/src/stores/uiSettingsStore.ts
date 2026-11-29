@@ -12,7 +12,6 @@ export const DURABLE_UI_SETTING_KEYS = [
   storageKeys.modelSelectionSubagentLlm,
   storageKeys.chatFontScaleRelative,
   storageKeys.railTitleScaleRelative,
-  storageKeys.mykeyShowUpload,
   storageKeys.chatPerformance,
   storageKeys.desktopNotifications,
   storageKeys.uiTheme,

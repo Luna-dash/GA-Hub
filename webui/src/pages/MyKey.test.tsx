@@ -10,12 +10,15 @@ import { resetPageState } from '@/utils/pageState'
 import { queryKeys } from '@/queries/queryKeys'
 import { dialog, useDialogStore } from '@/stores/dialogStore'
 import type { MyKeyData } from '@/api/types'
-import { MYKEY_SHOW_UPLOAD_KEY, setMyKeyShowUpload } from '@/utils/mykeySyncUi'
 
 const apiMock = vi.hoisted(() => ({
   mykey: vi.fn(),
   myKeyAutoSync: vi.fn(),
   setMyKeyAutoSync: vi.fn(),
+  myKeySyncKey: vi.fn(),
+  myKeySyncStatus: vi.fn(),
+  uploadMyKeySync: vi.fn(),
+  fetchMyKeySync: vi.fn(),
   openMyKeyFile: vi.fn(),
   mutateMyKey: vi.fn(),
   testMyKeySession: vi.fn(),
@@ -41,11 +44,42 @@ describe('MyKey upload button visibility', () => {
   let client: QueryClient
 
   beforeEach(() => {
-    apiMock.myKeyAutoSync.mockResolvedValue({ enabled: true, running: false, message: "云端与本地一致，无需下载" })
-    apiMock.setMyKeyAutoSync.mockResolvedValue({ enabled: false, running: false, message: "已关闭" })
+    apiMock.myKeyAutoSync.mockResolvedValue({ enabled: true, mode: 'auto', running: false, message: "云端与本地一致，无需下载" })
+    apiMock.setMyKeyAutoSync.mockResolvedValue({ enabled: false, mode: 'auto', running: false, message: "已关闭" })
+    apiMock.myKeySyncKey.mockResolvedValue({
+      key_configured: true,
+      key_source: 'wincred',
+      key_preview: 'read***1234',
+      has_custom_key: true,
+      has_builtin_key: false,
+      write_key_configured: false,
+      write_key_source: 'none',
+      write_key_preview: '',
+      has_custom_write_key: false,
+      can_upload: false,
+    })
+    apiMock.myKeySyncStatus.mockResolvedValue({
+      state: 'remote_newer',
+      in_sync: false,
+      local_exists: true,
+      remote_exists: true,
+      can_upload: false,
+      latency_ms: 85,
+      origin: 'sv',
+      remote_meta: { version: 3, device: 'main-pc', ts: '2026-11-29T00:00:00Z', etag: 'etag-v3' },
+      fetch_diff: {
+        added: [{ var: 'oai_new', type: 'native_oai', name: 'New', model: 'gpt-5', changed_fields: [] }],
+        removed: [],
+        modified: [],
+        unchanged_count: 1,
+        proxy_changed: false,
+      },
+      upload_diff: null,
+    })
+    apiMock.uploadMyKeySync.mockResolvedValue({ ok: true, action: 'upload', path: '/tmp/mykey.py', returncode: 0, stdout: '[upload] OK', stderr: '' })
+    apiMock.fetchMyKeySync.mockResolvedValue({ ok: true, action: 'fetch', path: '/tmp/mykey.py', returncode: 0, stdout: '[fetch] updated', stderr: '', changed: true })
     resetPageState()
     apiMock.mutateMyKey.mockReset().mockResolvedValue({ ok: true })
-    localStorage.removeItem(MYKEY_SHOW_UPLOAD_KEY)
     apiMock.mykey.mockReset().mockResolvedValue({
       exists: true,
       path: '/tmp/mykey.py',
@@ -66,7 +100,6 @@ describe('MyKey upload button visibility', () => {
     act(() => root.unmount())
     client.clear()
     host.remove()
-    localStorage.removeItem(MYKEY_SHOW_UPLOAD_KEY)
     useDialogStore.setState({
       open: false, config: null, resolve: null, queue: [],
       notificationConfig: null, notificationResolve: null, notificationQueue: [],
@@ -164,31 +197,44 @@ describe('MyKey upload button visibility', () => {
     expect(document.body.textContent).toContain('Mixin 路由')
   })
 
-  it('hides the upload button by default while keeping download', async () => {
+  it('hides the upload button automatically when write token is absent while keeping download and compare', async () => {
     render()
-    await act(async () => {})
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     const actions = host.querySelector('[data-testid="actions"]')!.textContent || ''
+    expect(actions).toContain('对比云端')
     expect(actions).toContain('下载mykey')
     expect(actions).not.toContain('上传mykey')
   })
 
-  it('shows the upload button after the settings flag is enabled', async () => {
-    act(() => setMyKeyShowUpload(true))
+  it('shows the upload button automatically when write token is configured and previews diff before fetch', async () => {
+    apiMock.myKeySyncKey.mockResolvedValue({
+      key_configured: true,
+      key_source: 'wincred',
+      key_preview: 'read***1234',
+      has_custom_key: true,
+      has_builtin_key: false,
+      write_key_configured: true,
+      write_key_source: 'wincred',
+      write_key_preview: 'admi***7777',
+      has_custom_write_key: true,
+      can_upload: true,
+    })
+    const confirmSpy = vi.spyOn(dialog, 'confirm').mockResolvedValueOnce(true)
     render()
-    await act(async () => {})
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     const actions = host.querySelector('[data-testid="actions"]')!.textContent || ''
     expect(actions).toContain('上传mykey')
     expect(actions).toContain('下载mykey')
-  })
 
-  it('reacts to the settings event while mounted', async () => {
-    render()
-    await act(async () => {})
-    expect(host.querySelector('[data-testid="actions"]')!.textContent).not.toContain('上传mykey')
-    act(() => setMyKeyShowUpload(true))
-    expect(host.querySelector('[data-testid="actions"]')!.textContent).toContain('上传mykey')
-    act(() => setMyKeyShowUpload(false))
-    expect(host.querySelector('[data-testid="actions"]')!.textContent).not.toContain('上传mykey')
+    const fetchBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('下载mykey'))!
+    await act(async () => { fetchBtn.click(); await new Promise((resolve) => setTimeout(resolve, 30)) })
+    expect(apiMock.myKeySyncStatus).toHaveBeenCalledTimes(1)
+    expect(confirmSpy).toHaveBeenCalledWith(
+      '用云端配置替换本机配置？',
+      expect.stringContaining('New (oai_new) [gpt-5]'),
+      expect.objectContaining({ tone: 'danger' }),
+    )
+    expect(apiMock.fetchMyKeySync).toHaveBeenCalledTimes(1)
   })
   const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) }) }
   function click(text: string) {

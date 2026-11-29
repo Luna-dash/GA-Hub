@@ -54,7 +54,7 @@ describe('durable UI settings persistence', () => {
 
   it('migrates local settings to the server archive when unconfigured', async () => {
     localStorage.setItem(storageKeys.chatFontScaleRelative, '110')
-    localStorage.setItem(storageKeys.mykeyShowUpload, '1')
+    localStorage.setItem(storageKeys.chatPerformance, '1')
     apiMock.uiPreferences.mockResolvedValue({ configured: false, settings: {} })
 
     await hydrateUiSettings()
@@ -62,7 +62,7 @@ describe('durable UI settings persistence', () => {
 
     expect(apiMock.saveUiPreferences).toHaveBeenCalledWith({
       [storageKeys.chatFontScaleRelative]: '110',
-      [storageKeys.mykeyShowUpload]: '1',
+      [storageKeys.chatPerformance]: '1',
     })
   })
 

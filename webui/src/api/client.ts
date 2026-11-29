@@ -326,16 +326,28 @@ export const api = {
   testMyKeySession: (varName: string) =>
     http<MyKeySessionTestResult>('POST', `/api/mykey/sessions/${encodeURIComponent(varName)}/test`),
   myKeyAutoSync: () => http<import('./types').MyKeyAutoSyncStatus>('GET', '/api/mykey/sync/auto'),
-  setMyKeyAutoSync: (enabled: boolean) => http<import('./types').MyKeyAutoSyncStatus>('PUT', '/api/mykey/sync/auto', { enabled }),
+  setMyKeyAutoSync: (enabled: boolean, mode?: 'auto' | 'notify') =>
+    http<import('./types').MyKeyAutoSyncStatus>('PUT', '/api/mykey/sync/auto', mode ? { enabled, mode } : { enabled }),
   myKeySyncConfig: () => http<MyKeySyncConfig>('GET', '/api/mykey/sync/config'),
   saveMyKeySyncConfig: (sync_url: string) =>
     http<MyKeySyncConfig>('PUT', '/api/mykey/sync/config', { sync_url }),
   myKeySyncKey: () => http<MyKeySyncKeyStatus>('GET', '/api/mykey/sync/key'),
   saveMyKeySyncKey: (payload: { sync_key?: string; clear?: boolean }) =>
     http<MyKeySyncKeyStatus>('PUT', '/api/mykey/sync/key', payload),
+  saveMyKeyWriteKey: (payload: { write_token?: string; clear?: boolean }) =>
+    http<MyKeySyncKeyStatus>('PUT', '/api/mykey/sync/write-key', payload),
+  myKeySyncStatus: () => http<import('./types').MyKeySyncStatus>(
+    'GET', '/api/mykey/sync/status', undefined, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },
+  ),
+  testMyKeySyncConnection: () => http<import('./types').MyKeySyncTestResult>(
+    'POST', '/api/mykey/sync/test', undefined, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },
+  ),
+  exportMyKeyOnboarding: () => http<{ code: string }>('POST', '/api/mykey/sync/onboarding/export'),
+  importMyKeyOnboarding: (code: string) =>
+    http<import('./types').MyKeyOnboardingImportResult>('POST', '/api/mykey/sync/onboarding/import', { code }),
   openMyKeyFile: () => http<MyKeyOpenResponse>('POST', '/api/mykey/open'),
-  uploadMyKeySync: () => http<MyKeySyncResult>(
-    'POST', '/api/mykey/sync/upload', undefined, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },
+  uploadMyKeySync: (payload?: { expected_etag?: string | null; force?: boolean }) => http<MyKeySyncResult>(
+    'POST', '/api/mykey/sync/upload', payload ?? {}, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },
   ),
   fetchMyKeySync: () => http<MyKeySyncResult>(
     'POST', '/api/mykey/sync/fetch', undefined, { timeoutMs: MYKEY_SYNC_HTTP_TIMEOUT_MS },

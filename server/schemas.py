@@ -1047,6 +1047,7 @@ class MyKeyBackupListResp(BaseModel):
 
 class MyKeyAutoSyncSettings(BaseModel):
     enabled: bool
+    mode: Literal["auto", "notify"] | None = None
 
 
 class MyKeySyncConfigReq(BaseModel):
@@ -1064,16 +1065,107 @@ class MyKeySyncKeyReq(BaseModel):
     clear: bool = False
 
 
+class MyKeySyncWriteKeyReq(BaseModel):
+    write_token: str = ""
+    clear: bool = False
+
+
 class MyKeySyncKeyResp(BaseModel):
     key_configured: bool = False
     key_source: str = "none"
     key_preview: str = ""
     has_custom_key: bool = False
     has_builtin_key: bool = False
+    write_key_configured: bool = False
+    write_key_source: str = "none"
+    write_key_preview: str = ""
+    has_custom_write_key: bool = False
+    can_upload: bool = False
+
+
+class MyKeyOnboardingExportResp(BaseModel):
+    code: str
+
+
+class MyKeyOnboardingImportReq(BaseModel):
+    code: str
+
+
+class MyKeyOnboardingImportResp(BaseModel):
+    config: MyKeySyncConfigResp
+    key: MyKeySyncKeyResp
+
+
+class MyKeySyncDiffItem(BaseModel):
+    var: str
+    type: str
+    name: str
+    model: str | None = None
+    changed_fields: list[str] = Field(default_factory=list)
+
+
+class MyKeySyncDiffSummary(BaseModel):
+    added: list[MyKeySyncDiffItem] = Field(default_factory=list)
+    removed: list[MyKeySyncDiffItem] = Field(default_factory=list)
+    modified: list[MyKeySyncDiffItem] = Field(default_factory=list)
+    unchanged_count: int = 0
+    proxy_changed: bool = False
+
+
+class MyKeySyncRemoteMeta(BaseModel):
+    version: int
+    ts: str | None = None
+    size: int | None = None
+    device: str | None = None
+    client: str | None = None
+    sha256_short: str | None = None
+    etag: str | None = None
+
+
+class MyKeySyncStatusResp(BaseModel):
+    state: str
+    in_sync: bool
+    local_exists: bool
+    local_sha256_short: str | None = None
+    remote_exists: bool
+    remote_meta: MyKeySyncRemoteMeta | None = None
+    can_upload: bool = False
+    latency_ms: int = 0
+    origin: str | None = None
+    request_id: str | None = None
+    fetch_diff: MyKeySyncDiffSummary | None = None
+    upload_diff: MyKeySyncDiffSummary | None = None
+
+
+class MyKeySyncTestStep(BaseModel):
+    id: str
+    label: str
+    ok: bool
+    detail: str
+    latency_ms: int | None = None
+    origin: str | None = None
+    request_id: str | None = None
+
+
+class MyKeySyncTestResp(BaseModel):
+    ok: bool
+    remote_exists: bool | None = None
+    remote_meta: MyKeySyncRemoteMeta | None = None
+    can_upload: bool = False
+    latency_ms: int | None = None
+    origin: str | None = None
+    request_id: str | None = None
+    steps: list[MyKeySyncTestStep] = Field(default_factory=list)
+
+
+class MyKeySyncUploadReq(BaseModel):
+    expected_etag: str | None = None
+    force: bool = False
 
 
 class MyKeyAutoSyncStatus(BaseModel):
     enabled: bool
+    mode: str = "auto"
     running: bool
     schedule: str
     next_check: str | None = None

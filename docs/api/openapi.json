@@ -3376,7 +3376,7 @@
           "mykey"
         ],
         "summary": "Test Session",
-        "description": "Ping a single mykey session by variable name.\n\nThis avoids fragile /api/llms index mapping: mykey cards know their\nassignment variable, so resolve a fresh client directly from mykey.py.\nMixin routes are intentionally not tested here.",
+        "description": "Ping a single mykey session by variable name.",
         "operationId": "test_session_api_mykey_sessions__var__test_post",
         "parameters": [
           {
@@ -3476,6 +3476,50 @@
         }
       }
     },
+    "/api/mykey/sync/status": {
+      "get": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Get Mykey Sync Status",
+        "description": "Inspect remote vs local sync state and masked structured diff.",
+        "operationId": "get_mykey_sync_status_api_mykey_sync_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeySyncStatusResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mykey/sync/test": {
+      "post": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Test Mykey Sync Connection",
+        "description": "Run read-only connection, TLS, decryption, and permission diagnostics.",
+        "operationId": "test_mykey_sync_connection_api_mykey_sync_test_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeySyncTestResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mykey/sync/upload": {
       "post": {
         "tags": [
@@ -3484,6 +3528,23 @@
         "summary": "Sync Upload Mykey",
         "description": "Encrypt and upload current GA_ROOT/mykey.py to the configured sync server.",
         "operationId": "sync_upload_mykey_api_mykey_sync_upload_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MyKeySyncUploadReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3491,6 +3552,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MyKeySyncResultResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -3504,7 +3575,7 @@
           "mykey"
         ],
         "summary": "Sync Fetch Mykey",
-        "description": "Compare metadata, then fetch only if the cloud configuration differs.",
+        "description": "Fetch remote config in one round-trip and apply only if changed.",
         "operationId": "sync_fetch_mykey_api_mykey_sync_fetch_post",
         "responses": {
           "200": {
@@ -3610,7 +3681,7 @@
           "mykey"
         ],
         "summary": "Get Mykey Sync Key",
-        "description": "Return non-secret status of the active mykey sync passphrase.",
+        "description": "Return non-secret status of read key & upload token.",
         "operationId": "get_mykey_sync_key_api_mykey_sync_key_get",
         "responses": {
           "200": {
@@ -3630,7 +3701,7 @@
           "mykey"
         ],
         "summary": "Save Mykey Sync Key",
-        "description": "Persist or clear a local override for the mykey sync passphrase.",
+        "description": "Persist or clear the read-only sync passphrase in OS credential storage.",
         "operationId": "save_mykey_sync_key_api_mykey_sync_key_put",
         "requestBody": {
           "content": {
@@ -3649,6 +3720,112 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MyKeySyncKeyResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mykey/sync/write-key": {
+      "put": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Save Mykey Write Key",
+        "description": "Persist or clear the independent upload token in OS credential storage.",
+        "operationId": "save_mykey_write_key_api_mykey_sync_write_key_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyKeySyncWriteKeyReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeySyncKeyResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mykey/sync/onboarding/export": {
+      "post": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Export Mykey Onboarding",
+        "description": "Export a single read-only onboarding code (URL + read key only).",
+        "operationId": "export_mykey_onboarding_api_mykey_sync_onboarding_export_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeyOnboardingExportResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mykey/sync/onboarding/import": {
+      "post": {
+        "tags": [
+          "mykey"
+        ],
+        "summary": "Import Mykey Onboarding",
+        "description": "Import a read-only onboarding code into config + OS credential storage.",
+        "operationId": "import_mykey_onboarding_api_mykey_sync_onboarding_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyKeyOnboardingImportReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyKeyOnboardingImportResp"
                 }
               }
             }
@@ -14963,6 +15140,21 @@
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "notify"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
           }
         },
         "type": "object",
@@ -14976,6 +15168,11 @@
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
+          },
+          "mode": {
+            "type": "string",
+            "title": "Mode",
+            "default": "auto"
           },
           "running": {
             "type": "boolean",
@@ -15196,6 +15393,48 @@
         ],
         "title": "MyKeyMutationReq"
       },
+      "MyKeyOnboardingExportResp": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "MyKeyOnboardingExportResp"
+      },
+      "MyKeyOnboardingImportReq": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "MyKeyOnboardingImportReq"
+      },
+      "MyKeyOnboardingImportResp": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/MyKeySyncConfigResp"
+          },
+          "key": {
+            "$ref": "#/components/schemas/MyKeySyncKeyResp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "config",
+          "key"
+        ],
+        "title": "MyKeyOnboardingImportResp"
+      },
       "MyKeyOpenResp": {
         "properties": {
           "ok": {
@@ -15399,6 +15638,84 @@
         "type": "object",
         "title": "MyKeySyncConfigResp"
       },
+      "MyKeySyncDiffItem": {
+        "properties": {
+          "var": {
+            "type": "string",
+            "title": "Var"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "changed_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Changed Fields"
+          }
+        },
+        "type": "object",
+        "required": [
+          "var",
+          "type",
+          "name"
+        ],
+        "title": "MyKeySyncDiffItem"
+      },
+      "MyKeySyncDiffSummary": {
+        "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/MyKeySyncDiffItem"
+            },
+            "type": "array",
+            "title": "Added"
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/MyKeySyncDiffItem"
+            },
+            "type": "array",
+            "title": "Removed"
+          },
+          "modified": {
+            "items": {
+              "$ref": "#/components/schemas/MyKeySyncDiffItem"
+            },
+            "type": "array",
+            "title": "Modified"
+          },
+          "unchanged_count": {
+            "type": "integer",
+            "title": "Unchanged Count",
+            "default": 0
+          },
+          "proxy_changed": {
+            "type": "boolean",
+            "title": "Proxy Changed",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MyKeySyncDiffSummary"
+      },
       "MyKeySyncKeyReq": {
         "properties": {
           "sync_key": {
@@ -15441,10 +15758,114 @@
             "type": "boolean",
             "title": "Has Builtin Key",
             "default": false
+          },
+          "write_key_configured": {
+            "type": "boolean",
+            "title": "Write Key Configured",
+            "default": false
+          },
+          "write_key_source": {
+            "type": "string",
+            "title": "Write Key Source",
+            "default": "none"
+          },
+          "write_key_preview": {
+            "type": "string",
+            "title": "Write Key Preview",
+            "default": ""
+          },
+          "has_custom_write_key": {
+            "type": "boolean",
+            "title": "Has Custom Write Key",
+            "default": false
+          },
+          "can_upload": {
+            "type": "boolean",
+            "title": "Can Upload",
+            "default": false
           }
         },
         "type": "object",
         "title": "MyKeySyncKeyResp"
+      },
+      "MyKeySyncRemoteMeta": {
+        "properties": {
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "ts": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ts"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          },
+          "device": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device"
+          },
+          "client": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client"
+          },
+          "sha256_short": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256 Short"
+          },
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "title": "MyKeySyncRemoteMeta"
       },
       "MyKeySyncResultResp": {
         "properties": {
@@ -15521,6 +15942,285 @@
           "stderr"
         ],
         "title": "MyKeySyncResultResp"
+      },
+      "MyKeySyncStatusResp": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "in_sync": {
+            "type": "boolean",
+            "title": "In Sync"
+          },
+          "local_exists": {
+            "type": "boolean",
+            "title": "Local Exists"
+          },
+          "local_sha256_short": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Local Sha256 Short"
+          },
+          "remote_exists": {
+            "type": "boolean",
+            "title": "Remote Exists"
+          },
+          "remote_meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MyKeySyncRemoteMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "can_upload": {
+            "type": "boolean",
+            "title": "Can Upload",
+            "default": false
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms",
+            "default": 0
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "fetch_diff": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MyKeySyncDiffSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upload_diff": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MyKeySyncDiffSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "in_sync",
+          "local_exists",
+          "remote_exists"
+        ],
+        "title": "MyKeySyncStatusResp"
+      },
+      "MyKeySyncTestResp": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "remote_exists": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remote Exists"
+          },
+          "remote_meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MyKeySyncRemoteMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "can_upload": {
+            "type": "boolean",
+            "title": "Can Upload",
+            "default": false
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/MyKeySyncTestStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "MyKeySyncTestResp"
+      },
+      "MyKeySyncTestStep": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "ok",
+          "detail"
+        ],
+        "title": "MyKeySyncTestStep"
+      },
+      "MyKeySyncUploadReq": {
+        "properties": {
+          "expected_etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Etag"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MyKeySyncUploadReq"
+      },
+      "MyKeySyncWriteKeyReq": {
+        "properties": {
+          "write_token": {
+            "type": "string",
+            "title": "Write Token",
+            "default": ""
+          },
+          "clear": {
+            "type": "boolean",
+            "title": "Clear",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MyKeySyncWriteKeyReq"
       },
       "MyKeyWriteResp": {
         "properties": {

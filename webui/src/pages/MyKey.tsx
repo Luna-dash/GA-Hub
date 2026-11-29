@@ -31,7 +31,14 @@ import { toast } from '@/stores/toastStore'
 import { queryKeys } from '@/queries/queryKeys'
 import { useDirtyClose } from '@/hooks/useDirtyClose'
 import { usePageState } from '@/utils/pageState'
-import { getMyKeyShowUpload, MYKEY_SHOW_UPLOAD_EVENT, MYKEY_SYNC_CONFIRM, myKeySyncSuccess, myKeySyncFailure, myKeyUploadPendingConfirmation } from '@/utils/mykeySyncUi'
+import {
+  formatMyKeySyncDiff,
+  formatMyKeySyncOverview,
+  MYKEY_SYNC_CONFIRM,
+  myKeySyncFailure,
+  myKeySyncSuccess,
+  myKeyUploadPendingConfirmation,
+} from '@/utils/mykeySyncUi'
 import { extractErrorMessage } from '@/utils/errors'
 import { errorMessageFromError, myKeyParseErrorFromError } from '@/utils/sessionUi'
 import { handleTabListKeyDown } from '@/utils/tabListA11y'
@@ -77,17 +84,13 @@ function ChannelLabel({ type }: { type: MyKeySessionType }) {
 export default function MyKey() {
   const qc = useQueryClient()
   const [tab, setTab] = usePageState<Tab>('mykey.tab', 'structured')
-  const [syncBusy, setSyncBusy] = useState<'upload' | 'fetch' | null>(null)
+  const [syncBusy, setSyncBusy] = useState<'upload' | 'fetch' | 'status' | null>(null)
   const [openingFile, setOpeningFile] = useState(false)
   const openFileBusyRef = useRef(false)
   const syncBusyRef = useRef(false)
-  // 上传按钮默认隐藏；在设置页手动确认后才显示（跨页同步经 localStorage + 自定义事件）。
-  const [showUpload, setShowUpload] = useState(getMyKeyShowUpload)
-  useEffect(() => {
-    const sync = () => setShowUpload(getMyKeyShowUpload())
-    window.addEventListener(MYKEY_SHOW_UPLOAD_EVENT, sync)
-    return () => window.removeEventListener(MYKEY_SHOW_UPLOAD_EVENT, sync)
-  }, [])
+  // 权限驱动显示：无高级上传口令时自动隐藏上传按钮，有口令时自动显示。
+  const syncKeyQuery = useQuery({ queryKey: queryKeys.mykey.syncKey, queryFn: api.myKeySyncKey })
+  const showUpload = Boolean(syncKeyQuery.data?.can_upload ?? syncKeyQuery.data?.write_key_configured)
   const { data, isLoading, isError, isFetching, error, refetch } = useQuery({ queryKey: queryKeys.mykey.data, queryFn: api.mykey })
   const rawDirtyRef = useRef(false)
   const proxyDirtyRef = useRef(false)
@@ -162,28 +165,73 @@ export default function MyKey() {
   }
 
 
+  const handleInspectSyncStatus = async () => {
+    if (syncBusyRef.current) return
+    syncBusyRef.current = true
+    setSyncBusy('status')
+    try {
+      const status = await api.myKeySyncStatus()
+      qc.setQueryData(queryKeys.mykey.syncStatus, status)
+      const overview = formatMyKeySyncOverview(status)
+      const diffText = status.in_sync
+        ? '本机模型配置与云端完全一致。'
+        : status.remote_exists
+          ? formatMyKeySyncDiff(status.fetch_diff)
+          : '云端目前尚无配置记录（404），可由主设备上传首份配置。'
+      void dialog.alert('云端同步状态', overview, { detail: diffText })
+    } catch (e: any) {
+      const feedback = myKeySyncFailure('fetch', e)
+      void dialog.alert(feedback.title, feedback.message, { detail: feedback.detail })
+    } finally {
+      setSyncBusy(null)
+      syncBusyRef.current = false
+    }
+  }
+
   const handleUploadSync = async () => {
     if (syncBusyRef.current) return
     syncBusyRef.current = true
     try {
+      let expectedEtag: string | null = null
+      let confirmMsg: string = MYKEY_SYNC_CONFIRM.upload.message
+      setSyncBusy('upload')
+      try {
+        const status = await api.myKeySyncStatus()
+        qc.setQueryData(queryKeys.mykey.syncStatus, status)
+        expectedEtag = status.remote_meta?.etag ?? null
+        if (status.in_sync) {
+          setSyncBusy(null)
+          toast.success('云端已是最新配置，无需重复上传。')
+          return
+        }
+        const diffSummary = formatMyKeySyncDiff(status.upload_diff)
+        confirmMsg = `${MYKEY_SYNC_CONFIRM.upload.message}\n\n${formatMyKeySyncOverview(status)}${diffSummary ? `\n\n变更预览（本机 → 云端）：\n${diffSummary}` : ''}`
+      } catch (e: any) {
+        setSyncBusy(null)
+        const feedback = myKeySyncFailure('upload', e)
+        void dialog.alert(feedback.title, feedback.message, { detail: feedback.detail })
+        return
+      }
+      setSyncBusy(null)
       const ok = await dialog.confirm(
         MYKEY_SYNC_CONFIRM.upload.title,
-        MYKEY_SYNC_CONFIRM.upload.message,
+        confirmMsg,
         { confirmText: MYKEY_SYNC_CONFIRM.upload.confirmText },
       )
       if (!ok) return
       setSyncBusy('upload')
       try {
-        const r = await api.uploadMyKeySync()
+        const r = await api.uploadMyKeySync({ expected_etag: expectedEtag })
         if (myKeyUploadPendingConfirmation(r.stdout)) {
           void dialog.alert(
             '配置已提交，回读暂未确认',
-            '云端已接收这次上传，但同步服务还没有回读到新版本。这不代表写入失败，请勿立即重复上传；稍后可在其他设备下载验证。',
+            '云端已接收这次上传，但同步服务还没有回读到新版本。这不代表写入失败，请勿立即重复上传；稍后可点「对比云端」核对。',
             { detail: r.stdout },
           )
         } else {
           toast.success(myKeySyncSuccess('upload', r.stdout))
         }
+        qc.invalidateQueries({ queryKey: queryKeys.mykey.syncStatus })
       } catch (e: any) {
         const feedback = myKeySyncFailure('upload', e)
         void dialog.alert(feedback.title, feedback.message, { detail: feedback.detail })
@@ -199,9 +247,33 @@ export default function MyKey() {
     if (syncBusyRef.current) return
     syncBusyRef.current = true
     try {
+      let confirmMsg: string = MYKEY_SYNC_CONFIRM.fetch.message
+      setSyncBusy('fetch')
+      try {
+        const status = await api.myKeySyncStatus()
+        qc.setQueryData(queryKeys.mykey.syncStatus, status)
+        if (!status.remote_exists) {
+          setSyncBusy(null)
+          void dialog.alert('云端暂无配置', '云端目前还没有可下载的 mykey 配置（404）。请先在主设备上传一次配置。')
+          return
+        }
+        if (status.in_sync) {
+          setSyncBusy(null)
+          toast.success('本机配置已与云端一致，无需下载。')
+          return
+        }
+        const diffSummary = formatMyKeySyncDiff(status.fetch_diff)
+        confirmMsg = `${MYKEY_SYNC_CONFIRM.fetch.message}\n\n${formatMyKeySyncOverview(status)}${diffSummary ? `\n\n变更预览（云端 → 本机）：\n${diffSummary}` : ''}`
+      } catch (e: any) {
+        setSyncBusy(null)
+        const feedback = myKeySyncFailure('fetch', e)
+        void dialog.alert(feedback.title, feedback.message, { detail: feedback.detail })
+        return
+      }
+      setSyncBusy(null)
       const ok = await dialog.confirm(
         MYKEY_SYNC_CONFIRM.fetch.title,
-        MYKEY_SYNC_CONFIRM.fetch.message,
+        confirmMsg,
         { tone: 'danger', confirmText: MYKEY_SYNC_CONFIRM.fetch.confirmText },
       )
       if (!ok) return
@@ -219,6 +291,7 @@ export default function MyKey() {
           qc.invalidateQueries({ queryKey: queryKeys.mykey.data })
           qc.invalidateQueries({ queryKey: queryKeys.llms })
           qc.invalidateQueries({ queryKey: queryKeys.servicePanel })
+          qc.invalidateQueries({ queryKey: queryKeys.mykey.syncStatus })
         }
       } catch (e: any) {
         const feedback = myKeySyncFailure('fetch', e)
@@ -261,6 +334,9 @@ export default function MyKey() {
             ))}
           </div>
           <button type="button" onClick={() => refetch()} className="ga-btn"><RefreshIcon size={14} /><span>刷新</span></button>
+          <button type="button" onClick={handleInspectSyncStatus} disabled={syncBusy !== null} className="ga-btn">
+            <span>{syncBusy === 'status' ? '检查中…' : '对比云端'}</span>
+          </button>
           {showUpload && (
             <button type="button" onClick={handleUploadSync} disabled={syncBusy !== null} className="ga-btn"><Upload className="h-3.5 w-3.5" aria-hidden="true" /><span>{syncBusy === 'upload' ? '上传中…' : '上传mykey'}</span></button>
           )}

@@ -1,8 +1,6 @@
-// MyKey sync page UI visibility (localStorage-backed, cross-page synced).
-//
-// 上传 mykey 会用本机内容覆盖同步服务器版本，属于高风险低频操作：
-// 按钮默认隐藏，需在「设置」页手动确认后才显示（见 Settings 的 mykey 同步面板）。
+// MyKey sync UI helpers: status formatting, structured diff rendering, and error mapping.
 
+import type { MyKeySyncDiffItem, MyKeySyncDiffSummary, MyKeySyncStatus } from '@/api/types'
 import { errorMessageFromError, myKeySyncErrorFromError } from './sessionUi'
 
 export type MyKeySyncAction = 'upload' | 'fetch'
@@ -20,10 +18,56 @@ export const MYKEY_SYNC_CONFIRM = {
   },
 } as const
 
-/** Script output is diagnostic evidence, never the user-facing success text. */
-/** True when the PUT was accepted but the exact read-back hash has not yet
- * propagated. Must not be shown as a plain failure: retrying immediately could
- * overwrite a newer remote version. */
+export function formatMyKeySyncStateLabel(status?: MyKeySyncStatus | null): string {
+  switch (status?.state) {
+    case 'in_sync': return '已与云端同步'
+    case 'remote_newer': return '云端有新版本'
+    case 'local_ahead': return '本机有未上传修改'
+    case 'diverged': return '云端与本机存在差异'
+    case 'remote_empty': return '云端尚无配置（空槽位）'
+    case 'local_missing': return '本机尚无 mykey.py'
+    default: return '尚未检查'
+  }
+}
+
+function formatDiffItems(prefix: string, items: readonly MyKeySyncDiffItem[], showFields = false): string[] {
+  return items.slice(0, 8).map((item) => {
+    const label = item.name && item.name !== item.var ? `${item.name} (${item.var})` : item.var
+    const model = item.model ? ` [${item.model}]` : ''
+    const fields = showFields && item.changed_fields?.length ? `：改了 ${item.changed_fields.join(', ')}` : ''
+    return `${prefix} ${label}${model}${fields}`
+  }).concat(items.length > 8 ? [`${prefix} 其余 ${items.length - 8} 项…`] : [])
+}
+
+export function formatMyKeySyncDiff(diff?: MyKeySyncDiffSummary | null): string {
+  if (!diff) return ''
+  const lines: string[] = [
+    ...formatDiffItems('+ 新增：', diff.added ?? []),
+    ...formatDiffItems('~ 修改：', diff.modified ?? [], true),
+    ...formatDiffItems('- 移除：', diff.removed ?? []),
+  ]
+  if (diff.proxy_changed) lines.push('~ 修改：全局 proxy 设置')
+  if (lines.length === 0) return '模型配置结构无增删改（仅格式或注释差异）。'
+  if ((diff.unchanged_count ?? 0) > 0) {
+    lines.push(`（另有 ${diff.unchanged_count} 项配置未变化）`)
+  }
+  return lines.join('\n')
+}
+
+export function formatMyKeySyncOverview(status: MyKeySyncStatus): string {
+  const lines: string[] = [`状态：${formatMyKeySyncStateLabel(status)}`]
+  if (status.remote_meta) {
+    const parts = [`云端版本：v${status.remote_meta.version}`]
+    if (status.remote_meta.device) parts.push(`来源 ${status.remote_meta.device}`)
+    if (status.remote_meta.ts) parts.push(new Date(status.remote_meta.ts).toLocaleString())
+    lines.push(parts.join(' · '))
+  }
+  if (status.origin || status.latency_ms) {
+    lines.push(`链路：直连${status.origin ? `（${status.origin}）` : ''} · ${status.latency_ms} ms`)
+  }
+  return lines.join('\n')
+}
+
 export function myKeyUploadPendingConfirmation(stdout = ''): boolean {
   return /\[upload\][^\n]*状态：待确认/.test(stdout)
 }
@@ -38,72 +82,66 @@ export function myKeySyncSuccess(action: MyKeySyncAction, stdout = ''): string {
     : '云端配置已同步到本机，模型列表已刷新。'
 }
 
-/** Explain the next step without pretending a failed upload never reached the
- * server or a failed reload never replaced the local file. Keep evidence folded. */
 export function myKeySyncFailure(action: MyKeySyncAction, error: unknown) {
-  const detail = myKeySyncErrorFromError(error)
+  const baseDetail = myKeySyncErrorFromError(error)
   const primary = errorMessageFromError(error, '')
   const data = (error as { body?: { detail?: unknown } } | null)?.body?.detail
-  const stderr = typeof data === 'object' && data !== null && 'stderr' in data ? String(data.stderr ?? '') : ''
-  // Exclude command/path metadata: python.exe is present for every failure.
-  const code = typeof data === 'object' && data !== null && 'error' in data ? String(data.error ?? '') : ''
+  const payload = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
+  const stderr = typeof payload.stderr === 'string' ? payload.stderr : ''
+  const code = typeof payload.error === 'string' ? payload.error : ''
+  const requestId = typeof payload.request_id === 'string' ? payload.request_id : ''
+  const detail = requestId && !baseDetail.includes(requestId)
+    ? `${baseDetail}\n\n请求编号（X-Request-ID）：${requestId}`
+    : baseDetail
   const text = `${code}\n${primary}\n${stderr}`
-  let message: string
+
   if (action === 'upload' && (code === 'sync_write_unconfirmed' || /上传写入结果未知/.test(text))) {
     return {
       title: '上传结果暂未确认',
-      message: '云端可能已收到这份配置。请勿立即重复上传，稍后在其他设备下载核对；下载前请先确认该设备没有未上传的本地修改。',
+      message: '云端可能已收到这份配置。请勿立即重复上传，请先点「对比云端」核对是否已更新。',
       detail,
     }
   }
+  if (code === 'sync_conflict' || /HTTP 412|抢先更新|已被其他设备更新/.test(text)) {
+    return {
+      title: '云端配置已被其他设备更新',
+      message: '另一台设备已上传了新版本，本次上传已自动拦截以防误覆盖。请先点击「对比云端」或下载查看差异。',
+      detail,
+    }
+  }
+  if (code === 'sync_write_key_not_configured' || /只读模式/.test(text)) {
+    return {
+      title: '当前设备为只读模式',
+      message: '未配置高级上传口令，禁止覆盖云端配置。如需发布，请在「设置 → 密钥同步」填写上传口令。',
+      detail,
+    }
+  }
+
+  let message: string
   if (code === 'sync_tls_error' || /TLS 连接校验失败/.test(text)) {
-    message = '无法验证同步服务的安全连接，请检查系统时间、证书及代理。'
+    message = '无法验证同步服务的安全连接，请检查系统时间或证书。'
   } else if (/未配置同步服务地址|sync_url_not_configured/.test(text)) {
     message = '尚未配置同步服务地址。请先在「设置 → 密钥同步」中填写同步域名后重试。'
   } else if (/未配置同步密钥|sync_key_not_configured/.test(text)) {
-    message = '未检测到可用的同步密钥。请在「设置 → 密钥同步」填写同步密钥后重试。'
+    message = '未检测到可用的同步密钥。请在「设置 → 密钥同步」填写只读同步密钥或导入接入码后重试。'
   } else if (/404|远端无数据|暂无 mykey 配置|sync_remote_not_found|不存在/.test(text)) {
-    message = action === 'upload' ? '未找到可上传的配置或同步组件。请确认本机已配置好 mykey。'
+    message = action === 'upload'
+      ? '未找到可上传的配置。请确认本机已配置好 mykey。'
       : '云端暂无可下载的配置（404）。请先在主设备上传一次配置，或检查同步域名。'
   } else if (/回读|校验失败|验证失败|sync_verify_failed/.test(text) && action === 'upload') {
-    message = '云端可能已收到配置，但暂时未能确认结果。请勿立即重复上传，稍后先下载核对。'
-  } else if (/cryptography|Python|解释器/i.test(text)) {
-    message = '同步环境还没准备好。请检查设置后重试。'
+    message = '云端可能已收到配置，但暂时未能确认结果。请勿立即重复上传，请先点「对比云端」核对。'
   } else if (/解密|口令|认证失败|decrypt|sync_decrypt_failed|sync_auth_failed/i.test(text)) {
-    message = '未能解密或认证云端配置。请确认本机与其他设备使用了相同的同步密钥。'
-  } else if (/代理|sync_proxy_error/i.test(text)) {
-    message = '无法通过下载专属代理连接同步服务，请检查「设置」中的代理地址。'
+    message = action === 'upload'
+      ? '上传口令认证失败，请确认「设置 → 密钥同步」中的高级上传口令与服务端一致。'
+      : '未能解密云端配置。请确认本机与其他设备使用了相同的只读同步密钥。'
   } else if (/语法|SyntaxError/.test(text)) {
     message = '配置格式有误，未能完成同步。请修正配置后重试。'
   } else if (/timeout|timed out|超时|网络|连接|HTTP|fetch|network|sync_network_error|sync_timeout/i.test(text)) {
-    message = '暂时无法完成同步。请检查网络、代理配置和同步服务后重试。'
+    message = '暂时无法完成同步。请检查本机网络与同步域名后重试。'
   } else {
-    message = action === 'upload' ? '这次上传未能完成，请查看详情了解原因后重试。'
+    message = action === 'upload'
+      ? '这次上传未能完成，请查看详情了解原因后重试。'
       : '这次同步未能完成，请检查本机配置状态，查看详情后重试。'
   }
   return { title: action === 'upload' ? '暂时未能完成上传' : '暂时未能完成下载', message, detail }
-}
-
-import { storageKeys } from '@/config/storageKeys'
-import { syncUiSetting } from '@/stores/uiSettingsStore'
-
-export const MYKEY_SHOW_UPLOAD_KEY = storageKeys.mykeyShowUpload
-export const MYKEY_SHOW_UPLOAD_EVENT = 'gahub:mykey-show-upload'
-
-export function getMyKeyShowUpload(): boolean {
-  try {
-    return localStorage.getItem(MYKEY_SHOW_UPLOAD_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
-export function setMyKeyShowUpload(value: boolean): boolean {
-  const serialized = value ? '1' : '0'
-  try {
-    localStorage.setItem(MYKEY_SHOW_UPLOAD_KEY, serialized)
-  } catch { /* storage unavailable — keep in-memory only */ }
-  syncUiSetting(MYKEY_SHOW_UPLOAD_KEY, serialized)
-  window.dispatchEvent(new CustomEvent<boolean>(MYKEY_SHOW_UPLOAD_EVENT, { detail: value }))
-  return value
 }

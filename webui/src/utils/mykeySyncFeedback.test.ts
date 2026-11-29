@@ -14,17 +14,10 @@ describe('human-friendly MyKey sync feedback', () => {
     expect(myKeySyncSuccess('upload', '[upload] 远端已是最新，无需重复上传')).toContain('无需重复')
     expect(myKeySyncSuccess('fetch', '[fetch] 已是最新')).toBe('本机配置已与云端一致。')
   })
-  it('keeps environment diagnostics folded', () => {
-    const error = { body: { detail: { message: '缺少 cryptography', command: 'python.exe', stderr: 'ModuleNotFoundError: cryptography' } } }
-    const feedback = myKeySyncFailure('fetch', error)
-    expect(feedback.message).toContain('设置')
-    expect(feedback.detail).toContain('ModuleNotFoundError')
-    expect(feedback.message).not.toContain('ModuleNotFoundError')
-  })
-  it('does not confuse Python command metadata with a missing runtime', () => {
-    const feedback = myKeySyncFailure('upload', { body: { detail: { message: '同步服务连接超时', command: 'C:/Python/python.exe upload', stderr: 'TimeoutError' } } })
+  it('does not confuse command metadata with missing runtime', () => {
+    const feedback = myKeySyncFailure('upload', { body: { detail: { message: '同步服务连接超时', request_id: 'req-abc-123' } } })
     expect(feedback.message).toContain('网络')
-    expect(feedback.message).not.toContain('Python')
+    expect(feedback.detail).toContain('req-abc-123')
   })
   it('does not claim failed verification rolled back the cloud', () => {
     expect(myKeySyncFailure('upload', new Error('回读校验失败')).message).toContain('可能已收到')
@@ -34,13 +27,14 @@ describe('human-friendly MyKey sync feedback', () => {
     expect(myKeySyncFailure('fetch', error).message).toContain('密钥同步')
   })
   it('offers a decrypt recovery step without claiming the local file is untouched', () => {
-    expect(myKeySyncFailure('fetch', new Error('解密失败')).message).toContain('相同的同步密钥')
+    expect(myKeySyncFailure('fetch', new Error('解密失败')).message).toContain('只读同步密钥')
     expect(myKeySyncFailure('fetch', new Error('unexpected failure')).message).toContain('本机配置状态')
   })
-  it('explains missing key, remote 404, and proxy connection failures', () => {
-    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_key_not_configured' } } }).message).toContain('同步密钥')
+  it('explains missing key, remote 404, 412 conflict, and read-only write refusal', () => {
+    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_key_not_configured' } } }).message).toContain('只读同步密钥')
     expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_remote_not_found' } } }).message).toContain('404')
-    expect(myKeySyncFailure('fetch', { body: { detail: { error: 'sync_proxy_error' } } }).message).toContain('下载专属代理')
+    expect(myKeySyncFailure('upload', { body: { detail: { error: 'sync_conflict' } } }).title).toContain('已被其他设备更新')
+    expect(myKeySyncFailure('upload', { body: { detail: { error: 'sync_write_key_not_configured' } } }).title).toContain('只读模式')
   })
   it('shows unknown upload status even when the readback returned 404', () => {
     const feedback = myKeySyncFailure('upload', { body: { detail: {

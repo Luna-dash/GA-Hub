@@ -20,6 +20,12 @@ vi.mock('@/api/client', () => ({
     saveMyKeySyncConfig: vi.fn(),
     myKeySyncKey: vi.fn(),
     saveMyKeySyncKey: vi.fn(),
+    saveMyKeyWriteKey: vi.fn(),
+    myKeyAutoSync: vi.fn(),
+    setMyKeyAutoSync: vi.fn(),
+    testMyKeySyncConnection: vi.fn(),
+    exportMyKeyOnboarding: vi.fn(),
+    importMyKeyOnboarding: vi.fn(),
   },
   fontApi: {
     settings: vi.fn(),
@@ -65,7 +71,8 @@ beforeEach(() => {
   vi.mocked(api.setupStatus).mockResolvedValue({ configured: true, ga_root: 'D:/GA', admin_data: 'D:/data' } as any)
   vi.mocked(api.chatRetryConfig).mockResolvedValue({ enabled: true, max_attempts: 2 } as any)
   vi.mocked(api.myKeySyncConfig).mockResolvedValue({ sync_url: '', effective_url: '', env_override: false } as any)
-  vi.mocked(api.myKeySyncKey).mockResolvedValue({ key_configured: false, key_source: 'none', key_preview: '', has_custom_key: false, has_builtin_key: false } as any)
+  vi.mocked(api.myKeySyncKey).mockResolvedValue({ key_configured: false, key_source: 'none', key_preview: '', has_custom_key: false, has_builtin_key: false, write_key_configured: false, write_key_source: 'none', write_key_preview: '', has_custom_write_key: false, can_upload: false } as any)
+  vi.mocked(api.myKeyAutoSync).mockResolvedValue({ enabled: false, mode: 'auto', running: false, schedule: '每天 12:00（本机时间）', message: '尚未检查' } as any)
   vi.mocked(updateApi.status).mockResolvedValue({ plan: { state: 'idle' }, supported: true, sources: ['github_release', 'trusted_local_archive'], data_epoch: 2 })
   vi.mocked(updateApi.proxy).mockResolvedValue({ proxy: '', effective_proxy: '', env_override: false })
   vi.mocked(storageApi.summary).mockResolvedValue({ total_bytes: 0, categories: [] } as never)
