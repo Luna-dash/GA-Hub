@@ -239,6 +239,11 @@ def _refresh_cli_token_status(profile_id: str, timeout: float = CLI_REFRESH_TIME
     executable = agy_profile.agy_executable_or_none()
     if not executable:
         return "unavailable"
+    try:
+        agy_profile.require_agy_proxy()
+    except agy_profile.AgyProfileError as exc:
+        log.warning("agy token refresh aborted (proxy required): %s", exc.detail)
+        return "unavailable"
     if profile_id == agy_profile.DEFAULT:
         agy_profile._seed_default_vault_if_empty()
     temp_dir = agy_profile.make_runtime_temp_dir(profile_id)
@@ -631,6 +636,15 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
             "state": "login_required",
             "rows": [],
             "detail": "当前账号尚未登录或未找到可用凭据，请先完成登录后再检测额度。",
+        }
+
+    try:
+        agy_profile.require_agy_proxy()
+    except agy_profile.AgyProfileError as exc:
+        return {
+            "state": "unverified",
+            "rows": [],
+            "detail": exc.detail,
         }
 
     requested_at = datetime.now(timezone.utc)

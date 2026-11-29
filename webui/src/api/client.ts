@@ -1008,3 +1008,17 @@ export const storageApi = {
   updateAgyGcPolicy: (patch: Partial<AgyGcPolicy>) =>
     http<AgyGcPolicyStatus>('PATCH', '/api/storage/agy-gc-policy', patch),
 }
+
+export type NetworkGovernanceConfig = ApiComponents['schemas']['NetworkGovernanceResp']
+export type NetworkGovernancePatch = ApiComponents['schemas']['NetworkGovernancePatchReq']
+export type AgyProxyProbe = ApiComponents['schemas']['AgyProxyProbeResp']
+export type NetworkChannelStatus = ApiComponents['schemas']['NetworkChannelStatus']
+
+export const networkApi = {
+  status: (signal?: AbortSignal) =>
+    http<NetworkGovernanceConfig>('GET', '/api/network/proxy', undefined, { signal }),
+  save: (patch: NetworkGovernancePatch) =>
+    http<NetworkGovernanceConfig>('PUT', '/api/network/proxy', patch),
+  probeAgy: () =>
+    http<AgyProxyProbe>('POST', '/api/network/probe-agy', {}),
+}

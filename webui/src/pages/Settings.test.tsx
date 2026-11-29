@@ -5,7 +5,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Settings from './Settings'
-import { api, fontApi, novaApi, storageApi, updateApi } from '@/api/client'
+import { api, fontApi, networkApi, novaApi, storageApi, updateApi } from '@/api/client'
 import { dialog } from '@/stores/dialogStore'
 import { useToastStore } from '@/stores/toastStore'
 
@@ -37,6 +37,7 @@ vi.mock('@/api/client', () => ({
     importFile: vi.fn(),
   },
   novaApi: { status: vi.fn(), action: vi.fn() },
+  networkApi: { status: vi.fn(), save: vi.fn(), probeAgy: vi.fn() },
   storageApi: { summary: vi.fn(), agyGcPolicy: vi.fn(), updateAgyGcPolicy: vi.fn(), cleanup: vi.fn() },
   updateApi: { status: vi.fn(), release: vi.fn(), download: vi.fn(), prepare: vi.fn(), apply: vi.fn(), cancel: vi.fn(), proxy: vi.fn(), saveProxy: vi.fn() },
 }))
@@ -78,6 +79,38 @@ beforeEach(() => {
   vi.mocked(storageApi.summary).mockResolvedValue({ total_bytes: 0, categories: [] } as never)
   vi.mocked(storageApi.agyGcPolicy).mockRejectedValue(new Error('policy unavailable'))
   vi.mocked(novaApi.status).mockResolvedValue({ device: 'device-test', paired: false, running: false, connected: false, paused: false })
+  vi.mocked(networkApi.status).mockResolvedValue({
+    system_proxy: 'http://127.0.0.1:7890',
+    system_proxy_source: 'system_registry',
+    system_pac_detected: false,
+    download_proxy: '',
+    effective_download_proxy: '',
+    download_env_override: false,
+    agy_mode: 'system',
+    agy_proxy: '',
+    effective_agy_proxy: 'http://127.0.0.1:7890',
+    agy_env_override: false,
+    agy_probe: {
+      ok: true,
+      reason: null,
+      source: 'system_registry',
+      mode: 'system',
+      display: 'http://127.0.0.1:7890',
+      message: 'Agy 代理已就绪：http://127.0.0.1:7890',
+    },
+    mykey_sync_mode: 'direct',
+    nova_mode: 'direct',
+    channels: [
+      {
+        id: 'agy',
+        label: 'Agy ACP（对话 / 额度 / 登录）',
+        requirement: 'mandatory',
+        effective_mode: 'proxy',
+        effective_proxy: 'http://127.0.0.1:7890',
+        detail: 'Agy 代理已就绪：http://127.0.0.1:7890',
+      },
+    ],
+  })
   vi.mocked(fontApi.settings).mockResolvedValue({
     active_pack: 'system',
     bold_style: 'restrained',
@@ -101,15 +134,15 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); client.clear(); host.remove() })
 
 describe('Settings functional tabs', () => {
-  it('uses ten separated vertical tabs with one visible associated panel', async () => {
+  it('uses eleven separated vertical tabs with one visible associated panel', async () => {
     await mount()
     expect(host.querySelector('h1')?.textContent).toBe('设置')
     expect(host.querySelector('[role="tablist"]')?.getAttribute('aria-orientation')).toBe('vertical')
-    expect(host.querySelectorAll('[role="tab"]')).toHaveLength(10)
+    expect(host.querySelectorAll('[role="tab"]')).toHaveLength(11)
     for (const [id, text] of [
       ['general', '选择目录与执行环境'], ['display', '会话显示'], ['fonts', '字体方案'],
       ['navigation', '导航栏'], ['chat', '实时聊天自动重试'], ['remote', 'Nova'],
-      ['updates', '桌面程序更新'], ['storage', '本地缓存与运行数据'], ['sync', 'mykey 同步'], ['notifications', '桌面通知'],
+      ['updates', '桌面程序更新'], ['network', 'Agy ACP 代理'], ['storage', '本地缓存与运行数据'], ['sync', 'mykey 同步'], ['notifications', '桌面通知'],
     ]) {
       await click(id)
       expect(host.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1)

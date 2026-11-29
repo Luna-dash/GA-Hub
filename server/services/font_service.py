@@ -21,6 +21,7 @@ from urllib.parse import urljoin
 import requests
 
 from .. import _paths
+from . import network_proxy
 from .self_update import atomic_json
 from .update_lock import FileMutex
 
@@ -227,26 +228,31 @@ def _download_bytes(urls: tuple[str, ...], *, expected_sha256: str | None = None
     last_exc: Exception | None = None
     for url in urls:
         try:
-            with requests.get(
-                url,
-                stream=True,
-                timeout=timeout,
-                headers={"User-Agent": "GA-Hub-FontManager/1.0"},
-            ) as resp:
-                resp.raise_for_status()
-                chunks: list[bytes] = []
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    chunks.append(chunk)
-                    if on_chunk is not None:
-                        on_chunk(len(chunk))
-                blob = b"".join(chunks)
-                if expected_sha256:
-                    digest = hashlib.sha256(blob).hexdigest()
-                    if digest != expected_sha256:
-                        raise ValueError(f"Checksum mismatch for {url}: {digest}")
-                return blob
+            with network_proxy.direct_requests_session() as session:
+                proxy_kwargs = network_proxy.apply_requests_proxy(
+                    session, url, channel="fonts",
+                )
+                with session.get(
+                    url,
+                    stream=True,
+                    timeout=timeout,
+                    headers={"User-Agent": "GA-Hub-FontManager/1.0"},
+                    **proxy_kwargs,
+                ) as resp:
+                    resp.raise_for_status()
+                    chunks: list[bytes] = []
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        chunks.append(chunk)
+                        if on_chunk is not None:
+                            on_chunk(len(chunk))
+                    blob = b"".join(chunks)
+                    if expected_sha256:
+                        digest = hashlib.sha256(blob).hexdigest()
+                        if digest != expected_sha256:
+                            raise ValueError(f"Checksum mismatch for {url}: {digest}")
+                    return blob
         except Exception as exc:
             last_exc = exc
             log.warning("font asset fetch failed from %s: %s", url, exc)

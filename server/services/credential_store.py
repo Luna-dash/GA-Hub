@@ -20,7 +20,7 @@ from .. import _paths
 
 log = logging.getLogger(__name__)
 
-CredentialSlot = Literal["mykey_sync_read", "mykey_sync_write", "download_proxy"]
+CredentialSlot = Literal["mykey_sync_read", "mykey_sync_write", "download_proxy", "agy_proxy"]
 
 _DEFAULT_ADMIN_DATA = (Path.home() / ".genericagent-admin").resolve()
 _DEFAULT_CONFIG_FILE = _DEFAULT_ADMIN_DATA / "config.json"
@@ -32,6 +32,7 @@ _SLOT_TARGETS: dict[CredentialSlot, tuple[str, str]] = {
     "mykey_sync_read": ("GA-Hub/mykey/sync-read-key", "gyra-mykey-read"),
     "mykey_sync_write": ("GA-Hub/mykey/sync-write-token", "gyra-mykey-write"),
     "download_proxy": ("GA-Hub/network/download-proxy", "gyra-download-proxy"),
+    "agy_proxy": ("GA-Hub/network/agy-proxy", "gyra-agy-proxy"),
 }
 
 

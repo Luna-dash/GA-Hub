@@ -62,6 +62,9 @@ export const queryKeys = {
   updates: {
     downloadProxy: ['updates.downloadProxy'] as const,
   },
+  network: {
+    proxy: ['network.proxy'] as const,
+  },
   anti: {
     acpConfig: ['anti.acpConfig'] as const,
   },

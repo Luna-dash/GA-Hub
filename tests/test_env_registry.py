@@ -64,6 +64,8 @@ def _registered_names() -> set[str]:
         constants.ENV_GAHUB_GAHUB_TOKEN,
         constants.ENV_ANTICLI_PORT,
         constants.ENV_AGY_PATH,
+        constants.ENV_AGY_PROXY,
+        constants.ENV_DOWNLOAD_PROXY,
         constants.ENV_GAHUB_ANTI_ORIGIN,
         constants.ENV_GAHUB_ANTI_BIND_KEY,
     }

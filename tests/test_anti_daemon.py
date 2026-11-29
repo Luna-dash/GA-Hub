@@ -153,8 +153,12 @@ def test_profile_rename_switch_capture_and_delete(tmp_path, monkeypatch):
     assert client.delete(f"/api/anti/profiles/{captured.json()['id']}", headers=headers).status_code == 204
 
 
-def test_windows_proxy_env_injection(monkeypatch):
+def test_windows_proxy_env_injection(tmp_path, monkeypatch):
     import winreg
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr(agy_profile._paths, "_config_cache", None)
 
     class FakeKey:
         def __enter__(self):
@@ -208,6 +212,21 @@ def test_direct_usage_probe_and_builtin_sqlite_ledger(tmp_path, monkeypatch):
     assert client.post("/api/anti/breaker/reset", json={"model_group": "gemini-4"}, headers={"X-GA-Hub-Action": "manage-anti-gateway"}).status_code == 204
     stats = client.get("/api/anti/stats?window_hours=24").json()
     assert stats["total_runs"] == 1 and stats["total_tokens"] == 1500
+
+
+@pytest.fixture(autouse=True)
+def _stub_ready_agy_proxy(monkeypatch):
+    """Default proxy pre-flight check to ready so fake-agy unit tests focus on runtime behavior."""
+    ready = {
+        "ok": True,
+        "mode": "system",
+        "source": "test_fixture",
+        "display": "http://127.0.0.1:7890",
+        "message": "proxy ready in fixture",
+        "proxies": {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+    }
+    monkeypatch.setattr(agy_profile, "agy_proxy_status", lambda **kw: dict(ready))
+    monkeypatch.setattr(agy_profile, "require_agy_proxy", lambda **kw: dict(ready))
 
 
 def test_ledger_profile_isolation_migration_and_safety_guard(tmp_path, monkeypatch):

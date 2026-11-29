@@ -508,10 +508,12 @@ def create_app() -> FastAPI:
     app.include_router(_setup_router())
     from .routes.updates import router as updates_router
     from .routes.appearance import router as appearance_router
+    from .routes.network import router as network_router
     from .routes.system import router as system_router
     from .routes.storage import router as storage_router
     app.include_router(updates_router)
     app.include_router(appearance_router)
+    app.include_router(network_router)
     app.include_router(event_routes.router)
     app.include_router(system_router)
     app.include_router(storage_router)

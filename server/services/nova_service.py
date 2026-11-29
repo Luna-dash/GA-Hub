@@ -17,6 +17,8 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from . import network_proxy
+
 PUBLIC = "https://nova.lunadash.me"
 _ERROR_NOT_FOUND = 1168  # Win32: credential was already removed.
 _SAFE_USER_ERRORS = ("ConnectorAuthError", "ConnectorConflictError")
@@ -84,6 +86,7 @@ class NovaService:
             if not getattr(sys, "frozen", False):
                 roots.append(repo_root / "temp")
             self.connector.ARTIFACT_ROOTS = tuple(roots)
+            self.connector.CLOUD_PROXY_GETTER = network_proxy.effective_nova_proxy_url
         return self.connector
 
     def _require_connector(self):
@@ -231,8 +234,10 @@ class NovaService:
                 raise NovaServiceError(409, "Already paired; revoke the device in Nova before rebinding")
             # Preserve conflict precedence without moving HTTP parsing into the service.
             name = await read_name()
-            async with c.aiohttp.ClientSession(timeout=c.aiohttp.ClientTimeout(total=20)) as http:
-                async with http.post(PUBLIC + "/v1/agent/pair/start", json={"name": name}) as response:
+            proxy = network_proxy.effective_nova_proxy_url()
+            proxy_kw = {"proxy": proxy} if proxy else {}
+            async with c.aiohttp.ClientSession(trust_env=False, timeout=c.aiohttp.ClientTimeout(total=20)) as http:
+                async with http.post(PUBLIC + "/v1/agent/pair/start", json={"name": name}, **proxy_kw) as response:
                     response.raise_for_status()
                     data = await response.json()
             self.pending = {**data, "name": name}
@@ -244,10 +249,13 @@ class NovaService:
             if not self.pending:
                 raise NovaServiceError(409, "Start pairing first")
             p = self.pending
-            async with c.aiohttp.ClientSession(timeout=c.aiohttp.ClientTimeout(total=20)) as http:
+            proxy = network_proxy.effective_nova_proxy_url()
+            proxy_kw = {"proxy": proxy} if proxy else {}
+            async with c.aiohttp.ClientSession(trust_env=False, timeout=c.aiohttp.ClientTimeout(total=20)) as http:
                 async with http.post(
                     PUBLIC + "/v1/agent/pair/poll",
                     json={"code": p["code"], "secret": p["secret"]},
+                    **proxy_kw,
                 ) as response:
                     response.raise_for_status()
                     approved = await response.json()
@@ -257,6 +265,7 @@ class NovaService:
                 async with http.post(
                     PUBLIC + "/v1/agent/pair/finish",
                     json={"code": p["code"], "secret": p["secret"], "token": token, "device_id": await asyncio.to_thread(c.identity)},
+                    **proxy_kw,
                 ) as response:
                     if response.status != 200:
                         raise NovaServiceError(response.status, (await response.text())[:200])
@@ -310,7 +319,9 @@ class NovaService:
             config = c.STATE / "device.json"
             if (await asyncio.to_thread(config.exists)) != unlink:
                 raise NovaServiceError(409, "请先撤销已有绑定" if not unlink else "本机尚未绑定")
-            async with c.aiohttp.ClientSession(timeout=c.aiohttp.ClientTimeout(total=30)) as http:
+            proxy = network_proxy.effective_nova_proxy_url()
+            proxy_kw = {"proxy": proxy} if proxy else {}
+            async with c.aiohttp.ClientSession(trust_env=False, timeout=c.aiohttp.ClientTimeout(total=30)) as http:
                 async def post(path: str, *, form=None, payload=None, json_result: bool = False):
                     async with http.post(
                         PUBLIC + path,
@@ -318,6 +329,7 @@ class NovaService:
                         json=payload,
                         headers={"Origin": PUBLIC},
                         allow_redirects=False,
+                        **proxy_kw,
                     ) as response:
                         if response.status not in (200, 302, 303):
                             raise NovaServiceError(502, "Nova请求失败，请检查账号密码、邀请码、网络或稍后重试")
@@ -331,7 +343,7 @@ class NovaService:
                         auth["invite"] = invite
                     await post("/register" if "invite" in auth else "/login", form=auth)
                     if unlink:
-                        async with http.get(PUBLIC + "/v1/me") as response:
+                        async with http.get(PUBLIC + "/v1/me", **proxy_kw) as response:
                             response.raise_for_status()
                             devices = await response.json()
                         rows = devices.get("devices", [])

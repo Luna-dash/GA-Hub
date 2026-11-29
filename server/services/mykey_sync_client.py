@@ -32,7 +32,7 @@ from Crypto.Hash import SHA256
 from Crypto.Protocol.KDF import HKDF
 
 from .. import _paths, constants
-from . import credential_store
+from . import credential_store, network_proxy
 from .mykey_codec import structurize as _structurize, validate_text as _validate_text
 
 log = logging.getLogger(__name__)
@@ -580,8 +580,9 @@ def _session_get(
     headers: dict[str, str],
     timeout: int,
 ) -> requests.Response:
+    proxy_kwargs = network_proxy.apply_requests_proxy(session, url, channel="mykey_sync")
     try:
-        return session.get(url, headers=headers, timeout=timeout)
+        return session.get(url, headers=headers, timeout=timeout, **proxy_kwargs)
     except requests.RequestException as exc:
         raise _transport_error(exc) from None
 
@@ -653,9 +654,10 @@ def _session_put(
     }
     if extra_headers:
         headers.update(extra_headers)
+    proxy_kwargs = network_proxy.apply_requests_proxy(session, url, channel="mykey_sync")
     try:
         # Never follow redirects on PUT so a 307/308 cannot silently replay writes.
-        return session.put(url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
+        return session.put(url, data=data, headers=headers, timeout=timeout, allow_redirects=False, **proxy_kwargs)
     except requests.RequestException as exc:
         raise _transport_error(exc) from None
 

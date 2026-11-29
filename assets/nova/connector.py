@@ -34,6 +34,17 @@ import gateway
 STATE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GAHubNova'
 CRED_PREFIX = 'GAHub.Nova.'
 ARTIFACT_ROOTS = None  # Set by the desktop host; standalone keeps legacy roots.
+CLOUD_PROXY_GETTER = None  # Optional callable returning proxy URL or None.
+
+
+def _resolve_cloud_proxy():
+    if callable(CLOUD_PROXY_GETTER):
+        try:
+            proxy = CLOUD_PROXY_GETTER()
+            return proxy or None
+        except Exception:
+            return None
+    return None
 
 CONNECTOR_VERSION = '2.2.0'
 PROTOCOL_VERSION = 2
@@ -825,20 +836,22 @@ def _sanitize_control_event(msg):
 
 
 async def pair(server, name, confirm=False):
-    async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=30)) as http:
-        async with http.post(server + '/v1/agent/pair/start', json={'name': name}) as r:
+    proxy = _resolve_cloud_proxy()
+    proxy_kw = {'proxy': proxy} if proxy else {}
+    async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=30)) as http:
+        async with http.post(server + '/v1/agent/pair/start', json={'name': name}, **proxy_kw) as r:
             r.raise_for_status(); data = await r.json()
         print('请在浏览器登录 ' + data['confirm_url'], flush=True)
         print('配对码：' + data['code'] + '（10分钟有效）', flush=True)
         for _ in range(200):
             await asyncio.sleep(3)
-            async with http.post(server + '/v1/agent/pair/poll', json={'code': data['code'], 'secret': data['secret']}) as r:
+            async with http.post(server + '/v1/agent/pair/poll', json={'code': data['code'], 'secret': data['secret']}, **proxy_kw) as r:
                 r.raise_for_status(); status = await r.json()
             if status['status'] != 'approved': continue
             if not confirm and input('浏览器已批准配对。允许该账号远程操作这台电脑上的 GA-Hub？输入 YES 确认：').strip() != 'YES':
                 raise RuntimeError('Pairing cancelled locally')
             token = secrets.token_urlsafe(48)
-            async with http.post(server + '/v1/agent/pair/finish', json={'code': data['code'], 'secret': data['secret'], 'token': token, 'device_id': identity()}) as r:
+            async with http.post(server + '/v1/agent/pair/finish', json={'code': data['code'], 'secret': data['secret'], 'token': token, 'device_id': identity()}, **proxy_kw) as r:
                 r.raise_for_status(); done = await r.json()
             save_pair(server, done['device'], name, token)
             print('已绑定：' + name + '。凭证已保存到 Windows 凭据管理器。', flush=True)
@@ -951,7 +964,7 @@ async def connect_once(
 
     try:
         async with aiohttp.ClientSession(
-            trust_env=True,
+            trust_env=False,
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
         ) as cloud_http:
             async def process(ws, data, req_queue=None):
@@ -1232,6 +1245,8 @@ async def connect_once(
 
             pulse = None
             bridge = None
+            cloud_proxy = _resolve_cloud_proxy()
+            ws_kwargs = {'proxy': cloud_proxy} if cloud_proxy else {}
             try:
                 async with cloud_http.ws_connect(
                     server + '/v1/agent/connect',
@@ -1243,6 +1258,7 @@ async def connect_once(
                     heartbeat=25,
                     max_msg_size=55 * 1024 * 1024,
                     compress=0,
+                    **ws_kwargs,
                 ) as ws:
                     if on_connection is not None:
                         on_connection(True)

@@ -45,13 +45,11 @@ from ..process_utils import hidden_process_kwargs
 from ..runtime_endpoint import RUNTIME_PORT_ENV, runtime_http_origin
 from . import child_job
 from .conductor_protocol import ProtocolValidationError, validate_protocol
+from .network_proxy import LOOPBACK_NO_PROXY, NO_PROXY_KWARGS
 
 log = logging.getLogger(__name__)
 
 DEFAULT_PORT = CONDUCTOR_ENGINE_PORT
-# Never route loopback traffic through HTTP_PROXY: the desktop sidecar's
-# environment may lack NO_PROXY, which blackholes every health check.
-NO_PROXY_KWARGS = {"proxies": {"http": None, "https": None}}
 
 
 def _open_engine_log() -> tuple:
@@ -122,6 +120,17 @@ def _engine_spawn_env() -> dict:
                    env.get(ENV_GAHUB_DELIVERABLE_ROOTS, "").strip()
                    else "explicit_absolute")
     env[ENV_GAHUB_MULTI_REQUEST_TURNS] = "off"
+    existing_no_proxy = [
+        item.strip()
+        for item in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",")
+        if item.strip()
+    ]
+    for host in LOOPBACK_NO_PROXY.split(","):
+        if host not in existing_no_proxy:
+            existing_no_proxy.append(host)
+    env["NO_PROXY"] = ",".join(existing_no_proxy)
+    if "no_proxy" in env:
+        env["no_proxy"] = env["NO_PROXY"]
     env.pop(ENV_GAHUB_ANTI_ORIGIN, None)
     env.pop(ENV_GAHUB_ANTI_BIND_KEY, None)
     if RUNTIME_PORT_ENV in os.environ:

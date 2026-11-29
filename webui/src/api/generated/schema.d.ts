@@ -337,6 +337,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/network/proxy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Network Proxy
+         * @description Return system proxy detection, Agy proxy probe, and channel policies.
+         */
+        get: operations["get_network_proxy_api_network_proxy_get"];
+        /**
+         * Save Network Proxy
+         * @description Persist proxy governance configuration across local config and OS store.
+         */
+        put: operations["save_network_proxy_api_network_proxy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/network/probe-agy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Probe Agy Proxy
+         * @description Actively probe whether Agy's mandatory proxy resolves and accepts TCP.
+         */
+        post: operations["probe_agy_proxy_api_network_probe_agy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events/recent": {
         parameters: {
             query?: never;
@@ -3682,6 +3726,27 @@ export interface components {
             /** Login Profile */
             login_profile?: string | null;
         };
+        /** AgyProxyProbeResp */
+        AgyProxyProbeResp: {
+            /** Ok */
+            ok: boolean;
+            /** Reason */
+            reason?: string | null;
+            /** Source */
+            source?: string | null;
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /** Mode */
+            mode?: string | null;
+            /**
+             * Display
+             * @default
+             */
+            display: string;
+        };
         /** AntiAccountQuotaRow */
         AntiAccountQuotaRow: {
             /** Model */
@@ -6267,6 +6332,109 @@ export interface components {
             /** Preferences */
             preferences: components["schemas"]["NavPreference"][];
         };
+        /** NetworkChannelStatus */
+        NetworkChannelStatus: {
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /**
+             * Requirement
+             * @enum {string}
+             */
+            requirement: "mandatory" | "optional" | "always_direct" | "direct_default" | "per_model";
+            /** Effective Mode */
+            effective_mode: string;
+            /**
+             * Effective Proxy
+             * @default
+             */
+            effective_proxy: string;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+        };
+        /** NetworkGovernancePatchReq */
+        NetworkGovernancePatchReq: {
+            /** Download Proxy */
+            download_proxy?: string | null;
+            /** Agy Mode */
+            agy_mode?: ("system" | "custom") | null;
+            /** Agy Proxy */
+            agy_proxy?: string | null;
+            /** Mykey Sync Mode */
+            mykey_sync_mode?: ("direct" | "system" | "updates_proxy") | null;
+            /** Nova Mode */
+            nova_mode?: ("direct" | "system" | "updates_proxy") | null;
+        };
+        /** NetworkGovernanceResp */
+        NetworkGovernanceResp: {
+            /**
+             * System Proxy
+             * @default
+             */
+            system_proxy: string;
+            /** System Proxy Source */
+            system_proxy_source?: string | null;
+            /**
+             * System Pac Detected
+             * @default false
+             */
+            system_pac_detected: boolean;
+            /**
+             * Download Proxy
+             * @default
+             */
+            download_proxy: string;
+            /**
+             * Effective Download Proxy
+             * @default
+             */
+            effective_download_proxy: string;
+            /**
+             * Download Env Override
+             * @default false
+             */
+            download_env_override: boolean;
+            /**
+             * Agy Mode
+             * @default system
+             * @enum {string}
+             */
+            agy_mode: "system" | "custom";
+            /**
+             * Agy Proxy
+             * @default
+             */
+            agy_proxy: string;
+            /**
+             * Effective Agy Proxy
+             * @default
+             */
+            effective_agy_proxy: string;
+            /**
+             * Agy Env Override
+             * @default false
+             */
+            agy_env_override: boolean;
+            agy_probe: components["schemas"]["AgyProxyProbeResp"];
+            /**
+             * Mykey Sync Mode
+             * @default direct
+             * @enum {string}
+             */
+            mykey_sync_mode: "direct" | "system" | "updates_proxy";
+            /**
+             * Nova Mode
+             * @default direct
+             * @enum {string}
+             */
+            nova_mode: "direct" | "system" | "updates_proxy";
+            /** Channels */
+            channels?: components["schemas"]["NetworkChannelStatus"][];
+        };
         /** NovaAccountRequest */
         NovaAccountRequest: {
             /** Username */
@@ -8051,6 +8219,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_network_proxy_api_network_proxy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkGovernanceResp"];
+                };
+            };
+        };
+    };
+    save_network_proxy_api_network_proxy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NetworkGovernancePatchReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkGovernanceResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    probe_agy_proxy_api_network_probe_agy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyProxyProbeResp"];
                 };
             };
         };

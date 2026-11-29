@@ -692,6 +692,90 @@
         }
       }
     },
+    "/api/network/proxy": {
+      "get": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Get Network Proxy",
+        "description": "Return system proxy detection, Agy proxy probe, and channel policies.",
+        "operationId": "get_network_proxy_api_network_proxy_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkGovernanceResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Save Network Proxy",
+        "description": "Persist proxy governance configuration across local config and OS store.",
+        "operationId": "save_network_proxy_api_network_proxy_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkGovernancePatchReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkGovernanceResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/network/probe-agy": {
+      "post": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Probe Agy Proxy",
+        "description": "Actively probe whether Agy's mandatory proxy resolves and accepts TCP.",
+        "operationId": "probe_agy_proxy_api_network_probe_agy_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyProxyProbeResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/events/recent": {
       "get": {
         "summary": "Recent Events",
@@ -9124,6 +9208,62 @@
         ],
         "title": "AgyProfiles"
       },
+      "AgyProxyProbeResp": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "display": {
+            "type": "string",
+            "title": "Display",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "AgyProxyProbeResp"
+      },
       "AntiAccountQuotaRow": {
         "properties": {
           "model": {
@@ -16332,6 +16472,227 @@
           "preferences"
         ],
         "title": "NavPreferencesResp"
+      },
+      "NetworkChannelStatus": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "requirement": {
+            "type": "string",
+            "enum": [
+              "mandatory",
+              "optional",
+              "always_direct",
+              "direct_default",
+              "per_model"
+            ],
+            "title": "Requirement"
+          },
+          "effective_mode": {
+            "type": "string",
+            "title": "Effective Mode"
+          },
+          "effective_proxy": {
+            "type": "string",
+            "title": "Effective Proxy",
+            "default": ""
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "requirement",
+          "effective_mode"
+        ],
+        "title": "NetworkChannelStatus"
+      },
+      "NetworkGovernancePatchReq": {
+        "properties": {
+          "download_proxy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Proxy"
+          },
+          "agy_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "system",
+                  "custom"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agy Mode"
+          },
+          "agy_proxy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agy Proxy"
+          },
+          "mykey_sync_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "system",
+                  "updates_proxy"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mykey Sync Mode"
+          },
+          "nova_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "system",
+                  "updates_proxy"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nova Mode"
+          }
+        },
+        "type": "object",
+        "title": "NetworkGovernancePatchReq"
+      },
+      "NetworkGovernanceResp": {
+        "properties": {
+          "system_proxy": {
+            "type": "string",
+            "title": "System Proxy",
+            "default": ""
+          },
+          "system_proxy_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "System Proxy Source"
+          },
+          "system_pac_detected": {
+            "type": "boolean",
+            "title": "System Pac Detected",
+            "default": false
+          },
+          "download_proxy": {
+            "type": "string",
+            "title": "Download Proxy",
+            "default": ""
+          },
+          "effective_download_proxy": {
+            "type": "string",
+            "title": "Effective Download Proxy",
+            "default": ""
+          },
+          "download_env_override": {
+            "type": "boolean",
+            "title": "Download Env Override",
+            "default": false
+          },
+          "agy_mode": {
+            "type": "string",
+            "enum": [
+              "system",
+              "custom"
+            ],
+            "title": "Agy Mode",
+            "default": "system"
+          },
+          "agy_proxy": {
+            "type": "string",
+            "title": "Agy Proxy",
+            "default": ""
+          },
+          "effective_agy_proxy": {
+            "type": "string",
+            "title": "Effective Agy Proxy",
+            "default": ""
+          },
+          "agy_env_override": {
+            "type": "boolean",
+            "title": "Agy Env Override",
+            "default": false
+          },
+          "agy_probe": {
+            "$ref": "#/components/schemas/AgyProxyProbeResp"
+          },
+          "mykey_sync_mode": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "system",
+              "updates_proxy"
+            ],
+            "title": "Mykey Sync Mode",
+            "default": "direct"
+          },
+          "nova_mode": {
+            "type": "string",
+            "enum": [
+              "direct",
+              "system",
+              "updates_proxy"
+            ],
+            "title": "Nova Mode",
+            "default": "direct"
+          },
+          "channels": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkChannelStatus"
+            },
+            "type": "array",
+            "title": "Channels"
+          }
+        },
+        "type": "object",
+        "required": [
+          "agy_probe"
+        ],
+        "title": "NetworkGovernanceResp"
       },
       "NovaAccountRequest": {
         "properties": {

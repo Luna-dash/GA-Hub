@@ -29,7 +29,7 @@ from uuid import uuid4
 from .. import _paths
 from ..constants import ENV_AGY_PATH
 from ..process_utils import hidden_process_kwargs
-from . import child_job
+from . import child_job, network_proxy
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +109,7 @@ class AgyProfileError(Exception):
     def __init__(self, status: int, detail: str):
         super().__init__(detail)
         self.status = status
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -794,12 +795,14 @@ def agy_executable_or_none() -> str | None:
 
 
 def agy_executable() -> str:
-    found, source = resolve_agy_executable_with_source()
+    found = agy_executable_or_none()
     if found is None:
-        if source == "config_missing":
-            saved = _saved_agy_path() or ""
-            raise AgyProfileError(503, f"已记录的 agy CLI 路径不存在：{saved}，请在设置中重新扫描或清除")
-        raise AgyProfileError(503, "找不到官方 agy CLI，请先安装")
+        found, source = resolve_agy_executable_with_source()
+        if found is None:
+            if source == "config_missing":
+                saved = _saved_agy_path() or ""
+                raise AgyProfileError(503, f"已记录的 agy CLI 路径不存在：{saved}，请在设置中重新扫描或清除")
+            raise AgyProfileError(503, "找不到官方 agy CLI，请先安装")
     return found
 
 
@@ -984,70 +987,45 @@ def discover_and_record_agy_acp(*, auto_record: bool = False) -> dict[str, Any]:
 
 
 def _parse_proxy_url(value: str) -> str | None:
-    value = value.strip()
-    if not value:
-        return None
-    try:
-        url = urlsplit(value if "://" in value else f"http://{value}")
-        if (
-            url.scheme in {"http", "https"}
-            and url.hostname
-            and url.port
-            and url.username is None
-            and url.password is None
-            and url.path in {"", "/"}
-            and not url.query
-            and not url.fragment
-            and not any(c.isspace() or c in "\\,;" for c in value)
-        ):
-            return f"{url.scheme}://{url.netloc}"
-    except ValueError:
-        pass
-    return None
+    return network_proxy._normalize_system_entry("http", value)
+
+
+def agy_proxy_status(*, base_env: dict[str, str] | None = None, check_reachable: bool = True) -> dict[str, Any]:
+    """Resolve mandatory Agy proxy and probe TCP reachability when enabled."""
+    return network_proxy.resolve_agy_proxy(
+        base_env=base_env,
+        platform_name="win32" if os.name == "nt" else sys.platform,
+        check_reachable=check_reachable,
+    )
+
+
+def require_agy_proxy(*, base_env: dict[str, str] | None = None, check_reachable: bool = True) -> dict[str, Any]:
+    """Raise AgyProfileError(503) immediately when Agy has no reachable proxy."""
+    state = agy_proxy_status(base_env=base_env, check_reachable=check_reachable)
+    if not state["ok"]:
+        raise AgyProfileError(503, state["message"])
+    return state
 
 
 def system_proxy_env(env: dict[str, str]) -> dict[str, str]:
-    """Best-effort injection of Windows manual HTTP/HTTPS proxy for agy."""
+    """Inject resolved Agy proxy (custom, system HTTP/SOCKS5, or env) + NO_PROXY."""
     result = env.copy()
-    if os.name != "nt":
-        return result
-    try:
-        import winreg
-
-        settings = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, settings) as key:
-            def read(name: str):
-                try:
-                    return winreg.QueryValueEx(key, name)[0]
-                except FileNotFoundError:
-                    return None
-
-            if read("AutoConfigURL") or read("ProxyEnable") != 1:
-                return result
-            server = read("ProxyServer")
-    except OSError:
-        return result
-    if not isinstance(server, str) or not server.strip():
-        return result
-    http = https = None
-    if "=" not in server:
-        http = https = _parse_proxy_url(server)
-    else:
-        routes: dict[str, str] = {}
-        for entry in server.split(";"):
-            proto, sep, addr = entry.partition("=")
-            if sep and proto.strip().lower() in {"http", "https"}:
-                parsed = _parse_proxy_url(addr)
-                if parsed:
-                    routes[proto.strip().lower()] = parsed
-        http = routes.get("http") or routes.get("https")
-        https = routes.get("https") or routes.get("http")
-    if not http or not https:
+    state = network_proxy.resolve_agy_proxy(
+        base_env=env,
+        platform_name="win32" if os.name == "nt" else sys.platform,
+        check_reachable=False,
+    )
+    if not state["ok"]:
         return result
     for k in tuple(result):
         if k.lower() in _PROXY_KEYS:
             result.pop(k, None)
-    result.update({"HTTP_PROXY": http, "HTTPS_PROXY": https, "ALL_PROXY": https, "NO_PROXY": _LOOPBACK})
+    result.update({
+        "HTTP_PROXY": state["http"],
+        "HTTPS_PROXY": state["https"],
+        "ALL_PROXY": state["all"],
+        "NO_PROXY": _LOOPBACK,
+    })
     return result
 
 

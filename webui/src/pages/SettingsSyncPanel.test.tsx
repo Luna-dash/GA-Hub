@@ -36,7 +36,13 @@ const antiApiMock = vi.hoisted(() => ({
   saveAcpConfig: vi.fn(),
 }))
 
-vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock, updateApi: updateApiMock }))
+const networkApiMock = vi.hoisted(() => ({
+  status: vi.fn(),
+  save: vi.fn(),
+  probeAgy: vi.fn(),
+}))
+
+vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock, networkApi: networkApiMock, updateApi: updateApiMock }))
 vi.mock('@/utils/notify', () => ({
   notify: vi.fn(async () => true),
   useNotifyStore: (sel: (s: { optedIn: boolean; backendName: string; setOptIn: () => void; refresh: () => void }) => unknown) =>
@@ -59,6 +65,29 @@ describe('Settings sync domain panel', () => {
   let client: QueryClient
 
   beforeEach(() => {
+    networkApiMock.status.mockResolvedValue({
+      system_proxy: '',
+      system_proxy_source: null,
+      system_pac_detected: false,
+      download_proxy: '',
+      effective_download_proxy: '',
+      download_env_override: false,
+      agy_mode: 'system',
+      agy_proxy: '',
+      effective_agy_proxy: '',
+      agy_env_override: false,
+      agy_probe: {
+        ok: false,
+        reason: 'proxy_missing',
+        source: null,
+        mode: 'system',
+        display: '',
+        message: '未开启代理',
+      },
+      mykey_sync_mode: 'direct',
+      nova_mode: 'direct',
+      channels: [],
+    })
     apiMock.setupStatus.mockResolvedValue({ configured: true, ga_root: 'D:/ga', python_path: 'python' })
     apiMock.chatRetryConfig.mockResolvedValue({ enabled: true, max_attempts: 2 })
     apiMock.myKeySyncConfig.mockResolvedValue({ sync_url: '', effective_url: '', env_override: false })

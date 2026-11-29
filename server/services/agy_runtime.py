@@ -756,6 +756,7 @@ class AgySessionWorker:
                     self.loaded_orchestrator = (None, None)
                 self.temp_dir = agy_profile.make_runtime_temp_dir(agy_profile.WORKSPACE_LOCK_ID)
                 self.add_dirs = tuple(dict.fromkeys(add_dirs))
+                agy_profile.require_agy_proxy()
                 cmd = agy_profile.acp_spawn_command(
                     self.executable,
                     self.profile_id,
@@ -2129,6 +2130,18 @@ class AgyRuntimeManager:
                     version=version,
                     supports_steering=steering,
                 )
+            proxy_state = agy_profile.agy_proxy_status(check_reachable=True)
+            if not proxy_state["ok"]:
+                return AntiDaemonStatus(
+                    state="unavailable",
+                    detail=proxy_state["message"],
+                    agy_available=True,
+                    active_count=0,
+                    auth_state="unverified" if verify_auth else None,
+                    managed=True,
+                    version=version,
+                    supports_steering=steering,
+                )
             active_id = agy_profile.snapshot()[0]
             return AntiDaemonStatus(
                 state="ready",
@@ -2150,6 +2163,7 @@ class AgyRuntimeManager:
             executable = agy_profile.agy_executable_or_none()
             if executable is None:
                 raise AgyProfileError(503, "找不到官方 agy CLI，请先安装 agy 并加入 PATH")
+            agy_profile.require_agy_proxy()
             self._shutdown_event.clear()
             self._stopped_manually = False
             self._cached_version = None
@@ -2901,6 +2915,7 @@ class AgyRuntimeManager:
     def _fetch_acp_models(self, pid: str) -> list[dict[str, Any]]:
         """Probe official `agy acp` `session/new` for the curated runtime model catalog."""
         executable = agy_profile.agy_executable()
+        agy_profile.require_agy_proxy()
         if pid == agy_profile.DEFAULT:
             agy_profile._seed_default_vault_if_empty()
         agy_profile.prepare_profile(pid)
@@ -3066,6 +3081,7 @@ class AgyRuntimeManager:
 
     def _fetch_cli_models(self, pid: str) -> list[dict[str, Any]]:
         executable = agy_profile.agy_executable()
+        agy_profile.require_agy_proxy()
         if pid == agy_profile.DEFAULT:
             agy_profile._seed_default_vault_if_empty()
         agy_profile.prepare_profile(pid)
@@ -3393,6 +3409,7 @@ class AgyRuntimeManager:
             if self._active_turn_count() > 0:
                 raise AgyProfileError(409, "请等当前任务结束后再打开官方登录窗口")
             executable = agy_profile.agy_executable()
+            agy_profile.require_agy_proxy()
             agy_profile.clear_host_import_disabled(profile_id)
             agy_profile.claim_profile_lock(profile_id)
             try:
@@ -3432,6 +3449,7 @@ class AgyRuntimeManager:
             self._require_login_closed(profile_id)
             self._require_profile_exited_locked(profile_id)
             executable = agy_profile.agy_executable()
+            agy_profile.require_agy_proxy()
             agy_profile.clear_host_import_disabled(profile_id)
             agy_profile.claim_profile_lock(profile_id)
             temp_dir = None
