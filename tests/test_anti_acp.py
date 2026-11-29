@@ -1321,3 +1321,79 @@ def test_disk_task_activity_tracker_progress_and_timers(tmp_path):
     bad.prepare()
     assert bad.poll() == proto.DiskActivitySnapshot(progressed=False, has_running_tasks=False)
 
+
+def test_wait_heartbeat_metadata_and_auto_close_on_tool_completion():
+    now = [100.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: now[0])
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-long-1",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "in_progress",
+        "rawInput": {"CommandLine": "npm run build", "NotificationTimeoutSeconds": 300},
+    })
+    wait_kind, rem = norm.scheduled_wait_info(110.0)
+    assert wait_kind == "tool"
+    assert rem is not None and abs(rem - 290.0) < 1e-6
+
+    hb = norm.emit_wait_heartbeat("正在等待后台任务完成", wait_kind="task", wait_until=1410.0)
+    assert hb["step"]["tool"] == "agy_wait"
+    assert hb["step"]["state"] == "ACTIVE"
+    assert hb["step"]["wait_kind"] == "task"
+    assert hb["step"]["wait_until"] == 1410.0
+
+    # Completing the blocking background tool closes agy_wait immediately so UI banners vanish.
+    done_evts = norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-long-1",
+        "status": "completed",
+    })
+    assert any(
+        evt["step"]["tool"] == "agy_wait" and evt["step"]["state"] == "DONE"
+        for evt in done_evts
+    )
+    assert norm.close_wait_heartbeat() == []
+
+
+def test_command_title_containing_schedule_or_subagent_does_not_arm_fake_wait():
+    now = [100.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: now[0])
+
+    # Shell command mentioning "schedule" and "invoke_subagent" in its CommandLine/title must not
+    # be misclassified as a `schedule` timer or subagent launch.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-pytest-sched",
+        "kind": "execute",
+        "title": 'python -m pytest -k "schedule or invoke_subagent or manage_task"',
+        "status": "in_progress",
+        "rawInput": {"CommandLine": 'python -m pytest -k "schedule or invoke_subagent or manage_task"'},
+    })
+    assert proto.is_background_outliving_tool(norm._tool_snapshots["tc-pytest-sched"]) is False
+    assert norm.collect_subagent_tool_ids() == []
+
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-pytest-sched",
+        "status": "completed",
+    })
+    assert norm.has_active_scheduled_wait(now[0]) is False
+    assert norm.has_outliving_background_work(now[0]) is False
+
+    # Reading or editing a file named `schedule.py` must also not arm a timer wait.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-edit-sched",
+        "kind": "edit",
+        "title": "Edit schedule.py",
+        "status": "in_progress",
+    })
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-edit-sched",
+        "status": "completed",
+    })
+    assert norm.has_active_scheduled_wait(now[0]) is False
+    assert norm.has_outliving_background_work(now[0]) is False
+

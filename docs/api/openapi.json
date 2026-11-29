@@ -11700,6 +11700,28 @@
               }
             ],
             "title": "Diff"
+          },
+          "wait_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Kind"
+          },
+          "wait_until": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Until"
           }
         },
         "type": "object",

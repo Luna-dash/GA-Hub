@@ -442,6 +442,8 @@ class AntiStep(BaseModel):
     output: str | None = None
     exit_code: int | None = None
     diff: str | None = None
+    wait_kind: str | None = None
+    wait_until: float | None = None
 
 
 class AntiMessageDelta(BaseModel):

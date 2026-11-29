@@ -4469,6 +4469,10 @@ export interface components {
             exit_code?: number | null;
             /** Diff */
             diff?: string | null;
+            /** Wait Kind */
+            wait_kind?: string | null;
+            /** Wait Until */
+            wait_until?: number | null;
         };
         /** AntiStepUpdate */
         AntiStepUpdate: {

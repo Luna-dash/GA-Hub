@@ -3990,3 +3990,109 @@ def test_disk_task_log_growth_prevents_silent_tool_timeout(tmp_path, monkeypatch
     assert box["result"]["answer"] == "命令完成"
     mgr.shutdown()
 
+
+def test_wait_heartbeat_fast_initial_delay_and_immediate_close(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.15)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.15)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 0.08)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 0.22)
+    monkeypatch.setattr(agy_runtime, "SCHEDULE_WAIT_GRACE", 0.25)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 10.0)
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-fast-hb", tmp_path)
+    worker.acp_session_id = "acp-fast-hb"
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": "acp-fast-hb"}
+    worker.proc = SimpleNamespace(pid=7601, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-fast-hb")
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-fast-hb", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-fast-hb", prompt_text="schedule timer", model="gemini-4-hydrogen-high",
+            effort="high", mode="plan", permission_mode="approval-required",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=events.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sched-fast",
+                "kind": "other",
+                "title": "Run schedule",
+                "status": "in_progress",
+                "rawInput": {"DurationSeconds": "0.5", "TimerCondition": "any", "Prompt": "check"},
+            }
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-sched-fast", "status": "completed"}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+
+        # Wait past WAIT_HEARTBEAT_INITIAL_DELAY (0.05s) while well below WAIT_HEARTBEAT_INTERVAL (10.0s).
+        time.sleep(0.16)
+        assert t.is_alive()
+        active_hbs = [
+            e["step"] for e in events
+            if e.get("type") == "step.update" and e.get("step", {}).get("tool") == "agy_wait" and e["step"].get("state") == "ACTIVE"
+        ]
+        assert active_hbs
+        assert active_hbs[-1].get("wait_kind") == "schedule"
+        assert isinstance(active_hbs[-1].get("wait_until"), float)
+
+        # Emitting message text while completing must close the heartbeat immediately.
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "继续回复"}}
+        })
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-fast-hb")
+
+    done_hbs = [
+        e["step"] for e in events
+        if e.get("type") == "step.update" and e.get("step", {}).get("tool") == "agy_wait" and e["step"].get("state") == "DONE"
+    ]
+    assert done_hbs
+    mgr.shutdown()
+

@@ -397,4 +397,82 @@ describe('AntiTaskProgress SSE stability', () => {
     expect(toggleSpan?.className).toContain('shrink-0')
     expect(toggleSpan?.className).toContain('whitespace-nowrap')
   })
+
+  it('surfaces active wait status outside details and clears it as soon as waiting ends', async () => {
+    const stream = new FakeEventSource('/api/anti/sessions/sid-1/runs/run-wait/events/stream')
+    void stream
+    FakeEventSource.instances = []
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active
+            runKey="sid-1/run-wait"
+            streamUrl="/api/anti/sessions/sid-1/runs/run-wait/events/stream"
+            loadEvents={() => Promise.resolve([])}
+            onEventsChanged={() => {}}
+          >
+            {(partial, _progressMessages, liveWait) => (
+              <div>
+                {liveWait && (
+                  <div data-testid="outside-wait">
+                    {liveWait.title}:{liveWait.detail}:{liveWait.waitUntilMs ?? 'none'}
+                  </div>
+                )}
+                <div data-testid="reply">{partial}</div>
+              </div>
+            )}
+          </AntiTaskProgress>
+        </QueryClientProvider>,
+      )
+    })
+
+    const source = FakeEventSource.instances[0]
+    const deadlineSec = Math.floor(Date.now() / 1000) + 120
+    act(() => {
+      source.onopen?.()
+      source.emit('step.update', {
+        seq: 1,
+        type: 'step.update',
+        step: {
+          index: 0,
+          kind: 'tool_call',
+          tool: 'agy_wait',
+          state: 'ACTIVE',
+          detail: '正在等待定时检查唤醒（预计剩余约 120s）',
+          wait_kind: 'schedule',
+          wait_until: deadlineSec,
+        },
+      })
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="outside-wait"]')?.textContent).toContain('定时唤醒等待')
+    })
+    expect(host.querySelector('[data-testid="outside-wait"]')?.textContent).toContain(String(deadlineSec * 1000))
+    // Synthetic agy_wait does not pollute the collapsed step count / step list.
+    expect(host.querySelector('summary')?.textContent).toContain('定时唤醒等待')
+    expect(host.querySelector('ol li')).toBeNull()
+
+    // Once agy_wait closes (`DONE`) and reply text streams, the wait display vanishes cleanly.
+    act(() => {
+      source.emit('step.update', {
+        seq: 2,
+        type: 'step.update',
+        step: { index: 0, kind: 'tool_call', tool: 'agy_wait', state: 'DONE', detail: '继续执行' },
+      })
+      source.emit('message.delta', {
+        seq: 3,
+        type: 'message.delta',
+        text: '定时检查已完成，继续执行。',
+        step: { index: 1, kind: 'agent_response', state: 'ACTIVE' },
+      })
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="outside-wait"]')).toBeNull()
+      expect(host.querySelector('[data-testid="reply"]')?.textContent).toBe('定时检查已完成，继续执行。')
+    })
+  })
 })

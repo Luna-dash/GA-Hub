@@ -4,8 +4,8 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, type AntiEvent } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react'
+import { AntiTaskProgress, type AntiEvent, type AntiLiveWaitState } from './AntiTaskProgress'
+import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
@@ -206,6 +206,45 @@ function formatDuration(milliseconds: number): string {
   return hours > 0
     ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
     : `${minutes}:${String(rest).padStart(2, '0')}`
+}
+
+function AntiLiveWaitBanner({ wait }: { wait: AntiLiveWaitState }) {
+  const [now, setNow] = useState(Date.now)
+  const hasDeadline = typeof wait.waitUntilMs === 'number' && Number.isFinite(wait.waitUntilMs)
+  useEffect(() => {
+    if (!hasDeadline) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasDeadline, wait.waitUntilMs])
+
+  const remainingLabel = hasDeadline && wait.waitUntilMs !== null
+    ? (wait.waitUntilMs > now ? `预计剩余 ${formatDuration(wait.waitUntilMs - now)}` : '即将到期唤醒')
+    : null
+
+  return (
+    <div
+      data-anti-live-wait-banner={wait.kind}
+      role="status"
+      className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/20 px-3 py-2 text-xs text-ink"
+    >
+      <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+        <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
+        <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />
+        <span className="shrink-0 font-medium text-ink">{wait.title}</span>
+        {wait.detail && (
+          <span className="min-w-0 truncate text-ink-muted" title={wait.detail}>
+            · {wait.detail}
+          </span>
+        )}
+      </span>
+      {remainingLabel && (
+        <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-accent">
+          {remainingLabel}
+        </span>
+      )}
+    </div>
+  )
 }
 
 function formatRunStatusLabel(status: string): string {
@@ -560,6 +599,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const effectiveProfileId = profileId ?? 'default'
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
   const [forceStopEligible, setForceStopEligible] = useState(false)
+  const [healthyWaitState, setHealthyWaitState] = useState<AntiLiveWaitState | null>(null)
   const [lastActivityAt, setLastActivityAt] = useState(() => Date.now())
   const lastActivityAtRef = useRef(lastActivityAt)
   const prevActiveRunIdRef = useRef<string | null | undefined>(undefined)
@@ -768,6 +808,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     if (!activeRunId) {
       setStoppingRunId(null)
       setForceStopEligible(false)
+      setHealthyWaitState(null)
       cancel.reset()
     } else {
       setStoppingRunId(prev => (prev === activeRunId ? prev : null))
@@ -975,7 +1016,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     return () => window.clearInterval(timer)
   }, [current, activeApprovalId])
   const silentSeconds = current && !activeApprovalId ? Math.max(0, Math.floor((silentNow - lastActivityAt) / 1000)) : 0
-  const isSilentStuck = silentSeconds >= SILENT_STUCK_SECONDS
+  const silentStuckThreshold =
+    healthyWaitState || current?.status === 'queued' || current?.status === 'submitting'
+      ? 240
+      : SILENT_STUCK_SECONDS
+  const isSilentStuck = silentSeconds >= silentStuckThreshold
   const canForceStop = Boolean(current && forceStopEligible && stoppingRunId === current.id)
   const showRecoveryBar = Boolean(current && (canForceStop || isSilentStuck))
   const canNativeSteer = Boolean(current && supportsSteering !== false && !canForceStop && !activeApprovalId)
@@ -1469,6 +1514,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             runKey={`${sid}/${run.id}`}
                             onEventsChanged={handleEventsChanged}
                             onApprovalRequested={() => { void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] }) }}
+                            onWaitStateChange={isRunActive ? setHealthyWaitState : undefined}
                             onStreamEnded={() => {
                               void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
                               void cache.invalidateQueries({ queryKey: key })
@@ -1476,7 +1522,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
                             }}
                           >
-                            {(partial, liveProgressMessages) => {
+                            {(partial, liveProgressMessages, liveWait) => {
                               const persistedProgress = displayRun.progress_messages ?? []
                               const liveTrailing = isRunActive && partial.trim() ? partial : ''
                               const progressMessages = isRunActive
@@ -1487,7 +1533,17 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               const isSuccess = displayRun.status === 'success'
                               const showFinal = !isRunActive && Boolean(finalAnswer.trim())
                               const liveOutputActive = isRunActive && Boolean(liveTrailing) && !approval
+                              const bannerWait: AntiLiveWaitState | null = !isRunActive || approval
+                                ? null
+                                : liveWait
+                                  ? liveWait
+                                  : displayRun.status === 'queued'
+                                    ? { kind: 'queued', title: '排队等待执行', detail: '等待前序任务完成后自动开始', waitUntilMs: null, source: 'run' }
+                                    : displayRun.status === 'submitting'
+                                      ? { kind: 'queued', title: '正在启动任务', detail: '正在连接并派发请求至 Agy…', waitUntilMs: null, source: 'run' }
+                                      : null
                               return <>
+                                {bannerWait && <AntiLiveWaitBanner wait={bannerWait} />}
                                 {hasProgress && (
                                   <section
                                     data-anti-progress-outputs

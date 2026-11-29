@@ -4057,3 +4057,111 @@ it('routes session rename failures to toast without sticky alert and surfaces or
     vi.unstubAllGlobals()
   }
 })
+
+it('renders live wait banner inside the formal conversation bubble outside collapsed process details and hides it when wait clears', async () => {
+  const reply = (data: unknown, status = 200) => ({
+    ok: status < 400,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  const session = { id: 's-wait-ui', title: '长等待会话', project: 'demo', workspace: 'D:/demo', has_conversation: false }
+  const activeRun = {
+    id: 'run-wait-ui',
+    prompt: '等待后台任务完成后汇报',
+    status: 'running',
+    started_at: new Date().toISOString(),
+    model: 'claude-sonnet-4',
+    mode: 'accept-edits',
+    permission_mode: 'auto',
+  }
+  let waitActive = true
+  let runStatus: 'running' | 'success' = 'running'
+
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'p-1', profiles: [{ id: 'p-1', name: '主力', has_credentials: true, auth_state: 'authenticated' }] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply([{ ...activeRun, status: runStatus, answer: runStatus === 'success' ? '长任务已经结束。' : null }]))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}`) {
+      return Promise.resolve(reply({ ...activeRun, status: runStatus, answer: runStatus === 'success' ? '长任务已经结束。' : null }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}/events`) {
+      if (waitActive) {
+        return Promise.resolve(reply([
+          {
+            seq: 1,
+            type: 'step.update',
+            step: {
+              index: 0,
+              kind: 'tool_call',
+              tool: 'agy_wait',
+              state: 'ACTIVE',
+              wait_kind: 'task',
+              detail: '后台任务运行中（2 项，已静默 18s）',
+            },
+          },
+        ]))
+      }
+      return Promise.resolve(reply([
+        {
+          seq: 2,
+          type: 'step.update',
+          step: { index: 0, kind: 'tool_call', tool: 'agy_wait', state: 'DONE', detail: '继续执行' },
+        },
+        {
+          seq: 3,
+          type: 'message.delta',
+          text: '长任务已经结束。',
+          step: { index: 1, kind: 'agent_response', state: 'ACTIVE' },
+        },
+      ]))
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path === '/api/anti/models') return Promise.resolve(reply({ items: [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4', family: 'claude' }] }))
+    if (path === '/api/anti/models/config') return Promise.resolve(reply({ orchestrator_presets: [], hidden_models: [] }))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector<HTMLElement>('[data-anti-live-wait-banner="task"]')
+      expect(banner).not.toBeNull()
+      expect(banner?.textContent).toContain('后台任务等待')
+      expect(banner?.textContent).toContain('后台任务运行中（2 项，已静默 18s）')
+      // Banner must live inside formal assistant message box, strictly OUTSIDE <details>.
+      expect(banner?.closest('details')).toBeNull()
+      expect(banner?.closest('[data-chat-box]')).not.toBeNull()
+    })
+
+    // Once waiting clears, invalidate queries to simulate completion -> banner vanishes cleanly.
+    waitActive = false
+    runStatus = 'success'
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-live', session.id, activeRun.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-run-events', `${session.id}/${activeRun.id}`] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
+      expect(host.textContent).toContain('长任务已经结束。')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

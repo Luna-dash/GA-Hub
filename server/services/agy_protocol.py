@@ -719,24 +719,42 @@ def _parse_positive_float(value: Any) -> float | None:
     return parsed
 
 
-def _is_schedule_tool(snapshot: dict[str, Any]) -> bool:
+def _is_non_background_action_snapshot(snapshot: dict[str, Any]) -> bool:
+    kind = str(snapshot.get("kind") or "").strip().lower()
+    if kind in (*_READ_KINDS, *_MUTATION_KINDS, "execute"):
+        return True
+    raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
+    return _extract_command(raw_input, {}) is not None
+
+
+def _matches_builtin_tool(snapshot: dict[str, Any], names: tuple[str, ...] | frozenset[str]) -> bool:
     if _is_mcp_tool_call(snapshot):
         return False
     raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
-    title_low = str(snapshot.get("title") or "").strip().lower()
     raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
-    if raw_tool == "schedule" or "schedule" in title_low:
+    if raw_tool in names:
         return True
+    if _is_non_background_action_snapshot(snapshot):
+        return False
+    title_low = str(snapshot.get("title") or "").strip().lower().rstrip("?").strip()
+    if title_low.startswith("running "):
+        title_low = title_low[8:].strip()
+    elif title_low.startswith("run "):
+        title_low = title_low[4:].strip()
+    return title_low in names
+
+
+def _is_schedule_tool(snapshot: dict[str, Any]) -> bool:
+    if _is_mcp_tool_call(snapshot) or _is_non_background_action_snapshot(snapshot):
+        return False
+    if _matches_builtin_tool(snapshot, ("schedule",)):
+        return True
+    raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
     return any(key in raw_input for key in ("DurationSeconds", "durationSeconds", "CronExpression", "cronExpression"))
 
 
 def _is_manage_task_tool(snapshot: dict[str, Any]) -> bool:
-    if _is_mcp_tool_call(snapshot):
-        return False
-    raw_input = snapshot.get("rawInput") if isinstance(snapshot.get("rawInput"), dict) else {}
-    title_low = str(snapshot.get("title") or "").strip().lower()
-    raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
-    return raw_tool == "manage_task" or "manage_task" in title_low
+    return _matches_builtin_tool(snapshot, ("manage_task",))
 
 
 def is_background_outliving_tool(
@@ -757,12 +775,7 @@ def is_background_outliving_tool(
     for key in ("IsDaemon", "isDaemon", "background", "WaitMsBeforeAsync", "DurationSeconds", "CronExpression"):
         if raw_input.get(key):
             return True
-    title_low = str(snapshot.get("title") or "").strip().lower()
-    raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
-    if any(marker in title_low or marker in raw_tool for marker in _BACKGROUND_TOOL_MARKERS):
-        return True
-    kind = str(snapshot.get("kind") or "").strip().lower()
-    if kind == "execute" and "run_command" in title_low and (raw_input.get("WaitMsBeforeAsync") or raw_input.get("IsDaemon")):
+    if _matches_builtin_tool(snapshot, _BACKGROUND_TOOL_MARKERS):
         return True
     return False
 
@@ -1079,6 +1092,14 @@ class SessionUpdateNormalizer:
             return f"正在等待后台任务或定时检查（预计剩余约 {rem}s）"
         return "正在等待后台定时检查唤醒"
 
+    def scheduled_wait_info(self, now: float | None = None) -> tuple[str | None, float | None]:
+        cur = float(self._clock()) if now is None else float(now)
+        deadline = self.next_wait_deadline(cur)
+        if deadline is None:
+            return None, None
+        has_schedule = any(entry.get("kind") == "schedule" for entry in self._scheduled_waits.values())
+        return ("schedule" if has_schedule else "tool"), max(0.0, float(deadline) - cur)
+
     def _sync_scheduled_wait(
         self,
         tid: str,
@@ -1118,6 +1139,8 @@ class SessionUpdateNormalizer:
                     "duration": window,
                     "grace": _SCHEDULE_WAIT_GRACE_SECONDS,
                 }
+            elif mapped_status != "ACTIVE":
+                self._scheduled_waits.pop(tid, None)
             return
         cmd_key = f"cmd:{tid}"
         if mapped_status == "ACTIVE":
@@ -1158,20 +1181,11 @@ class SessionUpdateNormalizer:
 
     def collect_subagent_tool_ids(self) -> list[str]:
         """Return toolCallIds of non-MCP subagent launches observed during this turn."""
-        ids: list[str] = []
-        for tid, snap in self._tool_snapshots.items():
-            if _is_mcp_tool_call(snap):
-                continue
-            raw_input = snap.get("rawInput") if isinstance(snap.get("rawInput"), dict) else {}
-            title_low = str(snap.get("title") or "").strip().lower()
-            raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
-            if (
-                "invoke_subagent" in title_low
-                or "start_subagent" in title_low
-                or raw_tool in ("invoke_subagent", "start_subagent")
-            ):
-                ids.append(tid)
-        return ids
+        return [
+            tid
+            for tid, snap in self._tool_snapshots.items()
+            if _matches_builtin_tool(snap, ("invoke_subagent", "start_subagent"))
+        ]
 
     def emit_steer(self, prompt_text: str) -> list[dict[str, Any]]:
         self._flush_generation_burst()
@@ -1316,19 +1330,32 @@ class SessionUpdateNormalizer:
             },
         )
 
-    def emit_wait_heartbeat(self, detail: str) -> dict[str, Any]:
+    def emit_wait_heartbeat(
+        self,
+        detail: str,
+        *,
+        wait_kind: str | None = None,
+        wait_until: float | None = None,
+    ) -> dict[str, Any]:
         if self._wait_heartbeat_idx is None:
             self._wait_heartbeat_idx = self._alloc_idx()
-        return self._emit(
-            "step.update",
-            step={
-                "index": self._wait_heartbeat_idx,
-                "kind": "tool_call",
-                "state": "ACTIVE",
-                "tool": "agy_wait",
-                "detail": _bound_text(detail, 512),
-            },
-        )
+        step: dict[str, Any] = {
+            "index": self._wait_heartbeat_idx,
+            "kind": "tool_call",
+            "state": "ACTIVE",
+            "tool": "agy_wait",
+            "detail": _bound_text(detail, 512),
+        }
+        if wait_kind:
+            step["wait_kind"] = wait_kind
+        if isinstance(wait_until, (int, float)):
+            step["wait_until"] = float(wait_until)
+        return self._emit("step.update", step=step)
+
+    def close_wait_heartbeat(self) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        self._close_wait_heartbeat(events)
+        return events
 
     def _close_wait_heartbeat(self, events: list[dict[str, Any]]) -> None:
         if self._wait_heartbeat_idx is not None:
@@ -1671,6 +1698,12 @@ class SessionUpdateNormalizer:
             if isinstance(detail, str) and detail:
                 step["detail"] = _bound_text(detail, 512)
             events.append(self._emit("step.update", step=step))
+            if (
+                self._wait_heartbeat_idx is not None
+                and mapped_status != "ACTIVE"
+                and not self.has_outliving_background_work()
+            ):
+                self._close_wait_heartbeat(events)
             return events
 
         if kind == "plan":

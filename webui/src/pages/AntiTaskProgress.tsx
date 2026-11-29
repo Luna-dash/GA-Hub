@@ -7,10 +7,18 @@ import { CollapseToLatestButton } from '@/components/CollapseToLatestButton'
 import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
 
-type Step = components['schemas']['AntiStep'] & { image_path?: string | null }
+type Step = components['schemas']['AntiStep'] & { image_path?: string | null; wait_kind?: string | null; wait_until?: number | null }
 export type AntiEvent =
   | (Omit<components['schemas']['AntiMessageDelta'], 'step'> & { step?: Step | null })
   | (Omit<components['schemas']['AntiStepUpdate'], 'step'> & { step: Step })
+
+export interface AntiLiveWaitState {
+  kind: 'schedule' | 'task' | 'tool' | 'queued'
+  title: string
+  detail: string
+  waitUntilMs: number | null
+  source: 'heartbeat' | 'tool' | 'run'
+}
 
 type TimelineStep = Omit<Step, 'text_delta'> & { description: string; image_path?: string | null }
 
@@ -20,6 +28,12 @@ const toolLabels = new Map([
   ['replace_file_content', '修改文件'], ['multi_replace_file_content', '批量修改文件'],
   ['write_to_file', '写入文件'], ['runtime_notice', '运行时提示'],
   ['user_steer', '运行中插话纠偏'],
+  ['agy_wait', '后台等待'],
+  ['schedule', '定时调度'],
+  ['manage_task', '后台任务'],
+  ['invoke_subagent', '子智能体'],
+  ['start_subagent', '子智能体'],
+  ['command_status', '命令状态'],
 ])
 
 function stepLabel(step: TimelineStep) {
@@ -99,6 +113,79 @@ function collectEvents(events: AntiEvent[] = []) {
   return { steps: [...steps.values()], partial, progressMessages }
 }
 
+function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
+  const tool = (step.tool || '').trim().toLowerCase()
+  if (tool.includes('schedule')) {
+    return {
+      kind: 'schedule',
+      title: '正在设置定时等待',
+      detail: step.detail?.trim() || '等待后台定时器唤醒…',
+      waitUntilMs: null,
+      source: 'tool',
+    }
+  }
+  if (tool.includes('subagent')) {
+    return {
+      kind: 'task',
+      title: '等待子智能体返回',
+      detail: step.detail?.trim() || '子智能体正在执行后台任务…',
+      waitUntilMs: null,
+      source: 'tool',
+    }
+  }
+  if (tool.includes('run_command') || tool.includes('command_status') || step.kind === 'execute' || Boolean(step.command)) {
+    return {
+      kind: 'tool',
+      title: '正在执行命令',
+      detail: step.command?.trim() || step.detail?.trim() || '等待命令执行完成…',
+      waitUntilMs: null,
+      source: 'tool',
+    }
+  }
+  return null
+}
+
+export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | null {
+  // 1. Explicit active `agy_wait` heartbeat takes highest precedence; if closed (`DONE`) or superseded by newer live output, it disappears cleanly.
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool !== 'agy_wait') continue
+    if (step.state !== 'ACTIVE') break
+    const hasNewerStreaming = steps
+      .slice(i + 1)
+      .some(later => later.state === 'ACTIVE' && (later.kind === 'thought' || later.kind === 'agent_response'))
+    if (hasNewerStreaming) return null
+    const kind: AntiLiveWaitState['kind'] =
+      step.wait_kind === 'schedule' ? 'schedule' : step.wait_kind === 'task' ? 'task' : 'tool'
+    const title =
+      kind === 'schedule' ? '定时唤醒等待' : kind === 'task' ? '后台任务等待' : '后台工具等待'
+    const waitUntilMs =
+      typeof step.wait_until === 'number' && Number.isFinite(step.wait_until)
+        ? step.wait_until * 1000
+        : null
+    return {
+      kind,
+      title,
+      detail: step.detail?.trim() || '正在等待后台任务完成…',
+      waitUntilMs,
+      source: 'heartbeat',
+    }
+  }
+
+  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming, surface it cleanly.
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool === 'agy_wait') continue
+    if (step.state === 'ACTIVE' && (step.kind === 'thought' || step.kind === 'agent_response')) {
+      return null
+    }
+    if (step.state === 'ACTIVE') {
+      return classifyWaitTool(step)
+    }
+  }
+  return null
+}
+
 function splitDescriptionParagraphs(text: string): string[] {
   return text
     .replace(/\r\n?/g, '\n')
@@ -151,7 +238,7 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, children }: {
+export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -159,7 +246,8 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   onEventsChanged: () => void
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
-  children: (partial: string, progressMessages: string[]) => ReactNode
+  onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
+  children: (partial: string, progressMessages: string[], liveWait: AntiLiveWaitState | null) => ReactNode
 }) {
   const [open, setOpen] = useState(false)
   const [collapseVersion, setCollapseVersion] = useState(0)
@@ -189,9 +277,11 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   const onEventsChangedRef = useRef(onEventsChanged)
   const onApprovalRequestedRef = useRef(onApprovalRequested)
   const onStreamEndedRef = useRef(onStreamEnded)
+  const onWaitStateChangeRef = useRef(onWaitStateChange)
   onEventsChangedRef.current = onEventsChanged
   onApprovalRequestedRef.current = onApprovalRequested
   onStreamEndedRef.current = onStreamEnded
+  onWaitStateChangeRef.current = onWaitStateChange
 
   useEffect(() => {
     setStreamEvents([])
@@ -265,21 +355,26 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     if (active || startedLive) onEventsChangedRef.current()
   }, [events, active, startedLive])
   const { steps, partial, progressMessages } = useMemo(() => collectEvents(events), [events])
-  const latest = steps.at(-1)
+  const liveWait = useMemo(() => (active ? deriveLiveWaitState(steps) : null), [active, steps])
+  useEffect(() => {
+    onWaitStateChangeRef.current?.(liveWait)
+  }, [liveWait])
+  const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
+  const latest = visibleSteps.at(-1)
 
   return <>
     <details ref={detailsRef} className="group mb-2.5 text-xs text-ink-muted" onToggle={event => setOpen(event.currentTarget.open)}>
       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
         <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
         <span className="shrink-0 whitespace-nowrap">{open ? '收起任务过程' : '查看任务过程'}</span>
-        {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : '等待步骤事件…'}</span>}
-        {steps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {steps.length} 步</span>}
-        {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', steps.length === 0 && 'ml-auto')} />}
+        {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : liveWait ? liveWait.title : '等待步骤事件…'}</span>}
+        {visibleSteps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {visibleSteps.length} 步</span>}
+        {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', visibleSteps.length === 0 && 'ml-auto')} />}
       </summary>
       {(open || startedLive) && <div className="mt-1.5 space-y-2 px-1 py-1">
         {isError && <p role="alert">过程记录加载失败。<button type="button" className="ga-btn-link ml-2" onClick={() => void refetch()}>重试</button></p>}
-        {steps.length > 0 ? <ol className="space-y-2" aria-label="任务步骤">
-          {steps.map(step => {
+        {visibleSteps.length > 0 ? <ol className="space-y-2" aria-label="任务步骤">
+          {visibleSteps.map(step => {
             const label = stepLabel(step)
             const isNotice = step.tool === 'runtime_notice'
             const isSteer = step.kind === 'user_steer'
@@ -372,6 +467,6 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     </details>
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {children(partial, progressMessages)}
+    {children(partial, progressMessages, liveWait)}
   </>
 }
