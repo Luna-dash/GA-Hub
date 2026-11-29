@@ -161,7 +161,7 @@ def release_instance_lock(handle):
 
 _STEP_KEYS = ('index', 'kind', 'state', 'tool', 'duration_seconds', 'text_delta', 'detail', 'command', 'exit_code', 'diff')
 _USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens')
-_SESSION_KEYS = ('id', 'project', 'title', 'updated_at', 'active_run_id', 'acp_connected', 'has_conversation')
+_SESSION_KEYS = ('id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id', 'last_outcome', 'acp_connected', 'has_conversation')
 _APPROVAL_KEYS = ('id', 'title', 'details', 'diff', 'prompt_type', 'allow_always', 'security_warning', 'question')
 _QUOTA_KEYS = ('model_group', 'display_name', 'status', 'cooldown_remaining_seconds',
                'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct')

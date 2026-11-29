@@ -74,7 +74,7 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
             chat_runs.append(body)
             return web.json_response({'run_id': 'c-run-1', 'accepted': True})
         app.router.add_post('/api/sessions/s1/runs', submit_chat)
-        agy_session = {'id': 'a1', 'title': 'Agy', 'project': 'test'}
+        agy_session = {'id': 'a1', 'title': 'Agy', 'project': 'test', 'completed_run_id': 'run-prev', 'last_outcome': 'completed', 'last_error': 'internal diagnostic'}
         agy_runs = []
         approval = {"id": "a" * 32, "title": "Edit note", "details": "note.txt"}
         daemon = {'state': 'stopped', 'managed': None, 'active_count': None}
@@ -320,9 +320,14 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status, 200, await r.text())
                     self.assertEqual((await r.json())[0]['model_group'], 'gemini-4')
                     history = '/api/agy/sessions/a1/runs?view=compact&limit=40'
-                    for path in ('/api/agy/sessions', history):
-                        r = await client.get('/d/' + device + path, headers=auth)
-                        self.assertEqual(r.status, 200, await r.text())
+                    r = await client.get('/d/' + device + '/api/agy/sessions', headers=auth)
+                    self.assertEqual(r.status, 200, await r.text())
+                    sess_rows = await r.json()
+                    self.assertEqual(sess_rows[0]['completed_run_id'], 'run-prev')
+                    self.assertEqual(sess_rows[0]['last_outcome'], 'completed')
+                    self.assertNotIn('last_error', sess_rows[0])
+                    r = await client.get('/d/' + device + history, headers=auth)
+                    self.assertEqual(r.status, 200, await r.text())
 
                     # Protocol v2 Agy SSE live stream over WS
                     agy_ws = await client.ws_connect('/d/' + device + '/api/agy/sessions/a1/runs/run-1/live?after=0', headers=auth)
