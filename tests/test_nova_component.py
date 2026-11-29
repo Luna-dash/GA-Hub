@@ -266,6 +266,17 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
             if path == '/sessions/s1/reset':
                 return {'id': 's1', 'project': 'demo', 'title': 'Demo',
                         'acp_connected': False, 'has_conversation': True, 'workspace': 'C:/secret'}
+            if path == '/sessions/s1/runs' and method == 'GET':
+                return [{
+                    'id': 'r1', 'status': 'success', 'operation': 'op-1', 'prompt': 'hi', 'answer': 'done',
+                    'error': None, 'error_detail': 'detail-note', 'model': 'm0', 'effective_model': 'm1',
+                    'fallback_notice': '已回退至 m1', 'mode': 'plan', 'permission_mode': 'approval-required',
+                    'created_at': '2026-11-29T00:00:00Z', 'started_at': '2026-11-29T00:00:01Z',
+                    'finished_at': '2026-11-29T00:00:05Z',
+                    'progress_messages': ['阶段一', '  ', '阶段二'],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5, 'model_calls': 2, 'generation_ms': 4000, 'cost': 99},
+                    'secret_workspace': 'C:/should-not-leak',
+                }]
             if path == '/sessions/s1/runs' and method == 'POST':
                 return {'id': 'r1', 'status': 'running', 'prompt': 'hi', 'mode': 'accept-edits',
                         'permission_mode': payload.get('permission_mode')}
@@ -336,6 +347,17 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         r_evt = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/runs/r1/events?after=0', headers=headers))
         evts = json.loads(r_evt.text)
         self.assertEqual(evts[0]['step'], {'index': 0, 'kind': 'tool_call', 'state': 'DONE', 'tool': 'read_file'})
+
+        r_runs = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/runs?view=compact&limit=40', headers=headers))
+        runs_page = json.loads(r_runs.text)
+        item = runs_page['items'][0]
+        self.assertEqual(item['progress_messages'], ['阶段一', '阶段二'])
+        self.assertEqual(item['effective_model'], 'm1')
+        self.assertEqual(item['fallback_notice'], '已回退至 m1')
+        self.assertEqual(item['error_detail'], 'detail-note')
+        self.assertEqual(item['operation'], 'op-1')
+        self.assertEqual(item['usage'], {'input_tokens': 10, 'output_tokens': 5, 'model_calls': 2, 'generation_ms': 4000})
+        self.assertNotIn('secret_workspace', item)
 
     async def test_agy_session_create_does_not_poison_chat_submit_on_same_connector(self):
         from aiohttp import streams, web

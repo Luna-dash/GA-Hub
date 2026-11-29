@@ -171,7 +171,12 @@ def release_instance_lock(handle):
 
 
 _STEP_KEYS = ('index', 'kind', 'state', 'tool', 'duration_seconds', 'text_delta', 'detail', 'command', 'exit_code', 'diff')
-_USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens')
+_RUN_KEYS = (
+    'id', 'status', 'operation', 'prompt', 'answer', 'error', 'error_detail',
+    'model', 'effort', 'effective_model', 'fallback_notice', 'mode',
+    'permission_mode', 'created_at', 'started_at', 'finished_at',
+)
+_USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'model_calls', 'generation_ms')
 _SESSION_KEYS = ('id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id', 'last_outcome', 'acp_connected', 'has_conversation')
 _APPROVAL_KEYS = ('id', 'title', 'details', 'diff', 'prompt_type', 'allow_always', 'security_warning', 'question')
 _QUOTA_KEYS = ('model_group', 'display_name', 'status', 'cooldown_remaining_seconds',
@@ -622,7 +627,11 @@ class LocalGateway(gateway.Gateway):
         data = await self.anti_json(method, upstream, payload, **({"action": "approve-agy"} if action == "/approval" else {}))
 
         def public_run(row):
-            out = {k: row[k] for k in ('id', 'status', 'prompt', 'answer', 'error', 'created_at', 'mode', 'permission_mode') if k in row}
+            out = {k: row[k] for k in _RUN_KEYS if k in row}
+            if isinstance(row.get('progress_messages'), list):
+                msgs = [m for m in row['progress_messages'] if isinstance(m, str) and m.strip()]
+                if msgs:
+                    out['progress_messages'] = msgs
             usage = _public_dict(row.get('usage'), _USAGE_KEYS)
             if usage:
                 out['usage'] = usage
