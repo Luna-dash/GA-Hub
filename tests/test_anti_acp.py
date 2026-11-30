@@ -1896,5 +1896,115 @@ def test_disk_tracker_daemons_kill_read_json_and_terminal_reply(tmp_path):
     assert snap7.subagent_stop_step == 8
 
 
+def test_collect_send_message_and_awakened_subagents_at_work(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "11111111-1111-1111-1111-111111111111"
+    child = "22222222-2222-2222-2222-222222222222"
+    p_msg = app_dir / "brain" / root / ".system_generated" / "messages"
+    p_sub = app_dir / "brain" / root / ".system_generated" / "subagents"
+    p_logs = app_dir / "brain" / root / ".system_generated" / "logs"
+    c_msg = app_dir / "brain" / child / ".system_generated" / "messages"
+    for d in (p_msg, p_sub, p_logs, c_msg):
+        d.mkdir(parents=True)
+
+    # Prior turn: child spawned at step 5, already reported in parent inbox, and server restarted at step 8.
+    (p_sub / f"{child}.json").write_text(
+        json.dumps({"conversationId": child, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 5}),
+        encoding="utf-8",
+    )
+    (p_msg / "turn1_reply.json").write_text(json.dumps({"sender": child, "content": "turn1 done"}), encoding="utf-8")
+    transcript = p_logs / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "content": "[Message] sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert proto.inspect_session_subagents_on_disk(app_dir, root) == (False, False)
+
+    # New turn starts: normalizer sees send_message waking `child`.
+    norm = proto.SessionUpdateNormalizer()
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-wake-1",
+        "kind": "other",
+        "title": "send_message",
+        "status": "completed",
+        "rawInput": {"Recipient": child, "Message": "do phase 2"},
+    })
+    send_tids, send_recips = norm.collect_send_message_calls()
+    assert send_tids == ["tc-wake-1"]
+    assert send_recips == {child}
+
+    tracker = proto.DiskTaskActivityTracker(app_dir, root)
+    tracker.prepare()
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 9,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "send_message", "args": {"Recipient": child, "Message": "do phase 2"}}],
+        }) + "\n")
+    snap1 = tracker.poll()
+    assert child in snap1.awakened_subagents
+    assert proto.read_awakened_subagents_at_work(
+        app_dir,
+        root,
+        send_tool_call_ids=send_tids,
+        send_recipients=send_recips,
+        disk_awakened=snap1.awakened_subagents,
+        turn_reported_senders=snap1.turn_reported_subagents,
+        killed_subagents=snap1.killed_subagents,
+    ) == [child]
+    assert proto.inspect_session_subagents_on_disk(app_dir, root) == (True, True)
+
+    # Child writes fresh inbox reply during this turn -> no longer working (now standby).
+    (p_msg / "turn2_reply.json").write_text(json.dumps({"sender": child, "content": "phase 2 done"}), encoding="utf-8")
+    snap2 = tracker.poll()
+    assert child not in snap2.awakened_subagents
+    assert child in snap2.turn_reported_subagents
+    assert proto.read_awakened_subagents_at_work(
+        app_dir,
+        root,
+        send_tool_call_ids=send_tids,
+        send_recipients=send_recips,
+        disk_awakened=snap2.awakened_subagents,
+        turn_reported_senders=snap2.turn_reported_subagents,
+        killed_subagents=snap2.killed_subagents,
+    ) == []
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 10,
+            "type": "SYSTEM_MESSAGE",
+            "content": f"[Message] sender={child} priority=MESSAGE_PRIORITY_HIGH content=phase 2 done",
+        }) + "\n")
+    assert proto.inspect_session_subagents_on_disk(app_dir, root) == (True, False)
+
+    # Second send_message in same turn supersedes the turn report.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 11,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "send_message", "args": {"Recipient": child, "Message": "phase 3"}}],
+        }) + "\n")
+    snap3 = tracker.poll()
+    assert child in snap3.awakened_subagents
+    assert child not in snap3.turn_reported_subagents
+    assert proto.read_awakened_subagents_at_work(
+        app_dir,
+        root,
+        send_tool_call_ids=send_tids,
+        send_recipients=send_recips,
+        disk_awakened=snap3.awakened_subagents,
+        turn_reported_senders=snap3.turn_reported_subagents,
+        killed_subagents=snap3.killed_subagents,
+    ) == [child]
+
+
 
 

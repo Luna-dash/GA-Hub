@@ -5043,3 +5043,292 @@ def test_loop1_disk_settled_fallback_and_boost_subagent_hold_safety(tmp_path, mo
     mgr.shutdown()
 
 
+def test_send_message_awakened_subagent_holds_loop1_and_preserves_last_activity(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.25)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 1.5)
+    monkeypatch.setattr(agy_runtime, "LOOP1_DISK_SETTLE_GRACE", 0.12)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 5.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 5.0)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    def _make_fake_send(worker_obj, reqs_list, sent_ev):
+        def _send(frame):
+            method = frame.get("method")
+            if method == "session/prompt":
+                reqs_list.append(frame["id"])
+                sent_ev.set()
+            elif "id" in frame and method is not None:
+                with worker_obj._rpc_lock:
+                    entry = worker_obj._pending_rpcs.pop(frame["id"], None)
+                if entry is not None:
+                    entry[1]["result"] = {}
+                    entry[0].set()
+        return _send
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+
+    # Case 1: send_message wakes an existing SUBAGENT_STATE_ALIVE child from an earlier turn;
+    # parent emits DONE text with no prompt response yet -> Loop 1 MUST hold past LOOP1_DISK_SETTLE_GRACE.
+    sid_1 = "99999999-9999-9999-9999-999999999999"
+    child_1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    t_1 = app_dir / "brain" / sid_1 / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_1 = app_dir / "brain" / sid_1 / ".system_generated" / "subagents" / f"{child_1}.json"
+    p_msg_1 = app_dir / "brain" / sid_1 / ".system_generated" / "messages"
+    c_msg_1 = app_dir / "brain" / child_1 / ".system_generated" / "messages"
+    c_t_1 = app_dir / "brain" / child_1 / ".system_generated" / "logs" / "transcript.jsonl"
+    for d in (t_1.parent, sub_1.parent, p_msg_1, c_msg_1, c_t_1.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    t_1.write_text("", encoding="utf-8")
+    c_t_1.write_text("", encoding="utf-8")
+    sub_1.write_text(json.dumps({"conversationId": child_1, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1}), encoding="utf-8")
+    (p_msg_1 / "old_reply.json").write_text(json.dumps({"sender": child_1, "content": "old"}), encoding="utf-8")
+    (c_msg_1 / "launch.json").write_text(json.dumps({
+        "sender": sid_1,
+        "sourceMetadata": {"tool": {"conversationId": sid_1, "toolCall": {"id": "tc-old-launch", "name": "invoke_subagent"}}},
+    }), encoding="utf-8")
+
+    w1 = mgr.get_worker(str(db), "default", "s-wake-sub", tmp_path)
+    w1.acp_session_id = sid_1
+    w1.init_result = {"agentInfo": {"version": "1.5.14"}}
+    w1.setup_result = {"sessionId": sid_1}
+    w1.proc = SimpleNamespace(pid=7901, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(w1, "ensure_started", lambda **kw: sid_1)
+    reqs_1: list[int] = []
+    sent_1 = threading.Event()
+    monkeypatch.setattr(w1, "_send_frame", _make_fake_send(w1, reqs_1, sent_1))
+    box_1: dict = {}
+    mgr.register_turn(db, "r-wake-1", w1)
+    th_1 = threading.Thread(
+        target=lambda: box_1.setdefault("result", w1.run_turn(
+            run_id="r-wake-1", prompt_text="continue subagent", model="gemini-4-hydrogen-high",
+            effort="high", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    th_1.start()
+    try:
+        assert sent_1.wait(2.0)
+        w1._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-send-1",
+                "kind": "other",
+                "title": "send_message",
+                "status": "completed",
+                "rawInput": {"Recipient": child_1, "Message": "keep going"},
+            }
+        })
+        w1._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已通知子代理继续"}}
+        })
+        with t_1.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "已通知子代理继续",
+            }) + "\n")
+        # Child runs silently across 2.5x LOOP1_DISK_SETTLE_GRACE & >1.4x INACTIVITY_TIMEOUT while writing progress ticks.
+        for step in range(8):
+            time.sleep(0.05)
+            with c_t_1.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": step + 1, "type": "GENERIC"}) + "\n")
+            assert th_1.is_alive(), f"Loop 1 prematurely killed turn at tick {step}"
+
+        # Child reports back -> parent emits final reply and settles cleanly.
+        (p_msg_1 / "new_reply.json").write_text(json.dumps({"sender": child_1, "content": "phase 2 done"}), encoding="utf-8")
+        w1._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "子代理续跑完成"}}
+        })
+        with w1._rpc_lock:
+            e1 = w1._pending_rpcs.pop(reqs_1[0], None)
+        assert e1 is not None
+        e1[1]["result"] = {"stopReason": "end_turn"}
+        e1[0].set()
+        if len(e1) > 2 and e1[2] is not None:
+            e1[2].set()
+        th_1.join(timeout=1.5)
+        assert not th_1.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-wake-1")
+
+    assert box_1["result"]["status"] == "success"
+    assert "子代理续跑完成" in box_1["result"]["answer"]
+    assert w1._dirty is False
+    mgr.shutdown()
+
+
+def test_runtime_temp_dir_protection_across_sibling_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    agy_profile.ensure_workspace_ready()
+    temp_a = agy_profile.make_runtime_temp_dir(agy_profile.WORKSPACE_LOCK_ID)
+    agy_profile.register_runtime_temp_dir(temp_a)
+    cert_a = temp_a / "exebox-cert-test.crt"
+    cert_a.write_text("cert", encoding="utf-8")
+
+    stale_dead = agy_profile.workspace_runtime_temp_root() / "run-deadbeef"
+    stale_dead.mkdir(parents=True, exist_ok=True)
+    (stale_dead / "old.txt").write_text("stale", encoding="utf-8")
+
+    try:
+        # Sibling session prepares workspace -> dead leftover disappears, active temp_a stays intact!
+        agy_profile.prepare_workspace("default")
+        assert not stale_dead.exists()
+        assert cert_a.is_file()
+    finally:
+        agy_profile.retire_runtime_temp_dir(temp_a)
+    assert not temp_a.exists()
+
+
+def test_idle_reaper_skips_workers_with_live_subagents_and_loop2_exits_on_eof(tmp_path, monkeypatch):
+    import io
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    # Worker with active unreported subagent MUST NOT be reaped or evicted.
+    sid_busy = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    child_busy = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    (app_dir / "brain" / sid_busy / ".system_generated" / "subagents").mkdir(parents=True, exist_ok=True)
+    (app_dir / "brain" / sid_busy / ".system_generated" / "subagents" / f"{child_busy}.json").write_text(
+        json.dumps({"conversationId": child_busy, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1}),
+        encoding="utf-8",
+    )
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0.05, max_idle_workers=1, reaper_interval=3600)
+    try:
+        w_busy = mgr.get_worker("db", "default", "s-busy", tmp_path)
+        w_busy.acp_session_id = sid_busy
+        w_busy.last_used = time.monotonic() - 10.0
+
+        w_plain1 = mgr.get_worker("db", "default", "s-plain1", tmp_path)
+        w_plain1.last_used = time.monotonic() - 10.0
+
+        w_plain2 = mgr.get_worker("db", "default", "s-plain2", tmp_path)
+        w_plain2.last_used = time.monotonic()
+
+        reaped = mgr.reap_idle_workers()
+        assert reaped == 1
+        assert w_busy._closed is False
+        assert w_plain1._closed is True
+        assert w_plain2._closed is False
+    finally:
+        mgr.shutdown()
+
+    # Loop 2 waiting on live unreported subagent exits promptly when _read_loop hits EOF.
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 30.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+
+    sid_eof = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+    child_eof = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+    t_eof = app_dir / "brain" / sid_eof / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_eof = app_dir / "brain" / sid_eof / ".system_generated" / "subagents" / f"{child_eof}.json"
+    p_msg_eof = app_dir / "brain" / sid_eof / ".system_generated" / "messages"
+    c_msg_eof = app_dir / "brain" / child_eof / ".system_generated" / "messages"
+    for d in (t_eof.parent, sub_eof.parent, p_msg_eof, c_msg_eof):
+        d.mkdir(parents=True, exist_ok=True)
+    t_eof.write_text("", encoding="utf-8")
+    sub_eof.write_text(json.dumps({"conversationId": child_eof, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1}), encoding="utf-8")
+    (c_msg_eof / "launch.json").write_text(json.dumps({
+        "sender": sid_eof,
+        "sourceMetadata": {"tool": {"conversationId": sid_eof, "toolCall": {"id": "tc-eof-sub", "name": "invoke_subagent"}}},
+    }), encoding="utf-8")
+
+    mgr2 = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db2 = tmp_path / "sessions2.db"
+    w_eof = mgr2.get_worker(str(db2), "default", "s-eof", tmp_path)
+    w_eof.acp_session_id = sid_eof
+    w_eof.init_result = {"agentInfo": {"version": "1.5.14"}}
+    w_eof.setup_result = {"sessionId": sid_eof}
+    w_eof.proc = SimpleNamespace(pid=7902, stdin=None, stdout=io.StringIO(""), poll=lambda: 1)
+    monkeypatch.setattr(w_eof, "ensure_started", lambda **kw: sid_eof)
+
+    reqs_eof: list[int] = []
+    sent_eof = threading.Event()
+
+    def fake_send_eof(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            reqs_eof.append(frame["id"])
+            sent_eof.set()
+        elif "id" in frame and method is not None:
+            with w_eof._rpc_lock:
+                entry = w_eof._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(w_eof, "_send_frame", fake_send_eof)
+    box_eof: dict = {}
+    mgr2.register_turn(db2, "r-eof", w_eof)
+    th_eof = threading.Thread(
+        target=lambda: box_eof.setdefault("result", w_eof.run_turn(
+            run_id="r-eof", prompt_text="spawn", model="gemini-4-hydrogen-high",
+            effort="high", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    th_eof.start()
+    try:
+        assert sent_eof.wait(2.0)
+        w_eof._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-eof-sub",
+                "kind": "other",
+                "title": "invoke_subagent",
+                "status": "completed",
+                "rawInput": {"TypeName": "research"},
+            }
+        })
+        w_eof._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已派发子代理"}}
+        })
+        with t_eof.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "已派发子代理"}) + "\n")
+        with w_eof._rpc_lock:
+            e_eof = w_eof._pending_rpcs.pop(reqs_eof[0], None)
+        assert e_eof is not None
+        e_eof[1]["result"] = {"stopReason": "end_turn"}
+        e_eof[0].set()
+        if len(e_eof) > 2 and e_eof[2] is not None:
+            e_eof[2].set()
+
+        time.sleep(0.1)
+        assert th_eof.is_alive()
+        # Simulate underlying agy acp stdout closing unexpectedly -> _read_loop exits on EOF.
+        w_eof._read_loop(w_eof.proc)
+        th_eof.join(timeout=1.5)
+        assert not th_eof.is_alive()
+    finally:
+        mgr2.unregister_turn(db2, "r-eof")
+
+    assert w_eof._dirty is True
+    assert "断开连接" in (box_eof["result"].get("fallback_notice") or "")
+    mgr2.shutdown()
+
+

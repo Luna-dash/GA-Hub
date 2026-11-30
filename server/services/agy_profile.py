@@ -1029,6 +1029,62 @@ def system_proxy_env(env: dict[str, str]) -> dict[str, str]:
     return result
 
 
+_RUNTIME_TEMP_OWNER_FILE = ".ga-hub-owner.pid"
+_runtime_temp_lock = threading.Lock()
+_active_runtime_temp_dirs: set[Path] = set()
+
+
+def _normalize_temp_path(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return path
+
+
+def register_runtime_temp_dir(temp_dir: Path | None) -> None:
+    """Mark a runtime temp directory active so concurrent workspace setup cannot sweep it."""
+    if temp_dir is None:
+        return
+    normalized = _normalize_temp_path(temp_dir)
+    with _runtime_temp_lock:
+        _active_runtime_temp_dirs.add(normalized)
+    try:
+        temp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (temp_dir / _RUNTIME_TEMP_OWNER_FILE).write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def unregister_runtime_temp_dir(temp_dir: Path | None) -> None:
+    """Release an active runtime temp directory registration."""
+    if temp_dir is None:
+        return
+    normalized = _normalize_temp_path(temp_dir)
+    with _runtime_temp_lock:
+        _active_runtime_temp_dirs.discard(normalized)
+
+
+def retire_runtime_temp_dir(temp_dir: Path | None) -> None:
+    """Unregister and remove a single worker runtime temp directory."""
+    if temp_dir is None:
+        return
+    unregister_runtime_temp_dir(temp_dir)
+    shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _runtime_temp_dir_in_use(entry: Path) -> bool:
+    normalized = _normalize_temp_path(entry)
+    with _runtime_temp_lock:
+        if normalized in _active_runtime_temp_dirs:
+            return True
+    try:
+        raw_pid = (entry / _RUNTIME_TEMP_OWNER_FILE).read_text(encoding="utf-8").strip()
+        owner_pid = int(raw_pid)
+    except (OSError, ValueError):
+        return False
+    return owner_pid != os.getpid() and _is_pid_alive(owner_pid)
+
+
 def retire_runtime_temp_dirs(temp_root: Path) -> None:
     """Reclaim leftover per-process unpacked agy temp directories asynchronously on launch."""
     try:
@@ -1036,6 +1092,8 @@ def retire_runtime_temp_dirs(temp_root: Path) -> None:
             return
         for entry in list(temp_root.iterdir()):
             if entry.is_dir() and (entry.name.startswith("run-") or entry.name.startswith(_RETIRED_TEMP_PREFIX)):
+                if _runtime_temp_dir_in_use(entry):
+                    continue
                 shutil.rmtree(entry, ignore_errors=True)
     except OSError:
         log.debug("Failed to sweep leftover agy runtime temp directories", exc_info=True)

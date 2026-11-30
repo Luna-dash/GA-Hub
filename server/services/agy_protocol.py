@@ -1240,6 +1240,22 @@ class SessionUpdateNormalizer:
             if _matches_builtin_tool(snap, ("invoke_subagent", "start_subagent"))
         ]
 
+    def collect_send_message_calls(self) -> tuple[list[str], set[str]]:
+        """Return (toolCallIds, recipient conversationIds) for `send_message` calls in this turn."""
+        call_ids: list[str] = []
+        recipients: set[str] = set()
+        for tid, snap in self._tool_snapshots.items():
+            if not _matches_builtin_tool(snap, ("send_message",)):
+                continue
+            call_ids.append(tid)
+            raw_input = snap.get("rawInput") if isinstance(snap.get("rawInput"), dict) else {}
+            recipient = raw_input.get("Recipient") or raw_input.get("recipient")
+            if isinstance(recipient, str):
+                cleaned = recipient.strip()
+                if cleaned and _NATIVE_ID_RE.fullmatch(cleaned):
+                    recipients.add(cleaned)
+        return call_ids, recipients
+
     def emit_steer(self, prompt_text: str) -> list[dict[str, Any]]:
         self._flush_generation_burst()
         self.clear_llm_wait()
@@ -3365,19 +3381,14 @@ def has_pending_reply_on_disk(app_data_dir: Path, session_id: str) -> bool:
     return False
 
 
-def read_detached_children_at_work(
+def _iter_live_subagent_records(
     app_data_dir: Path,
     root_session_id: str,
-    tool_call_ids: set[str] | list[str] | tuple[str, ...],
-    *,
-    extra_reported_senders: set[str] | frozenset[str] | None = None,
-    killed_subagents: set[str] | frozenset[str] | None = None,
-    stop_before_step: int | None = None,
-) -> list[str]:
-    """Mirror `readAntigravityChildrenAtWork`: return subagent call IDs with live unreported children."""
-    if not tool_call_ids or not _NATIVE_ID_RE.fullmatch(root_session_id):
+    killed_set: set[str] | frozenset[str] = frozenset(),
+) -> list[tuple[str, dict[str, Any]]]:
+    """Load non-terminal subagent metadata records for `root_session_id`."""
+    if not _NATIVE_ID_RE.fullmatch(root_session_id):
         return []
-    target_ids = set(tool_call_ids)
     sub_dir = ("brain", root_session_id, ".system_generated", "subagents")
     children_dir = _resolve_managed_path(app_data_dir, sub_dir, "directory")
     if children_dir is None:
@@ -3393,16 +3404,9 @@ def read_detached_children_at_work(
     ]
     if not child_ids or len(child_ids) > _MAX_DETACHED_CHILDREN:
         return []
-    parent_inbox = _read_inbox_messages(app_data_dir, root_session_id)
-    if parent_inbox is None:
-        return []
-    reported_senders = {str(m.get("sender")) for m in parent_inbox if isinstance(m.get("sender"), str)}
-    if extra_reported_senders:
-        reported_senders.update(extra_reported_senders)
-    killed_set = set(killed_subagents) if killed_subagents else set()
-    at_work: list[str] = []
+    records: list[tuple[str, dict[str, Any]]] = []
     for child_id in child_ids:
-        if child_id in reported_senders or child_id in killed_set:
+        if child_id in killed_set:
             continue
         sub_file = _resolve_managed_path(app_data_dir, (*sub_dir, f"{child_id}.json"), "file")
         if sub_file is None or sub_file[1].st_size > _MAX_STEP_BYTES:
@@ -3418,6 +3422,37 @@ def read_detached_children_at_work(
             continue
         state = record.get("state")
         if state is not None and state not in ("", "SUBAGENT_STATE_ALIVE", "SUBAGENT_STATE_RUNNING"):
+            continue
+        records.append((child_id, record))
+    return records
+
+
+def read_detached_children_at_work(
+    app_data_dir: Path,
+    root_session_id: str,
+    tool_call_ids: set[str] | list[str] | tuple[str, ...],
+    *,
+    extra_reported_senders: set[str] | frozenset[str] | None = None,
+    killed_subagents: set[str] | frozenset[str] | None = None,
+    stop_before_step: int | None = None,
+) -> list[str]:
+    """Mirror `readAntigravityChildrenAtWork`: return subagent call IDs with live unreported children."""
+    if not tool_call_ids or not _NATIVE_ID_RE.fullmatch(root_session_id):
+        return []
+    target_ids = set(tool_call_ids)
+    killed_set = set(killed_subagents) if killed_subagents else set()
+    live_records = _iter_live_subagent_records(app_data_dir, root_session_id, killed_set)
+    if not live_records:
+        return []
+    parent_inbox = _read_inbox_messages(app_data_dir, root_session_id)
+    if parent_inbox is None:
+        return []
+    reported_senders = {str(m.get("sender")) for m in parent_inbox if isinstance(m.get("sender"), str)}
+    if extra_reported_senders:
+        reported_senders.update(extra_reported_senders)
+    at_work: list[str] = []
+    for child_id, record in live_records:
+        if child_id in reported_senders:
             continue
         if stop_before_step is not None:
             spawn_step = record.get("spawnStepIndex")
@@ -3441,6 +3476,240 @@ def read_detached_children_at_work(
                 if isinstance(call_id, str) and call_id in target_ids:
                     at_work.append(call_id)
     return at_work
+
+
+def read_awakened_subagents_at_work(
+    app_data_dir: Path,
+    root_session_id: str,
+    *,
+    send_tool_call_ids: set[str] | list[str] | tuple[str, ...] = (),
+    send_recipients: set[str] | frozenset[str] = frozenset(),
+    disk_awakened: set[str] | frozenset[str] = frozenset(),
+    turn_reported_senders: set[str] | frozenset[str] = frozenset(),
+    killed_subagents: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Return live subagent conversationIds currently awakened by `send_message` and awaiting reply."""
+    if not _NATIVE_ID_RE.fullmatch(root_session_id):
+        return []
+    if not (send_tool_call_ids or send_recipients or disk_awakened):
+        return []
+    killed_set = set(killed_subagents) if killed_subagents else set()
+    live_records = _iter_live_subagent_records(app_data_dir, root_session_id, killed_set)
+    if not live_records:
+        return []
+    send_tid_set = set(send_tool_call_ids)
+    reported_set = set(turn_reported_senders)
+    disk_set = set(disk_awakened)
+    acp_recip_set = set(send_recipients)
+    working: list[str] = []
+    for child_id, _ in live_records:
+        if child_id in disk_set:
+            working.append(child_id)
+            continue
+        if child_id in reported_set:
+            continue
+        if child_id in acp_recip_set:
+            working.append(child_id)
+            continue
+        if not send_tid_set:
+            continue
+        child_inbox = _read_inbox_messages(app_data_dir, child_id)
+        if not child_inbox:
+            continue
+        for msg in child_inbox:
+            if msg.get("sender") != root_session_id:
+                continue
+            tool_meta = (msg.get("sourceMetadata") or {}).get("tool") if isinstance(msg.get("sourceMetadata"), dict) else None
+            if not isinstance(tool_meta, dict):
+                continue
+            meta_cid = tool_meta.get("conversationId")
+            if meta_cid is not None and meta_cid != root_session_id:
+                continue
+            call = tool_meta.get("toolCall")
+            if isinstance(call, dict) and call.get("name") == "send_message":
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id in send_tid_set:
+                    working.append(child_id)
+                    break
+    return working
+
+
+def _apply_subagent_transcript_step(
+    obj: dict[str, Any],
+    root_session_id: str,
+    *,
+    reported: set[str],
+    turn_reported: set[str] | None,
+    awakened: set[str],
+    revived: set[str] | None = None,
+    killed: set[str],
+    stop_step: int | None,
+) -> tuple[int | None, bool]:
+    """Update subagent tracking sets from one parsed transcript step.
+
+    Returns `(updated_stop_step, is_server_restart_marker)`.
+    """
+    step_type = obj.get("type")
+    raw_step = obj.get("step_index")
+    step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+    content = obj.get("content") or ""
+    if step_type == "SYSTEM_MESSAGE" and isinstance(content, str):
+        if _SERVER_RESTART_STOPPED_MARKER in content:
+            awakened.clear()
+            if revived is not None:
+                revived.clear()
+            next_stop = step_idx if step_idx is not None else (stop_step if stop_step is not None else 0)
+            return next_stop, True
+        for m in _SUBAGENT_SENDER_RE.finditer(content):
+            sender = m.group(1)
+            if (
+                sender != root_session_id
+                and sender != "system"
+                and _NATIVE_ID_RE.fullmatch(sender)
+                and f"{sender}/task-" not in content
+            ):
+                reported.add(sender)
+                if turn_reported is not None:
+                    turn_reported.add(sender)
+                awakened.discard(sender)
+        return stop_step, False
+    if step_type == "PLANNER_RESPONSE":
+        for call in obj.get("tool_calls") or ():
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "").strip().lower()
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            if name == "manage_subagents":
+                action = str(_unquote_transcript_arg(args.get("Action") or args.get("action") or "") or "").strip().lower()
+                if action == "kill_all":
+                    awakened.clear()
+                    if revived is not None:
+                        revived.clear()
+                    stop_step = step_idx if step_idx is not None else (stop_step if stop_step is not None else 0)
+                elif action == "kill":
+                    raw_cids = _unquote_transcript_arg(args.get("ConversationIds") or args.get("conversationIds"))
+                    if isinstance(raw_cids, list):
+                        for item in raw_cids:
+                            cid_str = str(item or "").strip()
+                            if cid_str and _NATIVE_ID_RE.fullmatch(cid_str):
+                                killed.add(cid_str)
+                                awakened.discard(cid_str)
+                                if revived is not None:
+                                    revived.discard(cid_str)
+            elif name == "send_message":
+                recip = str(_unquote_transcript_arg(args.get("Recipient") or args.get("recipient") or "") or "").strip()
+                if recip and _NATIVE_ID_RE.fullmatch(recip) and recip != root_session_id:
+                    awakened.add(recip)
+                    if revived is not None:
+                        revived.add(recip)
+                    reported.discard(recip)
+                    if turn_reported is not None:
+                        turn_reported.discard(recip)
+    return stop_step, False
+
+
+def inspect_session_subagents_on_disk(
+    app_data_dir: Path,
+    root_session_id: str,
+) -> tuple[bool, bool]:
+    """Return `(has_live_subagents, has_busy_subagents)` for idle reaper safety checks."""
+    if not _NATIVE_ID_RE.fullmatch(root_session_id):
+        return (False, False)
+    live_records = _iter_live_subagent_records(app_data_dir, root_session_id)
+    if not live_records:
+        return (False, False)
+
+    stop_step: int | None = None
+    killed_cids: set[str] = set()
+    reported_senders: set[str] = set()
+    awakened_cids: set[str] = set()
+    revived_cids: set[str] = set()
+    parent_inbox = _read_inbox_messages(app_data_dir, root_session_id) or []
+    for msg in parent_inbox:
+        sender = msg.get("sender")
+        if isinstance(sender, str) and sender:
+            reported_senders.add(sender)
+
+    t_res = _resolve_managed_path(
+        app_data_dir,
+        ("brain", root_session_id, ".system_generated", "logs", "transcript.jsonl"),
+        "file",
+    )
+    transcript_mtime_ns = 0
+    if t_res is not None and t_res[1].st_size > 0:
+        t_path, t_st = t_res
+        transcript_mtime_ns = int(getattr(t_st, "st_mtime_ns", int(t_st.st_mtime * 1e9)))
+        read_start = max(0, int(t_st.st_size) - _TRANSCRIPT_BYTE_CAP)
+        try:
+            with t_path.open("rb") as fh:
+                if read_start > 0:
+                    fh.seek(read_start)
+                chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
+            lines = chunk.splitlines()
+            if read_start > 0 and lines:
+                lines = lines[1:]
+            for raw_line in lines:
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                stop_step, _ = _apply_subagent_transcript_step(
+                    obj,
+                    root_session_id,
+                    reported=reported_senders,
+                    turn_reported=None,
+                    awakened=awakened_cids,
+                    revived=revived_cids,
+                    killed=killed_cids,
+                    stop_step=stop_step,
+                )
+        except OSError:
+            pass
+
+    if awakened_cids and transcript_mtime_ns > 0:
+        msg_dir = ("brain", root_session_id, ".system_generated", "messages")
+        inbox_resolved = _resolve_managed_path(app_data_dir, msg_dir, "directory")
+        if inbox_resolved is not None:
+            try:
+                names = [e for e in os.listdir(inbox_resolved[0]) if e.endswith(".json") and e != "read.json"]
+            except OSError:
+                names = []
+            for name in names[:_MAX_MESSAGE_FILES]:
+                mf = _resolve_managed_path(app_data_dir, (*msg_dir, name), "file")
+                if mf is None or mf[1].st_size > _MAX_STEP_BYTES:
+                    continue
+                m_mtime = int(getattr(mf[1], "st_mtime_ns", int(mf[1].st_mtime * 1e9)))
+                if m_mtime <= transcript_mtime_ns:
+                    continue
+                try:
+                    m_data = json.loads(mf[0].read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+                sender = m_data.get("sender") if isinstance(m_data, dict) else None
+                if isinstance(sender, str) and sender in awakened_cids:
+                    awakened_cids.discard(sender)
+                    reported_senders.add(sender)
+
+    has_live = False
+    has_busy = False
+    for child_id, record in live_records:
+        if child_id in killed_cids:
+            continue
+        alive_after_stop = True
+        if stop_step is not None and child_id not in revived_cids:
+            spawn_step = record.get("spawnStepIndex")
+            alive_after_stop = isinstance(spawn_step, int) and not isinstance(spawn_step, bool) and spawn_step > stop_step
+        if not alive_after_stop:
+            continue
+        has_live = True
+        if child_id in awakened_cids or child_id not in reported_senders:
+            has_busy = True
+    return (has_live, has_busy)
 
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*([\w-]+)/(task-\d+)")
@@ -3497,6 +3766,8 @@ class DiskActivitySnapshot:
     reported_subagents: frozenset[str] = frozenset()
     killed_subagents: frozenset[str] = frozenset()
     subagent_stop_step: int | None = None
+    awakened_subagents: frozenset[str] = frozenset()
+    turn_reported_subagents: frozenset[str] = frozenset()
 
 
 def _parse_iso_epoch(raw: Any) -> float | None:
@@ -3535,6 +3806,8 @@ class DiskTaskActivityTracker:
         self._finished_task_ids: set[str] = set()
         self._pending_daemon_commands: list[tuple[str, str]] = []
         self._reported_subagents: set[str] = set()
+        self._turn_reported_subagents: set[str] = set()
+        self._awakened_subagents: set[str] = set()
         self._killed_subagents: set[str] = set()
         self._subagent_stop_step: int | None = None
         self._last_root_transcript_sig: tuple[int, int] | None = None
@@ -3556,6 +3829,8 @@ class DiskTaskActivityTracker:
         self._finished_task_ids.clear()
         self._pending_daemon_commands.clear()
         self._reported_subagents.clear()
+        self._turn_reported_subagents.clear()
+        self._awakened_subagents.clear()
         self._killed_subagents.clear()
         self._subagent_stop_step = None
         self._last_root_transcript_sig = None
@@ -3677,15 +3952,20 @@ class DiskTaskActivityTracker:
             return
 
         if step_type == "SYSTEM_MESSAGE":
-            if _SERVER_RESTART_STOPPED_MARKER in content:
+            self._subagent_stop_step, restart_stopped = _apply_subagent_transcript_step(
+                obj,
+                self.session_id,
+                reported=self._reported_subagents,
+                turn_reported=self._turn_reported_subagents,
+                awakened=self._awakened_subagents,
+                killed=self._killed_subagents,
+                stop_step=self._subagent_stop_step,
+            )
+            if restart_stopped:
                 for tid in list(self._tasks):
                     self._finished_task_ids.add(tid)
                 self._tasks.clear()
                 self._timer_clear_seq += 1
-                if step_idx is not None:
-                    self._subagent_stop_step = step_idx
-                elif self._subagent_stop_step is None:
-                    self._subagent_stop_step = 0
                 return
             for m in _BG_SENDER_RE.finditer(content):
                 if m.group(1) == self.session_id:
@@ -3693,15 +3973,6 @@ class DiskTaskActivityTracker:
             for m in _BG_TASK_FINISH_MSG_RE.finditer(content):
                 if m.group(1) == self.session_id:
                     self._pop_task(m.group(2))
-            for m in _SUBAGENT_SENDER_RE.finditer(content):
-                sender = m.group(1)
-                if (
-                    sender != self.session_id
-                    and sender != "system"
-                    and _NATIVE_ID_RE.fullmatch(sender)
-                    and f"{sender}/task-" not in content
-                ):
-                    self._reported_subagents.add(sender)
             # High-priority wake / timer expiration supersedes prior timer waits.
             if _HIGH_PRIORITY_MESSAGE in content or "timer has expired" in content.lower():
                 for tid, info in list(self._tasks.items()):
@@ -3717,6 +3988,15 @@ class DiskTaskActivityTracker:
             raw_tool_calls = obj.get("tool_calls")
             has_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
             self._terminal_reply_observed = (status == "DONE" and not has_tool_calls)
+            self._subagent_stop_step, _ = _apply_subagent_transcript_step(
+                obj,
+                self.session_id,
+                reported=self._reported_subagents,
+                turn_reported=self._turn_reported_subagents,
+                awakened=self._awakened_subagents,
+                killed=self._killed_subagents,
+                stop_step=self._subagent_stop_step,
+            )
             for call in raw_tool_calls or ():
                 if not isinstance(call, dict):
                     continue
@@ -3742,20 +4022,6 @@ class DiskTaskActivityTracker:
                         tid_match = _BG_TASK_ID_ONLY_RE.search(raw_tid)
                         if tid_match:
                             self._pop_task(tid_match.group(1))
-                elif name == "manage_subagents":
-                    action = str(_unquote_transcript_arg(args.get("Action") or args.get("action") or "") or "").strip().lower()
-                    if action == "kill_all":
-                        if step_idx is not None:
-                            self._subagent_stop_step = step_idx
-                        elif self._subagent_stop_step is None:
-                            self._subagent_stop_step = 0
-                    elif action == "kill":
-                        raw_cids = _unquote_transcript_arg(args.get("ConversationIds") or args.get("conversationIds"))
-                        if isinstance(raw_cids, list):
-                            for item in raw_cids:
-                                cid_str = str(item or "").strip()
-                                if cid_str and _NATIVE_ID_RE.fullmatch(cid_str):
-                                    self._killed_subagents.add(cid_str)
 
     def _poll_transcript(self, now_wall: float) -> None:
         t_res = _resolve_managed_path(
@@ -3858,6 +4124,34 @@ class DiskTaskActivityTracker:
                 )
             self._collect_dir_sigs(("brain", cid, ".system_generated", "tasks"), ".log", cur_sigs)
 
+        if self._baseline_ready:
+            msg_prefix = f"brain/{self.session_id}/.system_generated/messages/"
+            for key, sig in cur_sigs.items():
+                if not key.startswith(msg_prefix) or sig == self._file_sigs.get(key):
+                    continue
+                msg_name = key[len(msg_prefix) :]
+                mf = _resolve_managed_path(
+                    self.app_data_dir,
+                    ("brain", self.session_id, ".system_generated", "messages", msg_name),
+                    "file",
+                )
+                if mf is None or mf[1].st_size > _MAX_STEP_BYTES:
+                    continue
+                try:
+                    msg_obj = json.loads(mf[0].read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+                sender = msg_obj.get("sender") if isinstance(msg_obj, dict) else None
+                if (
+                    isinstance(sender, str)
+                    and sender != self.session_id
+                    and sender != "system"
+                    and _NATIVE_ID_RE.fullmatch(sender)
+                ):
+                    self._reported_subagents.add(sender)
+                    self._turn_reported_subagents.add(sender)
+                    self._awakened_subagents.discard(sender)
+
         progressed = self._baseline_ready and cur_sigs != self._file_sigs
         root_transcript_progressed = self._baseline_ready and cur_root_sig != self._last_root_transcript_sig
         self._file_sigs = cur_sigs
@@ -3887,5 +4181,7 @@ class DiskTaskActivityTracker:
             reported_subagents=frozenset(self._reported_subagents),
             killed_subagents=frozenset(self._killed_subagents),
             subagent_stop_step=self._subagent_stop_step,
+            awakened_subagents=frozenset(self._awakened_subagents),
+            turn_reported_subagents=frozenset(self._turn_reported_subagents),
         )
 

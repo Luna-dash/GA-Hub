@@ -46,9 +46,11 @@ from .agy_protocol import (
     find_model_config_option,
     handle_read_text_file,
     has_pending_reply_on_disk,
+    inspect_session_subagents_on_disk,
     normalize_usage_payload,
     parse_version,
     PromptOutcomeWatcher,
+    read_awakened_subagents_at_work,
     read_detached_children_at_work,
     read_pre_edit_file,
     resolve_model_target,
@@ -638,6 +640,7 @@ class AgySessionWorker:
         self._resume_fallback_reason: str | None = None
         self.loaded_orchestrator: tuple[str | None, str | None] | None = None
         self._abort_event = threading.Event()
+        self._disconnected_event = threading.Event()
         self._exit_pending: threading.Event | None = None
         self._reader_thread: threading.Thread | None = None
 
@@ -772,9 +775,21 @@ class AgySessionWorker:
         except OSError:
             pass
         finally:
+            rc = None
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn):
+                try:
+                    rc = poll_fn()
+                except Exception:
+                    rc = None
+            turn = self.active_turn
+            _append_log(
+                f"acp reader eof session={self.session_id} acp_sid={self.acp_session_id} "
+                f"rc={rc} active_turn={turn is not None} abort={self._abort_event.is_set()} closed={self._closed}"
+            )
+            self._disconnected_event.set()
             # Wake any pending RPC callers on unexpected exit.
             self._wake_pending_rpcs("Agy ACP 连接已关闭")
-            turn = self.active_turn
             if turn is not None:
                 if self._abort_event.is_set():
                     turn.cancel_pending(force=True)
@@ -953,6 +968,7 @@ class AgySessionWorker:
                 except AgyProfileError:
                     self.loaded_orchestrator = (None, None)
                 self.temp_dir = agy_profile.make_runtime_temp_dir(agy_profile.WORKSPACE_LOCK_ID)
+                agy_profile.register_runtime_temp_dir(self.temp_dir)
                 self.add_dirs = tuple(dict.fromkeys(add_dirs))
                 agy_profile.require_agy_proxy()
                 cmd = agy_profile.acp_spawn_command(
@@ -993,7 +1009,7 @@ class AgySessionWorker:
                         self._process_group = group
                 except OSError as exc:
                     if self.temp_dir:
-                        shutil.rmtree(self.temp_dir, ignore_errors=True)
+                        agy_profile.retire_runtime_temp_dir(self.temp_dir)
                         self.temp_dir = None
                     raise AgyProfileError(503, f"无法启动 agy acp 进程: {exc}") from exc
                 finally:
@@ -1004,6 +1020,7 @@ class AgySessionWorker:
                             pass
 
                 self._closed = False
+                self._disconnected_event.clear()
                 self._reader_thread = threading.Thread(target=self._read_loop, args=(self.proc,), daemon=True)
                 self._reader_thread.start()
 
@@ -1093,6 +1110,10 @@ class AgySessionWorker:
 
 
     def _retire(self, *, force: bool = True) -> None:
+        _append_log(
+            f"retire acp worker session={self.session_id} acp_sid={self.acp_session_id} "
+            f"force={force} dirty={self._dirty}"
+        )
         if self._on_retire is not None:
             self._on_retire(self)
         else:
@@ -1626,21 +1647,46 @@ class AgySessionWorker:
                     with turn.event_lock:
                         turn.normalizer.clear_scheduled_waits(kind="schedule")
 
-            def _disk_post_settle_state() -> tuple[bool, bool, DiskActivitySnapshot]:
-                d_state = disk_tracker.poll()
-                _sync_disk_timer_clear(d_state)
+            def _has_working_detached_children(d_state: DiskActivitySnapshot) -> bool:
                 sub_ids = turn.normalizer.collect_subagent_tool_ids()
-                child_working = bool(
-                    sub_ids
-                    and read_detached_children_at_work(
+                if sub_ids and read_detached_children_at_work(
+                    app_data_dir,
+                    acp_sid,
+                    sub_ids,
+                    extra_reported_senders=d_state.reported_subagents,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                ):
+                    return True
+                send_ids, send_recipients = turn.normalizer.collect_send_message_calls()
+                return bool(
+                    read_awakened_subagents_at_work(
                         app_data_dir,
                         acp_sid,
-                        sub_ids,
-                        extra_reported_senders=d_state.reported_subagents,
+                        send_tool_call_ids=send_ids,
+                        send_recipients=send_recipients,
+                        disk_awakened=d_state.awakened_subagents,
+                        turn_reported_senders=d_state.turn_reported_subagents,
                         killed_subagents=d_state.killed_subagents,
-                        stop_before_step=d_state.subagent_stop_step,
                     )
                 )
+
+            def _disk_post_settle_state(
+                *,
+                propagate_loop1_progress: bool = False,
+                now_mono: float | None = None,
+            ) -> tuple[bool, bool, DiskActivitySnapshot]:
+                nonlocal last_disk_poll, usage_dirty
+                d_state = disk_tracker.poll()
+                _sync_disk_timer_clear(d_state)
+                if propagate_loop1_progress:
+                    prog_now = time.monotonic() if now_mono is None else now_mono
+                    last_disk_poll = prog_now
+                    if d_state.progressed:
+                        turn.touch_progress()
+                        turn.last_activity = prog_now
+                        usage_dirty = True
+                child_working = _has_working_detached_children(d_state)
                 pending_reply = has_pending_reply_on_disk(app_data_dir, acp_sid)
                 return child_working, pending_reply, d_state
 
@@ -1719,8 +1765,10 @@ class AgySessionWorker:
 
             timed_out = False
             disk_settled_in_loop1 = False
+            disk_child_working = False
             wall_mono_gap = time.time() - time.monotonic()
             last_disk_poll = time.monotonic()
+            last_post_settle_probe = -1e9
             last_heartbeat = turn.last_progress_at
             snap_wake_cap = max(0.02, float(USAGE_SNAPSHOT_INTERVAL)) if on_usage_snapshot is not None else 1.0
             while True:
@@ -1761,9 +1809,11 @@ class AgySessionWorker:
                             turn.touch_progress()
                             turn.last_activity = now_mono
                             usage_dirty = True
+                        disk_child_working = _has_working_detached_children(disk_state)
                     has_bg_wait = (
                         turn.inactivity_paused()
                         or disk_state.has_running_tasks
+                        or disk_child_working
                         or turn.normalizer.has_active_scheduled_wait(now_mono)
                     )
                     if has_bg_wait:
@@ -1795,7 +1845,10 @@ class AgySessionWorker:
                     _close_wait_heartbeat_if_active(turn)
                     if disk_state.terminal_reply_observed and turn.current_approval() is None:
                         quiet_since_last = now_mono - max(turn.last_acp_activity, turn.last_progress_at)
-                        if quiet_since_last >= LOOP1_DISK_SETTLE_GRACE:
+                        if (
+                            quiet_since_last >= LOOP1_DISK_SETTLE_GRACE
+                            and (now_mono - last_post_settle_probe) >= DISK_PROGRESS_POLL_INTERVAL
+                        ):
                             with turn._perm_lock:
                                 has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
                             has_reply_text = bool(turn.normalizer.final_answer.strip() or turn.normalizer.answer_chunks)
@@ -1805,7 +1858,11 @@ class AgySessionWorker:
                                 and not turn.normalizer.has_active_tools()
                                 and not turn.normalizer.has_active_scheduled_wait(now_mono)
                             ):
-                                disk_child_working, disk_pending_reply, fresh_disk = _disk_post_settle_state()
+                                last_post_settle_probe = now_mono
+                                disk_child_working, disk_pending_reply, fresh_disk = _disk_post_settle_state(
+                                    propagate_loop1_progress=True,
+                                    now_mono=now_mono,
+                                )
                                 disk_state = fresh_disk
                                 if (
                                     fresh_disk.terminal_reply_observed
@@ -1830,8 +1887,9 @@ class AgySessionWorker:
                     remaining = INACTIVITY_TIMEOUT - elapsed
                     wait_cap = min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, max(0.05, remaining))
                     if disk_state.terminal_reply_observed:
-                        quiet_rem = max(0.02, LOOP1_DISK_SETTLE_GRACE - (now_mono - max(turn.last_acp_activity, turn.last_progress_at)))
-                        wait_cap = min(wait_cap, quiet_rem)
+                        quiet_since_last = now_mono - max(turn.last_acp_activity, turn.last_progress_at)
+                        if quiet_since_last < LOOP1_DISK_SETTLE_GRACE:
+                            wait_cap = min(wait_cap, max(0.02, LOOP1_DISK_SETTLE_GRACE - quiet_since_last))
                     turn.wake_event.wait(wait_cap)
 
                 if disk_settled_in_loop1:
@@ -1887,7 +1945,14 @@ class AgySessionWorker:
                 turn.touch_progress()
                 last_disk_check = time.monotonic()
                 steered_during_hold = False
-                while not turn.cancelled and not self._abort_event.is_set() and not self._closed:
+                disconnected_during_hold = False
+                in_bg_hold = False
+                while (
+                    not turn.cancelled
+                    and not self._abort_event.is_set()
+                    and not self._closed
+                    and not self._disconnected_event.is_set()
+                ):
                     _, _, _, seq_now = turn.current_prompt_state()
                     if seq_now > settled_seq:
                         turn.normalizer.prompt_settled = False
@@ -1992,8 +2057,21 @@ class AgySessionWorker:
                         break
                     if turn.cancelled or self._abort_event.is_set() or self._closed:
                         break
+                    if self._disconnected_event.is_set():
+                        disconnected_during_hold = True
+                        break
                     turn.wake_event.wait(wait_for)
 
+                if self._disconnected_event.is_set() and not turn.cancelled:
+                    disconnected_during_hold = True
+                if disconnected_during_hold:
+                    self._dirty = True
+                    _append_log(
+                        f"post-settle hold aborted on acp disconnect session={self.session_id} "
+                        f"acp_sid={acp_sid} in_bg_hold={in_bg_hold} child_working={disk_child_working}"
+                    )
+                    if in_bg_hold or disk_child_working:
+                        notices.append("Agy 后台进程在等待子代理或后台任务期间断开连接")
                 if steered_during_hold:
                     disk_tracker.reset_terminal_reply()
                     outcome_watcher.prepare(reset_turn=False)
@@ -2327,7 +2405,7 @@ class AgySessionWorker:
                             wait_fn()
                         child_job.forget(proc.pid)
                         if temp_dir is not None:
-                            shutil.rmtree(temp_dir, ignore_errors=True)
+                            agy_profile.retire_runtime_temp_dir(temp_dir)
                         if held:
                             agy_profile.release_profile_lock(lock_id)
                         exited.set()
@@ -2348,7 +2426,7 @@ class AgySessionWorker:
             elif group is not None:
                 group.close()
             if self.temp_dir is not None:
-                shutil.rmtree(self.temp_dir, ignore_errors=True)
+                agy_profile.retire_runtime_temp_dir(self.temp_dir)
                 self.temp_dir = None
         finally:
             if self._profile_lock_held:
@@ -2658,6 +2736,17 @@ class AgyRuntimeManager:
         if first_error is not None:
             raise first_error
 
+    def _worker_subagent_state(self, worker: Any) -> tuple[bool, bool]:
+        acp_sid = getattr(worker, "acp_session_id", None)
+        if (
+            not isinstance(acp_sid, str)
+            or not acp_sid
+            or getattr(worker, "_closed", False)
+            or getattr(worker, "_dirty", False)
+        ):
+            return (False, False)
+        return inspect_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
+
     def _evict_excess_idle_keys_locked(
         self,
         *,
@@ -2672,6 +2761,7 @@ class AgyRuntimeManager:
             and worker not in registered
             and worker.active_turn is None
             and not worker._closed
+            and not any(self._worker_subagent_state(worker))
         ]
         if len(idle) <= self._max_idle_workers:
             return []
@@ -2690,9 +2780,20 @@ class AgyRuntimeManager:
             for key, worker in self._workers.items():
                 if worker in registered or worker.active_turn is not None:
                     continue
-                if worker._closed or (self._idle_ttl > 0 and (current - worker.last_used) >= self._idle_ttl):
+                if worker._closed:
                     stale_keys.append(key)
-                else:
+                    continue
+                has_live_sub, has_busy_sub = self._worker_subagent_state(worker)
+                if has_busy_sub:
+                    continue
+                effective_ttl = (
+                    max(self._idle_ttl * 6.0, self._idle_ttl)
+                    if (self._idle_ttl > 0 and has_live_sub)
+                    else self._idle_ttl
+                )
+                if effective_ttl > 0 and (current - worker.last_used) >= effective_ttl:
+                    stale_keys.append(key)
+                elif not has_live_sub:
                     remaining_idle.append((worker.last_used, key))
             if len(remaining_idle) > self._max_idle_workers:
                 remaining_idle.sort(key=lambda item: item[0])
@@ -3156,6 +3257,10 @@ class AgyRuntimeManager:
 
     def retire_worker(self, db_key: str, worker: AgySessionWorker, *, force: bool = True) -> None:
         key = (db_key, worker.profile_id, worker.session_id)
+        _append_log(
+            f"manager retire_worker session={worker.session_id} acp_sid={worker.acp_session_id} "
+            f"force={force} dirty={worker._dirty}"
+        )
         with self._lock:
             detached = self._detach_workers_locked([key]) if self._workers.get(key) is worker else []
         if detached:
