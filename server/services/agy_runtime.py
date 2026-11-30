@@ -65,6 +65,7 @@ AntiAuthState = Literal["checking", "authenticated", "login_required", "unverifi
 
 INACTIVITY_TIMEOUT = 900.0
 ACTIVE_TOOL_SILENT_TIMEOUT = 1800.0
+LOOP1_DISK_SETTLE_GRACE = 15.0
 POST_SETTLE_DEBOUNCE = 3.0
 POST_SETTLE_REPLY_QUIET_LIMIT = 120.0
 POST_SETTLE_COMMAND_HOLD_TIMEOUT = 1800.0
@@ -1614,14 +1615,33 @@ class AgySessionWorker:
             disk_tracker = DiskTaskActivityTracker(app_data_dir, acp_sid)
             disk_tracker.prepare()
             disk_state = DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+            last_timer_clear_seq = 0
             outcome_resumed = False
             hidden_outcome: dict[str, Any] | None = None
 
+            def _sync_disk_timer_clear(d_state: DiskActivitySnapshot) -> None:
+                nonlocal last_timer_clear_seq
+                if d_state.timer_clear_seq > last_timer_clear_seq:
+                    last_timer_clear_seq = d_state.timer_clear_seq
+                    with turn.event_lock:
+                        turn.normalizer.clear_scheduled_waits(kind="schedule")
+
             def _disk_post_settle_state() -> tuple[bool, bool, DiskActivitySnapshot]:
-                sub_ids = turn.normalizer.collect_subagent_tool_ids()
-                child_working = bool(sub_ids and read_detached_children_at_work(app_data_dir, acp_sid, sub_ids))
-                pending_reply = has_pending_reply_on_disk(app_data_dir, acp_sid)
                 d_state = disk_tracker.poll()
+                _sync_disk_timer_clear(d_state)
+                sub_ids = turn.normalizer.collect_subagent_tool_ids()
+                child_working = bool(
+                    sub_ids
+                    and read_detached_children_at_work(
+                        app_data_dir,
+                        acp_sid,
+                        sub_ids,
+                        extra_reported_senders=d_state.reported_subagents,
+                        killed_subagents=d_state.killed_subagents,
+                        stop_before_step=d_state.subagent_stop_step,
+                    )
+                )
+                pending_reply = has_pending_reply_on_disk(app_data_dir, acp_sid)
                 return child_working, pending_reply, d_state
 
             self._dispatch_prompt(turn, acp_sid, blocks)
@@ -1698,6 +1718,7 @@ class AgySessionWorker:
                     log.debug("Failed persisting Agy usage snapshot for run %s", run_id, exc_info=True)
 
             timed_out = False
+            disk_settled_in_loop1 = False
             wall_mono_gap = time.time() - time.monotonic()
             last_disk_poll = time.monotonic()
             last_heartbeat = turn.last_progress_at
@@ -1734,6 +1755,7 @@ class AgySessionWorker:
                     wall_mono_gap = cur_gap
                     if now_mono - last_disk_poll >= DISK_PROGRESS_POLL_INTERVAL:
                         disk_state = disk_tracker.poll()
+                        _sync_disk_timer_clear(disk_state)
                         last_disk_poll = now_mono
                         if disk_state.progressed:
                             turn.touch_progress()
@@ -1771,6 +1793,34 @@ class AgySessionWorker:
                         )
                         continue
                     _close_wait_heartbeat_if_active(turn)
+                    if disk_state.terminal_reply_observed and turn.current_approval() is None:
+                        quiet_since_last = now_mono - max(turn.last_acp_activity, turn.last_progress_at)
+                        if quiet_since_last >= LOOP1_DISK_SETTLE_GRACE:
+                            with turn._perm_lock:
+                                has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
+                            has_reply_text = bool(turn.normalizer.final_answer.strip() or turn.normalizer.answer_chunks)
+                            if (
+                                not has_open_req
+                                and has_reply_text
+                                and not turn.normalizer.has_active_tools()
+                                and not turn.normalizer.has_active_scheduled_wait(now_mono)
+                            ):
+                                disk_child_working, disk_pending_reply, fresh_disk = _disk_post_settle_state()
+                                disk_state = fresh_disk
+                                if (
+                                    fresh_disk.terminal_reply_observed
+                                    and not fresh_disk.has_running_tasks
+                                    and not disk_child_working
+                                    and not disk_pending_reply
+                                ):
+                                    hidden_outcome = outcome_watcher.check(None)
+                                    with self._rpc_lock:
+                                        self._pending_rpcs.pop(req_id, None)
+                                        for sup_id, _, _ in turn.superseded_prompts:
+                                            self._pending_rpcs.pop(sup_id, None)
+                                    self._dirty = True
+                                    disk_settled_in_loop1 = True
+                                    break
                     elapsed = now_mono - turn.last_activity
                     if elapsed > INACTIVITY_TIMEOUT:
                         timed_out = True
@@ -1778,10 +1828,18 @@ class AgySessionWorker:
                         turn.cancel_pending(force=True)
                         break
                     remaining = INACTIVITY_TIMEOUT - elapsed
-                    turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, max(0.05, remaining)))
+                    wait_cap = min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, max(0.05, remaining))
+                    if disk_state.terminal_reply_observed:
+                        quiet_rem = max(0.02, LOOP1_DISK_SETTLE_GRACE - (now_mono - max(turn.last_acp_activity, turn.last_progress_at)))
+                        wait_cap = min(wait_cap, quiet_rem)
+                    turn.wake_event.wait(wait_cap)
+
+                if disk_settled_in_loop1:
+                    break
 
                 _, _, _, latest_seq = turn.current_prompt_state()
                 if not timed_out and not turn.cancelled and not self._abort_event.is_set() and latest_seq != cur_seq:
+                    disk_tracker.reset_terminal_reply()
                     outcome_watcher.prepare(reset_turn=False)
                     continue
 
@@ -1806,6 +1864,7 @@ class AgySessionWorker:
                         evt = turn.normalizer.emit_notice("runtime_notice", msg)
                         with turn.event_lock:
                             turn.on_event(evt)
+                        disk_tracker.reset_terminal_reply()
                         outcome_watcher.prepare(reset_turn=False)
                         self._dispatch_prompt(turn, acp_sid, [{"type": "text", "text": str(resume_with)}])
                         continue
@@ -1822,6 +1881,9 @@ class AgySessionWorker:
                 if disk_pending_reply:
                     turn.normalizer.reply_open = True
                 settled_seq = cur_seq
+                settled_acp_activity = turn.last_acp_activity
+                else_entered_at: float | None = None
+                else_acp_activity = turn.last_acp_activity
                 turn.touch_progress()
                 last_disk_check = time.monotonic()
                 steered_during_hold = False
@@ -1840,26 +1902,48 @@ class AgySessionWorker:
                             turn.normalizer.clear_llm_wait()
                     wall_mono_gap = cur_gap
 
+                    disk_progressed = False
                     if now_mono - last_disk_check >= 0.4:
                         disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
                         if disk_pending_reply:
                             turn.normalizer.reply_open = True
-                        if disk_state.progressed:
-                            turn.touch_progress()
-                            usage_dirty = True
+                        disk_progressed = disk_state.progressed
                         last_disk_check = now_mono
+                    if turn.last_acp_activity > settled_acp_activity:
+                        settled_acp_activity = turn.last_acp_activity
+                        has_non_sched_bg = (
+                            disk_child_working
+                            or disk_state.has_running_tasks
+                            or turn.normalizer.has_outliving_non_schedule_work()
+                        )
+                        with turn.event_lock:
+                            turn.normalizer.clear_scheduled_waits_after_prompt_wake(
+                                only_cancel_on_wake=has_non_sched_bg
+                            )
                     _emit_usage_snapshot_if_due(now_mono)
 
                     with turn._perm_lock:
                         has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
-                    if has_open_req:
-                        turn.touch_progress()
-                        wait_for = 0.25
-                    elif (
+                    in_bg_hold = (
                         turn.normalizer.has_outliving_background_work(now_mono)
                         or disk_child_working
                         or disk_state.has_running_tasks
-                    ):
+                    )
+                    if disk_progressed:
+                        if (
+                            in_bg_hold
+                            or disk_pending_reply
+                            or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed)
+                        ):
+                            turn.touch_progress()
+                        usage_dirty = True
+
+                    if has_open_req:
+                        else_entered_at = None
+                        turn.touch_progress()
+                        wait_for = 0.25
+                    elif in_bg_hold:
+                        else_entered_at = None
                         silent = now_mono - turn.last_progress_at
                         hold_budget = _compute_background_timeout(
                             POST_SETTLE_COMMAND_HOLD_TIMEOUT,
@@ -1879,15 +1963,26 @@ class AgySessionWorker:
                         wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
                     else:
                         _close_wait_heartbeat_if_active(turn)
+                        if disk_state.terminal_reply_observed and not disk_pending_reply:
+                            with turn.event_lock:
+                                turn.normalizer.reply_open = False
+                        if else_entered_at is None or turn.last_acp_activity > else_acp_activity:
+                            else_entered_at = now_mono
+                            else_acp_activity = turn.last_acp_activity
                         debounce = (
                             POST_SETTLE_REPLY_QUIET_LIMIT
                             if turn.normalizer.reply_open
                             else POST_SETTLE_DEBOUNCE
                         )
                         quiet = now_mono - turn.last_progress_at
-                        if quiet >= debounce:
+                        else_elapsed = now_mono - else_entered_at
+                        if quiet >= debounce or else_elapsed >= POST_SETTLE_REPLY_QUIET_LIMIT:
                             break
-                        wait_for = min(0.25, max(0.05, debounce - quiet))
+                        wait_for = min(
+                            0.25,
+                            max(0.05, debounce - quiet),
+                            max(0.05, POST_SETTLE_REPLY_QUIET_LIMIT - else_elapsed),
+                        )
 
                     turn.wake_event.clear()
                     _, _, _, seq_now = turn.current_prompt_state()
@@ -1900,6 +1995,7 @@ class AgySessionWorker:
                     turn.wake_event.wait(wait_for)
 
                 if steered_during_hold:
+                    disk_tracker.reset_terminal_reply()
                     outcome_watcher.prepare(reset_turn=False)
                     continue
                 break

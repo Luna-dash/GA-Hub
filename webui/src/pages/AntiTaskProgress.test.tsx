@@ -588,4 +588,36 @@ describe('AntiTaskProgress SSE stability', () => {
       vi.useRealTimers()
     }
   })
+
+  it('does not demote trailing agent reply into progressMessages when agy_wait heartbeat arrives', async () => {
+    const events: AntiEvent[] = [
+      { seq: 1, type: 'message.delta', text: '这是最终回答', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },
+      { seq: 2, type: 'step.update', step: { index: 1, kind: 'tool_call', tool: 'agy_wait', state: 'ACTIVE', detail: '后台任务运行中' } },
+    ]
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active
+            runKey="sid-1/run-agy-wait-keep"
+            loadEvents={() => Promise.resolve(events)}
+            onEventsChanged={() => {}}
+          >
+            {(partial, progressMessages) => (
+              <div>
+                <ul data-testid="progress">{progressMessages.map((msg, i) => <li key={i}>{msg}</li>)}</ul>
+                <div data-testid="partial">{partial}</div>
+              </div>
+            )}
+          </AntiTaskProgress>
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="partial"]')?.textContent).toBe('这是最终回答')
+      expect(host.querySelectorAll('[data-testid="progress"] li').length).toBe(0)
+    })
+  })
 })

@@ -85,7 +85,11 @@ function collectEvents(events: AntiEvent[] = []) {
       seg.chunks.push(event.text)
     }
     if (!event.step) continue
-    if (event.step.kind === 'thought' || event.step.kind === 'tool_call' || event.step.kind === 'user_steer') {
+    if (
+      event.step.kind === 'thought'
+      || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait')
+      || event.step.kind === 'user_steer'
+    ) {
       for (const seg of replySegments) {
         if (seg.index < event.step.index) {
           seg.followedByActivity = true

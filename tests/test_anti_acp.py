@@ -1706,4 +1706,195 @@ def test_prompt_outcome_watcher_incremental_partial_line_and_subagent_json_disco
     assert sub_steps[0]["input_tokens"] == 500
 
 
+def test_pending_reply_filters_sdk_reminders_and_restart_notices(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "sess-pending-filter"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+
+    # Reminder prompt without priority tag must not arm a false 120s pending reply.
+    transcript.write_text(
+        json.dumps({"type": "SYSTEM_MESSAGE", "content": "Reminder: work efficiently."}) + "\n",
+        encoding="utf-8",
+    )
+    assert proto.has_pending_reply_on_disk(app_dir, root) is False
+
+    # SYSTEM_SDK periodic notice must not arm pending reply.
+    transcript.write_text(
+        json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": "[Message] sender=sub-1"}) + "\n",
+        encoding="utf-8",
+    )
+    assert proto.has_pending_reply_on_disk(app_dir, root) is False
+
+    # Server restart stopped notice must not arm pending reply.
+    transcript.write_text(
+        json.dumps({
+            "type": "SYSTEM_MESSAGE",
+            "content": "[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert proto.has_pending_reply_on_disk(app_dir, root) is False
+
+    # Real subagent wake message MUST return True.
+    transcript.write_text(
+        json.dumps({"type": "SYSTEM_MESSAGE", "content": "[Message] sender=child-1 done"}) + "\n",
+        encoding="utf-8",
+    )
+    assert proto.has_pending_reply_on_disk(app_dir, root) is True
+
+
+def test_detached_children_whitelist_reported_and_stop_step(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "sess-root-wl"
+    msg_dir = app_dir / "brain" / root / ".system_generated" / "messages"
+    sub_dir = app_dir / "brain" / root / ".system_generated" / "subagents"
+    msg_dir.mkdir(parents=True)
+    sub_dir.mkdir(parents=True)
+
+    children = [
+        ("child-alive", "SUBAGENT_STATE_ALIVE", 10, "tc-alive"),
+        ("child-running", "SUBAGENT_STATE_RUNNING", 15, "tc-running"),
+        ("child-done", "SUBAGENT_STATE_DONE", 12, "tc-done"),
+        ("child-stopped", "SUBAGENT_STATE_STOPPED", 12, "tc-stopped"),
+        ("child-failed", "SUBAGENT_STATE_FAILED", 12, "tc-failed"),
+        ("child-killed", "SUBAGENT_STATE_KILLED", 12, "tc-killed"),
+    ]
+    all_tids: list[str] = []
+    for cid, state, spawn_step, tid in children:
+        all_tids.append(tid)
+        (sub_dir / f"{cid}.json").write_text(
+            json.dumps({"conversationId": cid, "state": state, "spawnStepIndex": spawn_step}),
+            encoding="utf-8",
+        )
+        c_msg = app_dir / "brain" / cid / ".system_generated" / "messages"
+        c_msg.mkdir(parents=True)
+        (c_msg / "launch.json").write_text(json.dumps({
+            "sender": root,
+            "sourceMetadata": {"tool": {"conversationId": root, "toolCall": {"id": tid, "name": "invoke_subagent"}}},
+        }), encoding="utf-8")
+
+    # Only ALIVE and RUNNING remain in work.
+    assert sorted(proto.read_detached_children_at_work(app_dir, root, all_tids)) == ["tc-alive", "tc-running"]
+
+    # Reporting in transcript excludes child-running; killing excludes child-alive.
+    assert proto.read_detached_children_at_work(
+        app_dir, root, all_tids, extra_reported_senders={"child-running"}
+    ) == ["tc-alive"]
+    assert proto.read_detached_children_at_work(
+        app_dir, root, all_tids, killed_subagents={"child-alive"}
+    ) == ["tc-running"]
+
+    # Server restart / kill_all at step 12 stops step<=12 (child-alive) while preserving step>12 (child-running).
+    assert proto.read_detached_children_at_work(
+        app_dir, root, all_tids, stop_before_step=12
+    ) == ["tc-running"]
+
+
+def test_disk_tracker_daemons_kill_read_json_and_terminal_reply(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "sess-tracker-hard"
+    tasks_dir = app_dir / "brain" / root / ".system_generated" / "tasks"
+    msg_dir = app_dir / "brain" / root / ".system_generated" / "messages"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    for d in (tasks_dir, msg_dir, logs_dir):
+        d.mkdir(parents=True)
+
+    transcript = logs_dir / "transcript.jsonl"
+    wall = [1_764_000_000.0]
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+
+    # 1. IsDaemon=True run_command + daemon log growth -> not counted as running task and does not trigger progressed.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"vite --port 5173\"", "IsDaemon": "true"}}],
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-1\nTask Description: vite --port 5173",
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "服务已在后台启动。",
+        }) + "\n")
+
+    snap1 = tracker.poll()
+    assert snap1.has_running_tasks is False
+    assert snap1.terminal_reply_observed is True
+
+    # Appending to daemon task-1.log and writing read.json do NOT flip progressed to True.
+    (tasks_dir / "task-1.log").write_text("server ready\n", encoding="utf-8")
+    (msg_dir / "read.json").write_text(json.dumps({"m1": True}), encoding="utf-8")
+    snap2 = tracker.poll()
+    assert snap2.progressed is False
+    assert snap2.terminal_reply_observed is True
+
+    # 2. Trailing Reminder system message keeps terminal_reply_observed True.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 4, "type": "SYSTEM_MESSAGE", "content": "Reminder: stay concise"}) + "\n")
+    snap3 = tracker.poll()
+    assert snap3.terminal_reply_observed is True
+
+    # 3. Finite background command starts, then manage_task(Action="kill") clears it cleanly.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 5,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-2\nTask Description: npm test",
+        }) + "\n")
+    snap4 = tracker.poll()
+    assert snap4.has_running_tasks is True
+    assert snap4.terminal_reply_observed is False
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 6,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "manage_task", "args": {"Action": "\"kill\"", "TaskId": f"\"{root}/task-2\""}}],
+        }) + "\n")
+    snap5 = tracker.poll()
+    assert snap5.has_running_tasks is False
+
+    # 4. Restart stopped broadcast clears pending tasks & records subagent_stop_step while bumping timer_clear_seq.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-3\nTask Description: Timer: 120s",
+        }) + "\n")
+    snap6 = tracker.poll()
+    assert snap6.has_running_tasks is True
+    prev_seq = snap6.timer_clear_seq
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "content": "[Message] sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        }) + "\n")
+    snap7 = tracker.poll()
+    assert snap7.has_running_tasks is False
+    assert snap7.timer_clear_seq > prev_seq
+    assert snap7.subagent_stop_step == 8
+
+
+
 

@@ -4724,3 +4724,322 @@ def test_ledger_legacy_migration_time_slices_cross_midnight_option_a_and_zero_wi
         ("2026-11-30T01:15:00+00:00", 2, 600, 100),
     ]
 
+
+def test_post_settle_terminal_reply_without_usage_update_and_daemon_logs_exit_fast(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 5.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 5.0)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "55555555-5555-5555-5555-555555555555"
+    transcript = app_dir / "brain" / acp_sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tasks_dir = app_dir / "brain" / acp_sid / ".system_generated" / "tasks"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-fast-exit", tmp_path)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=7701, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    stop_daemon_log = threading.Event()
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-fast-exit", worker)
+
+    def _spam_daemon_log():
+        log_file = tasks_dir / "task-1.log"
+        while not stop_daemon_log.is_set():
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("daemon tick\n")
+            time.sleep(0.02)
+
+    spammer = threading.Thread(target=_spam_daemon_log, daemon=True)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-fast-exit", prompt_text="start daemon and reply", model="gemini-4-hydrogen-high",
+            effort="high", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        # Write daemon run_command + running task + terminal PLANNER_RESPONSE(DONE) + prose with NO usage_update.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "npm run dev", "IsDaemon": True}}],
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {acp_sid}/task-1\nTask Description: npm run dev",
+            }) + "\n")
+        spammer.start()
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "先等后台"}}
+        })
+        # Arm a long timer that settles on wire, then immediately gets woken early by SYSTEM_MESSAGE.
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sched-wake",
+                "kind": "other",
+                "title": "schedule",
+                "status": "completed",
+                "rawInput": {"DurationSeconds": "600", "TimerCondition": "any"},
+            }
+        })
+        with worker._rpc_lock:
+            e = worker._pending_rpcs.pop(prompt_req[0], None)
+        assert e is not None
+        e[1]["result"] = {"stopReason": "end_turn"}
+        e[0].set()
+        if len(e) > 2 and e[2] is not None:
+            e[2].set()
+
+        time.sleep(0.06)
+        assert t.is_alive()
+
+        # Timer wakes early on disk & agent streams final reply WITHOUT sending usage_update.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "content": "[Message] priority=MESSAGE_PRIORITY_HIGH content=Timer expired early",
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "全部已完成。",
+            }) + "\n")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "全部已完成。"}}
+        })
+
+        t0 = time.monotonic()
+        t.join(timeout=1.5)
+        assert not t.is_alive(), f"run_turn hung past 1.5s (elapsed={time.monotonic() - t0:.2f}s)"
+    finally:
+        stop_daemon_log.set()
+        mgr.unregister_turn(db, "r-fast-exit")
+        spammer.join(timeout=1.0)
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "全部已完成。"
+    mgr.shutdown()
+
+
+def test_loop1_disk_settled_fallback_and_boost_subagent_hold_safety(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 5.0)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 5.0)
+    monkeypatch.setattr(agy_runtime, "LOOP1_DISK_SETTLE_GRACE", 0.15)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 5.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 5.0)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    # Case A: Loop 1 drops prompt RPC response, yet disk + final answer settled -> exits as success and sets _dirty.
+    sid_a = "66666666-6666-6666-6666-666666666666"
+    t_a = app_dir / "brain" / sid_a / ".system_generated" / "logs" / "transcript.jsonl"
+    t_a.parent.mkdir(parents=True, exist_ok=True)
+    t_a.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker_a = mgr.get_worker(str(db), "default", "s-loop1-drop", tmp_path)
+    worker_a.acp_session_id = sid_a
+    worker_a.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker_a.setup_result = {"sessionId": sid_a}
+    worker_a.proc = SimpleNamespace(pid=7801, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker_a, "ensure_started", lambda **kw: sid_a)
+
+    def _make_fake_send(worker_obj, reqs_list, sent_ev):
+        def _send(frame):
+            method = frame.get("method")
+            if method == "session/prompt":
+                reqs_list.append(frame["id"])
+                sent_ev.set()
+            elif "id" in frame and method is not None:
+                with worker_obj._rpc_lock:
+                    entry = worker_obj._pending_rpcs.pop(frame["id"], None)
+                if entry is not None:
+                    entry[1]["result"] = {}
+                    entry[0].set()
+        return _send
+
+    reqs_a: list[int] = []
+    sent_a = threading.Event()
+    monkeypatch.setattr(worker_a, "_send_frame", _make_fake_send(worker_a, reqs_a, sent_a))
+    box_a: dict = {}
+    mgr.register_turn(db, "r-loop1-drop", worker_a)
+    th_a = threading.Thread(
+        target=lambda: box_a.setdefault("result", worker_a.run_turn(
+            run_id="r-loop1-drop", prompt_text="hi", model="gemini-4-hydrogen-high",
+            effort="high", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    th_a.start()
+    try:
+        assert sent_a.wait(2.0)
+        worker_a._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "最终结果"}}
+        })
+        with t_a.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "最终结果",
+            }) + "\n")
+        # Intentionally never set prompt RPC response -> Loop 1 disk fallback must settle promptly.
+        th_a.join(timeout=1.5)
+        assert not th_a.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-loop1-drop")
+    assert box_a["result"]["status"] == "success"
+    assert box_a["result"]["answer"] == "最终结果"
+    assert worker_a._dirty is True
+
+    # Case B: /boost subagent still SUBAGENT_STATE_ALIVE -> MUST keep holding after parent emits intro DONE prose.
+    sid_b = "77777777-7777-7777-7777-777777777777"
+    child_cid = "88888888-8888-8888-8888-888888888888"
+    t_b = app_dir / "brain" / sid_b / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_meta = app_dir / "brain" / sid_b / ".system_generated" / "subagents" / f"{child_cid}.json"
+    p_msg_dir = app_dir / "brain" / sid_b / ".system_generated" / "messages"
+    c_msg_dir = app_dir / "brain" / child_cid / ".system_generated" / "messages"
+    for d in (t_b.parent, sub_meta.parent, p_msg_dir, c_msg_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    t_b.write_text("", encoding="utf-8")
+    sub_meta.write_text(json.dumps({"conversationId": child_cid, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1}), encoding="utf-8")
+    (c_msg_dir / "launch.json").write_text(json.dumps({
+        "sender": sid_b,
+        "sourceMetadata": {"tool": {"conversationId": sid_b, "toolCall": {"id": "tc-sub-boost", "name": "invoke_subagent"}}},
+    }), encoding="utf-8")
+
+    worker_b = mgr.get_worker(str(db), "default", "s-boost-hold", tmp_path)
+    worker_b.acp_session_id = sid_b
+    worker_b.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker_b.setup_result = {"sessionId": sid_b}
+    worker_b.proc = SimpleNamespace(pid=7802, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker_b, "ensure_started", lambda **kw: sid_b)
+
+    reqs_b: list[int] = []
+    sent_b = threading.Event()
+    monkeypatch.setattr(worker_b, "_send_frame", _make_fake_send(worker_b, reqs_b, sent_b))
+    box_b: dict = {}
+    mgr.register_turn(db, "r-boost-hold", worker_b)
+    th_b = threading.Thread(
+        target=lambda: box_b.setdefault("result", worker_b.run_turn(
+            run_id="r-boost-hold", prompt_text="/boost research", model="gemini-4-hydrogen-high",
+            effort="high", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    th_b.start()
+    try:
+        assert sent_b.wait(2.0)
+        worker_b._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sub-boost",
+                "kind": "other",
+                "title": "invoke_subagent",
+                "status": "completed",
+                "rawInput": {"TypeName": "DeepInvestigator"},
+            }
+        })
+        worker_b._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已启动调研子代理"}}
+        })
+        with t_b.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "已启动调研子代理",
+            }) + "\n")
+        with worker_b._rpc_lock:
+            e = worker_b._pending_rpcs.pop(reqs_b[0], None)
+        assert e is not None
+        e[1]["result"] = {"stopReason": "end_turn"}
+        e[0].set()
+        if len(e) > 2 and e[2] is not None:
+            e[2].set()
+
+        # Must stay alive across debounce/grace while subagent is SUBAGENT_STATE_ALIVE and unreported.
+        time.sleep(0.25)
+        assert th_b.is_alive()
+
+        # Subagent finishes & reports to parent -> parent thinks, emits final answer, and finishes cleanly.
+        (p_msg_dir / "reply.json").write_text(json.dumps({"sender": child_cid, "content": "done"}), encoding="utf-8")
+        with t_b.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "调研完成"}) + "\n")
+        worker_b._handle_session_update({
+            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "汇总子代理反馈"}}
+        })
+        worker_b._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "调研完成"}}
+        })
+        th_b.join(timeout=1.5)
+        assert not th_b.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-boost-hold")
+
+    assert box_b["result"]["status"] == "success"
+    assert box_b["result"]["answer"] == "调研完成"
+    mgr.shutdown()
+
+
