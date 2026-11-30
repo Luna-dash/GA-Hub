@@ -1,6 +1,7 @@
 """Scheduler watcher threads remain owned by their service lifecycle."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -9,7 +10,8 @@ from unittest import mock
 import pytest
 
 from server.services.autonomous_scheduler import AutonomousScheduler, Schedule
-from server.services.task_scheduler import TaskSchedule, TaskScheduler
+from server.services.session_coordinator import AgentBusyError
+from server.services.task_scheduler import TaskRun, TaskSchedule, TaskScheduler
 from server.services.watcher_registry import WatcherRegistry
 
 
@@ -420,3 +422,74 @@ def test_task_result_skips_false_markers_before_legacy_end(example):
     from server.services.task_scheduler import extract_task_result
 
     assert extract_task_result(example + "\n[Info] Final response to user.") == example
+
+
+@pytest.mark.parametrize("reason", ["already_running", "session_active", "capacity_full"])
+def test_automatic_task_rejection_is_a_durable_skip_not_a_run(tmp_path, monkeypatch, reason):
+    service = _task_scheduler(_Handle())
+    monkeypatch.setattr(service, "_runs_file", lambda: str(tmp_path / "runs.jsonl"))
+    schedule = service.schedules["task-1"]
+    if reason == "already_running":
+        service._active[schedule.id] = TaskRun("previous", schedule.id, "", 1)
+    else:
+        monkeypatch.setattr(service.channel, "submit", mock.Mock(side_effect=AgentBusyError("session", "run", reason=reason)))
+
+    assert service._fire(schedule.id) == {"error": reason}
+    assert not (tmp_path / "runs.jsonl").exists()
+    assert service._fire_scheduled(schedule.id) == {"error": reason}
+    [row] = [row for row in service.list_runs() if row["id"] != "previous"]
+    assert (row["status"], row["note"], row["has_result"]) == ("skipped", reason, False)
+    assert row["finished_at"] >= row["fired_at"] > 0
+    assert schedule.fire_count == 0
+    assert service._watchers.active_count == 0
+
+
+def test_task_history_filters_before_limit_across_jsonl_blocks(tmp_path, monkeypatch):
+    service = _task_scheduler(_Handle())
+    path = tmp_path / "runs.jsonl"
+    monkeypatch.setattr(service, "_runs_file", lambda: str(path))
+    with path.open("w", encoding="utf-8") as log:
+        for i in range(113):
+            task = "rare" if i in (0, 1, 2) else "frequent"
+            log.write(json.dumps({"id": str(i), "task_id": task, "fired_at": i, "note": "汉" * 800}, ensure_ascii=False) + "\n")
+        log.write("{incomplete")
+    service._active["rare"] = TaskRun("active", "rare", "", 999)
+    assert [row["id"] for row in service.list_runs(limit=3, task_id="rare")] == ["active", "2", "1"]
+    assert not service.list_runs(limit=2, task_id="missing")
+
+
+def test_action_cancel_targets_only_its_run_and_records_terminal_status(tmp_path, monkeypatch):
+    service = _task_scheduler(_Handle())
+    monkeypatch.setattr(service, "_runs_file", lambda: str(tmp_path / "runs.jsonl"))
+    monkeypatch.setattr(service, "_persist", lambda: None)
+    monkeypatch.setattr(service.actions, "resolve", lambda *_: (None, []))
+    service.schedules["task-1"].execution = {"kind": "action", "action_id": "test"}
+    seen = threading.Event()
+    second = None
+
+    def execute(_entry, _command, stop, *, shutdown):
+        seen.set()
+        assert stop.wait(2)
+        return "cancelled", None, "partial output"
+
+    monkeypatch.setattr("server.services.task_scheduler.execute", execute)
+    try:
+        first = service._fire("task-1")["run_id"]
+        assert seen.wait(1)
+        assert not service.cancel_action("task-1")
+        assert service.cancel_action(first)
+        deadline = time.monotonic() + 2
+        while service._watchers.active_count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        [row] = service.list_runs()
+        assert (row["id"], row["status"], row["result_preview"]) == (first, "cancelled", "partial output")
+        seen.clear()
+        second = service._fire("task-1")["run_id"]
+        assert seen.wait(1)
+        assert not service.cancel_action(first)
+        assert any(row["id"] == second and row["status"] == "running" for row in service.list_runs())
+        assert service.cancel_action(second)
+    finally:
+        if second:
+            service.cancel_action(second)
+        assert service._watchers.shutdown(timeout=3)

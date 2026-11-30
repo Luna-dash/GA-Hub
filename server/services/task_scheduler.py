@@ -21,6 +21,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 from .. import _paths
 from .event_bus import bus
+from .file_tail import read_jsonl_matching_tail
 from .scheduler_domain_base import (  # noqa: F401 — MISFIRE_GRACE_SECONDS re-exported for test seams
     MISFIRE_GRACE_SECONDS,
     SchedulerDomainBase,
@@ -65,7 +66,7 @@ class TaskRun:
     fired_at: int
     stream_id: str = ""
     finished_at: int = 0
-    status: str = "running"         # running | done | error | timeout
+    status: str = "running"         # running | done | error | timeout | cancelled | skipped
     prompt_preview: str = ""
     result_preview: str = ""
     note: str = ""
@@ -103,6 +104,7 @@ class TaskScheduler(SchedulerDomainBase):
     ):
         self.actions = ActionRegistry(Path(self._sched_file()).with_name("task_actions.json"))
         self._active: dict[str, TaskRun] = {}
+        self._action_stops: dict[str, threading.Event] = {}
         super().__init__(channel, scheduler_runtime=scheduler_runtime)
 
     # ── persistence paths ────────────────────────────────────────
@@ -135,7 +137,10 @@ class TaskScheduler(SchedulerDomainBase):
     def _new_runtime(self) -> BackgroundScheduler:
         return BackgroundScheduler(timezone=self._tz) if self._tz else BackgroundScheduler()
 
-    def _fire(self, schedule_id: str) -> dict:
+    def _fire_scheduled(self, schedule_id: str) -> dict:
+        return self._fire(schedule_id, automatic=True)
+
+    def _fire(self, schedule_id: str, *, automatic: bool = False) -> dict:
         with self._admission_lock:
             with self._lock:
                 if self._stop_event.is_set():
@@ -143,11 +148,13 @@ class TaskScheduler(SchedulerDomainBase):
                 schedule = self.schedules.get(schedule_id)
                 if schedule is None:
                     return {"error": "not_found"}
+                if automatic and not schedule.enabled:
+                    return {"error": "disabled"}
+                now = int(time.time())
                 if schedule_id in self._active:
-                    return {"error": "already_running"}
+                    return self._skip_or_reject(schedule, now, "already_running", automatic)
                 spec = schedule.execution
                 kind = spec.get("kind", "agent")
-                now = int(time.time())
                 context = self._before_submit()
                 if self._stop_event.is_set():
                     return {"error": "shutting_down"}
@@ -157,7 +164,7 @@ class TaskScheduler(SchedulerDomainBase):
                         options = {"llm_key": model} if model else {}
                         handle = self.channel.submit(schedule.prompt, source=self.source, **options)
                     except AgentBusyError as exc:
-                        return {"error": exc.reason}
+                        return self._skip_or_reject(schedule, now, exc.reason, automatic)
                     except CoreRuntimeUnavailable:
                         return self._record_rejection(schedule, now, "core_unavailable")
                     except ValueError as exc:
@@ -180,11 +187,14 @@ class TaskScheduler(SchedulerDomainBase):
                 schedule.fire_count += 1
                 self._persist()
                 self._active[schedule_id] = run
+                action_stop = threading.Event() if kind == "action" else None
+                if action_stop is not None:
+                    self._action_stops[run.id] = action_stop
 
             def watch(stop: threading.Event) -> None:
                 try:
-                    if kind == "action":
-                        self._run_action(run, entry, command, stop)
+                    if action_stop is not None:
+                        self._run_action(run, entry, command, action_stop, stop)
                     else:
                         while not self._run_finished(handle):
                             if stop.wait(2):
@@ -201,31 +211,52 @@ class TaskScheduler(SchedulerDomainBase):
                     else:
                         self._on_watch_crash(schedule, run, stop, exc)
                 finally:
-                    with self._lock:
-                        self._active.pop(schedule_id, None)
+                    self._release_run(schedule_id, run.id)
 
             bus.publish(TASK_FIRED, event)
-            if not self._watchers.start(watch, name=f"task-watch-{run.id[:8]}"):
-                with self._lock:
-                    self._active.pop(schedule_id, None)
+            try:
+                started = self._watchers.start(watch, name=f"task-watch-{run.id[:8]}")
+            except Exception:
+                self._release_run(schedule_id, run.id)
+                raise
+            if not started:
+                self._release_run(schedule_id, run.id)
                 return {"error": "shutting_down"}
             return {"run_id": run.id, "stream_id": run.stream_id or None}
 
-    def _record_rejection(self, schedule: TaskSchedule, now: int, reason: str) -> dict:
+    def _release_run(self, schedule_id: str, run_id: str) -> None:
+        with self._lock:
+            self._active.pop(schedule_id, None)
+            self._action_stops.pop(run_id, None)
+
+    def cancel_action(self, run_id: str) -> bool:
+        with self._lock:
+            stop = self._action_stops.get(run_id)
+            if stop is None:
+                return False
+            stop.set()
+            return True
+
+    def _skip_or_reject(self, schedule: TaskSchedule, now: int, reason: str, automatic: bool) -> dict:
+        if automatic:
+            return self._record_rejection(schedule, now, reason, status="skipped")
+        return {"error": reason}
+
+    def _record_rejection(self, schedule: TaskSchedule, now: int, reason: str, *, status: str = "error") -> dict:
         # APScheduler discards callback return values; retain durable diagnostics.
         run = TaskRun(uuid.uuid4().hex, schedule.id, schedule.name, now,
-                      finished_at=int(time.time()), status="error", note=reason,
+                      finished_at=int(time.time()), status=status, note=reason,
                       execution_kind=schedule.execution.get("kind", "agent"),
                       llm_key=schedule.execution.get("llm_key"))
         self._record_run(run)
-        bus.publish(TASK_ERROR, run.to_dict())
+        bus.publish(TASK_DONE if status == "skipped" else TASK_ERROR, run.to_dict())
         return {"error": reason}
 
-    def _run_action(self, run, entry, command, stop):
-        if stop.is_set():
+    def _run_action(self, run, entry, command, stop, shutdown):
+        if stop.is_set() or shutdown.is_set():
             run.status = "cancelled"
         else:
-            run.status, run.exit_code, run.result_text = execute(entry, command, stop)
+            run.status, run.exit_code, run.result_text = execute(entry, command, stop, shutdown=shutdown)
         self._finish_action(run)
 
     def _finish_action(self, run: TaskRun) -> None:
@@ -235,10 +266,18 @@ class TaskScheduler(SchedulerDomainBase):
         self._record_run(run)
         bus.publish(TASK_ERROR if run.status == "error" else TASK_DONE, run.to_dict())
 
-    def list_runs(self, limit: int = 100) -> list[dict]:
+    def list_runs(self, limit: int = 100, task_id: str | None = None) -> list[dict]:
         with self._lock:
-            active = [run.to_dict() for run in self._active.values() if run.status == "running"]
-        rows = super().list_runs(limit)
+            active = [run.to_dict() for run in self._active.values()
+                      if run.status == "running" and (task_id is None or run.task_id == task_id)]
+        if task_id is None:
+            rows = super().list_runs(limit)
+        else:
+            try:
+                rows = read_jsonl_matching_tail(self._runs_file(), limit, lambda row: row.get("task_id") == task_id)
+            except OSError as exc:
+                log.warning("failed to read task runs: %s", exc)
+                rows = []
         recorded = {row["id"] for row in rows}
         return sorted(rows + [row for row in active if row["id"] not in recorded],
                       key=lambda row: row["fired_at"], reverse=True)[:limit]

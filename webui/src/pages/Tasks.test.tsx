@@ -16,6 +16,7 @@ vi.mock('@/api/client', () => ({
     coreContractHealth: vi.fn().mockResolvedValue({ ok: true }),
     taskSchedules: vi.fn(),
     taskRuns: vi.fn(),
+    cancelTaskRun: vi.fn(),
     taskRunResult: vi.fn(),
     triggerTaskSchedule: vi.fn(),
     llms: vi.fn().mockResolvedValue({ llms: [] }),
@@ -140,7 +141,7 @@ it('renders Chinese status labels and surfaces errors when schedule actions fail
   expect(host.querySelector('header')?.textContent).toContain('记录 3 条')
   expect(host.querySelector('header')?.textContent).toContain('运行中 1')
   expect(host.textContent).not.toContain('邮件设置')
-  expect(host.querySelectorAll('thead th')).toHaveLength(4)
+  expect(host.querySelectorAll('thead th')).toHaveLength(5)
 
   const disabledPill = Array.from(host.querySelectorAll('span')).find((el) => el.textContent === '禁用')!
   expect(disabledPill.className).not.toContain('bg-slate-700')
@@ -178,7 +179,7 @@ it('hides legacy progress and loads the full conclusion only on demand', async (
     ],
   })
   act(() => root.render(<QueryClientProvider client={client}><Tasks /></QueryClientProvider>))
-  const resultCells = Array.from(host.querySelectorAll('tbody tr')).map((tr) => tr.children[3]?.textContent?.trim())
+  const resultCells = Array.from(host.querySelectorAll('tbody tr')).map((tr) => tr.children[4]?.textContent?.trim())
   expect(resultCells[0]).not.toContain('开始读取配置并跑 dry-run。')
   expect(vi.mocked(api.taskRunResult)).not.toHaveBeenCalled()
   expect(resultCells[0]).not.toContain('LLM Running')
@@ -229,7 +230,7 @@ it('shows refusals without fetching nonexistent output and renders action logs l
   expect(details).toHaveLength(2)
   await act(async () => { details[0].click() })
   const refusal = document.querySelector('[role=dialog]')!
-  expect(refusal.textContent).toContain('core_unavailable')
+  expect(refusal.textContent).toContain('Agent 核心服务不可用')
   expect(refusal.textContent).toContain('未记录输出')
   expect(result).not.toHaveBeenCalled()
   await act(async () => { (refusal.querySelector('button[aria-label]') as HTMLButtonElement).click() })
@@ -478,4 +479,38 @@ it('rejects non-integer interval_minutes inline in TaskDialog', async () => {
   expect(intervalInput.getAttribute('aria-invalid')).toBe('true')
   expect(document.activeElement).toBe(intervalInput)
   expect(dlg.querySelector('[role="alert"]')?.textContent).toContain('整数')
+})
+
+
+it('filters history on the server and only offers cancellation for running actions', async () => {
+  const base: TaskRun = {
+    id: 'action-live', task_id: 'task-1', task_name: '保留的动作记录',
+    fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'running',
+    execution_kind: 'action', prompt_preview: '', result_preview: '', note: '', has_result: false,
+  }
+  const agent: TaskRun = { ...base, id: 'agent-live', execution_kind: 'agent' }
+  vi.mocked(api.taskRuns).mockImplementation(async (_limit, id) => ({ runs: id ? [base, agent] : [] }))
+  vi.mocked(api.cancelTaskRun).mockResolvedValue({ ok: true })
+  render(23)
+  act(() => button('下一页').click())
+  const select = host.querySelector<HTMLSelectElement>('[aria-label="按任务筛选运行历史"]')!
+  act(() => {
+    select.value = 'task-1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => {
+    await vi.waitFor(() => expect(api.taskRuns).toHaveBeenCalledWith(80, 'task-1'))
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  expect(rows()).toEqual([base.task_name, agent.task_name])
+  const cancelButtons = Array.from(host.querySelectorAll('tbody button')).filter(el => el.textContent === '取消运行')
+  expect(cancelButtons).toHaveLength(1)
+  const confirm = vi.spyOn(dialog, 'confirm').mockResolvedValue(true)
+  try {
+    await act(async () => { (cancelButtons[0] as HTMLButtonElement).click() })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(api.cancelTaskRun).toHaveBeenCalledWith(base.id)
+  } finally {
+    confirm.mockRestore()
+  }
 })

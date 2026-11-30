@@ -79,10 +79,18 @@ async def trigger_schedule(service: TaskService, sid: str):
 
 @router.get("/runs", response_model=TaskRunListResp)
 async def list_runs(
-    service: TaskService, limit: int = Query(default=100, ge=1, le=1000)
+    service: TaskService, limit: int = Query(default=100, ge=1, le=1000),
+    task_id: str | None = Query(default=None, min_length=1),
 ):
-    runs = await asyncio.to_thread(lambda: service.list_runs(limit))
+    runs = await asyncio.to_thread(service.list_runs, limit, task_id)
     return {"runs": runs}
+
+
+@router.post("/runs/{run_id}/cancel", response_model=TaskMutationResp, status_code=202)
+async def cancel_run(service: TaskService, run_id: str):
+    if not await asyncio.to_thread(service.cancel_action, run_id):
+        raise HTTPException(409, "action_not_running")
+    return {"ok": True}
 
 
 @router.get("/runs/{run_id}/result", response_model=TaskRunResultResp)

@@ -98,7 +98,9 @@ class ActionRegistry:
         return entry, entry.command(args)
 
 
-def execute(entry: ActionRegistration, command: list[str], stop: Event) -> tuple[str, int | None, str]:
+def execute(
+    entry: ActionRegistration, command: list[str], stop: Event, *, shutdown: Event | None = None,
+) -> tuple[str, int | None, str]:
     """Read merged output continuously, retaining only a bounded log prefix."""
     import threading
 
@@ -123,7 +125,7 @@ def execute(entry: ActionRegistration, command: list[str], stop: Event) -> tuple
     deadline = time.monotonic() + entry.timeout_seconds
     try:
         while proc.poll() is None:
-            if stop.wait(min(0.1, max(0, deadline - time.monotonic()))):
+            if stop.wait(min(0.1, max(0, deadline - time.monotonic()))) or (shutdown and shutdown.is_set()):
                 status = "cancelled"
                 break
             if time.monotonic() >= deadline:

@@ -408,7 +408,8 @@ export const api = {
     http<TaskSchedule>('POST', '/api/tasks/schedules', s),
   deleteTaskSchedule: (id: string) => http<TaskMutationResponse>('DELETE', `/api/tasks/schedules/${id}`),
   triggerTaskSchedule: (id: string) => http<TaskTriggerResponse>('POST', `/api/tasks/schedules/${id}/trigger`),
-  taskRuns: (limit = 100) => http<TaskRunListResponse>('GET', `/api/tasks/runs?limit=${limit}`),
+  taskRuns: (limit = 100, taskId?: string) => http<TaskRunListResponse>('GET', `/api/tasks/runs?limit=${limit}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`),
+  cancelTaskRun: (id: string) => http<TaskMutationResponse>('POST', `/api/tasks/runs/${encodeURIComponent(id)}/cancel`),
   taskRunResult: (id: string) => http<TaskRunResultResponse>('GET', `/api/tasks/runs/${encodeURIComponent(id)}/result`),
 
   // ── upload ───────────────────────────────────────────

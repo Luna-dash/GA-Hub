@@ -30,10 +30,17 @@ export default function Tasks() {
   const core = useQuery({ queryKey: ['health', 'core-contract'], queryFn: api.coreContractHealth })
   const actions = useQuery({ queryKey: ['tasks', 'actions'], queryFn: api.taskActions,
     enabled: schData?.schedules.some(s => s.execution?.kind === 'action') ?? false })
-  const runsQuery = useQuery({
+  const [taskFilter, setTaskFilter] = useState('')
+  const allRunsQuery = useQuery({
     queryKey: queryKeys.tasks.runs,
     queryFn: () => api.taskRuns(80),
   })
+  const filteredRunsQuery = useQuery({
+    queryKey: [...queryKeys.tasks.runs, taskFilter],
+    queryFn: () => api.taskRuns(80, taskFilter),
+    enabled: Boolean(taskFilter),
+  })
+  const runsQuery = taskFilter ? filteredRunsQuery : allRunsQuery
   const runData = runsQuery.data
 
   useHubEvent('task:', (event) => {
@@ -51,7 +58,7 @@ export default function Tasks() {
   const schedules = schData?.schedules ?? []
   const runs = runData?.runs ?? []
   const enabledCount = schedules.filter((s) => s.enabled).length
-  const runningCount = runs.filter((r) => r.status === 'running').length
+  const runningCount = (allRunsQuery.data?.runs ?? []).filter((r) => r.status === 'running').length
   const pageCount = Math.max(1, Math.ceil(runs.length / RUNS_PER_PAGE))
   const page = Math.min(runPage, pageCount - 1)
   useEffect(() => {
@@ -72,7 +79,7 @@ export default function Tasks() {
       toast.success('已触发定时任务')
       void qc.invalidateQueries({ queryKey: queryKeys.tasks.runs })
     } catch (e: unknown) {
-      toast.error(extractErrorMessage(e, '触发失败'))
+      toast.error(taskReason(extractErrorMessage(e, '触发失败')))
     }
   }
 
@@ -160,6 +167,15 @@ export default function Tasks() {
               <h2 className="text-sm font-semibold text-ink">运行历史</h2>
               {runs.length > 0 && <span className="text-[11px] tabular-nums text-ink-faint">共 {runs.length} 条</span>}
             </div>
+            <select aria-label="按任务筛选运行历史" className="ga-input text-xs" value={taskFilter} onChange={e => {
+              setTaskFilter(e.target.value)
+              setRunPage(0)
+            }}>
+              <option value="">全部任务</option>
+              {Array.from(historyTaskOptions(schedules, allRunsQuery.data?.runs ?? [], taskFilter)).map(([id, label]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
             {pageCount > 1 && (
               <nav aria-label="运行历史分页" className="flex items-center gap-1.5 text-xs text-ink-faint">
                 <button type="button" aria-label="上一页" title="上一页" className={pageButtonClass}
@@ -184,6 +200,7 @@ export default function Tasks() {
                     <th className="px-3 py-2 text-left whitespace-nowrap">时间</th>
                     <th className="px-3 py-2 text-left whitespace-nowrap">任务</th>
                     <th className="px-3 py-2 text-left whitespace-nowrap">状态</th>
+                    <th className="px-3 py-2 text-left whitespace-nowrap">触发到结束</th>
                     <th className="px-3 py-2 text-left">结果摘要</th>
                   </tr>
                 </thead>
@@ -191,7 +208,7 @@ export default function Tasks() {
                   {pageRuns.map((r: TaskRun) => {
                     const diagnostics = runDiagnostics(r)
                     const showDiagnostics = Boolean(diagnostics) && (r.status !== 'done' || !r.has_result)
-                    const preview = showDiagnostics ? diagnostics : r.has_result ? r.result_preview : '未记录输出'
+                    const preview = r.status === 'running' ? '等待运行结束' : showDiagnostics ? diagnostics : r.has_result ? r.result_preview : '未记录输出'
                     const inlinePreview = (showDiagnostics || r.execution_kind === 'action' ? preview : preview.replace(/^[#>*\-\s]+/gm, ''))
                       .replace(/\s+/g, ' ').trim()
                     return (
@@ -199,6 +216,7 @@ export default function Tasks() {
                       <td className="px-3 py-1.5 text-[11px] tabular-nums text-ink-muted whitespace-nowrap">{formatRelativeTime(r.fired_at)}</td>
                       <td className="px-3 py-1.5 font-medium text-ink whitespace-nowrap max-w-[12rem] truncate" title={r.task_name || r.task_id}>{r.task_name || r.task_id}</td>
                       <td className="px-3 py-1.5 whitespace-nowrap"><StatusBadge status={r.status} /></td>
+                      <td className="px-3 py-1.5 whitespace-nowrap tabular-nums text-ink-muted">{runElapsed(r) ?? '—'}</td>
                       <td className="px-3 py-1.5 text-ink-muted max-w-xl">
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="truncate" title={preview || undefined}>
@@ -209,6 +227,7 @@ export default function Tasks() {
                               详情
                             </button>
                           )}
+                          {r.execution_kind === 'action' && r.status === 'running' && <CancelActionButton run={r} />}
                           {r.stream_id && (
                             <span className="shrink-0 rounded bg-bg-soft px-1.5 py-0.5 font-mono text-[10px] leading-none text-ink-faint">
                               {r.stream_id}
@@ -219,7 +238,7 @@ export default function Tasks() {
                     </tr>
                     )
                   })}
-                  {runs.length === 0 && <tr><td colSpan={4} className="px-3 py-5 text-center text-xs text-ink-faint"><QueryLoadState query={runsQuery} label="运行历史">尚无运行历史</QueryLoadState></td></tr>}
+                  {runs.length === 0 && <tr><td colSpan={5} className="px-3 py-5 text-center text-xs text-ink-faint"><QueryLoadState query={runsQuery} label="运行历史">{taskFilter ? '该任务暂无运行历史' : '尚无运行历史'}</QueryLoadState></td></tr>}
                 </tbody>
               </table>
             </div>
@@ -329,6 +348,9 @@ function TaskCard({ s, actionLabel, onEdit, onFire }: { s: TaskSchedule; actionL
         </div>
 
         <p className="truncate text-xs text-ink-muted" title={executionLabel}>{executionLabel}</p>
+        {execution?.kind === 'action' && <p className="truncate text-xs text-ink-faint">
+          {actionArgumentSummary(execution.args ?? {})}
+        </p>}
         {execution?.kind !== 'action' && (
           <p className="text-xs leading-relaxed line-clamp-2 break-words text-ink-muted" title={s.prompt || undefined}>
             {s.prompt?.trim() || '未设置 Prompt'}
@@ -398,6 +420,7 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
   }))
   const [s, setS] = useState<Partial<TaskSchedule>>(initialSnapshot)
   const execution = s.execution ?? { kind: 'agent' as const }
+  const drafts = useRef<Partial<Record<'agent' | 'action', NonNullable<TaskSchedule['execution']>>>>({})
   const actionMode = execution.kind === 'action'
   const models = useQuery({ queryKey: ['tasks', 'models'], queryFn: api.llms, enabled: !actionMode })
   const actions = useQuery({ queryKey: ['tasks', 'actions'], queryFn: api.taskActions, enabled: actionMode })
@@ -563,7 +586,10 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
       )}
       <Field label="执行方式">
         <select className={inp} value={execution.kind} onChange={e => {
-          setS({ ...s, execution: e.target.value === 'action' ? { kind: 'action', action_id: '', args: {} } : { kind: 'agent' } })
+          const kind = e.target.value === 'action' ? 'action' : 'agent'
+          drafts.current[execution.kind] = execution
+          setS({ ...s, execution: drafts.current[kind] ?? (kind === 'action' ? { kind, action_id: '', args: {} } : { kind }) })
+          setArgErrors({})
           setSubmitError('')
         }}>
           <option value="agent">Agent（调用模型）</option>
@@ -585,6 +611,8 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
             {execution.action_id && !selected && <option value={execution.action_id}>{execution.action_id}（不可用）</option>}
             {registered.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
           </select>
+          <button type="button" className="ga-btn-xs mt-1" disabled={actions.isFetching}
+            onClick={() => void actions.refetch()}>刷新动作列表</button>
           {actions.isError ? <p role="alert" className="ga-field-error">{extractErrorMessage(actions.error, '无法读取注册动作。')} 请检查 Gyra 数据目录中的 task_actions.json。</p>
             : !actions.isPending && !registered.length && <p className="ga-field-error">尚未配置注册动作。请在 Gyra 数据目录中维护 task_actions.json（不支持直接登记 .bat、.cmd 或 .ps1）。</p>}
         </Field>
@@ -650,8 +678,74 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
   )
 }
 
+const TASK_REASONS = new Map<string, string>([
+  ['already_running', '该任务已有一次运行尚未结束'],
+  ['session_active', '定时任务的 Agent 会话正在运行'],
+  ['capacity_full', 'Agent 运行容量已满'],
+  ['agent_busy', 'Agent 正忙，请稍后再试'],
+  ['core_unavailable', 'Agent 核心服务不可用'],
+  ['shutting_down', '服务正在关闭'],
+  ['not_found', '任务不存在'],
+  ['disabled', '任务已禁用'],
+  ['action_not_running', '该动作已不在运行'],
+  ['watch_timeout', '等待 Agent 结果超时；本次只停止跟踪，未停止 Agent'],
+])
+
+function taskReason(reason: string) {
+  return TASK_REASONS.get(reason) ?? reason
+}
+
+function historyTaskOptions(schedules: TaskSchedule[], recent: TaskRun[], current: string) {
+  const options = new Map(schedules.map(s => [s.id, s.name || s.id]))
+  for (const run of recent) {
+    if (!options.has(run.task_id)) options.set(run.task_id, run.task_name || run.task_id)
+  }
+  if (current && !options.has(current)) options.set(current, current)
+  return options
+}
+
+function actionArgumentSummary(args: Record<string, string>) {
+  const keys = Object.keys(args)
+  if (!keys.length) return '无参数'
+  const names = keys.slice(0, 3).map(k => k.length > 24 ? `${k.slice(0, 24)}…` : k)
+  return `参数 ${keys.length} 项 · ${names.join('、')}${keys.length > names.length ? '…' : ''}`
+}
+
+function runElapsed(run: TaskRun) {
+  if (!run.finished_at || run.status === 'skipped') return null
+  const seconds = Math.max(0, run.finished_at - run.fired_at)
+  const minutes = Math.floor(seconds / 60)
+  return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+}
+
+function CancelActionButton({ run }: { run: TaskRun }) {
+  const qc = useQueryClient()
+  const [requested, setRequested] = useState(false)
+  const busy = useRef(false)
+  const cancel = async () => {
+    if (busy.current) return
+    busy.current = true
+    try {
+      const confirmed = await dialog.confirm('取消本次动作？', '只停止当前这次运行，不会禁用定时计划。', { confirmText: '取消本次运行' })
+      if (!confirmed) return
+      setRequested(true)
+      await api.cancelTaskRun(run.id)
+      toast.success('已请求取消本次动作')
+    } catch (error) {
+      setRequested(false)
+      toast.error(taskReason(extractErrorMessage(error, '取消失败')))
+    } finally {
+      busy.current = false
+      void qc.invalidateQueries({ queryKey: queryKeys.tasks.runs })
+    }
+  }
+  return <button type="button" className="ga-btn-xs shrink-0" disabled={requested} onClick={() => void cancel()}>
+    {requested ? '已请求取消' : '取消运行'}
+  </button>
+}
+
 function runDiagnostics(run: TaskRun) {
-  return [run.note, run.exit_code == null ? '' : `退出码 ${run.exit_code}`].filter(Boolean).join(' · ')
+  return [run.note ? taskReason(run.note) : '', run.exit_code == null ? '' : `退出码 ${run.exit_code}`].filter(Boolean).join(' · ')
 }
 
 function TaskResultDialog({ run, onClose }: { run: TaskRun; onClose: () => void }) {
@@ -673,6 +767,7 @@ function TaskResultDialog({ run, onClose }: { run: TaskRun; onClose: () => void 
       <div className="min-h-0 min-w-0 overflow-auto text-sm text-ink">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <StatusBadge status={run.status} />
+          {runElapsed(run) && <span>触发到结束：{runElapsed(run)}</span>}
           <span className="whitespace-pre-wrap break-words">{runDiagnostics(run)}</span>
         </div>
         {!run.has_result ? <p className="text-ink-muted">未记录输出</p> : result.isPending ? (
@@ -695,6 +790,7 @@ const TASK_RUN_STATUS_LABELS: Record<string, string> = {
   error: '失败',
   failed: '失败',
   cancelled: '已取消',
+  skipped: '已跳过',
   timeout: '超时',
 }
 
@@ -703,7 +799,9 @@ function StatusBadge({ status }: { status: string }) {
     ? 'bg-status-success-soft text-status-success'
     : status === 'running'
       ? 'bg-status-warning-soft text-status-warning'
-      : 'bg-status-danger-soft text-status-danger'
+      : status === 'skipped' || status === 'cancelled'
+        ? 'bg-bg-soft text-ink-muted'
+        : 'bg-status-danger-soft text-status-danger'
   return <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${cls}`}>{TASK_RUN_STATUS_LABELS[status] ?? status}</span>
 }
 

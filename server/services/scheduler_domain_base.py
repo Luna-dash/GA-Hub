@@ -297,12 +297,12 @@ class SchedulerDomainBase:
                 log.warning("bad cron %r: %s", s.cron, e)
                 return
             self._sched.add_job(
-                self._fire, trig, id=jid, args=[s.id], replace_existing=True,
+                self._fire_scheduled, trig, id=jid, args=[s.id], replace_existing=True,
                 misfire_grace_time=MISFIRE_GRACE_SECONDS, coalesce=True,
             )
         elif s.type == "interval":
             self._sched.add_job(
-                self._fire,
+                self._fire_scheduled,
                 IntervalTrigger(minutes=max(1, int(s.interval_minutes))),
                 id=jid, args=[s.id], replace_existing=True,
                 misfire_grace_time=MISFIRE_GRACE_SECONDS, coalesce=True,
@@ -310,6 +310,9 @@ class SchedulerDomainBase:
         # other trigger types (autonomous idle) never reach APScheduler
 
     # ── triggers ─────────────────────────────────────────────────
+    def _fire_scheduled(self, schedule_id: str) -> dict:
+        return self._fire(schedule_id)
+
     def trigger_now(self, schedule_id: str) -> dict:
         if schedule_id not in self.schedules:
             raise KeyError(schedule_id)

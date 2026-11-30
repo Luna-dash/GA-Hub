@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,4 +41,34 @@ def read_jsonl_tail(path: str | Path, limit: int, *, max_limit: int = 5000) -> l
             continue
         if isinstance(value, dict):
             out.append(value)
+    return out
+
+
+def read_jsonl_matching_tail(
+    path: str | Path, limit: int, matches: Callable[[dict[str, Any]], bool], *, max_limit: int = 5000,
+) -> list[dict[str, Any]]:
+    """Read newest matches, stopping once the requested number has been found."""
+    limit = max(1, min(int(limit), max_limit))
+    out: list[dict[str, Any]] = []
+    try:
+        with Path(path).open("rb") as handle:
+            position = handle.seek(0, os.SEEK_END)
+            remainder = b""
+            while position:
+                start = max(0, position - 64 * 1024)
+                handle.seek(start)
+                lines = (handle.read(position - start) + remainder).split(b"\n")
+                remainder = lines.pop(0) if start else b""
+                position = start
+                for line in reversed(lines):
+                    try:
+                        row = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if isinstance(row, dict) and matches(row):
+                        out.append(row)
+                        if len(out) == limit:
+                            return out
+    except (FileNotFoundError, IsADirectoryError):
+        return []
     return out
