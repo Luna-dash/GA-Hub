@@ -75,6 +75,8 @@ WAIT_HEARTBEAT_INITIAL_DELAY = 60.0
 WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD = 60.0
 WAIT_HEARTBEAT_SCHEDULE_EARLY_DELAY = 3.0
 WAIT_HEARTBEAT_INTERVAL = 30.0
+USAGE_SNAPSHOT_INTERVAL = 30.0
+USAGE_SNAPSHOT_FALLBACK_INTERVAL = 45.0
 APPROVAL_TIMEOUT = 900.0
 INIT_TIMEOUT = 120.0
 IDLE_SESSION_TTL = 600.0
@@ -390,9 +392,12 @@ def collect_usage_from_watcher(
         step_usages=step_usages,
         orchestrator_planner=orchestrator_planner,
         orchestrator_executor=orchestrator_executor,
+        include_slices=True,
     )
     usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
     usage["model_breakdown"] = cost_info["model_breakdown"]
+    if cost_info.get("model_slices"):
+        usage["_usage_slices"] = cost_info["model_slices"]
     return usage
 
 
@@ -1446,6 +1451,7 @@ class AgySessionWorker:
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
         on_turn_prepared: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_snapshot: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Execute a complete conversational/editing turn inside the persistent ACP session."""
         if self._abort_event.is_set() or self._closed:
@@ -1620,10 +1626,82 @@ class AgySessionWorker:
 
             self._dispatch_prompt(turn, acp_sid, blocks)
 
+            last_usage_snapshot_at = time.monotonic()
+            last_usage_probe_at = last_usage_snapshot_at
+            usage_dirty = False
+            last_snapshot_sig: tuple[int, int, float, int] | None = None
+            best_snapshot_key: tuple[int, int] = (0, 0)
+
+            def _emit_usage_snapshot_if_due(now_mono: float) -> None:
+                nonlocal last_usage_snapshot_at, last_usage_probe_at, usage_dirty
+                nonlocal last_snapshot_sig, best_snapshot_key
+                if (
+                    on_usage_snapshot is None
+                    or turn.cancelled
+                    or self._abort_event.is_set()
+                    or self._closed
+                ):
+                    return
+                is_dirty = usage_dirty or (turn.last_acp_activity > last_usage_probe_at)
+                req_interval = (
+                    USAGE_SNAPSHOT_INTERVAL
+                    if is_dirty
+                    else max(USAGE_SNAPSHOT_INTERVAL, USAGE_SNAPSHOT_FALLBACK_INTERVAL)
+                )
+                if now_mono - last_usage_snapshot_at < req_interval:
+                    return
+                last_usage_probe_at = now_mono
+                last_usage_snapshot_at = now_mono
+                usage_dirty = False
+                with turn.event_lock:
+                    base_usage = dict(turn.normalizer.usage)
+                    norm_gen_ms = turn.normalizer.generation_ms
+                    norm_ttft_ms = turn.normalizer.avg_ttft_ms
+                    norm_ttft_samples = len(turn.normalizer.ttft_samples_ms)
+                try:
+                    snap = collect_usage_from_watcher(
+                        outcome_watcher,
+                        effective_model=effective_model,
+                        base_usage=base_usage,
+                        has_prompt_result_usage=False,
+                        normalizer_generation_ms=norm_gen_ms,
+                        normalizer_avg_ttft_ms=norm_ttft_ms,
+                        normalizer_ttft_samples=norm_ttft_samples,
+                        orchestrator_planner=eff_planner,
+                        orchestrator_executor=eff_executor,
+                    )
+                except Exception:
+                    log.debug("Periodic Agy usage collection failed for run %s", run_id, exc_info=True)
+                    return
+                total_in, _, _, _ = agy_pricing.split_inclusive_input(
+                    int(snap.get("input_tokens") or 0),
+                    int(snap.get("cache_read_tokens") or 0),
+                    int(snap.get("cache_write_tokens") or 0),
+                )
+                total_out = max(int(snap.get("output_tokens") or 0), int(snap.get("thinking_tokens") or 0))
+                total_tokens = total_in + total_out
+                model_calls = max(0, int(snap.get("model_calls") or 0))
+                if total_tokens <= 0 and model_calls <= 0:
+                    return
+                if total_tokens < best_snapshot_key[0] or model_calls < best_snapshot_key[1]:
+                    return
+                cost = round(max(0.0, float(snap.get("estimated_cost_usd") or 0.0)), 6)
+                slice_count = len(snap.get("_usage_slices") or ())
+                sig = (total_tokens, model_calls, cost, slice_count)
+                if sig == last_snapshot_sig:
+                    return
+                best_snapshot_key = (total_tokens, model_calls)
+                last_snapshot_sig = sig
+                try:
+                    on_usage_snapshot(snap)
+                except Exception:
+                    log.debug("Failed persisting Agy usage snapshot for run %s", run_id, exc_info=True)
+
             timed_out = False
             wall_mono_gap = time.time() - time.monotonic()
             last_disk_poll = time.monotonic()
             last_heartbeat = turn.last_progress_at
+            snap_wake_cap = max(0.02, float(USAGE_SNAPSHOT_INTERVAL)) if on_usage_snapshot is not None else 1.0
             while True:
                 req_id, ev, box, cur_seq = turn.current_prompt_state()
                 assert req_id is not None and ev is not None
@@ -1639,14 +1717,15 @@ class AgySessionWorker:
                     _, _, _, latest_seq = turn.current_prompt_state()
                     if latest_seq != cur_seq:
                         break
+                    now_mono = time.monotonic()
+                    _emit_usage_snapshot_if_due(now_mono)
                     # Pause inactivity countdown while waiting for user approval / question input.
                     if turn.current_approval() is not None:
                         turn.touch()
-                        turn.wake_event.wait(min(1.0, INACTIVITY_SLICE))
+                        turn.wake_event.wait(min(1.0, INACTIVITY_SLICE, snap_wake_cap))
                         wall_mono_gap = time.time() - time.monotonic()
                         continue
                     now_wall = time.time()
-                    now_mono = time.monotonic()
                     cur_gap = now_wall - now_mono
                     if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
                         turn.touch()
@@ -1659,6 +1738,7 @@ class AgySessionWorker:
                         if disk_state.progressed:
                             turn.touch_progress()
                             turn.last_activity = now_mono
+                            usage_dirty = True
                     has_bg_wait = (
                         turn.inactivity_paused()
                         or disk_state.has_running_tasks
@@ -1686,7 +1766,9 @@ class AgySessionWorker:
                         )
                         remaining = wait_budget - silent_tool
                         wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
-                        turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, wake_step, max(0.02, remaining)))
+                        turn.wake_event.wait(
+                            min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, wake_step, max(0.02, remaining))
+                        )
                         continue
                     _close_wait_heartbeat_if_active(turn)
                     elapsed = now_mono - turn.last_activity
@@ -1696,7 +1778,7 @@ class AgySessionWorker:
                         turn.cancel_pending(force=True)
                         break
                     remaining = INACTIVITY_TIMEOUT - elapsed
-                    turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, max(0.05, remaining)))
+                    turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, max(0.05, remaining)))
 
                 _, _, _, latest_seq = turn.current_prompt_state()
                 if not timed_out and not turn.cancelled and not self._abort_event.is_set() and latest_seq != cur_seq:
@@ -1764,7 +1846,9 @@ class AgySessionWorker:
                             turn.normalizer.reply_open = True
                         if disk_state.progressed:
                             turn.touch_progress()
+                            usage_dirty = True
                         last_disk_check = now_mono
+                    _emit_usage_snapshot_if_due(now_mono)
 
                     with turn._perm_lock:
                         has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0

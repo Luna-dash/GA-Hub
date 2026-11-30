@@ -4414,3 +4414,313 @@ def test_wait_heartbeat_tiered_thresholds_long_schedule_vs_short_wait(tmp_path):
     assert events2[0]["step"]["tool"] == "agy_wait"
     assert events2[0]["step"]["wait_kind"] == "schedule"
 
+
+def test_run_turn_emits_periodic_usage_snapshots_across_wait_and_post_settle(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 2.0)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 2.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 2.0)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "USAGE_SNAPSHOT_INTERVAL", 0.05)
+    monkeypatch.setattr(agy_runtime, "USAGE_SNAPSHOT_FALLBACK_INTERVAL", 0.05)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "33333333-3333-3333-3333-333333333333"
+    sub_sid = "44444444-4444-4444-4444-444444444444"
+
+    (app_dir / "conversations").mkdir(parents=True, exist_ok=True)
+    db_conv = sqlite3.connect(app_dir / "conversations" / f"{acp_sid}.db")
+    db_conv.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+    db_conv.commit()
+
+    parent_log = app_dir / "brain" / acp_sid / ".system_generated" / "logs" / "transcript.jsonl"
+    parent_log.parent.mkdir(parents=True, exist_ok=True)
+    parent_log.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-snap", tmp_path)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=7602, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    snapshots: list[dict] = []
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-snap", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-snap",
+            prompt_text="long task",
+            model="gemini-4-hydrogen-high",
+            effort="high",
+            mode="accept-edits",
+            permission_mode="auto",
+            resume_conversation=None,
+            add_dirs=(),
+            staged_paths=[],
+            attachments=[],
+            allowed_roots=[tmp_path],
+            on_event=events.append,
+            on_usage_snapshot=snapshots.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+
+        # Write first step while Loop 1 is waiting (including brief approval state).
+        db_conv.execute("INSERT INTO steps VALUES (1, 15, ?)", (b"s1",))
+        db_conv.commit()
+        with parent_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-4-hydrogen",
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "created_at": "2026-11-30T00:05:00Z",
+            }) + "\n")
+
+        deadline = time.monotonic() + 2.0
+        while not snapshots and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(snapshots) == 1
+        assert snapshots[0]["input_tokens"] == 1000
+        assert snapshots[0]["model_calls"] == 1
+
+        # Same transcript without changes must NOT emit duplicate snapshot.
+        time.sleep(0.12)
+        assert len(snapshots) == 1
+
+        # Spawn detached subagent & settle main prompt -> enters Loop 2 (post-settle hold).
+        sub_meta = app_dir / "brain" / acp_sid / ".system_generated" / "subagents" / f"{sub_sid}.json"
+        sub_meta.parent.mkdir(parents=True, exist_ok=True)
+        sub_meta.write_text(json.dumps({"conversationId": sub_sid, "state": "SUBAGENT_STATE_RUNNING"}), encoding="utf-8")
+        sub_inbox = app_dir / "brain" / sub_sid / ".system_generated" / "messages" / "m1.json"
+        sub_inbox.parent.mkdir(parents=True, exist_ok=True)
+        sub_inbox.write_text(json.dumps({
+            "sender": acp_sid,
+            "sourceMetadata": {"tool": {"conversationId": acp_sid, "toolCall": {"id": "tc-sub-1", "name": "invoke_subagent"}}},
+        }), encoding="utf-8")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-sub-1", "kind": "other", "title": "invoke_subagent", "status": "completed"}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+
+        sub_log = app_dir / "brain" / sub_sid / ".system_generated" / "logs" / "transcript.jsonl"
+        sub_log.parent.mkdir(parents=True, exist_ok=True)
+        sub_log.write_text(json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-3.8-flash",
+            "input_tokens": 500,
+            "output_tokens": 50,
+            "created_at": "2026-11-30T00:06:00Z",
+        }) + "\n", encoding="utf-8")
+
+        deadline = time.monotonic() + 2.0
+        while len(snapshots) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(snapshots) >= 2
+        assert snapshots[-1]["input_tokens"] == 1500
+        assert snapshots[-1]["model_calls"] == 2
+        assert len(snapshots[-1].get("_usage_slices") or []) == 2
+
+        # Mark child killed and finish cleanly.
+        sub_meta.write_text(json.dumps({"conversationId": sub_sid, "state": "SUBAGENT_STATE_KILLED"}), encoding="utf-8")
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        db_conv.close()
+        mgr.unregister_turn(db, "r-snap")
+        mgr.shutdown()
+
+
+def test_ledger_legacy_migration_time_slices_cross_midnight_option_a_and_zero_wipe(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+
+    # 1. Simulate legacy DB where usage_ledger_models lacks bucket_at column.
+    db_path = tmp_path / "legacy_migrate.sqlite3"
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    local_now = datetime.now().astimezone()
+    yesterday_dt = (local_now.replace(hour=23, minute=50, second=0, microsecond=0) - timedelta(days=1)).astimezone(timezone.utc)
+    today_dt = local_now.replace(hour=0, minute=15, second=0, microsecond=0).astimezone(timezone.utc)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE usage_ledger (
+                run_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL DEFAULT 'default',
+                model TEXT NOT NULL, model_group TEXT NOT NULL, status TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                thinking_tokens INTEGER NOT NULL DEFAULT 0, model_calls INTEGER NOT NULL DEFAULT 0,
+                generation_ms INTEGER NOT NULL DEFAULT 0, estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                model_breakdown_json TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE usage_ledger_models (
+                run_id TEXT NOT NULL, profile_id TEXT NOT NULL DEFAULT 'default',
+                model TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+                model_group TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'model',
+                calls INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0, thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0, pricing_source TEXT NOT NULL DEFAULT 'catalog',
+                created_at TEXT NOT NULL, PRIMARY KEY (run_id, model, role)
+            );
+            CREATE TABLE quota_state (
+                profile_id TEXT NOT NULL DEFAULT 'default', model_group TEXT NOT NULL,
+                cooldown_until TEXT, calibrated_remaining_pct REAL, calibrated_at TEXT, calibrated_note TEXT,
+                PRIMARY KEY (profile_id, model_group)
+            );
+        """)
+        conn.execute(
+            "INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("old-run", "default", "gemini-4-hydrogen", "gemini-4", "success", 200, 50, 0, 0, 0, 1, 0, 0.01, None, today_dt.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO usage_ledger_models VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("old-run", "default", "gemini-4-hydrogen", "Gemini 4 Hydrogen", "gemini-4", "model", 1, 200, 50, 0, 0, 0, 0.01, "catalog", today_dt.isoformat()),
+        )
+        conn.commit()
+
+    ledger = agy_usage.AgyLedger(db_path)
+    s0 = ledger.stats(today=True)
+    assert s0["total_runs"] == 1
+    assert s0["total_tokens"] == 250
+
+    # 2. Cross-midnight active run split across yesterday + today slices (Option A).
+    # Record run under yesterday's usage_ledger.created_at by patching datetime once on first insert,
+    # or writing slices spanning yesterday_dt and today_dt.
+    ledger.record_run(
+        "cross-run",
+        "gemini-4-hydrogen",
+        "running",
+        profile_id="default",
+        input_tokens=1_500,
+        output_tokens=300,
+        model_calls=3,
+        estimated_cost_usd=0.06,
+        model_slices=[
+            {
+                "bucket_at": yesterday_dt.replace(minute=45).isoformat(),
+                "created_at": yesterday_dt.isoformat(),
+                "model": "gemini-4-hydrogen",
+                "display_name": "Gemini 4 Hydrogen",
+                "role": "model",
+                "calls": 1,
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "estimated_cost_usd": 0.02,
+                "pricing_source": "catalog",
+            },
+            {
+                "bucket_at": today_dt.replace(minute=15).isoformat(),
+                "created_at": today_dt.isoformat(),
+                "model": "gemini-4-hydrogen",
+                "display_name": "Gemini 4 Hydrogen",
+                "role": "subagent",
+                "calls": 2,
+                "input_tokens": 1_000,
+                "output_tokens": 200,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "estimated_cost_usd": 0.04,
+                "pricing_source": "catalog",
+            },
+        ],
+    )
+    # Force usage_ledger.created_at to yesterday to simulate a run started before midnight.
+    with ledger._connect() as db, db:
+        db.execute("UPDATE usage_ledger SET created_at=? WHERE run_id='cross-run'", (yesterday_dt.isoformat(),))
+
+    today_stats = ledger.stats(today=True)
+    # Option A: cross-run has a slice today, so today counts BOTH old-run and cross-run!
+    assert today_stats["total_runs"] == 2
+    assert today_stats["success_runs"] == 1
+    assert today_stats["active_runs"] == 1
+    assert today_stats["failed_runs"] == 0
+    # Today token/call/cost exclude yesterday's 500 in + 100 out (only 250 from old-run + 1200 from cross-run's today slice).
+    assert today_stats["total_tokens"] == 1450
+    assert today_stats["model_calls"] == 3
+    assert today_stats["estimated_cost_usd"] == pytest.approx(0.05)
+
+    # 3. Zero-wipe protection: passing empty metrics on error keeps metrics/slices and only updates status.
+    ledger.record_run("cross-run", "gemini-4-hydrogen", "cli_error", profile_id="default")
+    after_err = ledger.stats(today=True)
+    assert after_err["active_runs"] == 0
+    assert after_err["failed_runs"] == 1
+    assert after_err["total_tokens"] == 1450
+
+    # 4. Snapshot-delta fallback when model_slices is omitted across two snapshot timestamps.
+    ledger2 = agy_usage.AgyLedger(tmp_path / "delta_fallback.sqlite3")
+    real_dt = datetime
+    t_bucket1 = real_dt(2026, 11, 30, 1, 5, tzinfo=timezone.utc)
+    t_bucket2 = real_dt(2026, 11, 30, 1, 20, tzinfo=timezone.utc)
+
+    class FakeDt:
+        cur = t_bucket1
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.cur
+
+        @classmethod
+        def fromisoformat(cls, s):
+            return real_dt.fromisoformat(s)
+
+    monkeypatch.setattr(agy_usage, "datetime", FakeDt)
+    ledger2.record_run("r-delta", "gemini-4-hydrogen", "running", input_tokens=400, output_tokens=50, model_calls=1)
+    FakeDt.cur = t_bucket2
+    ledger2.record_run("r-delta", "gemini-4-hydrogen", "running", input_tokens=1000, output_tokens=150, model_calls=3)
+
+    with ledger2._connect() as db:
+        rows = db.execute(
+            "SELECT bucket_at, calls, input_tokens, output_tokens FROM usage_ledger_models WHERE run_id='r-delta' ORDER BY bucket_at"
+        ).fetchall()
+    assert [(r["bucket_at"], r["calls"], r["input_tokens"], r["output_tokens"]) for r in rows] == [
+        ("2026-11-30T01:00:00+00:00", 1, 400, 50),
+        ("2026-11-30T01:15:00+00:00", 2, 600, 100),
+    ]
+

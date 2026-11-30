@@ -1687,6 +1687,206 @@ def test_restart_orphan_recovery_backfills_usage_ledger_and_tokens_stats(tmp_pat
     assert svc2.ledger.stats(window_hours=24, profile_id="default")["total_tokens"] == 45_600
 
 
+def test_mid_run_usage_snapshots_persist_and_survive_exception_cancel_race_and_orphan(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from server.routes import tokens as tokens_route
+    from server.services import agy_profile
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    snap1_started = threading.Event()
+    proceed_to_error = threading.Event()
+    snap_slices = [{
+        "bucket_at": "2026-11-30T02:00:00+00:00",
+        "created_at": "2026-11-30T02:05:00+00:00",
+        "model": "gemini-4-hydrogen",
+        "display_name": "Gemini 4 Hydrogen",
+        "role": "model",
+        "calls": 2,
+        "input_tokens": 5_000,
+        "output_tokens": 250,
+        "cache_read_tokens": 2_000,
+        "cache_write_tokens": 0,
+        "thinking_tokens": 0,
+        "estimated_cost_usd": 0.02,
+        "pricing_source": "catalog",
+    }]
+
+    class SnapshotErrorRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, ws):
+            worker = super().get_worker(db_key, profile_id, sid, ws)
+
+            def _run_turn(*, on_turn_prepared=None, on_usage_snapshot=None, **kw):
+                on_turn_prepared({
+                    "conversation_id": "conv-snap-err",
+                    "turn_start_index": 0,
+                    "transcript_offset": 0,
+                    "descendant_offsets": {},
+                    "effective_model": "gemini-4-hydrogen-high",
+                })
+                on_usage_snapshot({
+                    "input_tokens": 5_000,
+                    "output_tokens": 250,
+                    "cache_read_tokens": 2_000,
+                    "model_calls": 2,
+                    "estimated_cost_usd": 0.02,
+                    "model_breakdown": [{
+                        "model": "gemini-4-hydrogen",
+                        "display_name": "Gemini 4 Hydrogen",
+                        "role": "model",
+                        "calls": 2,
+                        "input_tokens": 5_000,
+                        "output_tokens": 250,
+                        "cache_read_tokens": 2_000,
+                        "cache_write_tokens": 0,
+                        "thinking_tokens": 0,
+                        "estimated_cost_usd": 0.02,
+                        "pricing_source": "catalog",
+                    }],
+                    "_usage_slices": list(snap_slices),
+                })
+                snap1_started.set()
+                proceed_to_error.wait(3.0)
+                raise engine.AntiError(500, "mid-run boom")
+
+            worker.run_turn = _run_turn
+            return worker
+
+    db = tmp_path / "anti_mid_run_snapshot.sqlite"
+    svc = engine.AntiSessions(db, SnapshotErrorRuntime())
+    sid = svc.create("project", title="长任务实时统计")["id"]
+    run = svc.submit(sid, "op-snap-err", "run long task")
+    rid = run["id"]
+    assert snap1_started.wait(2.0)
+
+    # Mid-run while still running: run.usage, ledger.stats, and tokens._aggregate_agy_ledger reflect snapshot;
+    # internal `_usage_slices` is stripped from runs.usage_json.
+    mid = svc.run(sid, rid)
+    assert mid["status"] == "running"
+    assert mid["usage"]["input_tokens"] == 5_000
+    assert mid["usage"]["model_calls"] == 2
+    assert "_usage_slices" not in mid["usage"]
+    mid_stats = svc.ledger.stats(window_hours=0, profile_id="default")
+    assert mid_stats["active_runs"] == 1
+    assert mid_stats["failed_runs"] == 0
+    assert mid_stats["total_tokens"] == 5_250
+    tok = tokens_route._aggregate_agy_ledger(db)
+    assert tok["all_time"]["total"] == 5_250
+
+    # Release -> AntiError thrown -> snapshot is preserved (not zeroed!) and ledger transitions to cli_error.
+    proceed_to_error.set()
+    deadline = time.monotonic() + 3.0
+    after_err = None
+    while time.monotonic() < deadline:
+        after_err = svc.run(sid, rid)
+        if after_err["status"] == "cli_error":
+            break
+        time.sleep(0.02)
+    assert after_err is not None and after_err["status"] == "cli_error"
+    assert after_err["usage"]["input_tokens"] == 5_000
+    assert after_err["usage"]["model_calls"] == 2
+    err_stats = svc.ledger.stats(window_hours=0, profile_id="default")
+    assert err_stats["active_runs"] == 0
+    assert err_stats["failed_runs"] == 1
+    assert err_stats["total_tokens"] == 5_250
+
+    # Force-cancel race test: _on_usage_snapshot arriving after _force_finalize_cancelled must not revert ledger to running.
+    race_prepared = threading.Event()
+    race_release = threading.Event()
+    captured_cb: dict = {}
+
+    class CancelRaceRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, s_id, ws):
+            worker = super().get_worker(db_key, profile_id, s_id, ws)
+
+            def _run_turn(*, on_usage_snapshot=None, **kw):
+                captured_cb["snap"] = on_usage_snapshot
+                on_usage_snapshot({"input_tokens": 1_000, "output_tokens": 50, "model_calls": 1})
+                race_prepared.set()
+                race_release.wait(3.0)
+                return {"status": "cli_error", "error": "killed", "usage": {}}
+
+            worker.run_turn = _run_turn
+            return worker
+
+    svc_race = engine.AntiSessions(db, CancelRaceRuntime())
+    r2 = svc_race.submit(sid, "op-cancel-race", "cancel race")
+    assert race_prepared.wait(2.0)
+    svc_race._force_finalize_cancelled(r2["id"])
+    # Now fire stale in-flight snapshot callback after cancelled!
+    captured_cb["snap"]({"input_tokens": 2_000, "output_tokens": 100, "model_calls": 2})
+    race_release.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        with sqlite3.connect(db) as c:
+            row = c.execute("SELECT status, input_tokens FROM usage_ledger WHERE run_id=?", (r2["id"],)).fetchone()
+            r_row = c.execute("SELECT status, usage_json FROM runs WHERE id=?", (r2["id"],)).fetchone()
+        if r_row and r_row[0] == "cancelled" and not svc_race._local_runs:
+            break
+        time.sleep(0.02)
+    with sqlite3.connect(db) as c:
+        row = c.execute("SELECT status, input_tokens FROM usage_ledger WHERE run_id=?", (r2["id"],)).fetchone()
+        r_row = c.execute("SELECT status, usage_json FROM runs WHERE id=?", (r2["id"],)).fetchone()
+    assert r_row[0] == "cancelled"
+    assert json.loads(r_row[1])["input_tokens"] == 1_000
+    assert row[0] == "cancelled"
+    assert row[1] == 1_000
+
+    # Orphan recovery with existing mid-run snapshot picks up newer tail steps; and when disk is gone, transitions ledger to cli_error.
+    cid_o = "cccccccc-dddd-eeee-ffff-000000000000"
+    log_o = app_dir / "brain" / cid_o / ".system_generated" / "logs" / "transcript.jsonl"
+    log_o.parent.mkdir(parents=True, exist_ok=True)
+    log_o.write_text(json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "model": "gemini-4-neon",
+        "input_tokens": 3_000,
+        "output_tokens": 200,
+        "created_at": "2026-11-30T03:00:00Z",
+    }) + "\n", encoding="utf-8")
+    (app_dir / "conversations").mkdir(parents=True, exist_ok=True)
+    c_o = sqlite3.connect(app_dir / "conversations" / f"{cid_o}.db")
+    c_o.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+    c_o.execute("INSERT INTO steps VALUES (1, 15, ?)", (b"s1",))
+    c_o.commit()
+    c_o.close()
+    cursor_o = {
+        "conversation_id": cid_o,
+        "turn_start_index": 0,
+        "transcript_offset": 0,
+        "descendant_offsets": {},
+        "effective_model": "gemini-4-neon-high",
+    }
+    snap_only = json.dumps({"input_tokens": 1_000, "output_tokens": 50, "model_calls": 1})
+    with sqlite3.connect(db) as c:
+        c.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,mode,permission_mode,profile_id,usage_json,started_at,recovery_cursor_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("run-orphan-with-snap", sid, "op-osnap", "orphan", "running", "gemini-4-neon-high", "high", "accept-edits", "auto", "default", snap_only, "2026-11-30T03:00:00Z", json.dumps(cursor_o)),
+        )
+        c.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,mode,permission_mode,profile_id,started_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("run-orphan-no-disk", sid, "op-onodisk", "nodisk", "running", "gemini-4-neon-high", "high", "accept-edits", "auto", "default", "2026-11-30T03:00:00Z"),
+        )
+    svc.ledger.record_run("run-orphan-no-disk", "gemini-4-neon-high", "running", input_tokens=900, output_tokens=40, model_calls=1)
+
+    svc2 = engine.AntiSessions(db, FakeRuntime())
+    assert svc2.recover_orphaned_runs() == 2
+    rec_snap = svc2.run(sid, "run-orphan-with-snap")
+    assert rec_snap["status"] == "cli_error"
+    assert rec_snap["usage"]["input_tokens"] == 3_000
+    with sqlite3.connect(db) as c:
+        no_disk_row = c.execute("SELECT status, input_tokens FROM usage_ledger WHERE run_id='run-orphan-no-disk'").fetchone()
+    assert no_disk_row == ("cli_error", 900)
+
+
 
 
 

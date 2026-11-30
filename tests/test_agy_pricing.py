@@ -329,3 +329,84 @@ def test_pricing_subagent_steps_preserve_parent_residual_and_breakdown(tmp_path,
     by_key_2 = {(item["model"], item["role"]): item for item in no_parent_steps["model_breakdown"]}
     assert by_key_2[("gemini-4-neon", "model")]["calls"] == 2
     assert by_key_2[("gemini-3.8-flash", "subagent")]["calls"] == 2
+
+
+def test_calculate_run_cost_time_slices_cross_midnight_and_conserves_totals(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_models._paths, "ADMIN_DATA", tmp_path)
+
+    # Default include_slices=False keeps historical dict shape unchanged.
+    plain = agy_pricing.calculate_run_cost(
+        model="gemini-3.8-flash",
+        usage={"input_tokens": 1000, "output_tokens": 100, "model_calls": 1},
+    )
+    assert "model_slices" not in plain
+
+    steps = [
+        # Undated initial step merges into earliest timed bucket (23:45).
+        {
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 0,
+            "model": "gemini-3.8-flash",
+            "input_tokens": 10_000,
+            "cache_read_tokens": 0,
+            "output_tokens": 500,
+        },
+        {
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-3.8-flash",
+            "input_tokens": 20_000,
+            "cache_read_tokens": 10_000,
+            "output_tokens": 1_000,
+            "created_at": "2026-11-29T23:55:10Z",
+        },
+        {
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 2,
+            "model": "gemini-3.8-flash",
+            "input_tokens": 30_000,
+            "cache_read_tokens": 20_000,
+            "output_tokens": 1_500,
+            "created_at": "2026-11-30T00:04:15+00:00",
+        },
+        {
+            "role": "subagent",
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "claude-sonnet-5-5",
+            "input_tokens": 40_000,
+            "cache_read_tokens": 0,
+            "output_tokens": 2_000,
+            "created_at": "2026-11-30T08:20:05+08:00",  # -> 00:20:05Z -> 00:15:00Z bucket
+        },
+    ]
+    res = agy_pricing.calculate_run_cost(
+        model="gemini-3.8-flash",
+        usage={
+            "input_tokens": 140_000,  # +10k uncached residual on parent
+            "cache_read_tokens": 30_000,
+            "output_tokens": 5_000,
+            "model_calls": 4,
+        },
+        step_usages=steps,
+        include_slices=True,
+    )
+    slices = res["model_slices"]
+    by_slice = {(s["bucket_at"], s["model"], s["role"]): s for s in slices}
+    assert set(by_slice) == {
+        ("2026-11-29T23:45:00+00:00", "gemini-3.8-flash", "model"),
+        ("2026-11-30T00:00:00+00:00", "gemini-3.8-flash", "model"),
+        ("2026-11-30T00:15:00+00:00", "claude-sonnet-5-5", "subagent"),
+        ("2026-11-30T00:15:00+00:00", "gemini-3.8-flash", "model"),  # residual attached to latest step bucket
+    }
+    assert by_slice[("2026-11-29T23:45:00+00:00", "gemini-3.8-flash", "model")]["calls"] == 2
+    assert by_slice[("2026-11-29T23:45:00+00:00", "gemini-3.8-flash", "model")]["input_tokens"] == 40_000
+    assert by_slice[("2026-11-30T00:00:00+00:00", "gemini-3.8-flash", "model")]["input_tokens"] == 50_000
+    assert by_slice[("2026-11-30T00:15:00+00:00", "gemini-3.8-flash", "model")]["input_tokens"] == 10_000
+    assert by_slice[("2026-11-30T00:15:00+00:00", "gemini-3.8-flash", "model")]["calls"] == 0
+    assert by_slice[("2026-11-30T00:15:00+00:00", "claude-sonnet-5-5", "subagent")]["input_tokens"] == 40_000
+
+    for field in ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens"):
+        assert sum(s[field] for s in slices) == sum(b[field] for b in res["model_breakdown"])
+    assert sum(s["estimated_cost_usd"] for s in slices) == pytest.approx(res["estimated_cost_usd"], abs=1e-5)

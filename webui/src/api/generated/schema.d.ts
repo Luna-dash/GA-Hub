@@ -4601,6 +4601,11 @@ export interface components {
              */
             success_runs: number;
             /**
+             * Active Runs
+             * @default 0
+             */
+            active_runs: number;
+            /**
              * Failed Runs
              * @default 0
              */

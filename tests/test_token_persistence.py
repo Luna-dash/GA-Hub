@@ -321,6 +321,103 @@ class TokenPersistenceTests(unittest.TestCase):
         self.assertEqual(result["threads"][0]["title"], "未命名会话")
         self.assertEqual(result["threads"][0]["engine"], "anti")
 
+    def test_agy_ledger_time_slices_split_cross_midnight_and_conserve_session_totals(self) -> None:
+        from datetime import timedelta
+
+        local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        day1_local = datetime(2026, 7, 8, 23, 55, tzinfo=local_tz)
+        day2_local = datetime(2026, 7, 9, 0, 10, tzinfo=local_tz)
+        day1_utc = day1_local.astimezone(timezone.utc)
+        day2_utc = day2_local.astimezone(timezone.utc)
+        bucket1 = day1_utc.replace(minute=45, second=0, microsecond=0)
+        bucket2 = day2_utc.replace(minute=0, second=0, microsecond=0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "anti_sessions.sqlite3"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("""
+                    CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '');
+                    CREATE TABLE runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+                    CREATE TABLE usage_ledger (
+                        run_id TEXT PRIMARY KEY,
+                        profile_id TEXT NOT NULL DEFAULT 'default',
+                        model TEXT NOT NULL,
+                        model_group TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                        model_calls INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE usage_ledger_models (
+                        run_id TEXT NOT NULL,
+                        bucket_at TEXT NOT NULL DEFAULT '',
+                        profile_id TEXT NOT NULL DEFAULT 'default',
+                        model TEXT NOT NULL,
+                        display_name TEXT NOT NULL DEFAULT '',
+                        model_group TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'model',
+                        calls INTEGER NOT NULL DEFAULT 0,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                        pricing_source TEXT NOT NULL DEFAULT 'catalog',
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (run_id, bucket_at, model, role)
+                    );
+                """)
+                conn.execute("INSERT INTO sessions VALUES ('s-cross', '跨夜长任务')")
+                conn.execute("INSERT INTO runs VALUES ('r-cross', 's-cross')")
+                conn.execute("INSERT INTO runs VALUES ('r-legacy', 's-cross')")
+                conn.execute(
+                    "INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("r-cross", "default", "gemini-4-hydrogen", "gemini-4", "running", 1500, 300, 400, 0, 0, 3, day1_utc.isoformat()),
+                )
+                # Sliced into day1 (1 call, 500 in / 200 cr / 100 out), day2 (2 calls, 900 in / 200 cr / 200 out),
+                # and a 0-call residual slice on day2 (100 fresh in) that must NOT add a fake request.
+                conn.execute(
+                    "INSERT INTO usage_ledger_models VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("r-cross", bucket1.isoformat(), "default", "gemini-4-hydrogen", "Gemini 4", "gemini-4", "model", 1, 500, 100, 200, 0, 0, 0.01, "catalog", day1_utc.isoformat()),
+                )
+                conn.execute(
+                    "INSERT INTO usage_ledger_models VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("r-cross", bucket2.isoformat(), "default", "gemini-4-neon", "Gemini 4 Neon", "gemini-4", "subagent", 2, 900, 200, 200, 0, 0, 0.02, "catalog", day2_utc.isoformat()),
+                )
+                conn.execute(
+                    "INSERT INTO usage_ledger_models VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("r-cross", bucket2.isoformat(), "default", "gemini-4-hydrogen", "Gemini 4", "gemini-4", "model", 0, 100, 0, 0, 0, 0, 0.001, "catalog", (day2_utc + timedelta(seconds=5)).isoformat()),
+                )
+                # Coexisting legacy run without usage_ledger_models falls back to usage_ledger.
+                conn.execute(
+                    "INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("r-legacy", "default", "gemini-3", "gemini-3", "success", 200, 40, 0, 0, 0, 1, day1_utc.isoformat()),
+                )
+                conn.commit()
+
+            metadata = mock.Mock()
+            metadata.list.return_value = []
+            with mock.patch.object(tokens._paths, "ADMIN_DATA", Path(tmpdir)), \
+                 mock.patch.object(tokens, "_SESSION_METADATA", metadata), \
+                 mock.patch.object(tokens, "usage_bridge", None), \
+                 mock.patch.object(tokens.time, "time", return_value=int(day2_local.timestamp())):
+                result = tokens.token_stats()
+
+        days = {d["date"]: d for d in result["channels"]["anti"]["days"]}
+        self.assertEqual(days["2026-07-08"]["requests"], 2)  # 1 from slice + 1 from legacy
+        self.assertEqual(days["2026-07-08"]["total"], 840)   # 600 slice + 240 legacy
+        self.assertEqual(days["2026-07-09"]["requests"], 2)  # residual 0-call slice adds 0 requests!
+        self.assertEqual(days["2026-07-09"]["total"], 1200)  # 1100 subagent + 100 residual
+        self.assertEqual(result["all_time"]["total"], 2040)
+        self.assertEqual(result["all_time"]["requests"], 4)
+        self.assertEqual(result["threads"][0]["thread"], "anti:s-cross")
+        self.assertEqual(result["threads"][0]["total"], 2040)
+
 
 if __name__ == "__main__":
     unittest.main()

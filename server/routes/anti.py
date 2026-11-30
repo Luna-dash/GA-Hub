@@ -648,6 +648,7 @@ class AntiUsageStats(BaseModel):
     window_hours: int
     total_runs: int = 0
     success_runs: int = 0
+    active_runs: int = 0
     failed_runs: int = 0
     rate_limited_runs: int = 0
     total_tokens: int = 0

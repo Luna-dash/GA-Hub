@@ -1625,4 +1625,85 @@ def test_prompt_outcome_watcher_cursor_export_and_from_cursor_recovery(tmp_path)
     assert proto.PromptOutcomeWatcher.from_cursor(app_data, "not-a-dict") is None  # type: ignore[arg-type]
 
 
+def test_prompt_outcome_watcher_incremental_partial_line_and_subagent_json_discovery(tmp_path):
+    import json
+
+    app_data = tmp_path / "app"
+    cid = "11111111-1111-1111-1111-111111111111"
+    sub_cid = "22222222-2222-2222-2222-222222222222"
+
+    parent_log = app_data / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    parent_log.parent.mkdir(parents=True)
+    # Single line without trailing newline: must be visible immediately and never double-counted later.
+    line1 = json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "model": "gemini-4-neon",
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "created_at": "2026-11-30T08:05:00+08:00",
+    })
+    parent_log.write_text(line1, encoding="utf-8")
+
+    watcher = proto.PromptOutcomeWatcher(app_data, cid)
+    # Simulate prepare before content was written (fresh turn)
+    watcher._turn_transcript_offset = 0
+
+    first = watcher.turn_step_usages()
+    assert len(first) == 1
+    assert first[0]["created_at"] == "2026-11-30T00:05:00+00:00"
+    assert watcher.turn_step_usages() == first
+
+    # Complete line 1 and append a half-written line 2 -> line 2 ignored without corrupting offset.
+    line2 = json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 2,
+        "model": "gemini-4-neon",
+        "input_tokens": 250,
+        "output_tokens": 40,
+        "created_at": "2026-11-30T00:10:00Z",
+    })
+    half_idx = len(line2) // 2
+    with parent_log.open("ab") as fh:
+        fh.write(b"\n" + line2[:half_idx].encode("utf-8"))
+
+    during_half = watcher.turn_step_usages()
+    assert len(during_half) == 1
+    assert during_half[0]["input_tokens"] == 100
+
+    # Finish writing line 2 -> immediately visible!
+    with parent_log.open("ab") as fh:
+        fh.write(line2[half_idx:].encode("utf-8") + b"\n")
+
+    completed = watcher.turn_step_usages()
+    assert [s["step_index"] for s in completed] == [1, 2]
+    assert completed[1]["input_tokens"] == 250
+    assert completed[1]["created_at"] == "2026-11-30T00:10:00+00:00"
+
+    # Steer / continue (reset_turn=False) preserves incremental caches.
+    watcher.prepare(reset_turn=False)
+    assert len(watcher.turn_step_usages()) == 2
+
+    # Descendant discovery via brain/<cid>/.system_generated/subagents/<sub_cid>.json works without conversation_summaries.db.
+    sub_meta = app_data / "brain" / cid / ".system_generated" / "subagents" / f"{sub_cid}.json"
+    sub_meta.parent.mkdir(parents=True)
+    sub_meta.write_text(json.dumps({"conversationId": sub_cid, "state": "SUBAGENT_STATE_RUNNING"}), encoding="utf-8")
+    sub_log = app_data / "brain" / sub_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_log.parent.mkdir(parents=True)
+    sub_log.write_text(json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "model": "gemini-3.8-flash",
+        "input_tokens": 500,
+        "output_tokens": 60,
+        "created_at": "2026-11-30T00:16:00Z",
+    }) + "\n", encoding="utf-8")
+
+    assert proto.discover_descendant_conversations(app_data, cid) == [sub_cid]
+    sub_steps = watcher.turn_subagent_step_usages()
+    assert len(sub_steps) == 1
+    assert sub_steps[0]["role"] == "subagent"
+    assert sub_steps[0]["input_tokens"] == 500
+
+
 

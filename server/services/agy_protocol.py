@@ -2636,6 +2636,58 @@ def _nonneg_int(val: Any) -> int:
     return num if num > 0 else 0
 
 
+def _normalize_utc_iso(raw: Any) -> str:
+    """Parse an aware ISO-8601 timestamp and normalize to UTC `+00:00` string, or `""`."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return ""
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _parse_transcript_usage_line(raw_line: bytes) -> dict[str, Any] | None:
+    line = raw_line.strip()
+    if not line:
+        return None
+    try:
+        obj = json.loads(line.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    kind = str(obj.get("type") or "").strip().upper()
+    if kind not in {"PLANNER_RESPONSE", "CHECKPOINT"}:
+        return None
+    in_tok = _nonneg_int(obj.get("input_tokens"))
+    cr_tok = _nonneg_int(obj.get("cache_read_tokens"))
+    cw_tok = _nonneg_int(obj.get("cache_write_tokens"))
+    out_tok = _nonneg_int(obj.get("output_tokens"))
+    think_tok = _nonneg_int(obj.get("thinking_tokens"))
+    if in_tok + cr_tok + cw_tok + out_tok + think_tok <= 0:
+        return None
+    step_idx = obj.get("step_index")
+    return {
+        "kind": kind,
+        "step_index": step_idx if isinstance(step_idx, int) and not isinstance(step_idx, bool) else None,
+        "model": str(obj.get("model") or "").strip(),
+        "input_tokens": in_tok,
+        "cache_read_tokens": cr_tok,
+        "cache_write_tokens": cw_tok,
+        "output_tokens": out_tok,
+        "thinking_tokens": think_tok,
+        "created_at": _normalize_utc_iso(obj.get("created_at")),
+    }
+
+
 def _read_transcript_step_usages(path: Path, st: os.stat_result, start_offset: int) -> list[dict[str, Any]]:
     clamped_start = start_offset if 0 <= start_offset <= st.st_size else 0
     if clamped_start >= st.st_size:
@@ -2651,36 +2703,9 @@ def _read_transcript_step_usages(path: Path, st: os.stat_result, start_offset: i
     entries: dict[int, dict[str, Any]] = {}
     anonymous: list[dict[str, Any]] = []
     for raw_line in raw_bytes.splitlines():
-        line = raw_line.strip()
-        if not line:
+        item = _parse_transcript_usage_line(raw_line)
+        if item is None:
             continue
-        try:
-            obj = json.loads(line.decode("utf-8", errors="replace"))
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        kind = str(obj.get("type") or "").strip().upper()
-        if kind not in {"PLANNER_RESPONSE", "CHECKPOINT"}:
-            continue
-        in_tok = _nonneg_int(obj.get("input_tokens"))
-        cr_tok = _nonneg_int(obj.get("cache_read_tokens"))
-        cw_tok = _nonneg_int(obj.get("cache_write_tokens"))
-        out_tok = _nonneg_int(obj.get("output_tokens"))
-        think_tok = _nonneg_int(obj.get("thinking_tokens"))
-        if in_tok + cr_tok + cw_tok + out_tok + think_tok <= 0:
-            continue
-        step_idx = obj.get("step_index")
-        item = {
-            "kind": kind,
-            "step_index": step_idx if isinstance(step_idx, int) and not isinstance(step_idx, bool) else None,
-            "model": str(obj.get("model") or "").strip(),
-            "input_tokens": in_tok,
-            "cache_read_tokens": cr_tok,
-            "cache_write_tokens": cw_tok,
-            "output_tokens": out_tok,
-            "thinking_tokens": think_tok,
-        }
         if item["step_index"] is not None:
             entries[item["step_index"]] = item
         else:
@@ -2689,6 +2714,73 @@ def _read_transcript_step_usages(path: Path, st: os.stat_result, start_offset: i
     ordered = [entries[idx] for idx in sorted(entries)]
     ordered.extend(anonymous)
     return ordered
+
+
+def _read_transcript_step_usages_incremental(
+    path: Path,
+    st: os.stat_result,
+    start_offset: int,
+    cache_entry: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Incrementally parse completed JSONL lines up to the last `\\n`, overlaying any complete tail line."""
+    clamped_start = start_offset if 0 <= start_offset <= st.st_size else 0
+    dev_ino = (st.st_dev, st.st_ino)
+    if (
+        isinstance(cache_entry, dict)
+        and cache_entry.get("dev_ino") == dev_ino
+        and cache_entry.get("start_offset") == clamped_start
+        and isinstance(cache_entry.get("parsed_offset"), int)
+        and clamped_start <= cache_entry["parsed_offset"] <= st.st_size
+    ):
+        entry = cache_entry
+    else:
+        entry = {
+            "dev_ino": dev_ino,
+            "start_offset": clamped_start,
+            "parsed_offset": clamped_start,
+            "entries": {},
+            "anonymous": [],
+        }
+
+    parsed_offset = int(entry["parsed_offset"])
+    tail = b""
+    if parsed_offset < st.st_size:
+        try:
+            with path.open("rb") as fh:
+                if parsed_offset > 0:
+                    fh.seek(parsed_offset)
+                raw_bytes = fh.read()
+        except OSError:
+            raw_bytes = b""
+        if raw_bytes:
+            last_nl = raw_bytes.rfind(b"\n")
+            if last_nl >= 0:
+                complete_part = raw_bytes[: last_nl + 1]
+                tail = raw_bytes[last_nl + 1 :]
+                for raw_line in complete_part.splitlines():
+                    item = _parse_transcript_usage_line(raw_line)
+                    if item is None:
+                        continue
+                    if item["step_index"] is not None:
+                        entry["entries"][item["step_index"]] = item
+                    else:
+                        entry["anonymous"].append(item)
+                entry["parsed_offset"] = parsed_offset + len(complete_part)
+            else:
+                tail = raw_bytes
+
+    tail_item = _parse_transcript_usage_line(tail) if tail.strip() else None
+    if tail_item is not None and tail_item["step_index"] is not None:
+        merged_entries = dict(entry["entries"])
+        merged_entries[tail_item["step_index"]] = tail_item
+        ordered = [dict(merged_entries[idx]) for idx in sorted(merged_entries)]
+        ordered.extend(dict(item) for item in entry["anonymous"])
+    else:
+        ordered = [dict(entry["entries"][idx]) for idx in sorted(entry["entries"])]
+        ordered.extend(dict(item) for item in entry["anonymous"])
+        if tail_item is not None:
+            ordered.append(dict(tail_item))
+    return ordered, entry
 
 
 def _read_transcript_last_model(path: Path, st: os.stat_result, end_offset: int) -> str:
@@ -2720,61 +2812,94 @@ def _read_transcript_last_model(path: Path, st: os.stat_result, end_offset: int)
     return ""
 
 
+def _discover_subagent_json_children(app_data_dir: Path, parent_id: str) -> list[str]:
+    if not _NATIVE_ID_RE.fullmatch(parent_id):
+        return []
+    sub_dir = ("brain", parent_id, ".system_generated", "subagents")
+    children_dir = _resolve_managed_path(app_data_dir, sub_dir, "directory")
+    if children_dir is None:
+        return []
+    try:
+        entries = sorted(os.listdir(children_dir[0]))
+    except OSError:
+        return []
+    child_ids = [
+        e[:-5]
+        for e in entries
+        if e.endswith(".json") and _NATIVE_ID_RE.fullmatch(e[:-5]) and e[:-5] != parent_id
+    ]
+    if not child_ids or len(child_ids) > _MAX_DETACHED_CHILDREN:
+        return []
+    valid: list[str] = []
+    for child_id in child_ids:
+        sub_file = _resolve_managed_path(app_data_dir, (*sub_dir, f"{child_id}.json"), "file")
+        if sub_file is None or sub_file[1].st_size > _MAX_STEP_BYTES:
+            continue
+        try:
+            record = json.loads(sub_file[0].read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            valid.append(child_id)
+            continue
+        if isinstance(record, dict):
+            rec_cid = record.get("conversationId")
+            if rec_cid is not None and rec_cid != child_id:
+                continue
+        valid.append(child_id)
+    return valid
+
+
 def discover_descendant_conversations(
     app_data_dir: Path,
     root_session_id: str,
     *,
     max_descendants: int = _MAX_DESCENDANT_CONVERSATIONS,
 ) -> list[str]:
-    """Discover descendant conversation IDs rooted at `root_session_id` via `conversation_summaries.db`."""
+    """Discover descendant conversation IDs rooted at `root_session_id` via summaries DB + subagent JSONs."""
     if max_descendants <= 0 or not _NATIVE_ID_RE.fullmatch(root_session_id):
         return []
-    resolved = _resolve_managed_path(app_data_dir, ("conversation_summaries.db",), "file")
-    if resolved is None:
-        return []
-    db_path, _ = resolved
-    try:
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-    except (OSError, sqlite3.Error):
-        return []
-
     children_by_parent: dict[str, list[str]] = {}
-    try:
-        conn.execute("PRAGMA busy_timeout = 100")
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'"
-        ).fetchone()
-        if has_table is None:
-            return []
-        cols = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
-            if len(row) > 1
-        }
-        if "conversation_id" not in cols or "parent_conversation_id" not in cols:
-            return []
-        rows = conn.execute(
-            "SELECT conversation_id, parent_conversation_id FROM conversation_summaries"
-        ).fetchall()
-        for row in rows:
-            if len(row) < 2:
-                continue
-            cid = str(row[0] or "").strip()
-            pid = str(row[1] or "").strip()
-            if (
-                not cid
-                or not pid
-                or cid == pid
-                or not _NATIVE_ID_RE.fullmatch(cid)
-                or not _NATIVE_ID_RE.fullmatch(pid)
-            ):
-                continue
-            children_by_parent.setdefault(pid, []).append(cid)
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
+    resolved = _resolve_managed_path(app_data_dir, ("conversation_summaries.db",), "file")
+    if resolved is not None:
+        db_path, _ = resolved
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        except (OSError, sqlite3.Error):
+            conn = None
+        if conn is not None:
+            try:
+                conn.execute("PRAGMA busy_timeout = 100")
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'"
+                ).fetchone()
+                if has_table is not None:
+                    cols = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                        if len(row) > 1
+                    }
+                    if "conversation_id" in cols and "parent_conversation_id" in cols:
+                        rows = conn.execute(
+                            "SELECT conversation_id, parent_conversation_id FROM conversation_summaries"
+                        ).fetchall()
+                        for row in rows:
+                            if len(row) < 2:
+                                continue
+                            cid = str(row[0] or "").strip()
+                            pid = str(row[1] or "").strip()
+                            if (
+                                not cid
+                                or not pid
+                                or cid == pid
+                                or not _NATIVE_ID_RE.fullmatch(cid)
+                                or not _NATIVE_ID_RE.fullmatch(pid)
+                            ):
+                                continue
+                            children_by_parent.setdefault(pid, []).append(cid)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
 
     descendants: list[str] = []
     seen: set[str] = {root_session_id}
@@ -2783,7 +2908,9 @@ def discover_descendant_conversations(
     while q_idx < len(queue) and len(descendants) < max_descendants:
         cur = queue[q_idx]
         q_idx += 1
-        for child_id in sorted(children_by_parent.get(cur, ())):
+        candidates = set(children_by_parent.get(cur, ()))
+        candidates.update(_discover_subagent_json_children(app_data_dir, cur))
+        for child_id in sorted(candidates):
             if child_id in seen:
                 continue
             seen.add(child_id)
@@ -2806,6 +2933,10 @@ class PromptOutcomeWatcher:
         self._turn_start_index: int = -1
         self._turn_transcript_offset: int = 0
         self._turn_descendant_offsets: dict[str, int] = {}
+        self._transcript_cache: dict[str, dict[str, Any]] = {}
+        self._known_descendants: set[str] = set()
+        self._descendant_lookback_model: dict[str, str] = {}
+        self._metrics_cache: tuple[tuple[int, int, int, int, int, int], tuple[int, int]] | None = None
 
     def prepare(self, *, reset_turn: bool = True) -> None:
         self._untrusted = False
@@ -2815,6 +2946,10 @@ class PromptOutcomeWatcher:
             self._turn_start_index = -1
             self._turn_transcript_offset = 0
             self._turn_descendant_offsets = {}
+            self._transcript_cache.clear()
+            self._known_descendants.clear()
+            self._descendant_lookback_model.clear()
+            self._metrics_cache = None
         if not _NATIVE_ID_RE.fullmatch(self.session_id):
             self._untrusted = True
             return
@@ -2959,6 +3094,17 @@ class PromptOutcomeWatcher:
         db_path, st = resolved
         if self._identity is not None and (st.st_dev, st.st_ino) != self._identity:
             return 0, 0
+        wal_res = _resolve_managed_path(self.app_data_dir, ("conversations", f"{self.session_id}.db-wal"), "file")
+        sig = (
+            st.st_dev,
+            st.st_ino,
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            int(wal_res[1].st_mtime_ns) if wal_res is not None else 0,
+            int(wal_res[1].st_size) if wal_res is not None else 0,
+        )
+        if self._metrics_cache is not None and self._metrics_cache[0] == sig:
+            return self._metrics_cache[1]
         start_idx = self._turn_start_index
 
         def _query(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -2993,7 +3139,10 @@ class PromptOutcomeWatcher:
             return model_calls, total_ms if timed_calls == model_calls else 0
 
         res = _read_steps_readonly(db_path, _query)
-        return res if isinstance(res, tuple) else (0, 0)
+        if isinstance(res, tuple):
+            self._metrics_cache = (sig, res)
+            return res
+        return 0, 0
 
     def model_call_count(self) -> int:
         """Count planner/model generation steps recorded in local `steps` during this turn."""
@@ -3008,14 +3157,25 @@ class PromptOutcomeWatcher:
         if resolved is None:
             return []
         path, st = resolved
-        return _read_transcript_step_usages(path, st, self._turn_transcript_offset)
+        steps, cache_entry = _read_transcript_step_usages_incremental(
+            path,
+            st,
+            self._turn_transcript_offset,
+            self._transcript_cache.get(self.session_id),
+        )
+        self._transcript_cache[self.session_id] = cache_entry
+        return steps
 
     def turn_subagent_step_usages(self) -> list[dict[str, Any]]:
         """Read incremental usage steps from all descendant conversations spawned/used during this turn."""
         if self._untrusted or not _NATIVE_ID_RE.fullmatch(self.session_id):
             return []
-        collected: list[dict[str, Any]] = []
         for cid in discover_descendant_conversations(self.app_data_dir, self.session_id):
+            if len(self._known_descendants) >= _MAX_DESCENDANT_CONVERSATIONS:
+                break
+            self._known_descendants.add(cid)
+        collected: list[dict[str, Any]] = []
+        for cid in sorted(self._known_descendants):
             resolved = _resolve_managed_path(
                 self.app_data_dir,
                 ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
@@ -3026,7 +3186,13 @@ class PromptOutcomeWatcher:
             path, st = resolved
             raw_start = self._turn_descendant_offsets.get(cid, 0)
             start_offset = raw_start if 0 <= raw_start <= st.st_size else 0
-            steps = _read_transcript_step_usages(path, st, start_offset)
+            steps, cache_entry = _read_transcript_step_usages_incremental(
+                path,
+                st,
+                start_offset,
+                self._transcript_cache.get(cid),
+            )
+            self._transcript_cache[cid] = cache_entry
             if not steps:
                 continue
             prev_model = ""
@@ -3037,7 +3203,9 @@ class PromptOutcomeWatcher:
                 else:
                     if not prev_model and not looked_back and start_offset > 0:
                         looked_back = True
-                        prev_model = _read_transcript_last_model(path, st, start_offset)
+                        if cid not in self._descendant_lookback_model:
+                            self._descendant_lookback_model[cid] = _read_transcript_last_model(path, st, start_offset)
+                        prev_model = self._descendant_lookback_model[cid]
                     if prev_model:
                         step["model"] = prev_model
                 step["role"] = "subagent"

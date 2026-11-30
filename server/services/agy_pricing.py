@@ -8,7 +8,7 @@ import math
 import threading
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -551,6 +551,36 @@ def split_inclusive_input(input_tokens: int, cache_read_tokens: int, cache_write
 _split_inclusive_input = split_inclusive_input
 
 
+def _parse_aware_utc(ts: datetime | str | None) -> datetime | None:
+    if isinstance(ts, datetime):
+        dt = ts
+    elif isinstance(ts, str):
+        text = ts.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def floor_utc_bucket(ts: datetime | str | None, *, minutes: int = 15) -> tuple[str, str] | None:
+    """Return `(floored_utc_iso, normalized_utc_iso)` aligned to `minutes`, or `None` if naive/invalid."""
+    utc_dt = _parse_aware_utc(ts)
+    if utc_dt is None:
+        return None
+    step_min = max(1, int(minutes))
+    floored = utc_dt.replace(minute=(utc_dt.minute // step_min) * step_min, second=0, microsecond=0)
+    return floored.isoformat(), utc_dt.isoformat()
+
+
 def calculate_run_cost(
     *,
     model: str,
@@ -561,12 +591,14 @@ def calculate_run_cost(
     run_date: date | datetime | str | None = None,
     catalog: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
+    include_slices: bool = False,
 ) -> dict[str, Any]:
     """Compute exact estimated API cost (USD) and per-model breakdown for a turn.
 
     - `step_usages` (from `transcript.jsonl`) use exclusive `input_tokens` (uncached fresh tokens).
     - `usage` (from ACP `usage_update`) uses inclusive `input_tokens` (`uncached + cache_read + cache_write`).
     - Returned `model_breakdown[*].input_tokens` preserves GA-Hub's inclusive `input_tokens` invariant.
+    - When `include_slices=True`, also returns 15-minute UTC `model_slices` when step timestamps exist.
     """
     cat = catalog or load_pricing_catalog()
     ov_map = _normalize_overrides(overrides)
@@ -582,6 +614,8 @@ def calculate_run_cost(
     u_calls = max(0, int(u.get("model_calls") or 0))
 
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    slice_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    slice_max_dt: dict[tuple[str, str, str], datetime] = {}
 
     def _add_to_bucket(
         *,
@@ -596,6 +630,9 @@ def calculate_run_cost(
         cost_usd: float,
         pricing_source: str,
         display_name: str,
+        bucket_at: str = "",
+        slice_dt: datetime | None = None,
+        slice_created_at: str = "",
     ) -> None:
         key = (canon_model, role)
         bucket = buckets.get(key)
@@ -622,6 +659,39 @@ def calculate_run_cost(
         bucket["thinking_tokens"] += think_tok
         bucket["estimated_cost_usd"] += cost_usd
 
+        if include_slices:
+            skey = (bucket_at, canon_model, role)
+            sbucket = slice_buckets.get(skey)
+            if sbucket is None:
+                sbucket = {
+                    "bucket_at": bucket_at,
+                    "created_at": slice_created_at,
+                    "model": canon_model,
+                    "display_name": display_name,
+                    "role": role,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "thinking_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                    "pricing_source": pricing_source,
+                }
+                slice_buckets[skey] = sbucket
+            sbucket["calls"] += calls
+            sbucket["input_tokens"] += inclusive_in_tok
+            sbucket["output_tokens"] += out_tok
+            sbucket["cache_read_tokens"] += cr_tok
+            sbucket["cache_write_tokens"] += cw_tok
+            sbucket["thinking_tokens"] += think_tok
+            sbucket["estimated_cost_usd"] += cost_usd
+            if slice_dt is not None:
+                prev_dt = slice_max_dt.get(skey)
+                if prev_dt is None or slice_dt > prev_dt:
+                    slice_max_dt[skey] = slice_dt
+                    sbucket["created_at"] = slice_created_at or slice_dt.isoformat()
+
     if step_usages:
         last_parent_model: str | None = None
         last_parent_key: str | None = None
@@ -632,6 +702,7 @@ def calculate_run_cost(
         sum_cr = 0
         sum_cw = 0
         sum_out_total = 0
+        latest_step_bucket: tuple[str, str, datetime] | None = None
 
         for step in step_usages:
             if not isinstance(step, dict):
@@ -675,6 +746,21 @@ def calculate_run_cost(
                     last_parent_key = lookup_key
                     last_parent_role = role
 
+            step_bucket_at = ""
+            step_created_at = ""
+            step_dt: datetime | None = None
+            if include_slices:
+                parsed_dt = _parse_aware_utc(step.get("created_at"))
+                if parsed_dt is not None:
+                    b_pair = floor_utc_bucket(parsed_dt)
+                    assert b_pair is not None
+                    step_bucket_at, step_created_at = b_pair
+                    step_dt = parsed_dt
+                    if latest_step_bucket is None or parsed_dt > latest_step_bucket[2]:
+                        latest_step_bucket = (step_bucket_at, step_created_at, parsed_dt)
+                elif latest_step_bucket is not None:
+                    step_bucket_at, step_created_at, step_dt = latest_step_bucket
+
             # transcript.jsonl reports exclusive `input_tokens` (uncached fresh tokens) per request
             s_uncached_in = max(0, int(step.get("input_tokens") or 0))
             s_cr = max(0, int(step.get("cache_read_tokens") or 0))
@@ -704,6 +790,9 @@ def calculate_run_cost(
                 cost_usd=cost,
                 pricing_source=rates.pricing_source,
                 display_name=rates.display_name,
+                bucket_at=step_bucket_at,
+                slice_dt=step_dt,
+                slice_created_at=step_created_at,
             )
             sum_uncached_in += s_uncached_in
             sum_cr += s_cr
@@ -747,6 +836,9 @@ def calculate_run_cost(
                 thinking_tokens=rem_think,
                 rates=rates,
             )
+            res_bucket_at, res_created_at, res_dt = (
+                latest_step_bucket if latest_step_bucket is not None else ("", "", None)
+            )
             _add_to_bucket(
                 canon_model=res_model or rates.model,
                 role=res_role,
@@ -759,6 +851,9 @@ def calculate_run_cost(
                 cost_usd=rem_cost,
                 pricing_source=rates.pricing_source,
                 display_name=rates.display_name,
+                bucket_at=res_bucket_at,
+                slice_dt=res_dt,
+                slice_created_at=res_created_at,
             )
     else:
         if u_total_in or u_out or u_cr or u_cw or u_think:
@@ -803,7 +898,57 @@ def calculate_run_cost(
         breakdown.append(item)
     breakdown.sort(key=lambda b: (-float(b["estimated_cost_usd"]), str(b["model"]), str(b["role"])))
 
-    return {
+    result: dict[str, Any] = {
         "estimated_cost_usd": round(total_cost, 6),
         "model_breakdown": breakdown,
     }
+    if include_slices:
+        timed_buckets = sorted({k[0] for k in slice_buckets if k[0]})
+        if not timed_buckets:
+            result["model_slices"] = []
+        else:
+            earliest_bucket = timed_buckets[0]
+            earliest_created = max(
+                (
+                    dt.isoformat()
+                    for (b_at, _, _), dt in slice_max_dt.items()
+                    if b_at == earliest_bucket
+                ),
+                default=earliest_bucket,
+            )
+            undated_keys = [k for k in slice_buckets if not k[0]]
+            for ukey in undated_keys:
+                uitem = slice_buckets.pop(ukey)
+                tkey = (earliest_bucket, ukey[1], ukey[2])
+                target = slice_buckets.get(tkey)
+                if target is None:
+                    uitem["bucket_at"] = earliest_bucket
+                    uitem["created_at"] = earliest_created
+                    slice_buckets[tkey] = uitem
+                else:
+                    target["calls"] += uitem["calls"]
+                    target["input_tokens"] += uitem["input_tokens"]
+                    target["output_tokens"] += uitem["output_tokens"]
+                    target["cache_read_tokens"] += uitem["cache_read_tokens"]
+                    target["cache_write_tokens"] += uitem["cache_write_tokens"]
+                    target["thinking_tokens"] += uitem["thinking_tokens"]
+                    target["estimated_cost_usd"] += uitem["estimated_cost_usd"]
+                    if not target["created_at"]:
+                        target["created_at"] = earliest_created
+
+            slices: list[dict[str, Any]] = []
+            for item in slice_buckets.values():
+                item["estimated_cost_usd"] = round(float(item["estimated_cost_usd"]), 6)
+                if not item["created_at"]:
+                    item["created_at"] = item["bucket_at"]
+                slices.append(item)
+            slices.sort(
+                key=lambda s: (
+                    str(s["bucket_at"]),
+                    -float(s["estimated_cost_usd"]),
+                    str(s["model"]),
+                    str(s["role"]),
+                )
+            )
+            result["model_slices"] = slices
+    return result

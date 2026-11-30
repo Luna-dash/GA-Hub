@@ -896,6 +896,12 @@ class AntiSessions:
         registered = False
         eff_planner = orchestrator_planner
         eff_executor = orchestrator_executor
+        snapshot_lock = threading.Lock()
+        prepared_effective_model: str = model
+        prepared_planner: str | None = eff_planner
+        prepared_executor: str | None = eff_executor
+        prepared_cursor_json: str | None = None
+        last_snapshot_usage: dict[str, Any] | None = None
         try:
             if self._is_cancel_requested(key):
                 result = {
@@ -977,9 +983,20 @@ class AntiSessions:
                                 except Exception:
                                     pass
                             def _on_turn_prepared(cursor: dict[str, Any]) -> None:
+                                nonlocal prepared_effective_model, prepared_planner, prepared_executor, prepared_cursor_json
                                 cursor_json = json.dumps(cursor, ensure_ascii=False)
                                 prepared_conv = str(cursor.get("conversation_id") or "").strip()
                                 prepared_model = str(cursor.get("effective_model") or "").strip() or None
+                                with snapshot_lock:
+                                    prepared_cursor_json = cursor_json
+                                    if prepared_model:
+                                        prepared_effective_model = prepared_model
+                                    raw_pl = cursor.get("orchestrator_planner")
+                                    if isinstance(raw_pl, str) and raw_pl.strip():
+                                        prepared_planner = raw_pl.strip()
+                                    raw_ex = cursor.get("orchestrator_executor")
+                                    if isinstance(raw_ex, str) and raw_ex.strip():
+                                        prepared_executor = raw_ex.strip()
                                 with self.connect() as db, db:
                                     db.execute(
                                         "UPDATE runs SET recovery_cursor_json=?, effective_model=COALESCE(?, effective_model) "
@@ -994,6 +1011,59 @@ class AntiSessions:
                                             (sid, profile_id, prepared_conv),
                                         )
 
+                            def _on_usage_snapshot(raw_usage: dict[str, Any]) -> None:
+                                nonlocal last_snapshot_usage
+                                if not isinstance(raw_usage, dict) or not self._has_recorded_usage_metrics(raw_usage):
+                                    return
+                                with snapshot_lock:
+                                    cur_model = prepared_effective_model
+                                    cur_planner = prepared_planner
+                                    cur_executor = prepared_executor
+                                usage_copy = dict(raw_usage)
+                                if "estimated_cost_usd" not in usage_copy or "model_breakdown" not in usage_copy:
+                                    cost_info = agy_pricing.calculate_run_cost(
+                                        model=cur_model,
+                                        usage=usage_copy,
+                                        orchestrator_planner=cur_planner,
+                                        orchestrator_executor=cur_executor,
+                                        include_slices=True,
+                                    )
+                                    usage_copy["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
+                                    usage_copy["model_breakdown"] = cost_info["model_breakdown"]
+                                    if cost_info.get("model_slices"):
+                                        usage_copy["_usage_slices"] = cost_info["model_slices"]
+                                public_usage, snap_slices = self._strip_internal_usage_fields(usage_copy)
+                                if not self._has_recorded_usage_metrics(public_usage):
+                                    return
+                                with snapshot_lock:
+                                    if self._usage_rank(public_usage) <= self._usage_rank(last_snapshot_usage):
+                                        return
+                                snap_json = json.dumps(public_usage, ensure_ascii=False)
+                                placeholders = ",".join("?" * len(ACTIVE))
+                                wrote_snapshot = False
+                                with self.connect() as db, db:
+                                    cur = db.execute(
+                                        f"UPDATE runs SET usage_json=? WHERE id=? AND status IN ({placeholders})",
+                                        (snap_json, rid, *tuple(ACTIVE)),
+                                    )
+                                    wrote_snapshot = cur.rowcount > 0
+                                    if wrote_snapshot:
+                                        self._record_ledger_run(
+                                            rid,
+                                            effective_model=cur_model,
+                                            status="running",
+                                            profile_id=profile_id,
+                                            usage=public_usage,
+                                            model_slices=snap_slices,
+                                            eff_planner=cur_planner,
+                                            eff_executor=cur_executor,
+                                            conn=db,
+                                        )
+                                if wrote_snapshot:
+                                    with snapshot_lock:
+                                        if self._usage_rank(usage_copy) > self._usage_rank(last_snapshot_usage):
+                                            last_snapshot_usage = dict(usage_copy)
+
                             try:
                                 params = inspect.signature(worker.run_turn).parameters
                                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -1005,6 +1075,8 @@ class AntiSessions:
                                     turn_kwargs["orchestrator_executor"] = eff_executor
                                 if "on_turn_prepared" in params:
                                     turn_kwargs["on_turn_prepared"] = _on_turn_prepared
+                                if "on_usage_snapshot" in params:
+                                    turn_kwargs["on_usage_snapshot"] = _on_usage_snapshot
                             except (ValueError, TypeError):
                                 pass
                             result = worker.run_turn(**turn_kwargs)
@@ -1035,17 +1107,50 @@ class AntiSessions:
         conv_id = result.get("conversation_id")
         thread_broken = bool(result.get("thread_broken"))
         reset_seconds = result.get("reset_seconds")
-        effective_model = result.get("effective_model") or model
-        usage = dict(result.get("usage") or {})
-        if usage and ("estimated_cost_usd" not in usage or "model_breakdown" not in usage):
+        with snapshot_lock:
+            snap_fallback = dict(last_snapshot_usage) if isinstance(last_snapshot_usage, dict) else None
+            snap_cursor_json = prepared_cursor_json
+            snap_model = prepared_effective_model
+            snap_planner = prepared_planner
+            snap_executor = prepared_executor
+        effective_model = result.get("effective_model") or snap_model or model
+        if result.get("effective_model") is None:
+            if snap_planner is not None:
+                eff_planner = snap_planner
+            if snap_executor is not None:
+                eff_executor = snap_executor
+
+        raw_result_usage = dict(result.get("usage") or {})
+        if not self._has_recorded_usage_metrics(raw_result_usage) and snap_cursor_json:
+            rec_usage, rec_model, rec_planner, rec_executor = self._recover_orphan_run_usage(
+                raw_cursor=snap_cursor_json,
+                fallback_model=effective_model,
+            )
+            if rec_usage:
+                raw_result_usage = rec_usage
+                if not result.get("effective_model") and rec_model:
+                    effective_model = rec_model
+                if rec_planner:
+                    eff_planner = rec_planner
+                if rec_executor:
+                    eff_executor = rec_executor
+
+        merged_usage = self._select_higher_usage(raw_result_usage, snap_fallback)
+        usage, final_slices = self._strip_internal_usage_fields(merged_usage)
+        if self._has_recorded_usage_metrics(usage) and (
+            "estimated_cost_usd" not in usage or "model_breakdown" not in usage
+        ):
             cost_info = agy_pricing.calculate_run_cost(
                 model=effective_model,
                 usage=usage,
                 orchestrator_planner=eff_planner,
                 orchestrator_executor=eff_executor,
+                include_slices=True,
             )
             usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
             usage["model_breakdown"] = cost_info["model_breakdown"]
+            if final_slices is None and cost_info.get("model_slices"):
+                final_slices = cost_info["model_slices"]
         usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
         progress_messages = [
             str(m).strip()
@@ -1063,6 +1168,7 @@ class AntiSessions:
         session_title = ""
         outcome = _outcome_for_status(status)
         terminal_error = error if outcome == "failed" else None
+        final_ledger_status = status
         try:
             with self.connect() as db, db:
                 if thread_broken:
@@ -1079,7 +1185,7 @@ class AntiSessions:
                         (sid, profile_id, conv_id),
                     )
                 cur = db.execute(
-                    "UPDATE runs SET status=?, answer=?, error=?, error_detail=?, usage_json=?, finished_at=?, progress_messages_json=?, effective_model=?, fallback_notice=? WHERE id=? "
+                    "UPDATE runs SET status=?, answer=?, error=?, error_detail=?, usage_json=COALESCE(?, usage_json), finished_at=?, progress_messages_json=?, effective_model=?, fallback_notice=? WHERE id=? "
                     "AND status IN ('submitting','queued','running','unknown')",
                     (
                         status, answer, error, error_detail, usage_json, finished_at,
@@ -1087,19 +1193,31 @@ class AntiSessions:
                     ),
                 )
                 updated = cur.rowcount > 0
-                if not updated and (
-                    usage_json or answer or progress_messages_json or effective_model or fallback_notice
-                ):
-                    db.execute(
-                        "UPDATE runs SET "
-                        "usage_json = COALESCE(usage_json, ?), "
-                        "answer = COALESCE(answer, ?), "
-                        "progress_messages_json = COALESCE(progress_messages_json, ?), "
-                        "effective_model = COALESCE(effective_model, ?), "
-                        "fallback_notice = COALESCE(fallback_notice, ?) "
-                        "WHERE id=? AND status='cancelled' AND usage_json IS NULL",
-                        (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
-                    )
+                if not updated:
+                    existing_row = db.execute(
+                        "SELECT status, usage_json FROM runs WHERE id=?",
+                        (rid,),
+                    ).fetchone()
+                    if existing_row is not None and str(existing_row["status"] or "") in TERMINAL:
+                        final_ledger_status = str(existing_row["status"])
+                    existing_usage = self._parse_usage_json(existing_row["usage_json"] if existing_row else None)
+                    higher_usage = self._select_higher_usage(usage, existing_usage)
+                    if self._usage_rank(higher_usage) > self._usage_rank(usage):
+                        usage, extra_slices = self._strip_internal_usage_fields(higher_usage)
+                        if extra_slices is not None:
+                            final_slices = extra_slices
+                        usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
+                    if usage_json or answer or progress_messages_json or effective_model or fallback_notice:
+                        db.execute(
+                            "UPDATE runs SET "
+                            "usage_json = COALESCE(?, usage_json), "
+                            "answer = COALESCE(answer, ?), "
+                            "progress_messages_json = COALESCE(progress_messages_json, ?), "
+                            "effective_model = COALESCE(effective_model, ?), "
+                            "fallback_notice = COALESCE(fallback_notice, ?) "
+                            "WHERE id=? AND status='cancelled'",
+                            (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
+                        )
                 if updated:
                     db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -1137,9 +1255,10 @@ class AntiSessions:
         self._record_ledger_run(
             rid,
             effective_model=effective_model,
-            status=status,
+            status=final_ledger_status,
             profile_id=profile_id,
             usage=usage,
+            model_slices=final_slices,
             eff_planner=eff_planner,
             eff_executor=eff_executor,
             cooldown_seconds=cooldown,
@@ -1372,10 +1491,15 @@ class AntiSessions:
         status: str,
         profile_id: str,
         usage: dict[str, Any],
+        model_slices: list[dict[str, Any]] | None = None,
         eff_planner: str | None = None,
         eff_executor: str | None = None,
         cooldown_seconds: int = 0,
+        conn: sqlite3.Connection | None = None,
     ) -> None:
+        slices = model_slices
+        if slices is None and isinstance(usage.get("_usage_slices"), list):
+            slices = list(usage.get("_usage_slices") or [])
         self.ledger.record_run(
             rid,
             effective_model,
@@ -1391,8 +1515,10 @@ class AntiSessions:
             cooldown_seconds=cooldown_seconds,
             estimated_cost_usd=usage.get("estimated_cost_usd"),
             model_breakdown=usage.get("model_breakdown"),
+            model_slices=slices,
             orchestrator_planner=eff_planner,
             orchestrator_executor=eff_executor,
+            conn=conn,
         )
 
     @staticmethod
@@ -1408,6 +1534,53 @@ class AntiSessions:
                 "model_calls",
             )
         )
+
+    @staticmethod
+    def _usage_rank(usage: dict[str, Any] | None) -> tuple[int, int, float]:
+        if not isinstance(usage, dict) or not usage:
+            return (0, 0, 0.0)
+        total_in, _, _, _ = agy_pricing.split_inclusive_input(
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("cache_read_tokens") or 0),
+            int(usage.get("cache_write_tokens") or 0),
+        )
+        out_tok = max(int(usage.get("output_tokens") or 0), int(usage.get("thinking_tokens") or 0))
+        calls = max(0, int(usage.get("model_calls") or 0))
+        cost = round(max(0.0, float(usage.get("estimated_cost_usd") or 0.0)), 6)
+        return (total_in + out_tok, calls, cost)
+
+    @staticmethod
+    def _strip_internal_usage_fields(usage: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+        cleaned = dict(usage)
+        raw_slices = cleaned.pop("_usage_slices", None)
+        slices = list(raw_slices) if isinstance(raw_slices, list) and raw_slices else None
+        return cleaned, slices
+
+    @classmethod
+    def _select_higher_usage(
+        cls,
+        primary: dict[str, Any] | None,
+        fallback: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        p = dict(primary) if isinstance(primary, dict) else {}
+        f = dict(fallback) if isinstance(fallback, dict) else {}
+        p_has = cls._has_recorded_usage_metrics(p)
+        f_has = cls._has_recorded_usage_metrics(f)
+        if not p_has:
+            return f if f_has else p
+        if not f_has:
+            return p
+        return f if cls._usage_rank(f) > cls._usage_rank(p) else p
+
+    @staticmethod
+    def _parse_usage_json(raw: str | None) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     def _recover_orphan_run_usage(
         self,
@@ -1462,33 +1635,46 @@ class AntiSessions:
 
         fallback_model = str(row["effective_model"] or row["model"] or DEFAULT_MODEL)
         profile_id = str(row["profile_id"] or agy_profile.DEFAULT)
-        recovered_usage: dict[str, Any] | None = None
-        eff_model = fallback_model
-        eff_planner: str | None = None
-        eff_executor: str | None = None
-        if row["usage_json"] is None:
-            recovered_usage, eff_model, eff_planner, eff_executor = self._recover_orphan_run_usage(
-                raw_cursor=row["recovery_cursor_json"],
-                fallback_model=fallback_model,
-            )
-
-        usage_json = json.dumps(recovered_usage, ensure_ascii=False) if recovered_usage else None
+        existing_usage = self._parse_usage_json(row["usage_json"])
+        recovered_usage, eff_model, eff_planner, eff_executor = self._recover_orphan_run_usage(
+            raw_cursor=row["recovery_cursor_json"],
+            fallback_model=fallback_model,
+        )
+        merged_usage = self._select_higher_usage(recovered_usage, existing_usage)
+        public_usage, final_slices = self._strip_internal_usage_fields(merged_usage)
+        has_usage = self._has_recorded_usage_metrics(public_usage)
+        usage_json = json.dumps(public_usage, ensure_ascii=False) if has_usage else None
         finished_at = _now()
         dead_error = "原 Agy 会话已断开，可继续发送消息自动恢复上下文"
         updated = False
         session_title = ""
+        placeholders = ",".join("?" * len(ACTIVE))
         with self.connect() as db, db:
             cur = db.execute(
-                "UPDATE runs SET status=?, error=?, usage_json=COALESCE(usage_json, ?), "
-                "effective_model=COALESCE(effective_model, ?), finished_at=? "
-                "WHERE id=? AND status IN ('submitting','queued','running','unknown')",
-                ("cli_error", dead_error, usage_json, eff_model, finished_at, rid),
+                f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"effective_model=COALESCE(?, effective_model), finished_at=? "
+                f"WHERE id=? AND status IN ({placeholders})",
+                ("cli_error", dead_error, usage_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
             )
             updated = cur.rowcount > 0
             if updated:
                 db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
                 title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                 session_title = str(title_row[0] or "") if title_row else ""
+                if has_usage:
+                    self._record_ledger_run(
+                        rid,
+                        effective_model=eff_model,
+                        status="cli_error",
+                        profile_id=profile_id,
+                        usage=public_usage,
+                        model_slices=final_slices,
+                        eff_planner=eff_planner,
+                        eff_executor=eff_executor,
+                        conn=db,
+                    )
+                else:
+                    self.ledger.update_run_status(rid, "cli_error", conn=db)
         if updated:
             self._set_queue_pause_reason_if_nonempty(sid, "原 Agy 会话已断开，已暂停自动发送排队消息")
             with self._local_lock:
@@ -1507,16 +1693,6 @@ class AntiSessions:
                 "error": dead_error,
                 "updated_at": finished_at,
             })
-            if recovered_usage:
-                self._record_ledger_run(
-                    rid,
-                    effective_model=eff_model,
-                    status="cli_error",
-                    profile_id=profile_id,
-                    usage=recovered_usage,
-                    eff_planner=eff_planner,
-                    eff_executor=eff_executor,
-                )
         return updated
 
     def recover_orphaned_runs(self) -> int:
@@ -1689,20 +1865,61 @@ class AntiSessions:
         sid: str | None = None
         session_title = ""
         updated = False
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT session_id, model, effective_model, profile_id, usage_json, recovery_cursor_json "
+                "FROM runs WHERE id=?",
+                (rid,),
+            ).fetchone()
+        rec_usage: dict[str, Any] | None = None
+        rec_model: str | None = None
+        rec_planner: str | None = None
+        rec_executor: str | None = None
+        existing_usage: dict[str, Any] | None = None
+        profile_id = agy_profile.DEFAULT
+        fallback_model = DEFAULT_MODEL
+        if row is not None:
+            sid = row["session_id"]
+            profile_id = str(row["profile_id"] or agy_profile.DEFAULT)
+            fallback_model = str(row["effective_model"] or row["model"] or DEFAULT_MODEL)
+            existing_usage = self._parse_usage_json(row["usage_json"])
+            rec_usage, rec_model, rec_planner, rec_executor = self._recover_orphan_run_usage(
+                raw_cursor=row["recovery_cursor_json"],
+                fallback_model=fallback_model,
+            )
+        merged_usage = self._select_higher_usage(rec_usage, existing_usage)
+        public_usage, final_slices = self._strip_internal_usage_fields(merged_usage)
+        eff_model = rec_model or fallback_model
+        has_usage = self._has_recorded_usage_metrics(public_usage)
+        usage_json = json.dumps(public_usage, ensure_ascii=False) if has_usage else None
+        placeholders = ",".join("?" * len(ACTIVE))
         with self.connect() as db, db:
-            row = db.execute("SELECT session_id FROM runs WHERE id=?", (rid,)).fetchone()
-            if row is not None:
-                sid = row[0]
             cur = db.execute(
-                "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? "
-                "AND status IN ('submitting','queued','running','unknown')",
-                ("cancelled", reason, finished_at, rid),
+                f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"effective_model=COALESCE(?, effective_model), finished_at=? WHERE id=? "
+                f"AND status IN ({placeholders})",
+                ("cancelled", reason, usage_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
             )
             updated = cur.rowcount > 0
-            if updated and sid:
-                db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
-                title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
-                session_title = str(title_row[0] or "") if title_row else ""
+            if updated:
+                if has_usage:
+                    self._record_ledger_run(
+                        rid,
+                        effective_model=eff_model,
+                        status="cancelled",
+                        profile_id=profile_id,
+                        usage=public_usage,
+                        model_slices=final_slices,
+                        eff_planner=rec_planner,
+                        eff_executor=rec_executor,
+                        conn=db,
+                    )
+                else:
+                    self.ledger.update_run_status(rid, "cancelled", conn=db)
+                if sid:
+                    db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
+                    title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
+                    session_title = str(title_row[0] or "") if title_row else ""
         with self._local_lock:
             self._local_runs.discard(key)
             self._cancel_requested.discard(key)

@@ -4584,3 +4584,109 @@ it('suppresses wait banners for fresh starts and short commands, surfaces queued
     vi.unstubAllGlobals()
   }
 })
+
+it('renders 进行中 N, bypasses 30s staleTime on reopen, and polls local stats/quota every 30s while active without touching account-usage', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-11-30T04:00:00Z'))
+
+  let statsCalls = 0
+  let quotaCalls = 0
+  let accountUsageCalls = 0
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path === '/api/anti/account-usage') {
+      accountUsageCalls += 1
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          state: 'authenticated',
+          rows: [{ model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 90, resets_at: '2026-12-01T00:00:00Z' }],
+        }),
+      }
+    }
+    if (path === '/api/anti/quota') {
+      quotaCalls += 1
+      return { ok: true, status: 200, json: async () => [] }
+    }
+    if (path === '/api/anti/stats?today=true') {
+      statsCalls += 1
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          window_hours: 0,
+          total_runs: 1,
+          success_runs: 0,
+          active_runs: 1,
+          failed_runs: 0,
+          rate_limited_runs: 0,
+          total_tokens: statsCalls * 10_000,
+          model_calls: statsCalls * 2,
+          tokens_per_sec: 0,
+          cache_hit_ratio: 0.5,
+          estimated_cost_usd: statsCalls * 0.05,
+          by_model: [],
+        }),
+      }
+    }
+    throw new Error(`Unexpected request: ${path}`)
+  }))
+
+  // Mimic production QueryClient with 30_000ms default staleTime from main.tsx.
+  const cache = new QueryClient({
+    defaultOptions: { queries: { staleTime: 30_000, retry: false, gcTime: Infinity } },
+  })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+
+  try {
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}>
+        <AntiAccountUsageButton running hasActiveRun onChecked={() => {}} />
+      </QueryClientProvider>,
+    ))
+
+    // Hover to open popover -> immediate fetch.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="检测反重力额度"]')!
+        .dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(statsCalls).toBe(1)
+    expect(quotaCalls).toBe(1)
+    expect(accountUsageCalls).toBe(0)
+    expect(document.body.textContent).toContain('今日对话 1 (成功 0 · 进行中 1) · 调用 2')
+
+    // After 30s while open + active -> polls local stats & quota, still 0 account-usage probes.
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    expect(statsCalls).toBe(2)
+    expect(quotaCalls).toBe(2)
+    expect(accountUsageCalls).toBe(0)
+    expect(document.body.textContent).toContain('20k tok')
+
+    // Leave button and close after 150ms, then reopen within 5s (<30s global staleTime) -> still refetches due to staleTime: 0.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="检测反重力额度"]')!
+        .dispatchEvent(new MouseEvent('mouseout', { bubbles: true }))
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="检测反重力额度"]')!
+        .dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(statsCalls).toBe(3)
+    expect(quotaCalls).toBe(3)
+    expect(accountUsageCalls).toBe(0)
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})

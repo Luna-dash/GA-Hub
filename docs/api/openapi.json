@@ -12098,6 +12098,11 @@
             "title": "Success Runs",
             "default": 0
           },
+          "active_runs": {
+            "type": "integer",
+            "title": "Active Runs",
+            "default": 0
+          },
           "failed_runs": {
             "type": "integer",
             "title": "Failed Runs",

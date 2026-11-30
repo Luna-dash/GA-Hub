@@ -256,30 +256,66 @@ def _aggregate_agy_ledger(db_path: Path | None = None) -> dict[str, Any]:
                 str(row[1])
                 for row in conn.execute("PRAGMA table_info(usage_ledger)")
             }
+            has_models_table = "usage_ledger_models" in tables
             cw_col = "l.cache_write_tokens" if "cache_write_tokens" in cols else "0"
             thinking_col = "l.thinking_tokens" if "thinking_tokens" in cols else "0"
             calls_col = "l.model_calls" if "model_calls" in cols else "0"
             has_sessions = "runs" in tables and "sessions" in tables
-            query = (
-                "SELECT l.created_at, l.input_tokens, l.output_tokens, "
-                "l.cache_read_tokens, "
-                f"{cw_col} AS cache_write_tokens, "
-                f"{thinking_col} AS thinking_tokens, "
-                f"{calls_col} AS model_calls, "
-                + (
-                    "r.session_id AS session_id, s.id AS session_exists, s.title AS session_title "
-                    "FROM usage_ledger l "
-                    "LEFT JOIN runs r ON r.id = l.run_id "
-                    "LEFT JOIN sessions s ON s.id = r.session_id"
-                    if has_sessions
-                    else "NULL AS session_id, NULL AS session_exists, NULL AS session_title FROM usage_ledger l"
-                )
+            session_join = (
+                "LEFT JOIN runs r ON r.id = {alias}.run_id "
+                "LEFT JOIN sessions s ON s.id = r.session_id"
+                if has_sessions
+                else ""
             )
-            rows = conn.execute(query).fetchall()
+            session_cols = (
+                "r.session_id AS session_id, s.id AS session_exists, s.title AS session_title"
+                if has_sessions
+                else "NULL AS session_id, NULL AS session_exists, NULL AS session_title"
+            )
+            sliced_rows: list[sqlite3.Row] = []
+            if has_models_table:
+                sliced_rows = conn.execute(
+                    "SELECT m.run_id AS run_id, m.created_at AS created_at, m.input_tokens AS input_tokens, "
+                    "m.output_tokens AS output_tokens, m.cache_read_tokens AS cache_read_tokens, "
+                    "m.cache_write_tokens AS cache_write_tokens, m.thinking_tokens AS thinking_tokens, "
+                    "m.calls AS model_calls, 1 AS is_slice, "
+                    f"{session_cols} "
+                    "FROM usage_ledger_models m "
+                    + (session_join.format(alias="m") if has_sessions else "")
+                ).fetchall()
+                legacy_query = (
+                    "SELECT l.run_id AS run_id, l.created_at AS created_at, l.input_tokens AS input_tokens, "
+                    "l.output_tokens AS output_tokens, l.cache_read_tokens AS cache_read_tokens, "
+                    f"{cw_col} AS cache_write_tokens, "
+                    f"{thinking_col} AS thinking_tokens, "
+                    f"{calls_col} AS model_calls, 0 AS is_slice, "
+                    f"{session_cols} "
+                    "FROM usage_ledger l "
+                    + (session_join.format(alias="l") + " " if has_sessions else "")
+                    + "WHERE NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = l.run_id)"
+                )
+            else:
+                legacy_query = (
+                    "SELECT l.run_id AS run_id, l.created_at AS created_at, l.input_tokens AS input_tokens, "
+                    "l.output_tokens AS output_tokens, l.cache_read_tokens AS cache_read_tokens, "
+                    f"{cw_col} AS cache_write_tokens, "
+                    f"{thinking_col} AS thinking_tokens, "
+                    f"{calls_col} AS model_calls, 0 AS is_slice, "
+                    f"{session_cols} "
+                    "FROM usage_ledger l "
+                    + (session_join.format(alias="l") if has_sessions else "")
+                )
+            legacy_rows = conn.execute(legacy_query).fetchall()
+            rows = [*sliced_rows, *legacy_rows]
     except (sqlite3.Error, OSError):
         log.warning("could not read Agy usage ledger", exc_info=True)
         return empty
 
+    runs_with_calls = {
+        str(r["run_id"] or "")
+        for r in sliced_rows
+        if max(0, int(r["model_calls"] or 0)) > 0
+    }
     for row in rows:
         parsed_ts = _parse_iso_timestamp(row["created_at"])
         if parsed_ts is None:
@@ -295,7 +331,16 @@ def _aggregate_agy_ledger(db_path: Path | None = None) -> dict[str, Any]:
         )
         calls = max(0, int(row["model_calls"] or 0))
         has_tokens = bool(fresh_in or out or cw or cr)
-        requests = calls if calls > 0 else (1 if has_tokens else 0)
+        is_slice = bool(row["is_slice"])
+        requests = (
+            calls
+            if calls > 0
+            else (
+                0
+                if (is_slice and str(row["run_id"] or "") in runs_with_calls)
+                else (1 if has_tokens else 0)
+            )
+        )
         totals = {
             "requests": requests,
             "input": fresh_in,

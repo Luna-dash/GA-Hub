@@ -47,12 +47,14 @@ async function checkUsage(profileId?: string): Promise<AntiAccountUsage> {
 
 export function AntiAccountUsageButton({
   running,
+  hasActiveRun = false,
   profileId,
   profileName,
   cachedUsage,
   onChecked,
 }: {
   running: boolean
+  hasActiveRun?: boolean
   profileId?: string
   profileName?: string
   cachedUsage?: AgyProfileUsageSnapshot | null
@@ -133,16 +135,27 @@ export function AntiAccountUsageButton({
     }, HOVER_CLOSE_DELAY_MS)
   }, [cancelHoverClose])
   useEffect(() => cancelHoverClose, [cancelHoverClose])
-  const pools = useQuery({
-    queryKey: ['anti-quota', profileId ?? '__active__'],
-    queryFn: ({ signal }) => antiApi.quota(signal, profileId),
-    enabled: open && running,
-    retry: false,
-  })
   const stats = useQuery({
     queryKey: ['anti-stats', 'today', profileId ?? '__active__'],
     queryFn: ({ signal }) => antiApi.stats(24, signal, profileId, true),
     enabled: open && running,
+    staleTime: 0,
+    refetchInterval: query => (
+      open && running && (hasActiveRun || (query.state.data?.active_runs ?? 0) > 0)
+        ? 30_000
+        : false
+    ),
+    refetchIntervalInBackground: false,
+    retry: false,
+  })
+  const hasLiveActivity = hasActiveRun || (stats.data?.active_runs ?? 0) > 0
+  const pools = useQuery({
+    queryKey: ['anti-quota', profileId ?? '__active__'],
+    queryFn: ({ signal }) => antiApi.quota(signal, profileId),
+    enabled: open && running,
+    staleTime: 0,
+    refetchInterval: open && running && hasLiveActivity ? 30_000 : false,
+    refetchIntervalInBackground: false,
     retry: false,
   })
   const resetBreaker = useMutation({
@@ -382,7 +395,8 @@ export function AntiAccountUsageButton({
                   <div className="space-y-1 text-[11px] tabular-nums text-ink-muted">
                     <div className="flex items-center justify-between gap-2">
                       <span className="min-w-0 truncate">
-                        今日对话 {stats.data.total_runs} (成功 {stats.data.success_runs})
+                        今日对话 {stats.data.total_runs} (成功 {stats.data.success_runs}
+                        {(stats.data.active_runs ?? 0) > 0 ? ` · 进行中 ${stats.data.active_runs}` : ''})
                         {(stats.data.model_calls ?? 0) > 0 ? ` · 调用 ${stats.data.model_calls}` : ''}
                       </span>
                       {byModelItems.length > 0 && (

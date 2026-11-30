@@ -28,6 +28,7 @@ from . import agy_pricing, agy_profile, child_job
 
 log = logging.getLogger(__name__)
 
+_ACTIVE_LEDGER_STATUSES = frozenset({"submitting", "queued", "running", "unknown"})
 CLI_REFRESH_TIMEOUT = 8.0
 CLI_USAGE_TIMEOUT = 18.0
 CLI_USAGE_PRINT_TIMEOUT = "15s"
@@ -774,6 +775,7 @@ class AgyLedger:
             );
             CREATE TABLE IF NOT EXISTS usage_ledger_models (
                 run_id TEXT NOT NULL,
+                bucket_at TEXT NOT NULL DEFAULT '',
                 profile_id TEXT NOT NULL DEFAULT 'default',
                 model TEXT NOT NULL,
                 display_name TEXT NOT NULL DEFAULT '',
@@ -788,10 +790,8 @@ class AgyLedger:
                 estimated_cost_usd REAL NOT NULL DEFAULT 0,
                 pricing_source TEXT NOT NULL DEFAULT 'catalog',
                 created_at TEXT NOT NULL,
-                PRIMARY KEY (run_id, model, role)
+                PRIMARY KEY (run_id, bucket_at, model, role)
             );
-            CREATE INDEX IF NOT EXISTS idx_usage_ledger_models_profile_created
-                ON usage_ledger_models(profile_id, created_at);
             CREATE TABLE IF NOT EXISTS quota_state (
                 profile_id TEXT NOT NULL DEFAULT 'default',
                 model_group TEXT NOT NULL,
@@ -820,6 +820,49 @@ class AgyLedger:
                 conn.execute("ALTER TABLE usage_ledger ADD COLUMN model_breakdown_json TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_usage_ledger_profile_created ON usage_ledger(profile_id, created_at)"
+        )
+        model_cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_ledger_models)")}
+        if "bucket_at" not in model_cols:
+            with conn:
+                conn.execute("""
+                    CREATE TABLE usage_ledger_models_v2 (
+                        run_id TEXT NOT NULL,
+                        bucket_at TEXT NOT NULL DEFAULT '',
+                        profile_id TEXT NOT NULL DEFAULT 'default',
+                        model TEXT NOT NULL,
+                        display_name TEXT NOT NULL DEFAULT '',
+                        model_group TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'model',
+                        calls INTEGER NOT NULL DEFAULT 0,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                        pricing_source TEXT NOT NULL DEFAULT 'catalog',
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (run_id, bucket_at, model, role)
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO usage_ledger_models_v2 (
+                        run_id, bucket_at, profile_id, model, display_name, model_group, role,
+                        calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        thinking_tokens, estimated_cost_usd, pricing_source, created_at
+                    )
+                    SELECT run_id, '', profile_id, model, display_name, model_group, role,
+                           calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                           thinking_tokens, estimated_cost_usd, pricing_source, created_at
+                    FROM usage_ledger_models
+                """)
+                conn.execute("DROP TABLE usage_ledger_models")
+                conn.execute("ALTER TABLE usage_ledger_models_v2 RENAME TO usage_ledger_models")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_ledger_models_profile_created ON usage_ledger_models(profile_id, created_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_ledger_models_run_id ON usage_ledger_models(run_id)"
         )
         quota_cols = {row[1] for row in conn.execute("PRAGMA table_info(quota_state)")}
         if "profile_id" not in quota_cols:
@@ -864,6 +907,22 @@ class AgyLedger:
             conn.execute("PRAGMA synchronous=NORMAL")
         return closing(conn)
 
+    def update_run_status(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Transition any active ledger row for `run_id` to `status` without clearing metrics."""
+        placeholders = ",".join("?" * len(_ACTIVE_LEDGER_STATUSES))
+        sql = f"UPDATE usage_ledger SET status=? WHERE run_id=? AND status IN ({placeholders})"
+        params = (status, run_id, *tuple(_ACTIVE_LEDGER_STATUSES))
+        if conn is not None:
+            return conn.execute(sql, params).rowcount > 0
+        with self._connect() as db, db:
+            return db.execute(sql, params).rowcount > 0
+
     def record_run(
         self,
         run_id: str,
@@ -881,8 +940,10 @@ class AgyLedger:
         cooldown_seconds: int = 0,
         estimated_cost_usd: float | None = None,
         model_breakdown: list[dict[str, Any]] | None = None,
+        model_slices: list[dict[str, Any]] | None = None,
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> None:
         pid = profile_id or agy_profile.DEFAULT
         group = _model_group(model)
@@ -964,71 +1025,254 @@ class AgyLedger:
                 cost = float(calc["estimated_cost_usd"])
 
         breakdown_json = json.dumps(breakdown_items, ensure_ascii=False) if breakdown_items else None
-        with self._connect() as db, db:
+        incoming_has_metrics = bool(total_in or out_raw or cached or cache_write or think_raw or calls_norm)
+
+        def _insert_slice_row(db: sqlite3.Connection, bucket_at: str, created_at: str, item: dict[str, Any]) -> None:
             db.execute(
                 """
-                INSERT INTO usage_ledger
-                (run_id, profile_id, model, model_group, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, model_calls, generation_ms, estimated_cost_usd, model_breakdown_json, created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    profile_id=excluded.profile_id,
-                    model=excluded.model,
-                    model_group=excluded.model_group,
-                    status=excluded.status,
-                    input_tokens=excluded.input_tokens,
-                    output_tokens=excluded.output_tokens,
-                    cache_read_tokens=excluded.cache_read_tokens,
-                    cache_write_tokens=excluded.cache_write_tokens,
-                    thinking_tokens=excluded.thinking_tokens,
-                    model_calls=excluded.model_calls,
-                    generation_ms=excluded.generation_ms,
-                    estimated_cost_usd=excluded.estimated_cost_usd,
-                    model_breakdown_json=excluded.model_breakdown_json
+                INSERT INTO usage_ledger_models
+                (run_id, bucket_at, profile_id, model, display_name, model_group, role, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, estimated_cost_usd, pricing_source, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_id,
+                    bucket_at,
                     pid,
-                    model,
-                    group,
-                    status,
-                    total_in,
-                    out_raw,
-                    cached,
-                    cache_write,
-                    think_raw,
-                    calls_norm,
-                    max(0, int(generation_ms)),
-                    cost,
-                    breakdown_json,
-                    now_iso,
+                    item["model"],
+                    item["display_name"],
+                    _model_group(item["model"]),
+                    item["role"],
+                    item["calls"],
+                    item["input_tokens"],
+                    item["output_tokens"],
+                    item["cache_read_tokens"],
+                    item["cache_write_tokens"],
+                    item["thinking_tokens"],
+                    item["estimated_cost_usd"],
+                    item["pricing_source"],
+                    created_at,
                 ),
             )
-            db.execute("DELETE FROM usage_ledger_models WHERE run_id=?", (run_id,))
-            for item in breakdown_items:
+
+        def _write(db: sqlite3.Connection) -> None:
+            existing = db.execute(
+                "SELECT created_at, input_tokens, output_tokens, cache_read_tokens, "
+                "cache_write_tokens, thinking_tokens, model_calls "
+                "FROM usage_ledger WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            ledger_created_at = (
+                str(existing["created_at"])
+                if existing is not None and str(existing["created_at"] or "").strip()
+                else now_iso
+            )
+            existing_has_metrics = existing is not None and any(
+                int(existing[k] or 0) > 0
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "thinking_tokens",
+                    "model_calls",
+                )
+            )
+            if not incoming_has_metrics and existing_has_metrics:
+                db.execute("UPDATE usage_ledger SET status=? WHERE run_id=?", (status, run_id))
+            else:
                 db.execute(
                     """
-                    INSERT INTO usage_ledger_models
-                    (run_id, profile_id, model, display_name, model_group, role, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, estimated_cost_usd, pricing_source, created_at)
+                    INSERT INTO usage_ledger
+                    (run_id, profile_id, model, model_group, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, model_calls, generation_ms, estimated_cost_usd, model_breakdown_json, created_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        profile_id=excluded.profile_id,
+                        model=excluded.model,
+                        model_group=excluded.model_group,
+                        status=excluded.status,
+                        input_tokens=excluded.input_tokens,
+                        output_tokens=excluded.output_tokens,
+                        cache_read_tokens=excluded.cache_read_tokens,
+                        cache_write_tokens=excluded.cache_write_tokens,
+                        thinking_tokens=excluded.thinking_tokens,
+                        model_calls=excluded.model_calls,
+                        generation_ms=excluded.generation_ms,
+                        estimated_cost_usd=excluded.estimated_cost_usd,
+                        model_breakdown_json=excluded.model_breakdown_json
                     """,
                     (
                         run_id,
                         pid,
-                        item["model"],
-                        item["display_name"],
-                        _model_group(item["model"]),
-                        item["role"],
-                        item["calls"],
-                        item["input_tokens"],
-                        item["output_tokens"],
-                        item["cache_read_tokens"],
-                        item["cache_write_tokens"],
-                        item["thinking_tokens"],
-                        item["estimated_cost_usd"],
-                        item["pricing_source"],
-                        now_iso,
+                        model,
+                        group,
+                        status,
+                        total_in,
+                        out_raw,
+                        cached,
+                        cache_write,
+                        think_raw,
+                        calls_norm,
+                        max(0, int(generation_ms)),
+                        cost,
+                        breakdown_json,
+                        ledger_created_at,
                     ),
                 )
+                normalized_slices: list[dict[str, Any]] = []
+                if isinstance(model_slices, list) and model_slices:
+                    default_bucket_pair = agy_pricing.floor_utc_bucket(ledger_created_at) or ("", ledger_created_at)
+                    merged_slices: dict[tuple[str, str, str], dict[str, Any]] = {}
+                    slice_max_ts: dict[tuple[str, str, str], datetime] = {}
+                    for raw_slice in model_slices:
+                        if not isinstance(raw_slice, dict):
+                            continue
+                        s_model = agy_pricing.canonicalize_model_id(str(raw_slice.get("model") or model)) or str(model)
+                        s_role = str(raw_slice.get("role") or "model").strip().lower() or "model"
+                        s_display = str(raw_slice.get("display_name") or "").strip() or agy_pricing.model_display_name(s_model)
+                        b_pair = agy_pricing.floor_utc_bucket(
+                            raw_slice.get("created_at") or raw_slice.get("bucket_at") or ledger_created_at
+                        )
+                        s_bucket, s_created = b_pair if b_pair is not None else default_bucket_pair
+                        skey = (s_bucket, s_model, s_role)
+                        sbucket = merged_slices.get(skey)
+                        if sbucket is None:
+                            sbucket = {
+                                "bucket_at": s_bucket,
+                                "created_at": s_created,
+                                "model": s_model,
+                                "display_name": s_display,
+                                "role": s_role,
+                                "calls": 0,
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "thinking_tokens": 0,
+                                "estimated_cost_usd": 0.0,
+                                "pricing_source": str(raw_slice.get("pricing_source") or "catalog"),
+                            }
+                            merged_slices[skey] = sbucket
+                        sbucket["calls"] += max(0, int(raw_slice.get("calls") or 0))
+                        sbucket["input_tokens"] += max(0, int(raw_slice.get("input_tokens") or 0))
+                        sbucket["output_tokens"] += max(0, int(raw_slice.get("output_tokens") or 0))
+                        sbucket["cache_read_tokens"] += max(0, int(raw_slice.get("cache_read_tokens") or 0))
+                        sbucket["cache_write_tokens"] += max(0, int(raw_slice.get("cache_write_tokens") or 0))
+                        sbucket["thinking_tokens"] += max(0, int(raw_slice.get("thinking_tokens") or 0))
+                        sbucket["estimated_cost_usd"] += max(0.0, float(raw_slice.get("estimated_cost_usd") or 0.0))
+                        s_dt = _parse_iso(s_created)
+                        if s_dt is not None:
+                            prev_dt = slice_max_ts.get(skey)
+                            if prev_dt is None or s_dt > prev_dt:
+                                slice_max_ts[skey] = s_dt
+                                sbucket["created_at"] = s_created
+                    for sbucket in merged_slices.values():
+                        sbucket["estimated_cost_usd"] = round(float(sbucket["estimated_cost_usd"]), 6)
+                        normalized_slices.append(sbucket)
+
+                if normalized_slices:
+                    db.execute("DELETE FROM usage_ledger_models WHERE run_id=?", (run_id,))
+                    for sbucket in normalized_slices:
+                        _insert_slice_row(db, sbucket["bucket_at"], sbucket["created_at"], sbucket)
+                else:
+                    prev_rows = db.execute(
+                        "SELECT model, role, calls, input_tokens, output_tokens, cache_read_tokens, "
+                        "cache_write_tokens, thinking_tokens, estimated_cost_usd "
+                        "FROM usage_ledger_models WHERE run_id=?",
+                        (run_id,),
+                    ).fetchall()
+                    prev_totals: dict[tuple[str, str], dict[str, Any]] = {}
+                    for pr in prev_rows:
+                        pkey = (str(pr["model"]), str(pr["role"]))
+                        pb = prev_totals.setdefault(
+                            pkey,
+                            {
+                                "calls": 0,
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "cache_write_tokens": 0,
+                                "thinking_tokens": 0,
+                                "estimated_cost_usd": 0.0,
+                            },
+                        )
+                        pb["calls"] += max(0, int(pr["calls"] or 0))
+                        pb["input_tokens"] += max(0, int(pr["input_tokens"] or 0))
+                        pb["output_tokens"] += max(0, int(pr["output_tokens"] or 0))
+                        pb["cache_read_tokens"] += max(0, int(pr["cache_read_tokens"] or 0))
+                        pb["cache_write_tokens"] += max(0, int(pr["cache_write_tokens"] or 0))
+                        pb["thinking_tokens"] += max(0, int(pr["thinking_tokens"] or 0))
+                        pb["estimated_cost_usd"] += max(0.0, float(pr["estimated_cost_usd"] or 0.0))
+
+                    incoming_by_key = {(item["model"], item["role"]): item for item in breakdown_items}
+                    can_increment = bool(prev_rows and breakdown_items) and all(
+                        pkey in incoming_by_key
+                        and int(incoming_by_key[pkey]["calls"]) >= pvals["calls"]
+                        and int(incoming_by_key[pkey]["input_tokens"]) >= pvals["input_tokens"]
+                        and int(incoming_by_key[pkey]["output_tokens"]) >= pvals["output_tokens"]
+                        and int(incoming_by_key[pkey]["cache_read_tokens"]) >= pvals["cache_read_tokens"]
+                        and int(incoming_by_key[pkey]["cache_write_tokens"]) >= pvals["cache_write_tokens"]
+                        and int(incoming_by_key[pkey]["thinking_tokens"]) >= pvals["thinking_tokens"]
+                        and float(incoming_by_key[pkey]["estimated_cost_usd"]) + 1e-6 >= float(pvals["estimated_cost_usd"])
+                        for pkey, pvals in prev_totals.items()
+                    )
+                    if can_increment:
+                        cur_bucket_at, cur_created_at = agy_pricing.floor_utc_bucket(now) or ("", now_iso)
+                        for item in breakdown_items:
+                            prev = prev_totals.get((item["model"], item["role"]))
+                            d_calls = int(item["calls"]) - (prev["calls"] if prev else 0)
+                            d_in = int(item["input_tokens"]) - (prev["input_tokens"] if prev else 0)
+                            d_out = int(item["output_tokens"]) - (prev["output_tokens"] if prev else 0)
+                            d_cr = int(item["cache_read_tokens"]) - (prev["cache_read_tokens"] if prev else 0)
+                            d_cw = int(item["cache_write_tokens"]) - (prev["cache_write_tokens"] if prev else 0)
+                            d_think = int(item["thinking_tokens"]) - (prev["thinking_tokens"] if prev else 0)
+                            d_cost = round(max(0.0, float(item["estimated_cost_usd"]) - (float(prev["estimated_cost_usd"]) if prev else 0.0)), 6)
+                            if not any((d_calls, d_in, d_out, d_cr, d_cw, d_think, d_cost > 0)):
+                                continue
+                            db.execute(
+                                """
+                                INSERT INTO usage_ledger_models
+                                (run_id, bucket_at, profile_id, model, display_name, model_group, role, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, estimated_cost_usd, pricing_source, created_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                ON CONFLICT(run_id, bucket_at, model, role) DO UPDATE SET
+                                    profile_id=excluded.profile_id,
+                                    display_name=excluded.display_name,
+                                    model_group=excluded.model_group,
+                                    calls=usage_ledger_models.calls+excluded.calls,
+                                    input_tokens=usage_ledger_models.input_tokens+excluded.input_tokens,
+                                    output_tokens=usage_ledger_models.output_tokens+excluded.output_tokens,
+                                    cache_read_tokens=usage_ledger_models.cache_read_tokens+excluded.cache_read_tokens,
+                                    cache_write_tokens=usage_ledger_models.cache_write_tokens+excluded.cache_write_tokens,
+                                    thinking_tokens=usage_ledger_models.thinking_tokens+excluded.thinking_tokens,
+                                    estimated_cost_usd=ROUND(usage_ledger_models.estimated_cost_usd+excluded.estimated_cost_usd, 6),
+                                    pricing_source=excluded.pricing_source,
+                                    created_at=excluded.created_at
+                                """,
+                                (
+                                    run_id,
+                                    cur_bucket_at,
+                                    pid,
+                                    item["model"],
+                                    item["display_name"],
+                                    _model_group(item["model"]),
+                                    item["role"],
+                                    d_calls,
+                                    d_in,
+                                    d_out,
+                                    d_cr,
+                                    d_cw,
+                                    d_think,
+                                    d_cost,
+                                    item["pricing_source"],
+                                    cur_created_at,
+                                ),
+                            )
+                    else:
+                        db.execute("DELETE FROM usage_ledger_models WHERE run_id=?", (run_id,))
+                        fallback_created = ledger_created_at if existing is not None else now_iso
+                        fallback_bucket = (agy_pricing.floor_utc_bucket(fallback_created) or ("", fallback_created))[0]
+                        for item in breakdown_items:
+                            _insert_slice_row(db, fallback_bucket, fallback_created, item)
+
             if cooldown_seconds > 0:
                 until = (now + timedelta(seconds=cooldown_seconds)).isoformat()
                 db.execute(
@@ -1038,6 +1282,12 @@ class AgyLedger:
                     """,
                     (pid, group, until),
                 )
+
+        if conn is not None:
+            _write(conn)
+        else:
+            with self._connect() as db, db:
+                _write(db)
 
     def check_run_allowed(
         self,
@@ -1220,65 +1470,73 @@ class AgyLedger:
         today: bool = False,
     ) -> dict[str, Any]:
         pid = profile_id or agy_profile.DEFAULT
-        clauses = ["profile_id = ?"]
-        params: list[Any] = [pid]
+        cutoff: str | None = None
         if today:
             local_midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
             cutoff = local_midnight.astimezone(timezone.utc).isoformat()
-            clauses.append("created_at >= ?")
-            params.append(cutoff)
         elif window_hours > 0:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
+
+        clauses = ["profile_id = ?"]
+        params: list[Any] = [pid]
+        if cutoff is not None:
             clauses.append("created_at >= ?")
             params.append(cutoff)
         where = "WHERE " + " AND ".join(clauses)
+
+        if cutoff is not None:
+            run_where = (
+                "WHERE u.profile_id = ? AND (u.created_at >= ? "
+                "OR EXISTS (SELECT 1 FROM usage_ledger_models m "
+                "WHERE m.run_id = u.run_id AND m.profile_id = ? AND m.created_at >= ?))"
+            )
+            run_params: tuple[Any, ...] = (pid, cutoff, pid, cutoff)
+        else:
+            run_where = "WHERE u.profile_id = ?"
+            run_params = (pid,)
+
         with self._connect() as db:
-            rows = db.execute(
-                f"SELECT status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, model_calls, generation_ms, estimated_cost_usd FROM usage_ledger {where}",
-                tuple(params),
+            run_rows = db.execute(
+                f"SELECT u.status, u.output_tokens, u.thinking_tokens, u.generation_ms, u.created_at "
+                f"FROM usage_ledger u {run_where}",
+                run_params,
             ).fetchall()
             m_rows = db.execute(
-                f"SELECT run_id, model, display_name, role, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, estimated_cost_usd FROM usage_ledger_models {where}",
+                f"SELECT run_id, model, display_name, role, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, estimated_cost_usd "
+                f"FROM usage_ledger_models {where}",
                 tuple(params),
             ).fetchall()
             legacy_rows = db.execute(
                 f"SELECT run_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, model_calls, estimated_cost_usd "
-                f"FROM usage_ledger {where} AND NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = usage_ledger.run_id)",
+                f"FROM usage_ledger u {where} AND NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = u.run_id)",
                 tuple(params),
             ).fetchall()
-        total = len(rows)
-        success = sum(1 for r in rows if r["status"] == "success")
-        rate_limited = sum(1 for r in rows if r["status"] == "rate_limited")
-        failed = sum(1 for r in rows if r["status"] not in ("success", "cancelled"))
+
+        total = len(run_rows)
+        success = sum(1 for r in run_rows if r["status"] == "success")
+        active_runs = sum(1 for r in run_rows if r["status"] in _ACTIVE_LEDGER_STATUSES)
+        rate_limited = sum(1 for r in run_rows if r["status"] == "rate_limited")
+        failed = sum(
+            1
+            for r in run_rows
+            if r["status"] not in ("success", "cancelled") and r["status"] not in _ACTIVE_LEDGER_STATUSES
+        )
+        gen_ms_total = 0
+        gen_out_tokens = 0
+        for r in run_rows:
+            if cutoff is not None and str(r["created_at"] or "") < cutoff:
+                continue
+            row_gen_ms = max(0, int(r["generation_ms"] or 0))
+            row_out = max(max(0, int(r["output_tokens"])), max(0, int(r["thinking_tokens"])))
+            if row_gen_ms >= 150 and row_out > 0:
+                gen_ms_total += row_gen_ms
+                gen_out_tokens += row_out
+
         inp = 0
         out = 0
         cached = 0
         calls = 0
-        gen_ms_total = 0
-        gen_out_tokens = 0
         cost = 0.0
-        for r in rows:
-            row_in, _, row_cr, _ = normalize_ledger_input(
-                int(r["input_tokens"]),
-                int(r["cache_read_tokens"]),
-                int(r["cache_write_tokens"]),
-            )
-            row_out = max(max(0, int(r["output_tokens"])), max(0, int(r["thinking_tokens"])))
-            row_gen_ms = max(0, int(r["generation_ms"] or 0))
-            inp += row_in
-            out += row_out
-            cached += row_cr
-            calls += max(0, int(r["model_calls"] or 0))
-            if row_gen_ms >= 150 and row_out > 0:
-                gen_ms_total += row_gen_ms
-                gen_out_tokens += row_out
-            cost += float(r["estimated_cost_usd"])
-        ratio = min(1.0, round(cached / inp, 4)) if inp > 0 else 0.0
-        tok_per_sec = (
-            round(gen_out_tokens / (gen_ms_total / 1000.0), 1)
-            if gen_ms_total >= 150 and gen_out_tokens > 0
-            else 0.0
-        )
 
         role_order = {"planner": 0, "executor": 1, "subagent": 2, "compaction": 3, "model": 4}
         model_acc: dict[str, dict[str, Any]] = {}
@@ -1327,41 +1585,73 @@ class AgyLedger:
 
         for mr in m_rows:
             m_key = str(mr["model"] or "").strip() or "unknown"
+            row_in, _, row_cr, row_cw = normalize_ledger_input(
+                int(mr["input_tokens"] or 0),
+                int(mr["cache_read_tokens"] or 0),
+                int(mr["cache_write_tokens"] or 0),
+            )
+            out_val = int(mr["output_tokens"] or 0)
+            think_val = int(mr["thinking_tokens"] or 0)
+            row_out = max(max(0, out_val), max(0, think_val))
+            row_calls = max(0, int(mr["calls"] or 0))
+            row_usd = max(0.0, float(mr["estimated_cost_usd"] or 0.0))
+            inp += row_in
+            out += row_out
+            cached += row_cr
+            calls += row_calls
+            cost += row_usd
             _acc_entry(
                 m_key=m_key,
                 disp=str(mr["display_name"] or "").strip(),
                 run_id=str(mr["run_id"] or ""),
                 role=str(mr["role"] or "model").strip().lower() or "model",
-                c=int(mr["calls"] or 0),
-                in_t=int(mr["input_tokens"] or 0),
-                out_t=int(mr["output_tokens"] or 0),
-                cr_t=int(mr["cache_read_tokens"] or 0),
-                cw_t=int(mr["cache_write_tokens"] or 0),
-                th_t=int(mr["thinking_tokens"] or 0),
-                usd=float(mr["estimated_cost_usd"] or 0.0),
+                c=row_calls,
+                in_t=row_in,
+                out_t=out_val,
+                cr_t=row_cr,
+                cw_t=row_cw,
+                th_t=think_val,
+                usd=row_usd,
             )
 
         for lr in legacy_rows:
             raw_m = str(lr["model"] or "").strip()
             m_key = agy_pricing.canonicalize_model_id(raw_m) or raw_m or "unknown"
             row_in, _, row_cr, row_cw = normalize_ledger_input(
-                int(lr["input_tokens"]),
-                int(lr["cache_read_tokens"]),
-                int(lr["cache_write_tokens"]),
+                int(lr["input_tokens"] or 0),
+                int(lr["cache_read_tokens"] or 0),
+                int(lr["cache_write_tokens"] or 0),
             )
+            out_val = int(lr["output_tokens"] or 0)
+            think_val = int(lr["thinking_tokens"] or 0)
+            row_out = max(max(0, out_val), max(0, think_val))
+            row_calls = max(0, int(lr["model_calls"] or 0))
+            row_usd = max(0.0, float(lr["estimated_cost_usd"] or 0.0))
+            inp += row_in
+            out += row_out
+            cached += row_cr
+            calls += row_calls
+            cost += row_usd
             _acc_entry(
                 m_key=m_key,
                 disp=agy_pricing.model_display_name(m_key),
                 run_id=str(lr["run_id"] or ""),
                 role="model",
-                c=int(lr["model_calls"] or 0),
+                c=row_calls,
                 in_t=row_in,
-                out_t=int(lr["output_tokens"] or 0),
+                out_t=out_val,
                 cr_t=row_cr,
                 cw_t=row_cw,
-                th_t=int(lr["thinking_tokens"] or 0),
-                usd=float(lr["estimated_cost_usd"] or 0.0),
+                th_t=think_val,
+                usd=row_usd,
             )
+
+        ratio = min(1.0, round(cached / inp, 4)) if inp > 0 else 0.0
+        tok_per_sec = (
+            round(gen_out_tokens / (gen_ms_total / 1000.0), 1)
+            if gen_ms_total >= 150 and gen_out_tokens > 0
+            else 0.0
+        )
 
         by_model: list[dict[str, Any]] = []
         for b in model_acc.values():
@@ -1390,6 +1680,7 @@ class AgyLedger:
             "window_hours": 0 if today else window_hours,
             "total_runs": total,
             "success_runs": success,
+            "active_runs": active_runs,
             "failed_runs": failed,
             "rate_limited_runs": rate_limited,
             "total_tokens": inp + out,

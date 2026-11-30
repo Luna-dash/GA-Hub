@@ -56,7 +56,7 @@ import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
 import { formatRunUsage } from '@/utils/antiUsage'
 import { extractErrorMessage, markErrorHandled } from '@/utils/errors'
-import { antiSessionToRuntime } from '@/utils/sessionUi'
+import { antiSessionToRuntime, sessionActivity } from '@/utils/sessionUi'
 import { markSessionRead } from '@/stores/sessionUnreadStore'
 import { UI_SETTINGS_HYDRATED_EVENT } from '@/stores/uiSettingsStore'
 import { useDraftStore } from '@/stores/draftStore'
@@ -537,6 +537,8 @@ export default function AntiChat() {
   const railRuntimes: Record<string, SessionRuntime> = Object.fromEntries(
     (sessions.data ?? []).map(row => [row.id, antiSessionToRuntime(row)]),
   )
+  const hasActiveAntiRun = (daemon.status.data?.active_count ?? 0) > 0
+    || Object.values(railRuntimes).some(rt => sessionActivity(rt) === 'active')
   const openCreate = () => {
     create.reset()
     setProject(available.some(item => item.name === selected?.project) ? selected?.project ?? null : null)
@@ -565,6 +567,7 @@ export default function AntiChat() {
       <AntiAccountUsageButton
         key={profiles.data?.active ?? 'default'}
         running={daemon.running}
+        hasActiveRun={hasActiveAntiRun}
         profileName={selectedProfile?.name}
         cachedUsage={cachedUsage}
         onChecked={() => {
@@ -918,6 +921,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === run.id ? run : row))
         void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
         void cache.invalidateQueries({ queryKey: queueKey })
+        void cache.invalidateQueries({ queryKey: ['anti-stats'] })
+        void cache.invalidateQueries({ queryKey: ['anti-quota'] })
+        void cache.invalidateQueries({ queryKey: queryKeys.tokenStats })
       }
       return run
     },
@@ -1694,6 +1700,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               void cache.invalidateQueries({ queryKey: key })
                               void cache.invalidateQueries({ queryKey: queueKey })
                               void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
+                              void cache.invalidateQueries({ queryKey: ['anti-stats'] })
+                              void cache.invalidateQueries({ queryKey: ['anti-quota'] })
+                              void cache.invalidateQueries({ queryKey: queryKeys.tokenStats })
                             }}
                           >
                             {(partial, liveProgressMessages, liveWait, awaitingFirstActivity) => {
