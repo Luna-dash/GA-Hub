@@ -137,6 +137,8 @@ with TestClient(app, base_url="http://127.0.0.1") as client:
     payload = {"name": "check", "enabled": False, "execution": spec}
     bad = {**payload, "execution": {**spec, "args": {"value": "not an integer"}}}
     assert client.post(api, json=bad).status_code == 422
+    assert client.post(api, json={"name": "blank", "prompt": "  "}).status_code == 422
+    assert client.post(api, json={**payload, "type": "interval", "interval_minutes": 0}).status_code == 422
     schedule = client.post(api, json=payload)
     assert schedule.status_code == 200, schedule.text
     trigger = f"{api}/{schedule.json()['id']}/trigger"

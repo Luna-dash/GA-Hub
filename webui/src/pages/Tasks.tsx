@@ -27,6 +27,9 @@ export default function Tasks() {
     queryFn: api.taskSchedules,
   })
   const schData = schedulesQuery.data
+  const core = useQuery({ queryKey: ['health', 'core-contract'], queryFn: api.coreContractHealth })
+  const actions = useQuery({ queryKey: ['tasks', 'actions'], queryFn: api.taskActions,
+    enabled: schData?.schedules.some(s => s.execution?.kind === 'action') ?? false })
   const runsQuery = useQuery({
     queryKey: queryKeys.tasks.runs,
     queryFn: () => api.taskRuns(80),
@@ -109,6 +112,12 @@ export default function Tasks() {
       }
     >
       <div className="ga-page-board">
+        <p className="text-xs text-ink-muted">Gyra 需保持运行；退出或关机期间错过的触发不会补跑。</p>
+        {core.data?.ok === false && core.data.status !== 'not_probed' && (
+          <p role="status" className="ga-paper-card p-3 text-sm text-status-warning">
+            GA 核心不可用。Agent 任务触发时会被拒绝并记录原因；已注册的本地动作不依赖 GA 核心。
+          </p>
+        )}
         <section>
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-ink">任务计划</h2>
@@ -118,7 +127,11 @@ export default function Tasks() {
             <QueryLoadState query={schedulesQuery} label="计划" />
           ) : schedules.length > 0 ? (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {schedules.map((s) => <TaskCard key={s.id} s={s} onEdit={() => setEditor(s)} onFire={() => triggerNow(s.id)} />)}
+              {schedules.map((s) => {
+                const actionId = s.execution?.kind === 'action' ? s.execution.action_id : undefined
+                return <TaskCard key={s.id} s={s} actionLabel={actions.data?.actions.find(a => a.id === actionId)?.label}
+                  onEdit={() => setEditor(s)} onFire={() => triggerNow(s.id)} />
+              })}
             </div>
           ) : (
             <div className="ga-paper-card border-dashed bg-bg-card/55 p-8 text-center">
@@ -176,8 +189,11 @@ export default function Tasks() {
                 </thead>
                 <tbody className="divide-y divide-line/35">
                   {pageRuns.map((r: TaskRun) => {
-                    const preview = r.has_result ? r.result_preview : '未记录最终结论'
-                    const inlinePreview = preview.replace(/^[#>*\-\s]+/gm, '').replace(/\s+/g, ' ').trim()
+                    const diagnostics = runDiagnostics(r)
+                    const showDiagnostics = Boolean(diagnostics) && (r.status !== 'done' || !r.has_result)
+                    const preview = showDiagnostics ? diagnostics : r.has_result ? r.result_preview : '未记录输出'
+                    const inlinePreview = (showDiagnostics || r.execution_kind === 'action' ? preview : preview.replace(/^[#>*\-\s]+/gm, ''))
+                      .replace(/\s+/g, ' ').trim()
                     return (
                     <tr key={r.id} className="align-middle transition-colors hover:bg-bg-soft/55">
                       <td className="px-3 py-1.5 text-[11px] tabular-nums text-ink-muted whitespace-nowrap">{formatRelativeTime(r.fired_at)}</td>
@@ -188,7 +204,7 @@ export default function Tasks() {
                           <span className="truncate" title={preview || undefined}>
                             {inlinePreview || preview || '—'}
                           </span>
-                          {r.has_result && (
+                          {(r.has_result || diagnostics) && (
                             <button type="button" className="ga-btn-xs shrink-0" onClick={() => setSelectedRun(r)}>
                               详情
                             </button>
@@ -217,7 +233,7 @@ export default function Tasks() {
   )
 }
 
-function TaskCard({ s, onEdit, onFire }: { s: TaskSchedule; onEdit: () => void; onFire: () => Promise<void> }) {
+function TaskCard({ s, actionLabel, onEdit, onFire }: { s: TaskSchedule; actionLabel?: string; onEdit: () => void; onFire: () => Promise<void> }) {
   const qc = useQueryClient()
   const [busyAction, setBusyAction] = useState<'fire' | 'toggle' | 'delete' | null>(null)
   const busyRef = useRef(false)
@@ -269,6 +285,10 @@ function TaskCard({ s, onEdit, onFire }: { s: TaskSchedule; onEdit: () => void; 
     }
   }
   const TypeIcon = s.type === 'cron' ? Calendar : Clock
+  const execution = s.execution
+  const executionLabel = execution?.kind === 'action'
+    ? `注册动作 · ${actionLabel || execution.action_id}`
+    : `Agent · ${execution?.llm_key || '沿用定时任务系统会话模型'}`
   return (
     <div className={`ga-paper-card flex flex-col justify-between gap-3 p-4 ${s.enabled ? 'ring-1 ring-accent/20' : 'opacity-90'}`}>
       <div className="space-y-2.5">
@@ -305,15 +325,15 @@ function TaskCard({ s, onEdit, onFire }: { s: TaskSchedule; onEdit: () => void; 
         </div>
 
         <div className="rounded-lg border border-line/45 bg-bg-soft/80 px-2.5 py-1.5 text-xs text-ink">
-          {s.type === 'cron' ? <CronCardLine expr={s.cron} /> : `每 ${s.interval_minutes} 分钟`}
+          {!s.enabled ? '已暂停自动触发（仍可手动触发）' : s.type === 'cron' ? <CronCardLine expr={s.cron} /> : `每 ${s.interval_minutes} 分钟`}
         </div>
 
-        <p
-          className={`min-h-[2rem] text-xs leading-relaxed line-clamp-2 break-words ${s.prompt?.trim() ? 'text-ink-muted' : 'italic text-ink-faint'}`}
-          title={s.prompt || undefined}
-        >
-          {s.prompt?.trim() || '未设置 Prompt'}
-        </p>
+        <p className="truncate text-xs text-ink-muted" title={executionLabel}>{executionLabel}</p>
+        {execution?.kind !== 'action' && (
+          <p className="text-xs leading-relaxed line-clamp-2 break-words text-ink-muted" title={s.prompt || undefined}>
+            {s.prompt?.trim() || '未设置 Prompt'}
+          </p>
+        )}
       </div>
 
       <div className="space-y-2 border-t border-line/45 pt-2.5">
@@ -385,6 +405,8 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
   const selected = execution.kind === 'action' ? registered.find(a => a.id === execution.action_id) : undefined
   const [saving, setSaving] = useState(false)
   const [errors, setErrors] = useState<Partial<Record<'name' | 'cron' | 'interval_minutes' | 'prompt', string>>>({})
+  const [argErrors, setArgErrors] = useState<Record<string, string>>({})
+  const argRefs = useRef(new Map<string, HTMLInputElement | HTMLSelectElement>())
   const [submitError, setSubmitError] = useState('')
   const nameRef = useRef<HTMLInputElement>(null)
   const cronRef = useRef<HTMLInputElement>(null)
@@ -431,9 +453,25 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
       firstInvalid?.focus()
       return
     }
-    if (execution.kind === 'action' && (!selected || Object.keys(selected.parameters).some(key => !execution.args?.[key]?.trim()))) {
-      setSubmitError('请选择可用的注册动作，并填写所有参数。')
-      return
+    if (execution.kind === 'action') {
+      if (!selected) {
+        setSubmitError('请选择可用的注册动作。')
+        return
+      }
+      const invalid = Object.entries(selected.parameters).flatMap(([key, param]) => {
+        const value = execution.args?.[key] ?? ''
+        const message = !value ? '请填写此参数。'
+          : param.kind === 'integer' && !/^-?[0-9]{1,18}$/.test(value) ? '请输入整数（最多 18 位数字）。'
+          : param.kind === 'choice' && !param.choices.includes(value) ? '请选择可用选项。'
+          : Array.from(value).length > 2048 || value.includes('\0') ? '参数格式无效或超过 2048 字符。' : ''
+        return message ? [[key, message] as const] : []
+      })
+      setArgErrors(Object.fromEntries(invalid))
+      if (invalid.length) {
+        setSubmitError('')
+        argRefs.current.get(invalid[0][0])?.focus()
+        return
+      }
     }
     setErrors({})
     setSubmitError('')
@@ -542,19 +580,35 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
       </Field>}
       {execution.kind === 'action' && <>
         <Field label="注册动作">
-          <select className={inp} value={execution.action_id} onChange={e => setS({ ...s, execution: { kind: 'action', action_id: e.target.value, args: {} } })}>
+          <select className={inp} value={execution.action_id} onChange={e => { setArgErrors({}); setSubmitError(''); setS({ ...s, execution: { kind: 'action', action_id: e.target.value, args: {} } }) }}>
             <option value="">请选择</option>
             {execution.action_id && !selected && <option value={execution.action_id}>{execution.action_id}（不可用）</option>}
             {registered.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
           </select>
-          {!actions.isPending && !registered.length && <p className="ga-field-error">{actions.isError ? '无法读取注册动作。' : '尚未配置注册动作，请联系管理员。'}</p>}
+          {actions.isError ? <p role="alert" className="ga-field-error">{extractErrorMessage(actions.error, '无法读取注册动作。')} 请检查 Gyra 数据目录中的 task_actions.json。</p>
+            : !actions.isPending && !registered.length && <p className="ga-field-error">尚未配置注册动作。请在 Gyra 数据目录中维护 task_actions.json（不支持直接登记 .bat、.cmd 或 .ps1）。</p>}
         </Field>
-        {Object.entries(selected?.parameters ?? {}).map(([key, param]) => {
+        {Object.entries(selected?.parameters ?? {}).map(([key, param], index) => {
           const value = execution.args?.[key] ?? ''
-          const change = (value: string) => setS({ ...s, execution: { ...execution, args: { ...execution.args, [key]: value } } })
-          return <Field key={key} label={param.label || key}>{param.kind === 'choice'
-            ? <select className={inp} value={value} onChange={e => change(e.target.value)}><option value="">请选择</option>{param.choices.map(choice => <option key={choice}>{choice}</option>)}</select>
-            : <input className={inp} value={value} inputMode={param.kind === 'integer' ? 'numeric' : undefined} onChange={e => change(e.target.value)} />}
+          const error = Object.hasOwn(argErrors, key) ? argErrors[key] : undefined
+          const errorId = `task-action-arg-${index}-error`
+          const props = {
+            className: inp, value, 'aria-label': param.label || key,
+            'aria-invalid': Boolean(error) || undefined, 'aria-describedby': error ? errorId : undefined,
+            ref: (element: HTMLInputElement | HTMLSelectElement | null) => {
+              if (element) argRefs.current.set(key, element)
+              else argRefs.current.delete(key)
+            },
+            onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+              setS({ ...s, execution: { ...execution, args: { ...execution.args, [key]: e.target.value } } })
+              if (error) setArgErrors(prev => ({ ...prev, [key]: '' }))
+            },
+          }
+          return <Field key={key} label={param.label || key}>
+            {param.kind === 'choice'
+              ? <select {...props}><option value="">请选择</option>{param.choices.map(choice => <option key={choice}>{choice}</option>)}</select>
+              : <input {...props} inputMode={param.kind === 'integer' ? 'numeric' : undefined} />}
+            {error && <p id={errorId} role="alert" className="ga-field-error">{error}</p>}
           </Field>
         })}
       </>}
@@ -596,26 +650,39 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
   )
 }
 
+function runDiagnostics(run: TaskRun) {
+  return [run.note, run.exit_code == null ? '' : `退出码 ${run.exit_code}`].filter(Boolean).join(' · ')
+}
+
 function TaskResultDialog({ run, onClose }: { run: TaskRun; onClose: () => void }) {
   const result = useQuery({
     queryKey: ['tasks.runResult', run.id],
     queryFn: () => api.taskRunResult(run.id),
     staleTime: Infinity,
+    enabled: run.has_result,
   })
   return (
     <ModalOverlay onClose={onClose} labelledBy="task-result-title" panelClassName="flex flex-col w-[48rem] max-w-[92vw] max-h-[85vh] p-5">
       <div className="mb-4 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 id="task-result-title" className="text-base font-semibold text-ink">运行结论</h2>
+          <h2 id="task-result-title" className="text-base font-semibold text-ink">运行详情</h2>
           <p className="text-xs text-ink-muted">{run.task_name || run.task_id} · {formatRelativeTime(run.fired_at)}</p>
         </div>
-        <CloseIconButton label="关闭运行结论" title="关闭" variant="ghost" iconSize={15} onClick={onClose} />
+        <CloseIconButton label="关闭运行详情" title="关闭" variant="ghost" iconSize={15} onClick={onClose} />
       </div>
       <div className="min-h-0 min-w-0 overflow-auto text-sm text-ink">
-        {result.isPending ? <p role="status">正在加载结论…</p> : result.isError ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <StatusBadge status={run.status} />
+          <span className="whitespace-pre-wrap break-words">{runDiagnostics(run)}</span>
+        </div>
+        {!run.has_result ? <p className="text-ink-muted">未记录输出</p> : result.isPending ? (
+          <p role="status">正在加载输出…</p>
+        ) : result.isError ? (
           <div role="alert">
-            无法加载完整结论。<button type="button" className="ga-btn-link ml-1" onClick={() => { void result.refetch() }}>重试</button>
+            无法加载完整输出。<button type="button" className="ga-btn-link ml-1" onClick={() => { void result.refetch() }}>重试</button>
           </div>
+        ) : run.execution_kind === 'action' ? (
+          <pre className="overflow-auto whitespace-pre-wrap break-words font-mono text-xs">{result.data.result_text}</pre>
         ) : <MarkdownView>{result.data.result_text}</MarkdownView>}
       </div>
     </ModalOverlay>

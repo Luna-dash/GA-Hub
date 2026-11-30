@@ -13,6 +13,7 @@ import Tasks from './Tasks'
 vi.mock('@/hooks/useHubEvent', () => ({ useHubEvent: vi.fn() }))
 vi.mock('@/api/client', () => ({
   api: {
+    coreContractHealth: vi.fn().mockResolvedValue({ ok: true }),
     taskSchedules: vi.fn(),
     taskRuns: vi.fn(),
     taskRunResult: vi.fn(),
@@ -31,6 +32,11 @@ let root: Root
 let client: QueryClient
 
 beforeEach(() => {
+  vi.mocked(api.coreContractHealth).mockResolvedValue({ ok: true })
+  vi.mocked(api.taskActions).mockResolvedValue({ actions: [] })
+  vi.mocked(api.llms).mockResolvedValue({ llms: [] })
+  vi.mocked(api.taskSchedules).mockResolvedValue({ schedules: [] })
+  vi.mocked(api.taskRuns).mockResolvedValue({ runs: [] })
   for (const item of useToastStore.getState().items) {
     useToastStore.getState().dismiss(item.id)
   }
@@ -188,6 +194,52 @@ it('hides legacy progress and loads the full conclusion only on demand', async (
   })
   expect(api.taskRunResult).toHaveBeenCalledWith('clean-2')
   expect(document.querySelector('[role=dialog] strong')?.textContent).toBe('归档通过')
+})
+
+it('distinguishes local actions from unavailable Agent execution', async () => {
+  vi.mocked(api.coreContractHealth).mockResolvedValue({ ok: false })
+  vi.mocked(api.taskActions).mockResolvedValue({ actions: [{ id: 'report', label: '生成报告', parameters: {}, timeout_seconds: 30 }] })
+  client.setQueryData(queryKeys.tasks.schedules, { schedules: [{
+    id: 'action-schedule', type: 'cron', cron: '0 8 * * *', interval_minutes: 60,
+    name: '维护', enabled: false, prompt: '', fire_count: 0, last_fired_at: 0,
+    execution: { kind: 'action', action_id: 'report' },
+  }] })
+  render(0)
+  await vi.waitFor(async () => {
+    await act(async () => {})
+    expect(host.textContent).toContain('GA 核心不可用')
+    expect(host.textContent).toContain('生成报告')
+  })
+  expect(host.textContent).not.toContain('未设置 Prompt')
+  expect(host.textContent).toContain('已暂停自动触发（仍可手动触发）')
+})
+
+it('shows refusals without fetching nonexistent output and renders action logs literally', async () => {
+  const result = vi.mocked(api.taskRunResult)
+  const log = '# heading\n**literal** <tag>\nC:\\tools\\report.exe'
+  result.mockClear().mockResolvedValue({ result_text: log })
+  const common = { task_id: 't1', task_name: '维护', fired_at: 1700000000, finished_at: 1700000001,
+    stream_id: '', status: 'error', prompt_preview: '', result_preview: '' }
+  client.setQueryData(queryKeys.tasks.runs, { runs: [
+    { ...common, id: 'refused', execution_kind: 'agent', note: 'core_unavailable', has_result: false },
+    { ...common, id: 'failed-action', execution_kind: 'action', note: 'nonzero_exit', exit_code: 7, has_result: true },
+  ] })
+  act(() => root.render(<QueryClientProvider client={client}><Tasks /></QueryClientProvider>))
+  const details = Array.from(host.querySelectorAll('button')).filter(b => b.textContent?.trim() === '详情')
+  expect(details).toHaveLength(2)
+  await act(async () => { details[0].click() })
+  const refusal = document.querySelector('[role=dialog]')!
+  expect(refusal.textContent).toContain('core_unavailable')
+  expect(refusal.textContent).toContain('未记录输出')
+  expect(result).not.toHaveBeenCalled()
+  await act(async () => { (refusal.querySelector('button[aria-label]') as HTMLButtonElement).click() })
+  await act(async () => { details[1].click() })
+  await vi.waitFor(async () => {
+    await act(async () => {})
+    expect(document.querySelector('[role=dialog] pre')?.textContent).toBe(log)
+  })
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('退出码 7')
+  expect(result).toHaveBeenCalledWith('failed-action')
 })
 
 it('locks TaskCard buttons against same-tick double-clicks, shows loading labels, and unlocks after rejection', async () => {

@@ -401,6 +401,7 @@ export const api = {
   report: (name: string) => http<AutonomousReportDetailResponse>('GET', `/api/autonomous/reports/${encodeURIComponent(name)}`),
 
   // ── scheduled tasks ──────────────────────────────────
+  coreContractHealth: () => http<{ ok: boolean; status?: string }>('GET', '/api/health/core-contract'),
   taskActions: () => http<TaskActionListResponse>('GET', '/api/tasks/actions'),
   taskSchedules: () => http<TaskScheduleListResponse>('GET', '/api/tasks/schedules'),
   upsertTaskSchedule: (s: Partial<TaskSchedule> & { type: TaskScheduleType }) =>

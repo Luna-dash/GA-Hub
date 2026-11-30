@@ -305,6 +305,10 @@ class TaskScheduler(SchedulerDomainBase):
         spec = base.get("execution") or {"kind": "agent"}
         if spec.get("kind") == "action":
             self.actions.resolve(spec["action_id"], spec.get("args", {}))
+        elif not (base.get("prompt") or "").strip():
+            raise ValueError("agent task requires a nonempty prompt")
+        if base.get("type") == "interval" and base.get("interval_minutes", 60) < 1:
+            raise ValueError("interval_minutes must be at least 1")
         base["execution"] = spec
         if not base.get("cron"):
             base["cron"] = "0 8 * * *"
