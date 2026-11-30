@@ -76,6 +76,7 @@ cd GA-Hub
 | `~/.genericagent-admin/autonomous_schedules.json` | 自主进化定时计划 | ❌ |
 | `~/.genericagent-admin/autonomous_runs.jsonl` | 自主进化触发历史 | ❌ |
 | `~/.genericagent-admin/tasks_schedules.json` | 定时任务计划 | ❌ |
+| `~/.genericagent-admin/task_actions.json` | 管理员维护的[定时任务动作登记](docs/architecture/scheduled-tasks.md) | ❌ |
 | `~/.genericagent-admin/tasks_runs.jsonl` | 定时任务触发历史 | ❌ |
 | `~/.genericagent-admin/scheduled_chats.json` | 定时对话触发器（按会话） | ❌ |
 | `~/.genericagent-admin/session_metadata/` | 会话侧车元数据（标签/偏好，不含消息） | ❌ |

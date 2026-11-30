@@ -32,10 +32,10 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
         monkeypatch.setattr(main, "_normal_routers", mock.Mock(side_effect=ImportError("missing bridge")))
     monkeypatch.setattr(core_contract, "probe_core_contract", probe)
     monkeypatch.setattr("server.services.child_job.sweep_registry", lambda: [])
+    monkeypatch.setattr(_paths, "ADMIN_DATA", tmp_path / "admin")
 
     with (
         mock.patch("server.services.agent_service.AgentService.instance") as agent,
-        mock.patch("server.services.scheduler_host.SchedulerHost") as scheduler,
         mock.patch("server.services.conductor_service.ConductorService.instance") as conductor,
         mock.patch("server.routes.tokens.initialize_usage_tracking") as usage,
     ):
@@ -45,6 +45,7 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
             assert client.get("/").status_code == 200
             assert client.get("/api/setup/status").json()["configured"] is True
             assert client.get("/api/status").status_code == 200
+            assert client.get("/api/tasks/schedules").json() == {"schedules": []}
             assert client.get("/api/health").json()["status"] == "unavailable"
             health = client.get("/api/health/core-contract").json()
             assert health["ok"] is False
@@ -87,7 +88,7 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
             assert lifecycle.peek_coordinator() is None
             assert lifecycle.runtime_states() == ()
 
-        for factory in (agent, scheduler, conductor, usage):
+        for factory in (agent, conductor, usage):
             factory.assert_not_called()
 
 
@@ -119,6 +120,49 @@ with TestClient(app, base_url="http://127.0.0.1") as client:
     assert report["ok"] is False, report
     assert any("runtime" in error for error in report["errors"]), report
     assert client.post("/api/sessions", json={}).status_code == 503
+    assert client.get("/api/tasks/schedules").json() == {"schedules": []}
+    import json
+    import time
+    from server import _paths
+    script = _paths.ADMIN_DATA / "check_action.py"
+    script.write_text("import sys, time; time.sleep(1); print(sys.argv[1])", encoding="utf-8")
+    (_paths.ADMIN_DATA / "task_actions.json").write_text(json.dumps({
+        "check": {"label": "Check", "executable": sys.executable, "cwd": str(script.parent),
+                  "argv": [str(script), "{value}"], "parameters": {"value": {"kind": "integer"}}}
+    }), encoding="utf-8")
+    actions = client.get("/api/tasks/actions").json()["actions"]
+    assert actions[0]["id"] == "check" and "executable" not in actions[0]
+    api = "/api/tasks/schedules"
+    spec = {"kind": "action", "action_id": "check", "args": {"value": "42"}}
+    payload = {"name": "check", "enabled": False, "execution": spec}
+    bad = {**payload, "execution": {**spec, "args": {"value": "not an integer"}}}
+    assert client.post(api, json=bad).status_code == 422
+    schedule = client.post(api, json=payload)
+    assert schedule.status_code == 200, schedule.text
+    trigger = f"{api}/{schedule.json()['id']}/trigger"
+    fired = client.post(trigger)
+    assert fired.status_code == 200, fired.text
+    assert fired.json()["stream_id"] is None
+    run_id = fired.json()["run_id"]
+    assert client.post(trigger).status_code == 409
+    for _ in range(80):
+        row = next(row for row in client.get("/api/tasks/runs").json()["runs"] if row["id"] == run_id)
+        if row["status"] != "running":
+            break
+        time.sleep(0.1)
+    assert (row["execution_kind"], row["status"], row["exit_code"]) == ("action", "done", 0), row
+    assert client.get(f"/api/tasks/runs/{run_id}/result").json()["result_text"].strip() == "42"
+    agent = client.post(api, json={"name": "agent", "prompt": "must not run", "enabled": False})
+    assert agent.status_code == 200, agent.text
+    assert client.post(f"{api}/{agent.json()['id']}/trigger").status_code == 503
+    registry = _paths.ADMIN_DATA / "task_actions.json"
+    registry.write_text("{}", encoding="utf-8")
+    assert client.post(trigger).status_code == 409
+    rows = client.get("/api/tasks/runs").json()["runs"]
+    assert any(row["task_id"] == agent.json()["id"] and row["status"] == "error"
+               and row["note"] == "core_unavailable" for row in rows), rows
+    assert any(row["task_id"] == schedule.json()["id"] and row["status"] == "error"
+               and row["note"] == "action is not registered" for row in rows), rows
     assert app.state.services.agent is None
     assert app.state.session_lifecycle.peek_coordinator() is None
 ''', tmp_path)

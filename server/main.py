@@ -235,12 +235,12 @@ def _normal_routers() -> tuple[APIRouter, ...]:
     """Load the runtime routes atomically; diagnostics have no GA dependency."""
     from .routes import (
         agent, im, conversations, memory, autonomous, conductor, upload,
-        logs, mykey, services, sessions, preferences, tasks,
+        logs, mykey, services, sessions, preferences,
         tokens, goalhive, anti, file_transfer,
     )
     return tuple(module.router for module in (
         agent, im, conversations, memory, autonomous, conductor, upload,
-        logs, mykey, services, sessions, preferences, tasks,
+        logs, mykey, services, sessions, preferences,
         tokens, goalhive, anti, file_transfer,
     ))
 
@@ -396,16 +396,26 @@ def create_app() -> FastAPI:
         if app.state.route_load_error:
             app.state.core_contract.ok = False
             app.state.core_contract.errors.append(app.state.route_load_error)
+        from .services.scheduler_host import SchedulerHost
+        from .services.task_scheduler import TaskScheduler
+
+        scheduler_host = SchedulerHost()
+        services.scheduler_host = scheduler_host
+        scheduler_host.register(
+            "tasks",
+            lambda: TaskScheduler.instance(
+                lifecycle.system_channels().channel("scheduled_task"),
+                scheduler_runtime=scheduler_host.runtime,
+            ),
+        )
         if not app.state.core_contract.ok:
             log.error("GA core unavailable; diagnostic shell remains online: %s",
                       ", ".join(app.state.core_contract.errors))
+            scheduler_host.start_all()
             return
 
-        # All runtime creation and host adaptation happen after compatibility
-        # has been established. A failed probe never starts task producers.
+        # Core-dependent services require a compatible core.
         from .services.autonomous_scheduler import AutonomousScheduler
-        from .services.scheduler_host import SchedulerHost
-        from .services.task_scheduler import TaskScheduler
         from .routes.tokens import initialize_usage_tracking
 
         lifecycle.prepare()
@@ -413,8 +423,6 @@ def create_app() -> FastAPI:
         initialize_usage_tracking()
         log.info("GA core contract probe passed (commit %s)", app.state.core_contract.core_commit)
 
-        scheduler_host = SchedulerHost()
-        services.scheduler_host = scheduler_host
         scheduler_host.register(
             "scheduled_chats",
             lambda: lifecycle.scheduled_chats(),
@@ -426,12 +434,6 @@ def create_app() -> FastAPI:
             "autonomous",
             lambda: AutonomousScheduler.instance(
                 channels.channel("autonomous"), scheduler_runtime=scheduler_host.runtime
-            ),
-        )
-        scheduler_host.register(
-            "tasks",
-            lambda: TaskScheduler.instance(
-                channels.channel("scheduled_task"), scheduler_runtime=scheduler_host.runtime
             ),
         )
         from .services.mykey_auto_sync import MykeyAutoSync
@@ -482,6 +484,8 @@ def create_app() -> FastAPI:
         if presentation is not None:
             await presentation.close()
         if not runtime_initialized:
+            if services.scheduler_host is not None:
+                services.shutdown_all()
             return
         if not setup_mode:
             from .services.session_lifecycle import session_lifecycle_of
@@ -528,6 +532,9 @@ def create_app() -> FastAPI:
     app.include_router(storage_router)
 
     if not setup_mode:
+        from .routes.tasks import router as tasks_router
+
+        app.include_router(tasks_router)
         try:
             routers = _normal_routers()
         except Exception as exc:

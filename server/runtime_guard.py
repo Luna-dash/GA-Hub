@@ -31,7 +31,7 @@ class CoreContractGuard:
                 "/api/updates",
                 "/ws/events",
             }
-            or path.startswith(("/api/setup/", "/api/events/", "/api/updates/", "/api/appearance/"))
+            or path.startswith(("/api/setup/", "/api/events/", "/api/updates/", "/api/appearance/", "/api/tasks/"))
         )
         guarded = path.startswith(("/api/", "/ws/")) and not diagnostics
         if self.enabled and guarded and scope["type"] in {"http", "websocket"}:

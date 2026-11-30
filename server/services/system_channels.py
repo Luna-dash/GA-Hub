@@ -101,12 +101,13 @@ class SystemChannel:
         *,
         source: str,
         images: list[str] | None = None,
+        llm_key: str | None = None,
     ) -> "StreamHandle":
         """Admit one task through the shared coordinator; return its stream."""
         coordinator = self._coordinator()
         self._ensure_row()
         row = self._store.get(self.session_id)
-        llm_key = self._llm_key_resolver(row)
+        llm_key = llm_key or self._llm_key_resolver(row)
         _, handle = coordinator.submit_stream(
             text,
             session_id=self.session_id,

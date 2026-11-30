@@ -13,7 +13,7 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,9 @@ from .scheduler_domain_base import (  # noqa: F401 — MISFIRE_GRACE_SECONDS re-
     SchedulerDomainBase,
 )
 from .system_channels import SystemChannel
+from .session_coordinator import AgentBusyError
+from .core_contract import CoreRuntimeUnavailable
+from .task_actions import ActionRegistry, execute
 from ..event_topics import (
     TASK_DELETE,
     TASK_DONE,
@@ -48,6 +51,7 @@ class TaskSchedule:
     last_fired_at: int = 0
     fire_count: int = 0
     name: str = ""
+    execution: dict = field(default_factory=lambda: {"kind": "agent"})
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -67,6 +71,9 @@ class TaskRun:
     note: str = ""
     has_result: bool = False
     result_text: str = ""
+    execution_kind: str = "agent"
+    llm_key: str | None = None
+    exit_code: int | None = None
 
     def to_dict(self) -> dict:
         return {key: value for key, value in vars(self).items() if key != "result_text"}
@@ -94,6 +101,8 @@ class TaskScheduler(SchedulerDomainBase):
         *,
         scheduler_runtime: Any | None = None,
     ):
+        self.actions = ActionRegistry(Path(self._sched_file()).with_name("task_actions.json"))
+        self._active: dict[str, TaskRun] = {}
         super().__init__(channel, scheduler_runtime=scheduler_runtime)
 
     # ── persistence paths ────────────────────────────────────────
@@ -125,6 +134,114 @@ class TaskScheduler(SchedulerDomainBase):
 
     def _new_runtime(self) -> BackgroundScheduler:
         return BackgroundScheduler(timezone=self._tz) if self._tz else BackgroundScheduler()
+
+    def _fire(self, schedule_id: str) -> dict:
+        with self._admission_lock:
+            with self._lock:
+                if self._stop_event.is_set():
+                    return {"error": "shutting_down"}
+                schedule = self.schedules.get(schedule_id)
+                if schedule is None:
+                    return {"error": "not_found"}
+                if schedule_id in self._active:
+                    return {"error": "already_running"}
+                spec = schedule.execution
+                kind = spec.get("kind", "agent")
+                now = int(time.time())
+                context = self._before_submit()
+                if self._stop_event.is_set():
+                    return {"error": "shutting_down"}
+                if kind == "agent":
+                    try:
+                        model = spec.get("llm_key")
+                        options = {"llm_key": model} if model else {}
+                        handle = self.channel.submit(schedule.prompt, source=self.source, **options)
+                    except AgentBusyError as exc:
+                        return {"error": exc.reason}
+                    except CoreRuntimeUnavailable:
+                        return self._record_rejection(schedule, now, "core_unavailable")
+                    except ValueError as exc:
+                        return self._record_rejection(schedule, now, str(exc))
+                    run = self._build_run(schedule, now, handle, schedule.prompt)
+                    run.llm_key = model or getattr(handle, "task_llm_key", None)
+                    event = self._fired_payload(schedule, run, handle, now)
+                elif kind == "action":
+                    try:
+                        entry, command = self.actions.resolve(spec["action_id"], spec.get("args", {}))
+                    except (KeyError, ValueError) as exc:
+                        return self._record_rejection(schedule, now, str(exc))
+                    run = TaskRun(uuid.uuid4().hex, schedule.id, schedule.name, now,
+                                  execution_kind="action")
+                    event = dict(task_id=schedule.id, task_name=schedule.name, run_id=run.id,
+                                 fired_at=now, execution_kind="action")
+                else:
+                    return self._record_rejection(schedule, now, "unknown_execution_kind")
+                schedule.last_fired_at = now
+                schedule.fire_count += 1
+                self._persist()
+                self._active[schedule_id] = run
+
+            def watch(stop: threading.Event) -> None:
+                try:
+                    if kind == "action":
+                        self._run_action(run, entry, command, stop)
+                    else:
+                        while not self._run_finished(handle):
+                            if stop.wait(2):
+                                return
+                            if self._watch_deadline_reached(run):
+                                break
+                        if not stop.is_set():
+                            self._finalize_run(schedule, run, handle, context)
+                except Exception as exc:
+                    log.exception("task watch failed for %s", run.id)
+                    if kind == "action":
+                        run.status, run.note = "error", "action execution failed; see server log"
+                        self._finish_action(run)
+                    else:
+                        self._on_watch_crash(schedule, run, stop, exc)
+                finally:
+                    with self._lock:
+                        self._active.pop(schedule_id, None)
+
+            bus.publish(TASK_FIRED, event)
+            if not self._watchers.start(watch, name=f"task-watch-{run.id[:8]}"):
+                with self._lock:
+                    self._active.pop(schedule_id, None)
+                return {"error": "shutting_down"}
+            return {"run_id": run.id, "stream_id": run.stream_id or None}
+
+    def _record_rejection(self, schedule: TaskSchedule, now: int, reason: str) -> dict:
+        # APScheduler discards callback return values; retain durable diagnostics.
+        run = TaskRun(uuid.uuid4().hex, schedule.id, schedule.name, now,
+                      finished_at=int(time.time()), status="error", note=reason,
+                      execution_kind=schedule.execution.get("kind", "agent"),
+                      llm_key=schedule.execution.get("llm_key"))
+        self._record_run(run)
+        bus.publish(TASK_ERROR, run.to_dict())
+        return {"error": reason}
+
+    def _run_action(self, run, entry, command, stop):
+        if stop.is_set():
+            run.status = "cancelled"
+        else:
+            run.status, run.exit_code, run.result_text = execute(entry, command, stop)
+        self._finish_action(run)
+
+    def _finish_action(self, run: TaskRun) -> None:
+        run.finished_at = int(time.time())
+        run.has_result = bool(run.result_text)
+        run.result_preview = run.result_text[:500]
+        self._record_run(run)
+        bus.publish(TASK_ERROR if run.status == "error" else TASK_DONE, run.to_dict())
+
+    def list_runs(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            active = [run.to_dict() for run in self._active.values() if run.status == "running"]
+        rows = super().list_runs(limit)
+        recorded = {row["id"] for row in rows}
+        return sorted(rows + [row for row in active if row["id"] not in recorded],
+                      key=lambda row: row["fired_at"], reverse=True)[:limit]
 
     # ── fire hooks ───────────────────────────────────────────────
     def _build_run(self, s: TaskSchedule, now: int, handle: Any, prompt: str) -> TaskRun:
@@ -185,6 +302,10 @@ class TaskScheduler(SchedulerDomainBase):
         self._watchers.run_if_active(commit_error)
 
     def _apply_upsert_defaults(self, base: dict) -> None:
+        spec = base.get("execution") or {"kind": "agent"}
+        if spec.get("kind") == "action":
+            self.actions.resolve(spec["action_id"], spec.get("args", {}))
+        base["execution"] = spec
         if not base.get("cron"):
             base["cron"] = "0 8 * * *"
 

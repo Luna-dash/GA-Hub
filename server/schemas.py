@@ -1,9 +1,9 @@
 """Pydantic request/response schemas for the web admin API."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .services.conductor_vocabulary import REVIEW_NONE
 from .services.session_runtime_status import STATUS_IDLE
@@ -641,6 +641,39 @@ class SessionMessagesResp(BaseModel):
     next_before: int | None = None
 
 # ── scheduled tasks ──────────────────────────────────────────────
+class TaskAgentExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["agent"] = "agent"
+    llm_key: str | None = Field(default=None, max_length=256)
+
+
+class TaskActionExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["action"] = "action"
+    action_id: str = Field(min_length=1, max_length=64)
+    args: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+
+TaskExecution = Annotated[TaskAgentExecution | TaskActionExecution, Field(discriminator="kind")]
+
+
+class TaskActionParameterResp(BaseModel):
+    label: str
+    kind: Literal["text", "integer", "choice"]
+    choices: list[str]
+
+
+class TaskActionResp(BaseModel):
+    id: str
+    label: str
+    parameters: dict[str, TaskActionParameterResp]
+    timeout_seconds: int
+
+
+class TaskActionListResp(BaseModel):
+    actions: list[TaskActionResp]
+
+
 class TaskScheduleUpsert(BaseModel):
     id: str | None = None
     type: Literal["cron", "interval"] = "cron"
@@ -649,6 +682,7 @@ class TaskScheduleUpsert(BaseModel):
     prompt: str = ""
     cron: str | None = None
     interval_minutes: int | None = None
+    execution: TaskExecution = Field(default_factory=TaskAgentExecution)
 
 
 class TaskScheduleResp(BaseModel):
@@ -659,6 +693,7 @@ class TaskScheduleResp(BaseModel):
     cron: str
     interval_minutes: int
     last_fired_at: int
+    execution: TaskExecution = Field(default_factory=TaskAgentExecution)
     fire_count: int
     name: str
 
@@ -673,7 +708,7 @@ class TaskMutationResp(BaseModel):
 
 class TaskTriggerResp(BaseModel):
     run_id: str
-    stream_id: str
+    stream_id: str | None
 
 
 class TaskRunResp(BaseModel):
@@ -688,6 +723,9 @@ class TaskRunResp(BaseModel):
     result_preview: str
     note: str
     has_result: bool = False
+    execution_kind: Literal["agent", "action"] = "agent"
+    llm_key: str | None = None
+    exit_code: int | None = None
 
 
 class TaskRunResultResp(BaseModel):

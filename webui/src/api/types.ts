@@ -102,6 +102,7 @@ export type TaskMutationResponse = ApiSchemas['TaskMutationResp']
 export type TaskTriggerResponse = ApiSchemas['TaskTriggerResp']
 export type TaskRun = ApiSchemas['TaskRunResp']
 export type TaskRunResultResponse = ApiSchemas['TaskRunResultResp']
+export type TaskActionListResponse = ApiSchemas['TaskActionListResp']
 export type TaskRunListResponse = ApiSchemas['TaskRunListResp']
 
 // ── Upload ────────────────────────────────────────────────

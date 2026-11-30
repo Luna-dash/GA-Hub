@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..schemas import (
+    TaskActionListResp,
     TaskMutationResp,
     TaskRunListResp,
     TaskRunResultResp,
@@ -15,38 +16,40 @@ from ..schemas import (
     TaskScheduleUpsert,
     TaskTriggerResp,
 )
-from ..services.session_lifecycle import SessionLifecycle, session_lifecycle_of
 from ..services.task_scheduler import TaskScheduler
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
-def _request_lifecycle(request: Request) -> SessionLifecycle:
-    return session_lifecycle_of(request.app)
+def _task_service(request: Request) -> TaskScheduler:
+    host = request.app.state.services.scheduler_host
+    service = host.service_of("tasks") if host is not None else None
+    if service is None:
+        raise HTTPException(503, "task scheduler unavailable")
+    return service
 
 
-# The session domain is owned by the composition root and bound to the app
-# (server.main). Resolving it here is what retired the sibling-route import
-# this module used to need for service location.
-SessionDomain = Annotated[SessionLifecycle, Depends(_request_lifecycle)]
+TaskService = Annotated[TaskScheduler, Depends(_task_service)]
 
 
-def svc(lifecycle: SessionLifecycle) -> TaskScheduler:
-    return TaskScheduler.instance(
-        lifecycle.system_channels().channel("scheduled_task")
-    )
+@router.get("/actions", response_model=TaskActionListResp)
+async def list_actions(service: TaskService):
+    try:
+        return {"actions": await asyncio.to_thread(lambda: service.actions.public())}
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @router.get("/schedules", response_model=TaskScheduleListResp)
-async def list_schedules(lifecycle: SessionDomain):
-    return {"schedules": await asyncio.to_thread(lambda: svc(lifecycle).list())}
+async def list_schedules(service: TaskService):
+    return {"schedules": await asyncio.to_thread(lambda: service.list())}
 
 
 @router.post("/schedules", response_model=TaskScheduleResp)
-async def upsert_schedule(lifecycle: SessionDomain, req: TaskScheduleUpsert):
-    payload = req.model_dump()
+async def upsert_schedule(service: TaskService, req: TaskScheduleUpsert):
+    payload = req.model_dump(exclude_unset=True)
     try:
-        s = await asyncio.to_thread(lambda: svc(lifecycle).upsert(payload))
+        s = await asyncio.to_thread(lambda: service.upsert(payload))
     except ValueError as exc:
         # Invalid cron expressions are rejected before persistence (they
         # used to answer 200 and then never fire).
@@ -55,32 +58,36 @@ async def upsert_schedule(lifecycle: SessionDomain, req: TaskScheduleUpsert):
 
 
 @router.delete("/schedules/{sid}", response_model=TaskMutationResp)
-async def delete_schedule(lifecycle: SessionDomain, sid: str):
-    deleted = await asyncio.to_thread(lambda: svc(lifecycle).delete(sid))
+async def delete_schedule(service: TaskService, sid: str):
+    deleted = await asyncio.to_thread(lambda: service.delete(sid))
     if not deleted:
         raise HTTPException(404, "task schedule not found")
     return {"ok": True}
 
 
 @router.post("/schedules/{sid}/trigger", response_model=TaskTriggerResp)
-async def trigger_schedule(lifecycle: SessionDomain, sid: str):
+async def trigger_schedule(service: TaskService, sid: str):
     try:
-        return await asyncio.to_thread(lambda: svc(lifecycle).trigger_now(sid))
+        result = await asyncio.to_thread(service.trigger_now, sid)
     except KeyError:
         raise HTTPException(404, "task schedule not found")
+    if error := result.get("error"):
+        status = {"not_found": 404, "core_unavailable": 503, "shutting_down": 503}.get(error, 409)
+        raise HTTPException(status, error)
+    return result
 
 
 @router.get("/runs", response_model=TaskRunListResp)
 async def list_runs(
-    lifecycle: SessionDomain, limit: int = Query(default=100, ge=1, le=1000)
+    service: TaskService, limit: int = Query(default=100, ge=1, le=1000)
 ):
-    runs = await asyncio.to_thread(lambda: svc(lifecycle).list_runs(limit))
+    runs = await asyncio.to_thread(lambda: service.list_runs(limit))
     return {"runs": runs}
 
 
 @router.get("/runs/{run_id}/result", response_model=TaskRunResultResp)
-async def get_run_result(lifecycle: SessionDomain, run_id: str):
-    result = await asyncio.to_thread(lambda: svc(lifecycle).get_run_result(run_id))
+async def get_run_result(service: TaskService, run_id: str):
+    result = await asyncio.to_thread(lambda: service.get_run_result(run_id))
     if result is None:
         raise HTTPException(404, "task run result not found")
     return {"result_text": result}

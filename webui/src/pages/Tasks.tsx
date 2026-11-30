@@ -60,7 +60,7 @@ export default function Tasks() {
   const triggerNow = async (id: string): Promise<void> => {
     const ok = await dialog.confirm(
       '立即触发一次定时任务？',
-      '这会让 Agent 立刻执行该任务 Prompt，可在运行历史中查看执行结果。',
+      '这会按所选执行方式立即运行一次，可在运行历史中查看结果。',
       { confirmText: '触发' },
     )
     if (!ok) return
@@ -377,6 +377,12 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
     ...initial,
   }))
   const [s, setS] = useState<Partial<TaskSchedule>>(initialSnapshot)
+  const execution = s.execution ?? { kind: 'agent' as const }
+  const actionMode = execution.kind === 'action'
+  const models = useQuery({ queryKey: ['tasks', 'models'], queryFn: api.llms, enabled: !actionMode })
+  const actions = useQuery({ queryKey: ['tasks', 'actions'], queryFn: api.taskActions, enabled: actionMode })
+  const registered = actions.data?.actions ?? []
+  const selected = execution.kind === 'action' ? registered.find(a => a.id === execution.action_id) : undefined
   const [saving, setSaving] = useState(false)
   const [errors, setErrors] = useState<Partial<Record<'name' | 'cron' | 'interval_minutes' | 'prompt', string>>>({})
   const [submitError, setSubmitError] = useState('')
@@ -386,6 +392,7 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const numEq = (a?: number, b?: number) => (Number.isNaN(a) && Number.isNaN(b)) || a === b
   const isDirty = (s.name ?? '') !== (initialSnapshot.name ?? '')
+    || JSON.stringify(s.execution) !== JSON.stringify(initialSnapshot.execution)
     || s.type !== initialSnapshot.type
     || Boolean(s.enabled) !== Boolean(initialSnapshot.enabled)
     || (s.prompt ?? '') !== (initialSnapshot.prompt ?? '')
@@ -415,7 +422,7 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
         firstInvalid ??= intervalRef.current
       }
     }
-    if (!(s.prompt || '').trim()) {
+    if (!actionMode && !(s.prompt || '').trim()) {
       nextErrors.prompt = '请填写任务 Prompt。'
       firstInvalid ??= promptRef.current
     }
@@ -424,12 +431,17 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
       firstInvalid?.focus()
       return
     }
+    if (execution.kind === 'action' && (!selected || Object.keys(selected.parameters).some(key => !execution.args?.[key]?.trim()))) {
+      setSubmitError('请选择可用的注册动作，并填写所有参数。')
+      return
+    }
     setErrors({})
     setSubmitError('')
     setSaving(true)
     try {
       await api.upsertTaskSchedule({
-        ...s, type,
+        ...s, type, execution,
+        prompt: actionMode ? '' : s.prompt,
         interval_minutes: Number.isNaN(s.interval_minutes) ? undefined : s.interval_minutes,
       })
       toast.success(initial.id ? '已更新定时任务' : '已创建定时任务')
@@ -511,7 +523,42 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
           {errors.interval_minutes && <p id="task-interval-error" role="alert" className="ga-field-error">{errors.interval_minutes}</p>}
         </Field>
       )}
-      <Field label="任务 Prompt">
+      <Field label="执行方式">
+        <select className={inp} value={execution.kind} onChange={e => {
+          setS({ ...s, execution: e.target.value === 'action' ? { kind: 'action', action_id: '', args: {} } : { kind: 'agent' } })
+          setSubmitError('')
+        }}>
+          <option value="agent">Agent（调用模型）</option>
+          <option value="action">注册动作（不调用模型）</option>
+        </select>
+      </Field>
+      {execution.kind === 'agent' && <Field label="模型">
+        <select className={inp} value={execution.llm_key ?? ''} onChange={e => setS({ ...s, execution: { kind: 'agent', llm_key: e.target.value || null } })}>
+          <option value="">沿用定时任务会话的模型</option>
+          {execution.llm_key && !models.data?.llms.some(m => m.key === execution.llm_key) && <option value={execution.llm_key}>{execution.llm_key}（当前列表未找到）</option>}
+          {models.data?.llms.map(m => <option key={m.key} value={m.key}>{m.name || m.key}</option>)}
+        </select>
+        {models.isError && <p className="ga-field-error">模型列表暂不可用。</p>}
+      </Field>}
+      {execution.kind === 'action' && <>
+        <Field label="注册动作">
+          <select className={inp} value={execution.action_id} onChange={e => setS({ ...s, execution: { kind: 'action', action_id: e.target.value, args: {} } })}>
+            <option value="">请选择</option>
+            {execution.action_id && !selected && <option value={execution.action_id}>{execution.action_id}（不可用）</option>}
+            {registered.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+          </select>
+          {!actions.isPending && !registered.length && <p className="ga-field-error">{actions.isError ? '无法读取注册动作。' : '尚未配置注册动作，请联系管理员。'}</p>}
+        </Field>
+        {Object.entries(selected?.parameters ?? {}).map(([key, param]) => {
+          const value = execution.args?.[key] ?? ''
+          const change = (value: string) => setS({ ...s, execution: { ...execution, args: { ...execution.args, [key]: value } } })
+          return <Field key={key} label={param.label || key}>{param.kind === 'choice'
+            ? <select className={inp} value={value} onChange={e => change(e.target.value)}><option value="">请选择</option>{param.choices.map(choice => <option key={choice}>{choice}</option>)}</select>
+            : <input className={inp} value={value} inputMode={param.kind === 'integer' ? 'numeric' : undefined} onChange={e => change(e.target.value)} />}
+          </Field>
+        })}
+      </>}
+      {!actionMode && <Field label="任务 Prompt">
         <textarea
           ref={promptRef}
           value={s.prompt || ''}
@@ -526,7 +573,7 @@ function TaskDialog({ initial, onClose }: { initial: Partial<TaskSchedule>; onCl
           placeholder="每天抓取 XXX 信息，总结成 5 条要点；如果有重要变化，请在结论里标出。"
         />
         {errors.prompt && <p id="task-prompt-error" role="alert" className="ga-field-error">{errors.prompt}</p>}
-      </Field>
+      </Field>}
       <Field label="启用">
         <label className="inline-flex items-center gap-2 text-sm">
           <input type="checkbox" checked={!!s.enabled} onChange={(e) => setS({ ...s, enabled: e.target.checked })} />

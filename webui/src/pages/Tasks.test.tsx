@@ -17,6 +17,8 @@ vi.mock('@/api/client', () => ({
     taskRuns: vi.fn(),
     taskRunResult: vi.fn(),
     triggerTaskSchedule: vi.fn(),
+    llms: vi.fn().mockResolvedValue({ llms: [] }),
+    taskActions: vi.fn().mockResolvedValue({ actions: [] }),
     upsertTaskSchedule: vi.fn(),
     deleteTaskSchedule: vi.fn(),
   }
@@ -48,7 +50,7 @@ afterEach(() => {
 function setRuns(count: number) {
   const runs: TaskRun[] = Array.from({ length: count }, (_, i) => ({
     id: `run-${i + 1}`, task_id: 'task-1', task_name: `Run ${i + 1}`,
-    fired_at: 1700000000 - i * 60, finished_at: 0, stream_id: '', status: 'done',
+    fired_at: 1700000000 - i * 60, finished_at: 0, stream_id: '', status: 'done', execution_kind: 'agent',
     prompt_preview: '', result_preview: '', note: '', has_result: false,
   }))
   client.setQueryData(queryKeys.tasks.runs, { runs })
@@ -119,9 +121,9 @@ it('renders Chinese status labels and surfaces errors when schedule actions fail
   })
   client.setQueryData(queryKeys.tasks.runs, {
     runs: [
-      { id: 'r1', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'done', prompt_preview: '', result_preview: '', note: '' },
-      { id: 'r2', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'running', prompt_preview: '', result_preview: '', note: '' },
-      { id: 'r3', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'error', prompt_preview: '', result_preview: '', note: '' },
+      { id: 'r1', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'done', execution_kind: 'agent', prompt_preview: '', result_preview: '', note: '' },
+      { id: 'r2', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'running', execution_kind: 'agent', prompt_preview: '', result_preview: '', note: '' },
+      { id: 'r3', task_id: 't-1', task_name: '早报', fired_at: 1700000000, finished_at: 0, stream_id: '', status: 'error', execution_kind: 'agent', prompt_preview: '', result_preview: '', note: '' },
     ],
   })
   act(() => root.render(<QueryClientProvider client={client}><Tasks /></QueryClientProvider>))
@@ -157,13 +159,13 @@ it('hides legacy progress and loads the full conclusion only on demand', async (
     runs: [
       {
         id: 'legacy-1', task_id: 'task-1', task_name: '归档任务', fired_at: 1700000000,
-        finished_at: 0, stream_id: 's1', status: 'done', prompt_preview: '',
+        finished_at: 0, stream_id: 's1', status: 'done', execution_kind: 'agent', prompt_preview: '',
         result_preview: '**LLM Running (Turn 1) ...**\n\n<summary>开始读取配置并跑 dry-run。</summary>\n\n🛠️ Tool: `code_run`  📥 args:\n````text\n{"script": "x"}\n',
         note: '',
       },
       {
         id: 'clean-2', task_id: 'task-1', task_name: '归档任务', fired_at: 1700000100,
-        finished_at: 0, stream_id: 's2', status: 'done', prompt_preview: '',
+        finished_at: 0, stream_id: 's2', status: 'done', execution_kind: 'agent', prompt_preview: '',
         result_preview: '归档完成：已压缩 3 个归档包，0 项错误。',
         has_result: true, note: '',
       },

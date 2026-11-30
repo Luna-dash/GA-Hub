@@ -1002,6 +1002,258 @@
         }
       }
     },
+    "/api/tasks/actions": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "List Actions",
+        "operationId": "list_actions_api_tasks_actions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskActionListResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/schedules": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "List Schedules",
+        "operationId": "list_schedules_api_tasks_schedules_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskScheduleListResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Upsert Schedule",
+        "operationId": "upsert_schedule_api_tasks_schedules_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskScheduleUpsert"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskScheduleResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/schedules/{sid}": {
+      "delete": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Delete Schedule",
+        "operationId": "delete_schedule_api_tasks_schedules__sid__delete",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskMutationResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/schedules/{sid}/trigger": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Trigger Schedule",
+        "operationId": "trigger_schedule_api_tasks_schedules__sid__trigger_post",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskTriggerResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/runs": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "List Runs",
+        "operationId": "list_runs_api_tasks_runs_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRunListResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/runs/{run_id}/result": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Get Run Result",
+        "operationId": "get_run_result_api_tasks_runs__run_id__result_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskRunResultResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/agent/status": {
       "get": {
         "summary": "Status",
@@ -5104,237 +5356,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UiSettingsResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/tasks/schedules": {
-      "get": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "List Schedules",
-        "operationId": "list_schedules_api_tasks_schedules_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskScheduleListResp"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "Upsert Schedule",
-        "operationId": "upsert_schedule_api_tasks_schedules_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TaskScheduleUpsert"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskScheduleResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/tasks/schedules/{sid}": {
-      "delete": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "Delete Schedule",
-        "operationId": "delete_schedule_api_tasks_schedules__sid__delete",
-        "parameters": [
-          {
-            "name": "sid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Sid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskMutationResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/tasks/schedules/{sid}/trigger": {
-      "post": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "Trigger Schedule",
-        "operationId": "trigger_schedule_api_tasks_schedules__sid__trigger_post",
-        "parameters": [
-          {
-            "name": "sid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Sid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskTriggerResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/tasks/runs": {
-      "get": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "List Runs",
-        "operationId": "list_runs_api_tasks_runs_get",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 1000,
-              "minimum": 1,
-              "default": 100,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskRunListResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/tasks/runs/{run_id}/result": {
-      "get": {
-        "tags": [
-          "tasks"
-        ],
-        "summary": "Get Run Result",
-        "operationId": "get_run_result_api_tasks_runs__run_id__result_get",
-        "parameters": [
-          {
-            "name": "run_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Run Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TaskRunResultResp"
                 }
               }
             }
@@ -19003,6 +19024,139 @@
         ],
         "title": "StorageSummaryResp"
       },
+      "TaskActionExecution": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "action",
+            "title": "Kind",
+            "default": "action"
+          },
+          "action_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Action Id"
+          },
+          "args": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "maxProperties": 32,
+            "title": "Args"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "action_id"
+        ],
+        "title": "TaskActionExecution"
+      },
+      "TaskActionListResp": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/TaskActionResp"
+            },
+            "type": "array",
+            "title": "Actions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "actions"
+        ],
+        "title": "TaskActionListResp"
+      },
+      "TaskActionParameterResp": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "integer",
+              "choice"
+            ],
+            "title": "Kind"
+          },
+          "choices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Choices"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "kind",
+          "choices"
+        ],
+        "title": "TaskActionParameterResp"
+      },
+      "TaskActionResp": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/TaskActionParameterResp"
+            },
+            "type": "object",
+            "title": "Parameters"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "title": "Timeout Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "parameters",
+          "timeout_seconds"
+        ],
+        "title": "TaskActionResp"
+      },
+      "TaskAgentExecution": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "agent",
+            "title": "Kind",
+            "default": "agent"
+          },
+          "llm_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llm Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "TaskAgentExecution"
+      },
       "TaskMutationResp": {
         "properties": {
           "ok": {
@@ -19078,6 +19232,37 @@
             "type": "boolean",
             "title": "Has Result",
             "default": false
+          },
+          "execution_kind": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "action"
+            ],
+            "title": "Execution Kind",
+            "default": "agent"
+          },
+          "llm_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llm Key"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Code"
           }
         },
         "type": "object",
@@ -19153,6 +19338,24 @@
           "last_fired_at": {
             "type": "integer",
             "title": "Last Fired At"
+          },
+          "execution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAgentExecution"
+              },
+              {
+                "$ref": "#/components/schemas/TaskActionExecution"
+              }
+            ],
+            "title": "Execution",
+            "discriminator": {
+              "propertyName": "kind",
+              "mapping": {
+                "action": "#/components/schemas/TaskActionExecution",
+                "agent": "#/components/schemas/TaskAgentExecution"
+              }
+            }
           },
           "fire_count": {
             "type": "integer",
@@ -19235,6 +19438,24 @@
               }
             ],
             "title": "Interval Minutes"
+          },
+          "execution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAgentExecution"
+              },
+              {
+                "$ref": "#/components/schemas/TaskActionExecution"
+              }
+            ],
+            "title": "Execution",
+            "discriminator": {
+              "propertyName": "kind",
+              "mapping": {
+                "action": "#/components/schemas/TaskActionExecution",
+                "agent": "#/components/schemas/TaskAgentExecution"
+              }
+            }
           }
         },
         "type": "object",
@@ -19247,7 +19468,14 @@
             "title": "Run Id"
           },
           "stream_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Stream Id"
           }
         },

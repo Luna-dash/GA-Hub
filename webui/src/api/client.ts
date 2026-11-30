@@ -52,6 +52,7 @@ import type {
   ScheduledChatListResponse,
   SessionMessagesResponse,
   SessionRuntime,
+  TaskActionListResponse,
   TaskRunListResponse,
   TaskRunResultResponse,
   TaskSchedule,
@@ -400,6 +401,7 @@ export const api = {
   report: (name: string) => http<AutonomousReportDetailResponse>('GET', `/api/autonomous/reports/${encodeURIComponent(name)}`),
 
   // ── scheduled tasks ──────────────────────────────────
+  taskActions: () => http<TaskActionListResponse>('GET', '/api/tasks/actions'),
   taskSchedules: () => http<TaskScheduleListResponse>('GET', '/api/tasks/schedules'),
   upsertTaskSchedule: (s: Partial<TaskSchedule> & { type: TaskScheduleType }) =>
     http<TaskSchedule>('POST', '/api/tasks/schedules', s),
