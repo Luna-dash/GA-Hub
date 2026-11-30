@@ -294,7 +294,7 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, children }: {
+export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -303,7 +303,20 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
-  children: (partial: string, progressMessages: string[], liveWait: AntiLiveWaitState | null, awaitingFirstActivity: boolean) => ReactNode
+  renderBeforeProcess?: (
+    partial: string,
+    progressMessages: string[],
+    liveWait: AntiLiveWaitState | null,
+    awaitingFirstActivity: boolean,
+    hasVisibleSteps: boolean,
+  ) => ReactNode
+  children: (
+    partial: string,
+    progressMessages: string[],
+    liveWait: AntiLiveWaitState | null,
+    awaitingFirstActivity: boolean,
+    hasVisibleSteps: boolean,
+  ) => ReactNode
 }) {
   const [open, setOpen] = useState(false)
   const [collapseVersion, setCollapseVersion] = useState(0)
@@ -428,9 +441,11 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     && progressMessages.length === 0,
   )
   const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
+  const hasVisibleSteps = visibleSteps.length > 0
   const latest = visibleSteps.at(-1)
 
   return <>
+    {renderBeforeProcess?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
     <details ref={detailsRef} className="group mb-2.5 text-xs text-ink-muted" onToggle={event => setOpen(event.currentTarget.open)}>
       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
         <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
@@ -535,6 +550,6 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     </details>
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity)}
+    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
   </>
 }

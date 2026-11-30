@@ -4091,7 +4091,7 @@ it('renders live wait banner inside the formal conversation bubble outside colla
     mode: 'accept-edits',
     permission_mode: 'auto',
   }
-  let waitActive = true
+  let waitActive: 'only_wait' | 'after_progress' | 'done' = 'only_wait'
   let runStatus: 'running' | 'success' = 'running'
 
   vi.stubGlobal('fetch', vi.fn((url: string) => {
@@ -4106,7 +4106,7 @@ it('renders live wait banner inside the formal conversation bubble outside colla
       return Promise.resolve(reply({ ...activeRun, status: runStatus, answer: runStatus === 'success' ? '长任务已经结束。' : null }))
     }
     if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}/events`) {
-      if (waitActive) {
+      if (waitActive === 'only_wait') {
         return Promise.resolve(reply([
           {
             seq: 1,
@@ -4122,17 +4122,44 @@ it('renders live wait banner inside the formal conversation bubble outside colla
           },
         ]))
       }
+      if (waitActive === 'after_progress') {
+        return Promise.resolve(reply([
+          {
+            seq: 1,
+            type: 'message.delta',
+            text: '已派发 2 个后台任务，稍后汇总结果。',
+            step: { index: 0, kind: 'agent_response', state: 'DONE' },
+          },
+          {
+            seq: 2,
+            type: 'step.update',
+            step: { index: 1, kind: 'tool_call', tool: 'invoke_subagent', state: 'DONE' },
+          },
+          {
+            seq: 3,
+            type: 'step.update',
+            step: {
+              index: 2,
+              kind: 'tool_call',
+              tool: 'agy_wait',
+              state: 'ACTIVE',
+              wait_kind: 'task',
+              detail: '后台任务运行中（2 项，已静默 18s）',
+            },
+          },
+        ]))
+      }
       return Promise.resolve(reply([
         {
-          seq: 2,
+          seq: 4,
           type: 'step.update',
-          step: { index: 0, kind: 'tool_call', tool: 'agy_wait', state: 'DONE', detail: '继续执行' },
+          step: { index: 2, kind: 'tool_call', tool: 'agy_wait', state: 'DONE', detail: '继续执行' },
         },
         {
-          seq: 3,
+          seq: 5,
           type: 'message.delta',
           text: '长任务已经结束。',
-          step: { index: 1, kind: 'agent_response', state: 'ACTIVE' },
+          step: { index: 3, kind: 'agent_response', state: 'ACTIVE' },
         },
       ]))
     }
@@ -4154,16 +4181,37 @@ it('renders live wait banner inside the formal conversation bubble outside colla
     await vi.waitFor(async () => {
       await flush()
       const banner = host.querySelector<HTMLElement>('[data-anti-live-wait-banner="task"]')
+      const details = host.querySelector<HTMLElement>('[data-anti-turn="0"] details')
       expect(banner).not.toBeNull()
+      expect(details).not.toBeNull()
       expect(banner?.textContent).toContain('后台任务等待')
       expect(banner?.textContent).toContain('后台任务运行中（2 项，已静默 18s）')
       // Banner must live inside formal assistant message box, strictly OUTSIDE <details>.
       expect(banner?.closest('details')).toBeNull()
       expect(banner?.closest('[data-chat-box]')).not.toBeNull()
+      // With zero visible steps or progress outputs, banner precedes the empty process fold box.
+      expect(Boolean(banner!.compareDocumentPosition(details!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+    })
+
+    // Once visible steps & progress outputs exist, wait banner moves below 过程输出 at the bubble tail.
+    waitActive = 'after_progress'
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-run-events', `${session.id}/${activeRun.id}`] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector<HTMLElement>('[data-anti-live-wait-banner="task"]')
+      const details = host.querySelector<HTMLElement>('[data-anti-turn="0"] details')
+      const progressBox = host.querySelector<HTMLElement>('[data-anti-progress-outputs]')
+      expect(banner).not.toBeNull()
+      expect(details).not.toBeNull()
+      expect(progressBox).not.toBeNull()
+      expect(Boolean(details!.compareDocumentPosition(progressBox!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+      expect(Boolean(progressBox!.compareDocumentPosition(banner!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
     })
 
     // Once waiting clears, invalidate queries to simulate completion -> banner vanishes cleanly.
-    waitActive = false
+    waitActive = 'done'
     runStatus = 'success'
     await act(async () => {
       await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
@@ -4531,7 +4579,10 @@ it('suppresses wait banners for fresh starts and short commands, surfaces queued
     await vi.waitFor(async () => {
       await flush()
       const banner = host.querySelector('[data-anti-live-wait-banner="queued"]')
+      const details = host.querySelector('[data-anti-turn="0"] details')
       expect(banner?.textContent).toContain('排队等待执行')
+      expect(details).not.toBeNull()
+      expect(Boolean(banner!.compareDocumentPosition(details!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
     })
 
     // 3. Fresh submitting run (<20s) -> foreground banner suppressed.

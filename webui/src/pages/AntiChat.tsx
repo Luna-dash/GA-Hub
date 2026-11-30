@@ -282,12 +282,74 @@ function formatDuration(milliseconds: number): string {
     : `${minutes}:${String(rest).padStart(2, '0')}`
 }
 
+function resolveBannerPlacement({
+  isRunActive,
+  hasApproval,
+  runStatus,
+  liveWait,
+  awaitingFirstActivity,
+  hasVisibleSteps,
+  hasProgress,
+  hasPartial,
+}: {
+  isRunActive: boolean
+  hasApproval: boolean
+  runStatus: string
+  liveWait: AntiLiveWaitState | null
+  awaitingFirstActivity: boolean
+  hasVisibleSteps: boolean
+  hasProgress: boolean
+  hasPartial: boolean
+}): { wait: AntiLiveWaitState | null; placement: 'before-process' | 'after-progress' } {
+  if (!isRunActive || hasApproval) return { wait: null, placement: 'after-progress' }
+  const wait: AntiLiveWaitState | null = liveWait
+    ? liveWait
+    : runStatus === 'queued'
+      ? {
+          kind: 'queued',
+          title: '排队等待执行',
+          detail: '等待前序任务完成后自动开始',
+          waitUntilMs: null,
+          source: 'run',
+          key: 'run:queued',
+          promoteAfterMs: 0,
+        }
+      : runStatus === 'submitting'
+        ? {
+            kind: 'queued',
+            title: '任务启动偏慢',
+            detail: '正在连接并派发请求至 Agy…',
+            waitUntilMs: null,
+            source: 'run',
+            key: 'run:submitting',
+            promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
+          }
+        : runStatus === 'running' && awaitingFirstActivity
+          ? {
+              kind: 'queued',
+              title: '响应启动偏慢',
+              detail: '正在连接 Agy 或等待模型首字响应…',
+              waitUntilMs: null,
+              source: 'run',
+              key: 'run:starting',
+              promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
+            }
+          : null
+  if (!wait) return { wait: null, placement: 'after-progress' }
+  // Pre-execution waits (queued/slow-start or empty process/output) belong above the collapsed details bar;
+  // mid-execution waits belong after process & progress outputs so chronological flow stays intact.
+  const beforeProcess = wait.source === 'run' || (!hasVisibleSteps && !hasProgress && !hasPartial)
+  return { wait, placement: beforeProcess ? 'before-process' : 'after-progress' }
+}
+
 function AntiLiveWaitBanner({
   wait,
   startedMs,
+  className = 'mb-2.5',
 }: {
   wait: AntiLiveWaitState | null
   startedMs?: number | null
+  className?: string
 }) {
   const promoted = usePromotedWaitState(wait, wait?.source === 'run' ? startedMs : null)
   const [now, setNow] = useState(Date.now)
@@ -310,7 +372,10 @@ function AntiLiveWaitBanner({
     <div
       data-anti-live-wait-banner={promoted.kind}
       role="status"
-      className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/20 px-3 py-2 text-xs text-ink"
+      className={clsx(
+        className,
+        'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/20 px-3 py-2 text-xs text-ink',
+      )}
     >
       <span className="inline-flex min-w-0 flex-1 items-center gap-2">
         <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
@@ -1695,7 +1760,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             onEventsChanged={handleEventsChanged}
                             onApprovalRequested={() => { void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] }) }}
                             onWaitStateChange={isRunActive ? setHealthyWaitState : undefined}
-                            onStreamEnded={() => {
+                              onStreamEnded={() => {
                               void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
                               void cache.invalidateQueries({ queryKey: key })
                               void cache.invalidateQueries({ queryKey: queueKey })
@@ -1704,8 +1769,28 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               void cache.invalidateQueries({ queryKey: ['anti-quota'] })
                               void cache.invalidateQueries({ queryKey: queryKeys.tokenStats })
                             }}
+                            renderBeforeProcess={(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
+                              const persistedProgress = displayRun.progress_messages ?? []
+                              const liveTrailing = isRunActive && partial.trim() ? partial : ''
+                              const progressCount = isRunActive
+                                ? liveProgressMessages.length + (liveTrailing ? 1 : 0)
+                                : (persistedProgress.length > 0 ? persistedProgress.length : liveProgressMessages.length)
+                              const { wait, placement } = resolveBannerPlacement({
+                                isRunActive,
+                                hasApproval: Boolean(approval),
+                                runStatus: displayRun.status,
+                                liveWait,
+                                awaitingFirstActivity,
+                                hasVisibleSteps,
+                                hasProgress: progressCount > 0,
+                                hasPartial: Boolean(partial.trim()),
+                              })
+                              return placement === 'before-process'
+                                ? <AntiLiveWaitBanner wait={wait} startedMs={startedMs} className="mb-2.5" />
+                                : null
+                            }}
                           >
-                            {(partial, liveProgressMessages, liveWait, awaitingFirstActivity) => {
+                            {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
                               const persistedProgress = displayRun.progress_messages ?? []
                               const liveTrailing = isRunActive && partial.trim() ? partial : ''
                               const progressMessages = isRunActive
@@ -1716,43 +1801,17 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               const isSuccess = displayRun.status === 'success'
                               const showFinal = !isRunActive && Boolean(finalAnswer.trim())
                               const liveOutputActive = isRunActive && Boolean(liveTrailing) && !approval
-                              const bannerWait: AntiLiveWaitState | null = !isRunActive || approval
-                                ? null
-                                : liveWait
-                                  ? liveWait
-                                  : displayRun.status === 'queued'
-                                    ? {
-                                        kind: 'queued',
-                                        title: '排队等待执行',
-                                        detail: '等待前序任务完成后自动开始',
-                                        waitUntilMs: null,
-                                        source: 'run',
-                                        key: 'run:queued',
-                                        promoteAfterMs: 0,
-                                      }
-                                    : displayRun.status === 'submitting'
-                                      ? {
-                                          kind: 'queued',
-                                          title: '任务启动偏慢',
-                                          detail: '正在连接并派发请求至 Agy…',
-                                          waitUntilMs: null,
-                                          source: 'run',
-                                          key: 'run:submitting',
-                                          promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
-                                        }
-                                      : displayRun.status === 'running' && awaitingFirstActivity
-                                        ? {
-                                            kind: 'queued',
-                                            title: '响应启动偏慢',
-                                            detail: '正在连接 Agy 或等待模型首字响应…',
-                                            waitUntilMs: null,
-                                            source: 'run',
-                                            key: 'run:starting',
-                                            promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
-                                          }
-                                        : null
+                              const { wait: bannerWait, placement } = resolveBannerPlacement({
+                                isRunActive,
+                                hasApproval: Boolean(approval),
+                                runStatus: displayRun.status,
+                                liveWait,
+                                awaitingFirstActivity,
+                                hasVisibleSteps,
+                                hasProgress,
+                                hasPartial: Boolean(partial.trim()),
+                              })
                               return <>
-                                <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} />
                                 {hasProgress && (
                                   <section
                                     data-anti-progress-outputs
@@ -1799,6 +1858,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                                     {isSuccess && <FinalConclusionDivider />}
                                     <MessageContent format="markdown" content={finalAnswer} cache />
                                   </div>
+                                )}
+                                {placement === 'after-progress' && (
+                                  <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} className="mt-2" />
                                 )}
                               </>
                             }}
