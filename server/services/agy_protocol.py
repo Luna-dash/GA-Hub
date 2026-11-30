@@ -109,14 +109,6 @@ def supports_prompt_steering(init_result: dict[str, Any]) -> bool:
     return parsed is not None and parsed >= (1, 5, 0)
 
 
-def supports_system_prompt_append(init_result: dict[str, Any]) -> bool:
-    caps = init_result.get("agentCapabilities")
-    meta = caps.get("_meta") if isinstance(caps, dict) else None
-    ag = meta.get("antigravity") if isinstance(meta, dict) else None
-    sp = ag.get("systemPrompt") if isinstance(ag, dict) else None
-    return isinstance(sp, dict) and sp.get("append") is True
-
-
 def default_permission_mode(mode: str, permission_mode: str | None) -> str:
     if permission_mode in PERMISSION_MODES:
         return permission_mode

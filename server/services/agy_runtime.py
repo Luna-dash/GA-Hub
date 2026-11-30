@@ -56,7 +56,6 @@ from .agy_protocol import (
     select_model_and_effort_calls,
     session_mode_for_policy,
     supports_prompt_steering,
-    supports_system_prompt_append,
 )
 
 log = logging.getLogger(__name__)
@@ -81,11 +80,6 @@ MAX_IDLE_WORKERS = 2
 CANCEL_GRACE_TIMEOUT = 2.0
 INACTIVITY_SLICE = 60.0
 HOST_SLEEP_TOLERANCE = 30.0
-
-_SYSTEM_PROMPT_APPEND = (
-    "You are running inside GA-Hub via Antigravity ACP. "
-    "Use workspace tools cleanly and respect user permission confirmations."
-)
 
 
 def _compute_background_timeout(
@@ -869,8 +863,6 @@ class AgySessionWorker:
                 }
                 if self.add_dirs:
                     base_session["additionalDirectories"] = list(self.add_dirs)
-                if supports_system_prompt_append(self.init_result):
-                    base_session["_meta"] = {"antigravity": {"systemPrompt": {"append": _SYSTEM_PROMPT_APPEND}}}
 
                 started: dict[str, Any] | None = None
                 if resume_conversation:
