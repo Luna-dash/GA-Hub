@@ -1397,3 +1397,94 @@ def test_command_title_containing_schedule_or_subagent_does_not_arm_fake_wait():
     assert norm.has_active_scheduled_wait(now[0]) is False
     assert norm.has_outliving_background_work(now[0]) is False
 
+
+def test_session_update_normalizer_tracks_average_ttft_across_calls_and_skips_waits():
+    now = [10.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: now[0])
+
+    # Call 1: prompt dispatched at t=10.0, first thought chunk at t=11.2 -> 1200ms
+    norm.mark_llm_wait_start()
+    now[0] = 11.2
+    norm.normalize({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "thinking..."},
+    })
+    # Subsequent thought / message chunks in the same call must not add extra TTFT samples
+    now[0] = 12.0
+    norm.normalize({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "calling tools"},
+    })
+    assert norm.ttft_samples_ms == [1200]
+    assert norm.avg_ttft_ms == 1200
+
+    # Parallel tools: wait starts only after the last active tool finishes
+    now[0] = 12.1
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-1",
+        "kind": "read",
+        "title": "Read A",
+        "status": "in_progress",
+    })
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-2",
+        "kind": "read",
+        "title": "Read B",
+        "status": "in_progress",
+    })
+    now[0] = 15.0
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-1",
+        "status": "completed",
+    })
+    now[0] = 16.0
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-2",
+        "status": "completed",
+    })
+    # Duplicate completion update for tc-2 must not shift the wait start timestamp
+    now[0] = 16.4
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-2",
+        "status": "completed",
+    })
+
+    # Call 2: first chunk arrives at t=16.8 -> 800ms after tc-2 completed at 16.0
+    now[0] = 16.8
+    norm.normalize({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "final answer"},
+    })
+    assert norm.ttft_samples_ms == [1200, 800]
+    assert norm.avg_ttft_ms == 1000
+
+    # Scheduled timer wait / heartbeat clears wait timer so idle sleep never pollutes TTFT
+    now[0] = 20.0
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched",
+        "kind": "other",
+        "title": "schedule",
+        "status": "in_progress",
+        "rawInput": {"DurationSeconds": 60},
+    })
+    now[0] = 20.1
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sched",
+        "status": "completed",
+    })
+    now[0] = 80.5
+    norm.normalize({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "woke up"},
+    })
+    assert norm.ttft_samples_ms == [1200, 800]
+    assert norm.avg_ttft_ms == 1000
+
+

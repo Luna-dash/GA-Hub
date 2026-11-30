@@ -957,6 +957,8 @@ class AgySessionWorker:
             turn.normalizer.reply_open = False
 
         turn.prompt_dispatching.set()
+        with turn.event_lock:
+            turn.normalizer.mark_llm_wait_start()
         try:
             self._send_frame({
                 "jsonrpc": "2.0",
@@ -966,6 +968,8 @@ class AgySessionWorker:
             })
         except BaseException:
             turn.prompt_dispatching.clear()
+            with turn.event_lock:
+                turn.normalizer.clear_llm_wait()
             with self._rpc_lock:
                 self._pending_rpcs.pop(req_id, None)
             with turn.prompt_lock:
@@ -1461,6 +1465,8 @@ class AgySessionWorker:
                     cur_gap = now_wall - now_mono
                     if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
                         turn.touch()
+                        with turn.event_lock:
+                            turn.normalizer.clear_llm_wait()
                     wall_mono_gap = cur_gap
                     if now_mono - last_disk_poll >= DISK_PROGRESS_POLL_INTERVAL:
                         disk_state = disk_tracker.poll()
@@ -1545,6 +1551,8 @@ class AgySessionWorker:
                     break
 
                 turn.normalizer.prompt_settled = True
+                with turn.event_lock:
+                    turn.normalizer.clear_llm_wait()
                 if disk_pending_reply:
                     turn.normalizer.reply_open = True
                 settled_seq = cur_seq
@@ -1562,6 +1570,8 @@ class AgySessionWorker:
                     cur_gap = now_wall - now_mono
                     if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
                         turn.touch()
+                        with turn.event_lock:
+                            turn.normalizer.clear_llm_wait()
                     wall_mono_gap = cur_gap
 
                     if now_mono - last_disk_check >= 0.4:
@@ -1696,6 +1706,12 @@ class AgySessionWorker:
             gen_ms = db_gen_ms if db_gen_ms > 0 else (turn.normalizer.generation_ms if model_calls <= 1 else 0)
             if gen_ms > 0:
                 usage["generation_ms"] = gen_ms
+            avg_ttft_ms = turn.normalizer.avg_ttft_ms
+            ttft_samples = len(turn.normalizer.ttft_samples_ms)
+            if avg_ttft_ms > 0:
+                usage["avg_ttft_ms"] = avg_ttft_ms
+                if ttft_samples > 0:
+                    usage["ttft_samples"] = ttft_samples
             eff_planner = orchestrator_planner if orchestrator_planner is not None else (
                 self.loaded_orchestrator[0] if self.loaded_orchestrator else None
             )

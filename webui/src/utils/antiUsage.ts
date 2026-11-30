@@ -191,6 +191,14 @@ export function isUsageStaleForHour(checkedAt?: string | null, nowMs = Date.now(
   return parsed < currentHourStartMs(nowMs)
 }
 
+export function formatTtftMs(rawMs: number): string {
+  if (!Number.isFinite(rawMs) || rawMs <= 0) return '0ms'
+  const ms = Math.round(rawMs)
+  if (ms < 1_000) return `${ms}ms`
+  if (ms < 100_000) return `${(ms / 1_000).toFixed(1)}s`
+  return `${Math.round(ms / 1_000)}s`
+}
+
 export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage | null {
   if (!usage) return null
   const rawIn = Math.max(0, Math.round(usage.input_tokens ?? 0))
@@ -200,6 +208,8 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
   const thinking = Math.max(0, Math.round(usage.thinking_tokens ?? 0))
   const modelCalls = Math.max(0, Math.round(usage.model_calls ?? 0))
   const generationMs = Math.max(0, Math.round(usage.generation_ms ?? 0))
+  const avgTtftMs = Math.max(0, Math.round(usage.avg_ttft_ms ?? 0))
+  const ttftSamples = Math.max(0, Math.round(usage.ttft_samples ?? 0))
   if (!rawIn && !totalOut && !thinking && !cached && !cacheWrite) return null
 
   const totalIn = (cached + cacheWrite) > rawIn ? rawIn + cached + cacheWrite : rawIn
@@ -217,9 +227,9 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
     `${formatCompactTokens(totalIn)} in`,
     `${formatCompactTokens(totalOut)} out`,
   ]
-  if (thinking > 0) parts.push(`${formatCompactTokens(thinking)} think`)
   if (totalIn > 0 && cached > 0) parts.push(`缓存 ${hitPct}%`)
   if (modelCalls > 0) parts.push(`${modelCalls} 次调用`)
+  if (avgTtftMs > 0) parts.push(`首字均值 ${formatTtftMs(avgTtftMs)}`)
   if (tokPerSec !== null) parts.push(`${tokPerSec >= 100 ? Math.round(tokPerSec) : tokPerSec.toFixed(1)} tok/s`)
   if (estimatedCost !== null) parts.push(`~${formatEstimatedUsd(estimatedCost)}`)
 
@@ -247,9 +257,11 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
   const titleParts = [
     `总输入 ${totalIn.toLocaleString('en-US')}${cached > 0 || cacheWrite > 0 ? `（${inBreakdown}）` : ''}`,
     `输出 ${totalOut.toLocaleString('en-US')}`,
-    thinking > 0 ? `思考 ${thinking.toLocaleString('en-US')}` : null,
     totalIn > 0 && cached > 0 ? `缓存命中率 ${((cached / totalIn) * 100).toFixed(1)}%` : null,
     modelCalls > 0 ? `模型调用 ${modelCalls} 次` : null,
+    avgTtftMs > 0
+      ? `首字平均时间 ${formatTtftMs(avgTtftMs)}${ttftSamples > 1 ? `（${ttftSamples} 次调用平均）` : ''}`
+      : null,
     tokPerSec !== null ? `生成速度 ${tokPerSec.toFixed(1)} tok/s（有效输出耗时 ${(generationMs / 1000).toFixed(1)}s）` : null,
     estimatedCost !== null ? `按官方公开 API 价估算 ~${formatEstimatedUsd(estimatedCost)}（仅作估算参考）` : null,
     splitSummary,

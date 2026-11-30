@@ -1000,8 +1000,35 @@ class SessionUpdateNormalizer:
         self._gen_burst_start: float | None = None
         self._gen_last_chunk: float | None = None
         self._gen_active_seconds: float = 0.0
+        self._llm_wait_start: float | None = None
+        self._ttft_samples_ms: list[int] = []
         self._scheduled_waits: dict[str, dict[str, Any]] = {}
         self._wait_heartbeat_idx: int | None = None
+
+    def mark_llm_wait_start(self) -> None:
+        self._llm_wait_start = float(self._clock())
+
+    def clear_llm_wait(self) -> None:
+        self._llm_wait_start = None
+
+    def _record_ttft_if_waiting(self) -> None:
+        if self._llm_wait_start is None:
+            return
+        now = float(self._clock())
+        delta_sec = now - self._llm_wait_start
+        self._llm_wait_start = None
+        if 0.0 < delta_sec <= 300.0:
+            self._ttft_samples_ms.append(max(1, int(round(delta_sec * 1000.0))))
+
+    @property
+    def ttft_samples_ms(self) -> list[int]:
+        return list(self._ttft_samples_ms)
+
+    @property
+    def avg_ttft_ms(self) -> int:
+        if not self._ttft_samples_ms:
+            return 0
+        return max(1, int(round(sum(self._ttft_samples_ms) / len(self._ttft_samples_ms))))
 
     def _touch_generation_burst(self) -> None:
         now = float(self._clock())
@@ -1181,6 +1208,7 @@ class SessionUpdateNormalizer:
 
     def emit_steer(self, prompt_text: str) -> list[dict[str, Any]]:
         self._flush_generation_burst()
+        self.clear_llm_wait()
         self.clear_scheduled_waits(kind="schedule")
         events: list[dict[str, Any]] = []
         self._close_wait_heartbeat(events)
@@ -1329,6 +1357,7 @@ class SessionUpdateNormalizer:
         wait_kind: str | None = None,
         wait_until: float | None = None,
     ) -> dict[str, Any]:
+        self.clear_llm_wait()
         if self._wait_heartbeat_idx is None:
             self._wait_heartbeat_idx = self._alloc_idx()
         step: dict[str, Any] = {
@@ -1367,6 +1396,7 @@ class SessionUpdateNormalizer:
 
     def finish_turn(self) -> list[dict[str, Any]]:
         self._flush_generation_burst()
+        self.clear_llm_wait()
         events: list[dict[str, Any]] = []
         self._close_wait_heartbeat(events)
         self.flush_pending_terminals(events)
@@ -1387,6 +1417,7 @@ class SessionUpdateNormalizer:
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
             if isinstance(text, str) and text:
                 self._close_wait_heartbeat(events)
+                self._record_ttft_if_waiting()
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
@@ -1411,6 +1442,7 @@ class SessionUpdateNormalizer:
             text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
             if isinstance(text, str) and text:
                 self._close_wait_heartbeat(events)
+                self._record_ttft_if_waiting()
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
@@ -1562,8 +1594,13 @@ class SessionUpdateNormalizer:
             tid = str(update.get("toolCallId") or "")
             if not tid:
                 return events
+            prev_was_active = (
+                tid in self._tool_indices
+                and _map_tool_status(self._tool_snapshots.get(tid, {}).get("status")) == "ACTIVE"
+            )
             if kind == "tool_call":
                 self._close_wait_heartbeat(events)
+                self.clear_llm_wait()
             if self.prompt_settled and kind == "tool_call":
                 self.reply_open = True
             if kind == "tool_call" or tid not in self._tool_indices:
@@ -1696,6 +1733,18 @@ class SessionUpdateNormalizer:
                 and not self.has_outliving_background_work()
             ):
                 self._close_wait_heartbeat(events)
+            if (prev_was_active or kind == "tool_call") and mapped_status != "ACTIVE":
+                has_active_tools = any(
+                    _map_tool_status(snap.get("status")) == "ACTIVE"
+                    for snap in self._tool_snapshots.values()
+                )
+                now_mono = float(self._clock())
+                if (
+                    not has_active_tools
+                    and not self.prompt_settled
+                    and not self.has_outliving_background_work(now_mono)
+                ):
+                    self.mark_llm_wait_start()
             return events
 
         if kind == "plan":

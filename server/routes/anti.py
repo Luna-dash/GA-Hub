@@ -300,6 +300,8 @@ class AntiRunUsage(BaseModel):
     thinking_tokens: int = 0
     model_calls: int | None = None
     generation_ms: int | None = None
+    avg_ttft_ms: int | None = None
+    ttft_samples: int | None = None
     estimated_cost_usd: float | None = None
     model_breakdown: list[AntiRunModelUsage] | None = None
 

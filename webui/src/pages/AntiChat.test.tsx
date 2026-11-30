@@ -3030,6 +3030,9 @@ it('displays compact k/M usage units with exact breakdown tooltip and repairs le
           cache_read_tokens: 4_683_759,
           cache_write_tokens: 0,
           thinking_tokens: 29_726,
+          model_calls: 3,
+          avg_ttft_ms: 850,
+          ttft_samples: 3,
         },
       }])
     }
@@ -3052,9 +3055,10 @@ it('displays compact k/M usage units with exact breakdown tooltip and repairs le
     })
 
     const usageEl = host.querySelector<HTMLElement>('[data-anti-run-usage]')!
-    expect(usageEl.textContent).toBe('5.46M in · 90.5k out · 29.7k think · 缓存 86%')
+    expect(usageEl.textContent).toBe('5.46M in · 90.5k out · 缓存 86% · 3 次调用 · 首字均值 850ms')
+    expect(usageEl.textContent).not.toContain('think')
     expect(usageEl.getAttribute('title')).toBe(
-      '总输入 5,461,792（新输入 778,033 + 缓存命中 4,683,759） · 输出 90,537 · 思考 29,726 · 缓存命中率 85.8%',
+      '总输入 5,461,792（新输入 778,033 + 缓存命中 4,683,759） · 输出 90,537 · 缓存命中率 85.8% · 模型调用 3 次 · 首字平均时间 850ms（3 次调用平均）',
     )
   } finally {
     await act(async () => root.unmount())

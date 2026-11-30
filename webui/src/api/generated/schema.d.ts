@@ -4389,6 +4389,10 @@ export interface components {
             model_calls?: number | null;
             /** Generation Ms */
             generation_ms?: number | null;
+            /** Avg Ttft Ms */
+            avg_ttft_ms?: number | null;
+            /** Ttft Samples */
+            ttft_samples?: number | null;
             /** Estimated Cost Usd */
             estimated_cost_usd?: number | null;
             /** Model Breakdown */
