@@ -2901,6 +2901,23 @@ export interface paths {
         patch: operations["rename_session_api_anti_sessions__sid__patch"];
         trace?: never;
     };
+    "/api/anti/sessions/{sid}/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Session Preferences */
+        patch: operations["update_session_preferences_api_anti_sessions__sid__preferences_patch"];
+        trace?: never;
+    };
     "/api/anti/sessions/{sid}/reset": {
         parameters: {
             query?: never;
@@ -4398,6 +4415,29 @@ export interface components {
             project: string;
             /** Title */
             title?: string | null;
+            /** Model */
+            model?: string | null;
+            /** Effort */
+            effort?: ("low" | "medium" | "high" | "xhigh" | "max") | null;
+            /**
+             * Mode
+             * @default accept-edits
+             * @enum {string}
+             */
+            mode: "plan" | "accept-edits";
+            /** Permission Mode */
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+        };
+        /** AntiSessionPreferencesUpdate */
+        AntiSessionPreferencesUpdate: {
+            /** Model */
+            model?: string | null;
+            /** Effort */
+            effort?: ("low" | "medium" | "high" | "xhigh" | "max") | null;
+            /** Mode */
+            mode?: ("plan" | "accept-edits") | null;
+            /** Permission Mode */
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
         };
         /** AntiSessionRename */
         AntiSessionRename: {
@@ -4430,6 +4470,14 @@ export interface components {
             acp_connected?: boolean | null;
             /** Profile Id */
             profile_id?: string | null;
+            /** Model */
+            model?: string | null;
+            /** Effort */
+            effort?: ("low" | "medium" | "high" | "xhigh" | "max") | null;
+            /** Mode */
+            mode?: ("plan" | "accept-edits") | null;
+            /** Permission Mode */
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
             /** Grants */
             grants?: string[];
             /** Queued Count */
@@ -13050,6 +13098,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["AntiSessionRename"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiSessionResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_session_preferences_api_anti_sessions__sid__preferences_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntiSessionPreferencesUpdate"];
             };
         };
         responses: {

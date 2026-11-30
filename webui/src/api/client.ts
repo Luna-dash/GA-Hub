@@ -875,10 +875,26 @@ export const antiApi = {
     ),
   sessions: (signal?: AbortSignal) =>
     antiHttp<AntiSession[]>('GET', '/api/anti/sessions', undefined, { signal }),
-  createSession: (project: string) =>
-    antiHttp<AntiSession>('POST', '/api/anti/sessions', { project }),
+  createSession: (
+    project: string,
+    preferences?: {
+      model?: string
+      effort?: NonNullable<AntiSession['effort']>
+      mode?: AntiMode
+      permission_mode?: AntiPermissionMode
+    },
+  ) => antiHttp<AntiSession>('POST', '/api/anti/sessions', { project, ...(preferences ?? {}) }),
   renameSession: (id: string, title: string) =>
     antiHttp<AntiSession>('PATCH', `/api/anti/sessions/${id}`, { title }),
+  updateSessionPreferences: (
+    id: string,
+    body: {
+      model?: string
+      effort?: NonNullable<AntiSession['effort']>
+      mode?: AntiMode
+      permission_mode?: AntiPermissionMode
+    },
+  ) => antiHttp<AntiSession>('PATCH', `/api/anti/sessions/${id}/preferences`, body),
   clearSessionGrants: (id: string, kind?: string) =>
     antiHttp<AntiSession>(
       'DELETE',

@@ -196,7 +196,7 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
   const other = { id: 'two', title: 'Other session', project: 'other', workspace: 'D:/other' }
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     const body = init?.body && JSON.parse(String(init.body))
-    if (body) posted.push(body)
+    if (body && !path.endsWith('/preferences')) posted.push(body)
     const reply = (data: unknown) => ({ ok: true, json: async () => JSON.parse(JSON.stringify(data)) })
     if (path === base) {
       if (!body) return reply(created ? [session, other] : [other])
@@ -204,6 +204,10 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
       return reply(session)
     }
     if (path === `${base}/two/runs`) return reply([])
+    if (path === `${base}/one/preferences` && init?.method === 'PATCH') {
+      Object.assign(session, body)
+      return reply(session)
+    }
     if (path === `${base}/one` && init?.method === 'PATCH') { session.title = body.title; return reply(session) }
     if (path === `${base}/one` && init?.method === 'DELETE') { created = false; return { ok: true, status: 204 } }
     if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认' }] })
@@ -318,14 +322,23 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
         expect(host.textContent).toContain('请先使用官方 Antigravity CLI 登录，再重试。')
       }
     })
-    expect(posted).toEqual([{ project: 'demo' }, {
-      prompt: 'Read the project',
-      model: outcome === 'success' ? 'gemini-4-neon-xhigh' : 'alternate-medium',
-      effort: outcome === 'success' ? 'xhigh' : 'medium',
-      mode: 'accept-edits',
-      permission_mode: 'auto',
-      operation: expect.any(String),
-    }])
+    expect(posted).toEqual([
+      {
+        project: 'demo',
+        model: 'gemini-4-hydrogen-high',
+        effort: 'high',
+        mode: 'accept-edits',
+        permission_mode: 'auto',
+      },
+      {
+        prompt: 'Read the project',
+        model: outcome === 'success' ? 'gemini-4-neon-xhigh' : 'alternate-medium',
+        effort: outcome === 'success' ? 'xhigh' : 'medium',
+        mode: 'accept-edits',
+        permission_mode: 'auto',
+        operation: expect.any(String),
+      },
+    ])
     const toDocument = host.querySelector<HTMLButtonElement>('button[title="放入中转箱"]') ?? undefined
     const saved = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/api/file-transfer/reply'))
     expect(saved()).toEqual([])
@@ -4157,6 +4170,209 @@ it('renders live wait banner inside the formal conversation bubble outside colla
       await flush()
       expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
       expect(host.textContent).toContain('长任务已经结束。')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps model, effort, and execution policy isolated per Agy session and inherits active preferences on create', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const sessionsState = [
+    {
+      id: 's-iso-1',
+      title: '规划会话',
+      project: 'demo',
+      workspace: 'D:/demo',
+      updated_at: '2026-11-30T08:00:00Z',
+      model: 'claude-sonnet-5-5-medium',
+      effort: 'medium',
+      mode: 'plan',
+      permission_mode: 'approval-required',
+      engine: 'anti',
+    },
+    {
+      id: 's-iso-2',
+      title: '开发会话',
+      project: 'demo',
+      workspace: 'D:/demo',
+      updated_at: '2026-11-30T07:00:00Z',
+      model: 'gemini-4-hydrogen-high',
+      effort: 'high',
+      mode: 'accept-edits',
+      permission_mode: 'auto',
+      engine: 'anti',
+    },
+  ]
+  const called: Array<{ method: string; path: string; body?: unknown }> = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined
+    called.push({ method, path, body })
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') {
+      return reply({
+        items: [
+          { id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'gemini-4-hydrogen-low', display_name: 'Gemini 4 Hydrogen (Low)', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'claude-sonnet-5-5-medium', display_name: 'Claude Sonnet 5.5 (Medium)', efforts: ['medium', 'high'], default_effort: 'high' },
+          { id: 'claude-sonnet-5-5-high', display_name: 'Claude Sonnet 5.5 (High)', efforts: ['medium', 'high'], default_effort: 'high' },
+        ],
+      })
+    }
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions' && method === 'GET') return reply(sessionsState)
+    if (path === '/api/anti/sessions' && method === 'POST') {
+      const created = {
+        id: 's-iso-3',
+        title: '',
+        project: String(body?.project ?? 'demo'),
+        workspace: 'D:/demo',
+        updated_at: '2026-11-30T08:10:00Z',
+        model: String(body?.model ?? 'gemini-4-hydrogen-high'),
+        effort: String(body?.effort ?? 'high'),
+        mode: String(body?.mode ?? 'accept-edits'),
+        permission_mode: String(body?.permission_mode ?? 'auto'),
+        engine: 'anti',
+      }
+      sessionsState.unshift(created)
+      return reply(created, 201)
+    }
+    const prefMatch = path.match(/^\/api\/anti\/sessions\/([^/]+)\/preferences$/)
+    if (prefMatch && method === 'PATCH') {
+      const target = sessionsState.find(s => s.id === prefMatch[1])
+      if (target && body) Object.assign(target, body)
+      return reply(target ?? {})
+    }
+    if (path.endsWith('/runs')) return reply([])
+    if (path.endsWith('/queue')) return reply({ items: [], pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="模型"]')?.textContent).toContain('Claude Sonnet 5.5')
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+    })
+
+    expect(host.querySelector('button[aria-label="模型"]')?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('Med')
+
+    // Switch to session 2 -> reflects s-iso-2's Gemini + High + Edit · Auto
+    const s2Btn = host.querySelector<HTMLButtonElement>('[data-session-id="s-iso-2"] button')!
+    await act(async () => { s2Btn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const modelBtn = host.querySelector('button[aria-label="模型"]')
+      const policyBtn = host.querySelector('button[aria-label="执行与审批模式"]')
+      expect(modelBtn?.textContent).toContain('Gemini 4 Hydrogen')
+      expect(modelBtn?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('High')
+      expect(policyBtn?.textContent).toContain('Edit · Auto')
+    })
+
+    // Change session 2 to Claude Sonnet 5.5 + Edit · 逐次审批
+    const modelBtn2 = host.querySelector<HTMLButtonElement>('button[aria-label="模型"]')!
+    await act(async () => { modelBtn2.click() })
+    const claudeOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      el => el.textContent?.includes('Claude Sonnet 5.5'),
+    )!
+    await act(async () => { claudeOpt.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(called.some(c => c.method === 'PATCH' && c.path === '/api/anti/sessions/s-iso-2/preferences')).toBe(true)
+    })
+
+    const policyBtn2 = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
+    await act(async () => { policyBtn2.click() })
+    const approveOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      el => el.textContent?.includes('Edit · 逐次审批'),
+    )!
+    await act(async () => { approveOpt.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Edit · 逐次审批')
+      expect(called.some(c =>
+        c.method === 'PATCH'
+        && c.path === '/api/anti/sessions/s-iso-2/preferences'
+        && (c.body as { permission_mode?: string })?.permission_mode === 'approval-required',
+      )).toBe(true)
+    })
+
+    // Switch back to s-iso-1 -> s-iso-1 remains Claude Med + Plan (unaffected by s-iso-2 edits)
+    const s1Btn = host.querySelector<HTMLButtonElement>('[data-session-id="s-iso-1"] button')!
+    await act(async () => { s1Btn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="模型"]')?.textContent).toContain('Claude Sonnet 5.5')
+      expect(host.querySelector('button[aria-label="模型"]')?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('Med')
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+    })
+
+    // Create a new session while s-iso-1 is active -> inherits s-iso-1's model, effort, and Plan policy
+    const newBtn = host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"], button[title="新建会话"]')
+      ?? [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('新建会话'))!
+    await act(async () => { newBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(document.body.querySelector('#anti-create-session-title')).not.toBeNull()
+    })
+    const submitCreate = [...document.body.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].find(
+      b => b.textContent?.includes('创建会话'),
+    )!
+    await act(async () => { submitCreate.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const createCall = called.find(c => c.method === 'POST' && c.path === '/api/anti/sessions')
+      expect(createCall).toBeDefined()
+      expect(createCall?.body).toMatchObject({
+        project: 'demo',
+        model: 'claude-sonnet-5-5-medium',
+        effort: 'medium',
+        mode: 'plan',
+        permission_mode: 'approval-required',
+      })
+      expect(host.querySelector('[data-session-id="s-iso-3"] [aria-current="page"]')).not.toBeNull()
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+    })
+
+    // Mutating newly created s-iso-3 policy does not change s-iso-1
+    const policyBtn3 = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
+    await act(async () => { policyBtn3.click() })
+    const fullAccessOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      el => el.textContent?.includes('Edit · 全放行'),
+    )!
+    await act(async () => { fullAccessOpt.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Edit · 全放行')
+    })
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-session-id="s-iso-1"] button')!.click()
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
     })
   } finally {
     await act(async () => root.unmount())

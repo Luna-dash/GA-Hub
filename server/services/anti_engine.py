@@ -146,7 +146,7 @@ class AntiSessions:
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, workspace TEXT NOT NULL,
                 title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
-                queue_pause_reason TEXT
+                queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT
             );
             CREATE TABLE IF NOT EXISTS profile_conversations (
                 session_id TEXT NOT NULL, profile_id TEXT NOT NULL, conversation TEXT NOT NULL,
@@ -201,12 +201,18 @@ class AntiSessions:
                     if column not in columns:
                         conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT")
         session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-        if (
-            "conversation" not in session_columns
-            or "updated_at" not in session_columns
-            or "profile_id" not in session_columns
-            or "queue_pause_reason" not in session_columns
-        ):
+        expected_session_cols = (
+            "conversation",
+            "updated_at",
+            "profile_id",
+            "queue_pause_reason",
+            "model",
+            "effort",
+            "mode",
+            "permission_mode",
+        )
+        added_pref_cols = False
+        if not set(expected_session_cols).issubset(session_columns):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
@@ -216,6 +222,10 @@ class AntiSessions:
                     conn.execute("ALTER TABLE sessions ADD COLUMN profile_id TEXT")
                 if "queue_pause_reason" not in session_columns:
                     conn.execute("ALTER TABLE sessions ADD COLUMN queue_pause_reason TEXT")
+                for pref_col in ("model", "effort", "mode", "permission_mode"):
+                    if pref_col not in session_columns:
+                        conn.execute(f"ALTER TABLE sessions ADD COLUMN {pref_col} TEXT")
+                        added_pref_cols = True
                 if "updated_at" not in session_columns:
                     conn.execute("ALTER TABLE sessions ADD COLUMN updated_at TEXT")
                     for sid, first_prompt in conn.execute("""
@@ -223,6 +233,29 @@ class AntiSessions:
                         FROM sessions s WHERE s.title='Anti'
                     """).fetchall():
                         conn.execute("UPDATE sessions SET title=? WHERE id=?", (_prompt_title(first_prompt or ""), sid))
+        if added_pref_cols or conn.execute(
+            "SELECT 1 FROM sessions WHERE model IS NULL AND effort IS NULL AND mode IS NULL AND permission_mode IS NULL LIMIT 1"
+        ).fetchone():
+            # Backfill legacy sessions once from their last recorded run so prior choices survive upgrade.
+            legacy_rows = conn.execute(
+                "SELECT id FROM sessions WHERE model IS NULL AND effort IS NULL AND mode IS NULL AND permission_mode IS NULL"
+            ).fetchall()
+            if legacy_rows:
+                with conn:
+                    for row in legacy_rows:
+                        s_id = row[0]
+                        last_run = conn.execute(
+                            "SELECT model, effort, mode, permission_mode FROM runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                            (s_id,),
+                        ).fetchone()
+                        if last_run is not None:
+                            r_model, r_effort, r_mode, r_perm = last_run[0], last_run[1], last_run[2], last_run[3]
+                            eff_mode = r_mode if r_mode in ("plan", "accept-edits") else "accept-edits"
+                            eff_perm = default_permission_mode(eff_mode, r_perm)
+                            conn.execute(
+                                "UPDATE sessions SET model=?, effort=?, mode=?, permission_mode=? WHERE id=?",
+                                (r_model, r_effort, eff_mode, eff_perm, s_id),
+                            )
         self.ledger.ensure_schema(conn)
         missing_convs = conn.execute(
             "SELECT id, profile_id FROM sessions "
@@ -359,6 +392,7 @@ class AntiSessions:
         params = (*statuses, sid) if sid is not None else statuses
         rows = db.execute(f"""
             SELECT s.id, s.project, s.title, s.workspace, s.updated_at, NULL AS profile_id,
+                s.model, s.effort, s.mode, s.permission_mode,
                 (s.conversation IS NOT NULL AND s.conversation != '') AS has_conversation,
                 (SELECT r.id FROM runs r WHERE r.session_id=s.id
                  AND r.status IN ({placeholders}) ORDER BY r.rowid DESC LIMIT 1) AS active_run_id,
@@ -373,14 +407,34 @@ class AntiSessions:
             out.append(item)
         return out
 
-    def create(self, name: str, title: str | None = None) -> dict:
+    def create(
+        self,
+        name: str,
+        title: str | None = None,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        mode: str = "accept-edits",
+        permission_mode: str | None = None,
+    ) -> dict:
+        if mode not in {"plan", "accept-edits"}:
+            raise AntiError(422, "不支持的 Anti 运行模式")
+        if effort is not None and effort not in EFFORT_VARIANTS:
+            raise AntiError(422, "不支持的思考档位")
+        def_model, def_effort = agy_models.default_model_and_effort()
+        resolved_model = (model or "").strip() or def_model
+        resolved_effort = effort or def_effort
+        resolved_permission = default_permission_mode(mode, permission_mode)
+        if resolved_permission not in PERMISSION_MODES:
+            raise AntiError(422, "不支持的权限策略")
         root, _ = project(name)
         sid = uuid4().hex
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute(
-                    "INSERT INTO sessions (id,project,workspace,title,updated_at) VALUES (?,?,?,?,?)",
-                    (sid, name, str(root), title or "", _now()),
+                    "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (sid, name, str(root), title or "", _now(), resolved_model, resolved_effort, mode, resolved_permission),
                 )
                 return self._enrich_session(self._public_sessions(db, sid)[0])
 
@@ -388,6 +442,50 @@ class AntiSessions:
         with self.connect() as db, db:
             if not db.execute("UPDATE sessions SET title=? WHERE id=?", (title, sid)).rowcount:
                 raise AntiError(404, "Anti session not found")
+            return self._enrich_session(self._public_sessions(db, sid)[0])
+
+    def update_preferences(
+        self,
+        sid: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        mode: str | None = None,
+        permission_mode: str | None = None,
+    ) -> dict:
+        if mode is not None and mode not in {"plan", "accept-edits"}:
+            raise AntiError(422, "不支持的 Anti 运行模式")
+        if effort is not None and effort not in EFFORT_VARIANTS:
+            raise AntiError(422, "不支持的思考档位")
+        if permission_mode is not None and permission_mode not in PERMISSION_MODES:
+            raise AntiError(422, "不支持的权限策略")
+        with self.connect() as db, db:
+            row = db.execute("SELECT mode, permission_mode FROM sessions WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise AntiError(404, "Anti session not found")
+            updates: list[str] = []
+            params: list[Any] = []
+            if model is not None:
+                cleaned_model = model.strip()
+                if not cleaned_model:
+                    raise AntiError(422, "模型标识不能为空")
+                updates.append("model=?")
+                params.append(cleaned_model)
+            if effort is not None:
+                updates.append("effort=?")
+                params.append(effort)
+            if mode is not None:
+                updates.append("mode=?")
+                params.append(mode)
+            if permission_mode is not None:
+                updates.append("permission_mode=?")
+                params.append(permission_mode)
+            elif mode == "accept-edits" and row[1] not in PERMISSION_MODES:
+                updates.append("permission_mode=?")
+                params.append(default_permission_mode("accept-edits", None))
+            if updates:
+                params.append(sid)
+                db.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id=?", tuple(params))
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
     def delete(self, sid: str) -> None:
@@ -474,6 +572,76 @@ class AntiSessions:
         with self.connect() as db:
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
+    @staticmethod
+    def _resolve_session_run_defaults(
+        session: dict[str, Any],
+        model: str | None,
+        effort: str | None,
+        orchestrator_planner: str | None = None,
+        orchestrator_executor: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        def_model, def_effort = agy_models.default_model_and_effort()
+        resolved_effort = effort or session.get("effort") or def_effort
+        eff_planner = orchestrator_planner
+        eff_executor = orchestrator_executor
+        if model:
+            return model, str(resolved_effort), eff_planner, eff_executor
+        sess_model = str(session.get("model") or "").strip()
+        if sess_model.startswith("orch-preset:"):
+            preset_id = sess_model.split(":", 1)[1]
+            presets = agy_models.load_models_config().get("orchestrator_presets") or []
+            matched = next(
+                (p for p in presets if isinstance(p, dict) and p.get("id") == preset_id),
+                presets[0] if presets else None,
+            )
+            planner = matched.get("planner") if isinstance(matched, dict) else None
+            executor = matched.get("executor") if isinstance(matched, dict) else None
+            if eff_planner is None and isinstance(planner, str) and planner.strip():
+                eff_planner = planner.strip()
+            if eff_executor is None and isinstance(executor, str) and executor.strip():
+                eff_executor = executor.strip()
+            planner_low = (eff_planner or "").lower()
+            orch_model = (
+                "gemini-pro-orchestrator"
+                if "carbon" in planner_low
+                else "gemini-pro-orchestrator-argon"
+                if "argon" in planner_low
+                else "gemini-pro-orchestrator-neon"
+            )
+            return orch_model, str(resolved_effort), eff_planner, eff_executor
+        return (sess_model or def_model), str(resolved_effort), eff_planner, eff_executor
+
+    @classmethod
+    def _resolve_session_submission_params(
+        cls,
+        session: dict[str, Any],
+        *,
+        model: str | None,
+        effort: str | None,
+        mode: str | None,
+        permission_mode: str | None,
+        orchestrator_planner: str | None = None,
+        orchestrator_executor: str | None = None,
+    ) -> tuple[str, str, str, str, str | None, str | None]:
+        sess_mode = session.get("mode") if session.get("mode") in {"plan", "accept-edits"} else "accept-edits"
+        eff_mode = sess_mode if mode is None else mode
+        if eff_mode not in {"plan", "accept-edits"}:
+            raise AntiError(422, "不支持的 Anti 运行模式")
+        resolved_model, resolved_effort, eff_planner, eff_executor = cls._resolve_session_run_defaults(
+            session,
+            model,
+            effort,
+            orchestrator_planner,
+            orchestrator_executor,
+        )
+        eff_perm_input = permission_mode if permission_mode is not None else (
+            session.get("permission_mode") if eff_mode == session.get("mode") else None
+        )
+        resolved_permission = default_permission_mode(eff_mode, eff_perm_input)
+        if resolved_permission not in PERMISSION_MODES:
+            raise AntiError(422, "不支持的权限策略")
+        return resolved_model, resolved_effort, eff_mode, resolved_permission, eff_planner, eff_executor
+
     def compact(
         self,
         sid: str,
@@ -481,13 +649,15 @@ class AntiSessions:
         profile_id: str = "default",
         model: str | None = None,
         effort: str | None = None,
-        mode: str = "accept-edits",
+        mode: str | None = None,
         permission_mode: str | None = None,
     ) -> dict:
-        def_model, def_effort = agy_models.default_model_and_effort()
-        resolved_model = model or def_model
-        resolved_effort = effort or def_effort
-        self.session(sid)
+        session = self.session(sid)
+        eff_mode = mode if mode in {"plan", "accept-edits"} else (session.get("mode") if session.get("mode") in {"plan", "accept-edits"} else "accept-edits")
+        eff_perm = permission_mode or session.get("permission_mode")
+        resolved_model, resolved_effort, eff_planner, eff_executor = self._resolve_session_run_defaults(
+            session, model, effort,
+        )
         with self.connect() as db:
             row = self._public_sessions(db, sid)[0]
         if not row.get("has_conversation"):
@@ -506,8 +676,10 @@ class AntiSessions:
             [],
             profile_id,
             [],
-            mode,
-            permission_mode,
+            eff_mode,
+            eff_perm,
+            orchestrator_planner=eff_planner,
+            orchestrator_executor=eff_executor,
         )
 
     def session(self, sid: str) -> dict:
@@ -964,27 +1136,30 @@ class AntiSessions:
         references: list[tuple[int, str]] | None = None,
         profile_id: str = "default",
         attachments: list[dict] | None = None,
-        mode: str = "accept-edits",
+        mode: str | None = None,
         permission_mode: str | None = None,
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
         *,
         consume_queued_id: str | None = None,
     ) -> dict:
-        if mode not in {"plan", "accept-edits"}:
-            raise AntiError(422, "不支持的 Anti 运行模式")
-        def_model, def_effort = agy_models.default_model_and_effort()
-        model = model or def_model
-        effort = effort or def_effort
-        resolved_permission = default_permission_mode(mode, permission_mode)
-        if resolved_permission not in PERMISSION_MODES:
-            raise AntiError(422, "不支持的权限策略")
+        session = self.session(sid)
+        model, effort, mode, resolved_permission, orchestrator_planner, orchestrator_executor = (
+            self._resolve_session_submission_params(
+                session,
+                model=model,
+                effort=effort,
+                mode=mode,
+                permission_mode=permission_mode,
+                orchestrator_planner=orchestrator_planner,
+                orchestrator_executor=orchestrator_executor,
+            )
+        )
         references = references or []
         attachments = attachments or []
         normalized_refs = [[file_id, path] for file_id, path in references]
         refs_json = json.dumps(normalized_refs, ensure_ascii=False)
         attachments_json = json.dumps(attachments, ensure_ascii=False)
-        session = self.session(sid)
         workspace_dir = Path(session["workspace"])
         if not workspace_dir.is_dir():
             raise AntiError(409, "Project directory is unavailable")
@@ -1513,19 +1688,23 @@ class AntiSessions:
         effort: str | None = None,
         references: list[tuple[int, str]] | None = None,
         attachments: list[dict] | None = None,
-        mode: str = "accept-edits",
+        mode: str | None = None,
         permission_mode: str | None = None,
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
     ) -> dict:
-        if mode not in {"plan", "accept-edits"}:
-            raise AntiError(422, "不支持的 Anti 运行模式")
-        def_model, def_effort = agy_models.default_model_and_effort()
-        model = model or def_model
-        effort = effort or def_effort
-        resolved_permission = default_permission_mode(mode, permission_mode)
-        if resolved_permission not in PERMISSION_MODES:
-            raise AntiError(422, "不支持的权限策略")
+        session = self.session(sid)
+        model, effort, mode, resolved_permission, orchestrator_planner, orchestrator_executor = (
+            self._resolve_session_submission_params(
+                session,
+                model=model,
+                effort=effort,
+                mode=mode,
+                permission_mode=permission_mode,
+                orchestrator_planner=orchestrator_planner,
+                orchestrator_executor=orchestrator_executor,
+            )
+        )
         references = references or []
         attachments = attachments or []
         if not (prompt.strip() or references or attachments):
@@ -1533,7 +1712,6 @@ class AntiSessions:
         normalized_refs = [[file_id, path] for file_id, path in references]
         refs_json = json.dumps(normalized_refs, ensure_ascii=False)
         attachments_json = json.dumps(attachments, ensure_ascii=False)
-        session = self.session(sid)
         workspace_dir = Path(session["workspace"])
         if not workspace_dir.is_dir():
             raise AntiError(409, "Project directory is unavailable")

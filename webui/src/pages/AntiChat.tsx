@@ -24,13 +24,17 @@ import { AntiQueuedDock } from '@/components/AntiQueuedDock'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
+  composeModelVariantId,
   DEFAULT_EFFORT,
   DEFAULT_FAMILY,
   DEFAULT_MODEL,
   EFFORT_OPTIONS,
   normalizeOrchestratorPresets,
   normalizeSelectedFamilyKey,
+  ORCH_PRESET_KEY_PREFIX,
+  resolveEffortForFamily,
   resolveUpstreamOrchestratorModelId,
+  splitModelVariantId,
 } from '@/components/AntiModelSelector'
 import { AntiIcon } from '@/components/AntiMark'
 import { MessageContent } from '@/components/MessageContent'
@@ -73,6 +77,76 @@ const active = (run: Run) => ['submitting', 'queued', 'running', 'unknown'].incl
 const sessionsKey = queryKeys.antiSessions
 type Submission = AntiSubmission
 const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
+
+type AntiEffort = NonNullable<AntiSession['effort']>
+
+type SessionPreferencePatch = {
+  model?: string
+  effort?: AntiEffort
+  mode?: AntiMode
+  permission_mode?: AntiPermissionMode
+}
+
+interface SessionPreferenceSnapshot {
+  model: string
+  effort: AntiEffort
+  mode: AntiMode
+  permission_mode: AntiPermissionMode
+}
+
+const VALID_EFFORTS = new Set<AntiEffort>(['low', 'medium', 'high', 'xhigh', 'max'])
+const VALID_PERMISSION_MODES = new Set<AntiPermissionMode>([
+  'approval-required',
+  'auto-accept-edits',
+  'auto',
+  'full-access',
+])
+
+function toAntiEffort(value?: string | null): AntiEffort {
+  const clean = (value || '').trim().toLowerCase() as AntiEffort
+  return VALID_EFFORTS.has(clean) ? clean : 'high'
+}
+
+function isOrchestratorModelKey(value?: string | null): boolean {
+  const clean = (value || '').trim()
+  return clean.startsWith(ORCH_PRESET_KEY_PREFIX) || /orchestrator/i.test(clean)
+}
+
+function deriveInitialSessionPreferences(session: Session): {
+  familyKey: string
+  effort: AntiEffort
+  mode: AntiMode
+  permissionMode: AntiPermissionMode
+} {
+  const rawModel = (session.model || '').trim()
+  let initialFamily = DEFAULT_FAMILY
+  let parsedEffort: AntiEffort = DEFAULT_EFFORT
+  if (rawModel) {
+    if (isOrchestratorModelKey(rawModel)) {
+      initialFamily = rawModel
+    } else {
+      const split = splitModelVariantId(rawModel)
+      initialFamily = split.familyKey || DEFAULT_FAMILY
+      parsedEffort = toAntiEffort(split.effort)
+    }
+  }
+  const rawEffort = (session.effort || '').trim().toLowerCase() as AntiEffort
+  const initialEffort: AntiEffort = VALID_EFFORTS.has(rawEffort)
+    ? rawEffort
+    : parsedEffort
+  const initialMode: AntiMode = session.mode === 'plan' || session.mode === 'accept-edits'
+    ? session.mode
+    : 'accept-edits'
+  const rawPerm = (session.permission_mode || '').trim() as AntiPermissionMode
+  const fallbackPerm: AntiPermissionMode = initialMode === 'plan' ? 'approval-required' : 'auto'
+  const initialPerm: AntiPermissionMode = VALID_PERMISSION_MODES.has(rawPerm) ? rawPerm : fallbackPerm
+  return {
+    familyKey: initialFamily,
+    effort: initialEffort,
+    mode: initialMode,
+    permissionMode: initialPerm,
+  }
+}
 
 function AntiRouteSessionSync({
   sid,
@@ -388,11 +462,33 @@ export default function AntiChat() {
     cache.setQueryData<Session[]>(sessionsKey, old => update(old ?? []))
     void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
   }
+  const activeSessionPrefsRef = useRef<{
+    sid: string
+    familyKey: string
+    preferences: SessionPreferenceSnapshot
+  } | null>(null)
+  const [activeFamilyKey, setActiveFamilyKey] = useState<string>(DEFAULT_FAMILY)
+  const handleActivePreferencesChange = useCallback((next: {
+    sid: string
+    familyKey: string
+    preferences: SessionPreferenceSnapshot
+  }) => {
+    activeSessionPrefsRef.current = next
+    setActiveFamilyKey(prev => (prev === next.familyKey ? prev : next.familyKey))
+  }, [])
   const create = useMutation({
-    mutationFn: (projectName: string) => antiApi.createSession(projectName),
-    onSuccess: async session => {
-      await updateList(rows => [session, ...rows.filter(row => row.id !== session.id)])
-      selectSession(session.id, { replace: true })
+    mutationFn: ({ projectName, preferences }: { projectName: string; preferences?: SessionPreferencePatch }) =>
+      antiApi.createSession(projectName, preferences),
+    onSuccess: async (session, vars) => {
+      const mergedSession: Session = {
+        ...session,
+        model: session.model ?? vars.preferences?.model,
+        effort: session.effort ?? vars.preferences?.effort,
+        mode: session.mode ?? vars.preferences?.mode,
+        permission_mode: session.permission_mode ?? vars.preferences?.permission_mode,
+      }
+      await updateList(rows => [mergedSession, ...rows.filter(row => row.id !== mergedSession.id)])
+      selectSession(mergedSession.id, { replace: true })
       setCreating(false)
     },
   })
@@ -454,6 +550,7 @@ export default function AntiChat() {
         open={orchestratorOpen}
         onClose={() => setOrchestratorOpen(false)}
         profileId={profiles.data?.active || 'default'}
+        activeFamilyKey={selected ? activeFamilyKey : null}
       />
       <AntiAccountUsageButton
         key={profiles.data?.active ?? 'default'}
@@ -518,7 +615,8 @@ export default function AntiChat() {
           profilesData={profiles.data}
           supportsSteering={daemon.status.data?.supports_steering}
           onOpenProfiles={() => setProfilesOpen(true)}
-          onOpenOrchestratorSettings={() => setOrchestratorOpen(true)} /> :
+          onOpenOrchestratorSettings={() => setOrchestratorOpen(true)}
+          onPreferencesChange={handleActivePreferencesChange} /> :
           <div className="relative flex flex-1">
             <ChatUtilityDock fileTransfer={{ canInsert: false, onInsert: () => { } }} />
             <div className="m-auto flex max-w-sm flex-col items-center gap-3 px-5 text-center text-sm text-ink-muted">
@@ -541,7 +639,23 @@ export default function AntiChat() {
     {creating && <ModalOverlay onClose={closeCreate} closeOnBackdrop={false} labelledBy="anti-create-session-title" panelClassName="w-[28rem] max-w-[92vw] p-5">
       <form className="space-y-4" onSubmit={event => {
         event.preventDefault()
-        if (selectedProject && !create.isPending) create.mutate(selectedProject.name)
+        if (!selectedProject || create.isPending) return
+        let inheritedPreferences: SessionPreferencePatch | undefined
+        if (selected) {
+          if (activeSessionPrefsRef.current?.sid === selected.id) {
+            inheritedPreferences = { ...activeSessionPrefsRef.current.preferences }
+          } else {
+            const candidate: SessionPreferencePatch = {}
+            if (selected.model) candidate.model = selected.model
+            if (selected.effort) candidate.effort = toAntiEffort(selected.effort)
+            if (selected.mode === 'plan' || selected.mode === 'accept-edits') candidate.mode = selected.mode
+            if (selected.permission_mode && VALID_PERMISSION_MODES.has(selected.permission_mode as AntiPermissionMode)) {
+              candidate.permission_mode = selected.permission_mode as AntiPermissionMode
+            }
+            if (Object.keys(candidate).length > 0) inheritedPreferences = candidate
+          }
+        }
+        create.mutate({ projectName: selectedProject.name, preferences: inheritedPreferences })
       }}>
         <h2 id="anti-create-session-title" className="text-base font-semibold text-ink">新建会话</h2>
         <p className="text-sm text-ink-muted">为这次 Agy 会话选择项目。创建后，会话会归入该项目。</p>
@@ -577,8 +691,8 @@ const LiveRunElapsed = memo(function LiveRunElapsed({ startedMs }: { startedMs: 
   return <>已运行 {formatDuration(Math.max(0, now - startedMs))}</>
 })
 
-function Conversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings }: {
-  session: Session; headerActions: HTMLDivElement | null; profileId?: string; profilesData?: AgyProfiles; supportsSteering?: boolean | null; onOpenProfiles: () => void; onOpenOrchestratorSettings: () => void
+function Conversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings, onPreferencesChange }: {
+  session: Session; headerActions: HTMLDivElement | null; profileId?: string; profilesData?: AgyProfiles; supportsSteering?: boolean | null; onOpenProfiles: () => void; onOpenOrchestratorSettings: () => void; onPreferencesChange?: (next: { sid: string; familyKey: string; preferences: SessionPreferenceSnapshot }) => void
 }) {
   const { id: sid, project, workspace } = session
   const cache = useQueryClient()
@@ -603,10 +717,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [lastActivityAt, setLastActivityAt] = useState(() => Date.now())
   const lastActivityAtRef = useRef(lastActivityAt)
   const prevActiveRunIdRef = useRef<string | null | undefined>(undefined)
-  const [familyKey, setFamilyKey] = usePageState('antiChat.modelFamily', DEFAULT_FAMILY)
-  const [preferredEffort, setEffort] = usePageState('antiChat.effort', DEFAULT_EFFORT)
-  const [mode, setMode] = usePageState<AntiMode>('antiChat.mode', 'accept-edits')
-  const [permissionMode, setPermissionMode] = usePageState<AntiPermissionMode>('antiChat.permissionMode', 'auto')
+  const initialPrefs = useMemo(() => deriveInitialSessionPreferences(session), [session.id])
+  const [familyKey, setFamilyKey] = usePageState(`antiChat.session.${sid}.modelFamily`, initialPrefs.familyKey)
+  const [preferredEffort, setEffort] = usePageState(`antiChat.session.${sid}.effort`, initialPrefs.effort)
+  const [mode, setMode] = usePageState<AntiMode>(`antiChat.session.${sid}.mode`, initialPrefs.mode)
+  const [permissionMode, setPermissionMode] = usePageState<AntiPermissionMode>(`antiChat.session.${sid}.permissionMode`, initialPrefs.permissionMode)
   const [slashActiveIndex, setSlashActiveIndex] = useState(0)
   const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null)
   const [policyOpen, setPolicyOpen] = useState(false)
@@ -697,9 +812,49 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const model = isOrchestratorSelected
     ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
     : (family?.variants[effort] ?? family?.plain ?? DEFAULT_MODEL.id)
+  const sessionModelToPersist = isOrchestratorSelected ? (resolvedFamilyKey || DEFAULT_FAMILY) : model
+  const sessionEffortToPersist = toAntiEffort(effort)
+  const sessionPermissionToPersist: AntiPermissionMode = mode === 'plan' ? 'approval-required' : permissionMode
+  useEffect(() => {
+    onPreferencesChange?.({
+      sid,
+      familyKey: resolvedFamilyKey ?? familyKey,
+      preferences: {
+        model: sessionModelToPersist,
+        effort: sessionEffortToPersist,
+        mode,
+        permission_mode: sessionPermissionToPersist,
+      },
+    })
+  }, [familyKey, mode, onPreferencesChange, resolvedFamilyKey, sessionEffortToPersist, sessionModelToPersist, sessionPermissionToPersist, sid])
+  const prefSaveSeqRef = useRef(0)
+  const persistSessionPreferences = useCallback((patch: SessionPreferencePatch) => {
+    const seq = ++prefSaveSeqRef.current
+    cache.setQueryData<Session[]>(sessionsKey, old =>
+      old?.map(row => (row.id === sid ? { ...row, ...patch } : row)),
+    )
+    void antiApi.updateSessionPreferences(sid, patch).then(updated => {
+      if (updated?.id && prefSaveSeqRef.current === seq) {
+        cache.setQueryData<Session[]>(sessionsKey, old =>
+          old?.map(row => (row.id === updated.id ? { ...row, ...updated } : row)),
+        )
+      }
+    }).catch(err => {
+      if (err instanceof HttpError && (err.status === 404 || err.status === 405)) return
+      toast.error(extractErrorMessage(err, '保存会话偏好失败'))
+    })
+  }, [cache, sid])
   const handleSelectFamily = useCallback((nextKey: string) => {
     setFamilyKey(nextKey)
     const nextFamily = families.find(item => item.key === nextKey)
+    const nextIsOrch = Boolean(nextFamily?.isOrchestrator) || isOrchestratorModelKey(nextKey)
+    const nextEffort = nextIsOrch
+      ? (nextFamily?.defaultEffort ?? DEFAULT_EFFORT)
+      : resolveEffortForFamily(nextFamily, preferredEffort)
+    const nextModel = nextIsOrch
+      ? nextKey
+      : composeModelVariantId(nextKey, nextEffort, nextFamily)
+    persistSessionPreferences({ model: nextModel, effort: toAntiEffort(nextEffort) })
     if (nextFamily?.preset && effectiveProfileId) {
       void antiApi.updateProfileOrchestrator(effectiveProfileId, {
         planner: nextFamily.preset.planner ?? null,
@@ -710,7 +865,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         toast.error(extractErrorMessage(err, '保存预设配置失败'))
       })
     }
-  }, [cache, effectiveProfileId, families, setFamilyKey])
+  }, [cache, effectiveProfileId, families, persistSessionPreferences, preferredEffort, setFamilyKey])
+  const handleSelectEffort = useCallback((nextEffort: string) => {
+    const validEffort = toAntiEffort(nextEffort)
+    setEffort(validEffort)
+    const activeFamilyKeyNow = family?.key ?? resolvedFamilyKey ?? familyKey ?? DEFAULT_FAMILY
+    const nextModel = (isOrchestratorSelected || isOrchestratorModelKey(activeFamilyKeyNow))
+      ? activeFamilyKeyNow
+      : composeModelVariantId(activeFamilyKeyNow, validEffort, family)
+    persistSessionPreferences({ model: nextModel, effort: validEffort })
+  }, [family, familyKey, isOrchestratorSelected, persistSessionPreferences, resolvedFamilyKey, setEffort])
   const key = ['anti-runs', sid]
   const queueKey = ['anti-queue', sid]
   const history = useQuery({
@@ -1355,7 +1519,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         disabled={Boolean(current || pending) || models.isPending}
         title={models.error ? '模型列表加载失败' : undefined}
         onSelectFamily={handleSelectFamily}
-        onSelectEffort={setEffort}
+        onSelectEffort={handleSelectEffort}
         onOpenOrchestratorSettings={onOpenOrchestratorSettings}
       />
       {models.error && <button type="button" className="ga-btn-icon h-[35px] w-[35px] rounded-[9px]" title="重试加载模型" aria-label="重试加载模型" onClick={() => void models.refetch()}><RotateCw size={16} aria-hidden="true" /></button>}
@@ -1972,6 +2136,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                           onClick={() => {
                             setMode(option.mode)
                             if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
+                            persistSessionPreferences({
+                              mode: option.mode,
+                              permission_mode: option.permissionMode,
+                            })
                             setPolicyOpen(false)
                           }}
                           className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${selected

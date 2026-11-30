@@ -1347,6 +1347,153 @@ def test_managed_upload_staging_sanitizes_windows_names_and_truncates_long_paths
     assert staged_att2[1]["name"] == long_name
 
 
+def test_session_preferences_persistence_inheritance_and_legacy_backfill(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import nullcontext
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    db = tmp_path / "anti_prefs.sqlite"
+    # Pre-create a legacy database without session preference columns and with a prior run row.
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                title TEXT NOT NULL,
+                conversation TEXT,
+                updated_at TEXT,
+                profile_id TEXT
+            );
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                answer TEXT,
+                artifact TEXT,
+                sha256 TEXT,
+                error TEXT,
+                model TEXT,
+                effort TEXT,
+                references_json TEXT NOT NULL DEFAULT '[]',
+                error_detail TEXT,
+                profile_id TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                mode TEXT NOT NULL DEFAULT 'accept-edits',
+                permission_mode TEXT NOT NULL DEFAULT 'auto',
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?)",
+            ("legacy-1", "project", str(workspace), "Legacy", None, "2026-11-28T00:00:00Z", None),
+        )
+        conn.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,mode,permission_mode,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("r-legacy", "legacy-1", "op-leg", "hi", "success", "claude-sonnet-5-5-medium", "medium", "plan", "approval-required", "2026-11-28T00:01:00Z"),
+        )
+
+    class PrefFakeRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, ws):
+            worker = super().get_worker(db_key, profile_id, sid, ws)
+
+            def _run_turn(**kw):
+                self.calls.append({
+                    "session_id": sid,
+                    "run_id": kw["run_id"],
+                    "model": kw["model"],
+                    "effort": kw["effort"],
+                    "mode": kw["mode"],
+                    "permission_mode": kw["permission_mode"],
+                    "orchestrator_planner": kw.get("orchestrator_planner"),
+                    "orchestrator_executor": kw.get("orchestrator_executor"),
+                })
+                return {"status": "success", "conversation_id": f"conv-{sid}", "answer": "ok", "usage": {}}
+
+            worker.run_turn = _run_turn
+            return worker
+
+    runtime = PrefFakeRuntime()
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda profile_id=None: nullcontext(profile_id or "default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        rows = {row["id"]: row for row in client.get("/api/anti/sessions").json()}
+        assert rows["legacy-1"]["model"] == "claude-sonnet-5-5-medium"
+        assert rows["legacy-1"]["effort"] == "medium"
+        assert rows["legacy-1"]["mode"] == "plan"
+        assert rows["legacy-1"]["permission_mode"] == "approval-required"
+
+        s1 = client.post(
+            "/api/anti/sessions",
+            json={
+                "project": "project",
+                "title": "会话一",
+                "model": "claude-opus-5-5-xhigh",
+                "effort": "xhigh",
+                "mode": "plan",
+                "permission_mode": "approval-required",
+            },
+        )
+        assert s1.status_code == 200
+        s1_data = s1.json()
+        assert s1_data["model"] == "claude-opus-5-5-xhigh"
+        assert s1_data["effort"] == "xhigh"
+        assert s1_data["mode"] == "plan"
+        assert s1_data["permission_mode"] == "approval-required"
+
+        s2 = client.post("/api/anti/sessions", json={"project": "project", "title": "会话二"})
+        assert s2.status_code == 200
+        s2_data = s2.json()
+        assert s2_data["mode"] == "accept-edits"
+        assert s2_data["permission_mode"] == "auto"
+
+        # Patch s2 to an orchestrator preset + approval-required without affecting s1.
+        patched = client.patch(
+            f"/api/anti/sessions/{s2_data['id']}/preferences",
+            json={
+                "model": "orch-preset:preset-1",
+                "effort": "high",
+                "mode": "accept-edits",
+                "permission_mode": "approval-required",
+            },
+        )
+        assert patched.status_code == 200
+        patched_data = patched.json()
+        assert patched_data["model"] == "orch-preset:preset-1"
+        assert patched_data["permission_mode"] == "approval-required"
+
+        all_after = {row["id"]: row for row in client.get("/api/anti/sessions").json()}
+        assert all_after[s1_data["id"]]["model"] == "claude-opus-5-5-xhigh"
+        assert all_after[s1_data["id"]]["mode"] == "plan"
+        assert all_after[s2_data["id"]]["model"] == "orch-preset:preset-1"
+        assert all_after[s2_data["id"]]["permission_mode"] == "approval-required"
+
+    # Engine submit() with omitted model/mode resolves directly from each session's persisted defaults.
+    svc = engine.AntiSessions(db, runtime)
+    r_s1 = svc.submit(s1_data["id"], "op-s1-default", "use s1 defaults")
+    assert r_s1["model"] == "claude-opus-5-5-xhigh"
+    assert r_s1["effort"] == "xhigh"
+    assert r_s1["mode"] == "plan"
+    assert r_s1["permission_mode"] == "approval-required"
+
+    r_s2 = svc.submit(s2_data["id"], "op-s2-default", "use s2 orch defaults")
+    assert r_s2["model"].startswith("gemini-pro-orchestrator")
+    assert r_s2["mode"] == "accept-edits"
+    assert r_s2["permission_mode"] == "approval-required"
+
+
+
 
 
 

@@ -38,8 +38,10 @@ function formatSyncTime(raw?: string | null) {
   return Number.isFinite(ms) ? syncTimeFormat.format(ms) : null
 }
 
-function resolveActivePresetIdFromStorage(): 'preset-1' | 'preset-2' | null {
-  const stored = readPageState<string>('antiChat.modelFamily', '')
+function resolveActivePresetIdFromStorage(activeFamilyKey?: string | null): 'preset-1' | 'preset-2' | null {
+  const stored = activeFamilyKey !== undefined
+    ? (activeFamilyKey ?? '')
+    : readPageState<string>('antiChat.modelFamily', '')
   if (stored === `${ORCH_PRESET_KEY_PREFIX}preset-1`) return 'preset-1'
   if (stored === `${ORCH_PRESET_KEY_PREFIX}preset-2`) return 'preset-2'
   if (/orchestrator/i.test(stored)) {
@@ -129,10 +131,12 @@ export function AntiOrchestratorModal({
   open,
   onClose,
   profileId,
+  activeFamilyKey,
 }: {
   open: boolean
   onClose: () => void
   profileId: string
+  activeFamilyKey?: string | null
 }) {
   const cache = useQueryClient()
   const effectivePid = profileId || 'default'
@@ -196,7 +200,7 @@ export function AntiOrchestratorModal({
         hidden_models: [...new Set(hiddenModels.map(m => m.trim()).filter(Boolean))],
         hide_legacy_models: hideLegacyModels,
       })
-      const activePresetId = resolveActivePresetIdFromStorage()
+      const activePresetId = resolveActivePresetIdFromStorage(activeFamilyKey)
       const activePreset = activePresetId
         ? cleanedPresets.find(p => p.id === activePresetId)
         : undefined

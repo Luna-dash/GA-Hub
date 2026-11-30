@@ -242,6 +242,10 @@ class AntiSessionResp(BaseModel):
     has_conversation: bool | None = None
     acp_connected: bool | None = None
     profile_id: str | None = None
+    model: str | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    mode: Literal["plan", "accept-edits"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
     grants: list[str] = Field(default_factory=list)
     queued_count: int | None = None
     engine: Literal["anti"] = "anti"
@@ -327,10 +331,27 @@ class AntiRunResp(BaseModel):
 class AntiSessionCreate(BaseModel):
     project: Annotated[str, StringConstraints(min_length=1, max_length=160)]
     title: AntiSessionTitle | None = None
+    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    mode: Literal["plan", "accept-edits"] = "accept-edits"
+    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
 
 
 class AntiSessionRename(BaseModel):
     title: AntiSessionTitle
+
+
+class AntiSessionPreferencesUpdate(BaseModel):
+    model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    mode: Literal["plan", "accept-edits"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+
+    @model_validator(mode="after")
+    def _require_any(self) -> "AntiSessionPreferencesUpdate":
+        if self.model is None and self.effort is None and self.mode is None and self.permission_mode is None:
+            raise ValueError("至少需要更新一项会话偏好")
+        return self
 
 
 class AntiFileReference(BaseModel):
@@ -973,12 +994,32 @@ def sessions():
 
 @router.post("/sessions", response_model=AntiSessionResp)
 def create_session(body: AntiSessionCreate):
-    return _call("create", body.project, body.title)
+    return _call(
+        "create",
+        body.project,
+        body.title,
+        model=body.model,
+        effort=body.effort,
+        mode=body.mode,
+        permission_mode=body.permission_mode,
+    )
 
 
 @router.patch("/sessions/{sid}", response_model=AntiSessionResp)
 def rename_session(sid: str, body: AntiSessionRename):
     return _call("rename", sid, body.title)
+
+
+@router.patch("/sessions/{sid}/preferences", response_model=AntiSessionResp)
+def update_session_preferences(sid: str, body: AntiSessionPreferencesUpdate):
+    return _call(
+        "update_preferences",
+        sid,
+        model=body.model,
+        effort=body.effort,
+        mode=body.mode,
+        permission_mode=body.permission_mode,
+    )
 
 
 @router.post("/sessions/{sid}/reset", response_model=AntiSessionResp)
