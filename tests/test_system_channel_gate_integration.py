@@ -81,16 +81,13 @@ def _busy(exc_reason: str):
 def test_task_fire_refusal_does_not_consume_the_trigger(gate) -> None:
     """A gate-refused scheduled fire keeps last_fired_at/fire_count untouched
     so the next tick retries, instead of being counted and lost."""
-    from server.services.task_scheduler import TaskScheduler
+    from server.services.task_scheduler import TaskSchedule, TaskScheduler
 
     channel = gate.channels.channel("scheduled_task")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(TaskScheduler, "_load", lambda self: None)
         service = TaskScheduler(channel, scheduler_runtime=SimpleNamespace(running=True))
-    service.schedules["task-1"] = SimpleNamespace(
-        id="task-1", name="demo", prompt="run", enabled=True,
-        last_fired_at=None, fire_count=0,
-    )
+    service.schedules["task-1"] = TaskSchedule(id="task-1", name="demo", prompt="run")
     gate.coordinator.submit("occupy", session_id="other-session")
     channel.submit = _busy(AgentBusyError.REASON_CAPACITY_FULL)
     persisted: list[int] = []
@@ -100,7 +97,7 @@ def test_task_fire_refusal_does_not_consume_the_trigger(gate) -> None:
 
     assert result == {"error": AgentBusyError.REASON_CAPACITY_FULL}
     assert service.schedules["task-1"].fire_count == 0
-    assert service.schedules["task-1"].last_fired_at is None
+    assert service.schedules["task-1"].last_fired_at == 0
     assert persisted == []
 
     gate.runtimes["other-session"].handle.finished = True
@@ -138,16 +135,13 @@ def test_autonomous_idle_loop_survives_a_refused_fire(gate) -> None:
 def test_fire_succeeds_and_counts_once_the_gate_frees(gate) -> None:
     """The happy path through the REAL gate: a refused-then-retried fire is
     admitted once the slot frees, and exactly that fire is counted."""
-    from server.services.task_scheduler import TaskScheduler
+    from server.services.task_scheduler import TaskSchedule, TaskScheduler
 
     channel = gate.channels.channel("scheduled_task")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(TaskScheduler, "_load", lambda self: None)
         service = TaskScheduler(channel, scheduler_runtime=SimpleNamespace(running=True))
-    service.schedules["task-1"] = SimpleNamespace(
-        id="task-1", name="demo", prompt="run", enabled=True,
-        last_fired_at=None, fire_count=0,
-    )
+    service.schedules["task-1"] = TaskSchedule(id="task-1", name="demo", prompt="run")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(type(service), "_persist", lambda self: None)
         gate.coordinator.submit("occupy", session_id="other-session")
@@ -169,7 +163,7 @@ def test_fire_succeeds_and_counts_once_the_gate_frees(gate) -> None:
             result = service._fire("task-1")
         assert result.get("stream_id", "").startswith("stream-system-scheduled_task"), result
         assert service.schedules["task-1"].fire_count == 1
-        assert service.schedules["task-1"].last_fired_at is not None
+        assert service.schedules["task-1"].last_fired_at > 0
 
 
 def test_autonomous_idle_tracks_user_sessions_without_cold_starting_system_agent(gate) -> None:

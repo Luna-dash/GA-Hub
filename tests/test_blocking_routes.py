@@ -73,8 +73,7 @@ def test_autonomous_schedule_list_runs_in_worker_thread() -> None:
 
 def test_task_schedule_list_runs_in_worker_thread() -> None:
     service = SimpleNamespace(list=lambda: _slow_result([{"id": "t1"}]))
-    with mock.patch.object(tasks, "svc", return_value=service):
-        result = asyncio.run(_run_with_probe(tasks.list_schedules(_domain())))
+    result = asyncio.run(_run_with_probe(tasks.list_schedules(service)))
     assert result == {"schedules": [{"id": "t1"}]}
 
 
