@@ -4385,3 +4385,81 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
     vi.unstubAllGlobals()
   }
 })
+
+it('renders call and TTFT usage stats on cancelled Agy runs', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = {
+    id: 's-cancelled-usage',
+    title: '中断统计验证',
+    project: 'demo',
+    workspace: 'D:/demo',
+    updated_at: '2026-11-30T10:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto',
+    engine: 'anti',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return reply([{
+        id: 'r-cancelled-1',
+        operation: 'op-cancelled-1',
+        prompt: 'Stop mid-way',
+        status: 'cancelled',
+        answer: null,
+        error: '已强制终止任务',
+        model: 'gemini-4-hydrogen-high',
+        mode: 'accept-edits',
+        permission_mode: 'auto',
+        usage: {
+          input_tokens: 24_000,
+          output_tokens: 600,
+          cache_read_tokens: 18_000,
+          model_calls: 2,
+          avg_ttft_ms: 920,
+          ttft_samples: 2,
+          estimated_cost_usd: 0.0015,
+        },
+      }])
+    }
+    if (path.endsWith('/events')) return reply([])
+    if (path.endsWith('/queue')) return reply({ items: [], pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const usageEl = host.querySelector<HTMLElement>('[data-anti-run-usage]')
+      expect(usageEl).not.toBeNull()
+      expect(usageEl?.textContent).toBe('24k in · 600 out · 缓存 75% · 2 次调用 · 首字均值 920ms · ~$0.0015')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

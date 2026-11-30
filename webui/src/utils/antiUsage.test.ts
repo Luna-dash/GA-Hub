@@ -92,6 +92,29 @@ describe('formatRunUsage', () => {
     expect(formatTtftMs(420)).toBe('420ms')
     expect(formatTtftMs(1_250)).toBe('1.3s')
     expect(formatTtftMs(120_400)).toBe('120s')
+
+    // Interrupted run with 0 tokens still displays model_calls / avg_ttft_ms cleanly
+    const callOnly = formatRunUsage({
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      model_calls: 1,
+      avg_ttft_ms: 1_100,
+      ttft_samples: 1,
+    })
+    expect(callOnly?.text).toBe('1 次调用 · 首字均值 1.1s')
+    expect(callOnly?.title).toBe('模型调用 1 次 · 首字平均时间 1.1s')
+    expect(callOnly?.text).not.toContain('0 in')
+
+    expect(formatRunUsage({
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+    })).toBeNull()
   })
 })
 

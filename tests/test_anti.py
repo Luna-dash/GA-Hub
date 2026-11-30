@@ -1493,6 +1493,202 @@ def test_session_preferences_persistence_inheritance_and_legacy_backfill(tmp_pat
     assert r_s2["permission_mode"] == "approval-required"
 
 
+def test_force_cancel_race_still_backfills_run_usage_json(tmp_path, monkeypatch):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    turn_started = threading.Event()
+    release_turn = threading.Event()
+    cancelled_usage = {
+        "input_tokens": 12_000,
+        "output_tokens": 450,
+        "cache_read_tokens": 8_000,
+        "model_calls": 2,
+        "avg_ttft_ms": 620,
+        "ttft_samples": 2,
+    }
+
+    class RaceRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, ws):
+            worker = super().get_worker(db_key, profile_id, sid, ws)
+
+            def _run_turn(**kw):
+                turn_started.set()
+                release_turn.wait(3.0)
+                return {
+                    "status": "cancelled",
+                    "conversation_id": "conv-race-usage",
+                    "answer": "partial reply",
+                    "progress_messages": ["step one done"],
+                    "effective_model": "gemini-4-hydrogen-high",
+                    "usage": dict(cancelled_usage),
+                }
+
+            worker.run_turn = _run_turn
+            return worker
+
+        def cancel_turn(self, db_path, run_id, *, force=False):
+            # Simulate _force_finalize_cancelled beating _run_background's terminal DB update.
+            return False
+
+    db = tmp_path / "anti_force_cancel_usage.sqlite"
+    svc = engine.AntiSessions(db, RaceRuntime())
+    sid = svc.create("project")["id"]
+    run = svc.submit(sid, "op-force-usage", "run then force cancel")
+    rid = run["id"]
+    assert turn_started.wait(2.0)
+
+    svc._force_finalize_cancelled(rid)
+    assert svc.run(sid, rid)["status"] == "cancelled"
+    assert svc.run(sid, rid).get("usage") is None
+
+    # Now worker unwinds and writes cancelled usage despite _force_finalize_cancelled winning the status race.
+    release_turn.set()
+    deadline = time.monotonic() + 3.0
+    final_run = None
+    while time.monotonic() < deadline:
+        final_run = svc.run(sid, rid)
+        if final_run.get("usage") is not None:
+            break
+        time.sleep(0.02)
+
+    assert final_run is not None
+    assert final_run["status"] == "cancelled"
+    assert final_run["answer"] == "partial reply"
+    assert final_run["progress_messages"] == ["step one done"]
+    assert final_run["usage"]["input_tokens"] == 12_000
+    assert final_run["usage"]["output_tokens"] == 450
+    assert final_run["usage"]["model_calls"] == 2
+    assert final_run["usage"]["avg_ttft_ms"] == 620
+
+
+def test_restart_orphan_recovery_backfills_usage_ledger_and_tokens_stats(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from server.routes import tokens as tokens_route
+    from server.services import agy_profile
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    def _seed_conv(cid: str, prior_bytes: str, new_steps: list[dict], db_step_indices: list[int]) -> dict:
+        log_file = app_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text(prior_bytes, encoding="utf-8")
+        offset = log_file.stat().st_size
+        with log_file.open("a", encoding="utf-8") as fh:
+            for st in new_steps:
+                fh.write(json.dumps(st) + "\n")
+
+        (app_dir / "conversations").mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(app_dir / "conversations" / f"{cid}.db")
+        c.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+        c.execute("INSERT INTO steps VALUES (0, 15, ?)", (b"prior",))
+        for idx in db_step_indices:
+            c.execute("INSERT INTO steps VALUES (?, 15, ?)", (idx, b"turn"))
+        c.commit()
+        c.close()
+        return {
+            "conversation_id": cid,
+            "turn_start_index": 0,
+            "transcript_offset": offset,
+            "descendant_offsets": {},
+            "effective_model": "gemini-4-neon-high",
+        }
+
+    cursor1 = _seed_conv(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        json.dumps({"type": "PLANNER_RESPONSE", "step_index": 0, "model": "gemini-4-neon", "input_tokens": 5000, "output_tokens": 500}) + "\n",
+        [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon", "input_tokens": 8_000, "cache_read_tokens": 20_000, "output_tokens": 350, "thinking_tokens": 50},
+            {"type": "PLANNER_RESPONSE", "step_index": 2, "model": "gemini-4-neon", "input_tokens": 4_000, "cache_read_tokens": 10_000, "output_tokens": 150, "thinking_tokens": 0},
+        ],
+        [1, 2],
+    )
+    cursor2 = _seed_conv(
+        "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+        "",
+        [
+            {"type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-hydrogen", "input_tokens": 1_000, "cache_read_tokens": 2_000, "output_tokens": 100, "thinking_tokens": 0},
+        ],
+        [1],
+    )
+
+    db = tmp_path / "anti_restart_recovery.sqlite"
+    svc1 = engine.AntiSessions(db, FakeRuntime())
+    s1 = svc1.create("project", title="重启孤儿一")["id"]
+    s2 = svc1.create("project", title="重启孤儿二")["id"]
+
+    # Insert orphaned active runs left behind by a crashed/restarted process (skipping live thread).
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,mode,permission_mode,profile_id,started_at,recovery_cursor_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("run-orphan-1", s1, "op-o1", "first task", "running", "gemini-4-neon-high", "high", "accept-edits", "auto", "default", "2026-11-30T01:00:00Z", json.dumps(cursor1)),
+        )
+        conn.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,mode,permission_mode,profile_id,started_at,recovery_cursor_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("run-orphan-2", s2, "op-o2", "second task", "running", "gemini-4-hydrogen-high", "high", "accept-edits", "default", "default", "2026-11-30T01:05:00Z", json.dumps(cursor2)),
+        )
+
+    # Simulate process restart: brand new AntiSessions instance with empty _local_runs.
+    svc2 = engine.AntiSessions(db, FakeRuntime())
+
+    # Internal cursor must never leak into run API payloads.
+    raw_before = svc2.run(s1, "run-orphan-1")
+    assert "recovery_cursor_json" not in raw_before
+
+    # Direct refresh(s2, r2) also recovers usage + writes ledger.
+    refreshed_r2 = svc2.refresh(s2, "run-orphan-2")
+    assert refreshed_r2["status"] == "cli_error"
+    assert refreshed_r2["usage"]["input_tokens"] == 3_000
+    assert refreshed_r2["usage"]["output_tokens"] == 100
+    assert refreshed_r2["usage"]["cache_read_tokens"] == 2_000
+    assert refreshed_r2["usage"]["model_calls"] == 1
+
+    # Startup sweep recovers remaining active orphan r1 and does not double-count r2.
+    assert svc2.recover_orphaned_runs() == 1
+    recovered_r1 = svc2.run(s1, "run-orphan-1")
+    assert recovered_r1["status"] == "cli_error"
+    assert recovered_r1["usage"]["input_tokens"] == 42_000
+    assert recovered_r1["usage"]["cache_read_tokens"] == 30_000
+    assert recovered_r1["usage"]["output_tokens"] == 500
+    assert recovered_r1["usage"]["thinking_tokens"] == 50
+    assert recovered_r1["usage"]["model_calls"] == 2
+    assert recovered_r1["usage"]["estimated_cost_usd"] > 0
+
+    # Verify Agy stats, quota pools, and unified token stats all include recovered runs.
+    stats = svc2.ledger.stats(window_hours=24, profile_id="default")
+    assert stats["total_runs"] == 2
+    assert stats["model_calls"] == 3
+    assert stats["total_tokens"] == 45_600
+    assert stats["estimated_cost_usd"] > 0
+
+    pools = {p["model_group"]: p for p in svc2.ledger.quota_pools(profile_id="default")}
+    assert pools["gemini-4"]["window_5h_pct"] > 0
+    assert pools["gemini-4"]["estimated_cost_7d_usd"] > 0
+
+    token_summary = tokens_route._aggregate_agy_ledger(db)
+    assert token_summary["available"] is True
+    assert token_summary["all_time"]["input"] == 13_000
+    assert token_summary["all_time"]["cache_read"] == 32_000
+    assert token_summary["all_time"]["output"] == 600
+    assert token_summary["all_time"]["requests"] == 3
+
+    # Running startup recovery or refresh again is strictly idempotent.
+    assert svc2.recover_orphaned_runs() == 0
+    assert svc2.refresh(s1, "run-orphan-1")["usage"]["input_tokens"] == 42_000
+    assert svc2.ledger.stats(window_hours=24, profile_id="default")["total_tokens"] == 45_600
+
+
+
+
 
 
 

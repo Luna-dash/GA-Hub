@@ -173,6 +173,69 @@ def _merge_prompt_usage(acc: dict[str, int], payload: Any) -> None:
         acc[key] = acc.get(key, 0) + val
 
 
+def _backfill_usage_from_step_usages(
+    usage: dict[str, Any],
+    step_usages: list[dict[str, Any]],
+    *,
+    has_prompt_result_usage: bool = False,
+) -> dict[str, Any]:
+    """Backfill parent token counts and call count from `transcript.jsonl` steps when ACP omitted them."""
+    merged = dict(usage)
+    if not step_usages:
+        return merged
+
+    u_total_in, _, u_cr, u_cw = agy_pricing.split_inclusive_input(
+        max(0, int(merged.get("input_tokens") or 0)),
+        max(0, int(merged.get("cache_read_tokens") or 0)),
+        max(0, int(merged.get("cache_write_tokens") or 0)),
+    )
+    u_out = max(0, int(merged.get("output_tokens") or 0))
+    u_think = max(0, int(merged.get("thinking_tokens") or 0))
+    has_usage_tokens = u_total_in > 0 or u_out > 0 or u_think > 0 or u_cr > 0 or u_cw > 0
+
+    sum_uncached_in = 0
+    sum_cr = 0
+    sum_cw = 0
+    sum_out_total = 0
+    sum_think = 0
+    valid_steps = 0
+    for step in step_usages:
+        if not isinstance(step, dict):
+            continue
+        valid_steps += 1
+        s_in = max(0, int(step.get("input_tokens") or 0))
+        s_cr = max(0, int(step.get("cache_read_tokens") or 0))
+        s_cw = max(0, int(step.get("cache_write_tokens") or 0))
+        s_out = max(0, int(step.get("output_tokens") or 0))
+        s_th = max(0, int(step.get("thinking_tokens") or 0))
+        sum_uncached_in += s_in
+        sum_cr += s_cr
+        sum_cw += s_cw
+        sum_out_total += max(s_out, s_th)
+        sum_think += s_th
+
+    step_total_in = sum_uncached_in + sum_cr + sum_cw
+    if (step_total_in > 0 or sum_out_total > 0 or sum_think > 0) and (
+        not has_usage_tokens
+        or (
+            not has_prompt_result_usage
+            and (step_total_in > u_total_in or sum_out_total > max(u_out, u_think))
+        )
+    ):
+        merged["input_tokens"] = step_total_in
+        merged["output_tokens"] = sum_out_total
+        merged["cache_read_tokens"] = sum_cr
+        merged["thinking_tokens"] = sum_think
+        if sum_cw > 0:
+            merged["cache_write_tokens"] = sum_cw
+        else:
+            merged.pop("cache_write_tokens", None)
+
+    if valid_steps > 0 and max(0, int(merged.get("model_calls") or 0)) <= 0:
+        merged["model_calls"] = valid_steps
+    return merged
+
+
 def _merge_subagent_usage(
     usage: dict[str, Any],
     subagent_step_usages: list[dict[str, Any]],
@@ -229,6 +292,56 @@ def _merge_subagent_usage(
     # Parallel descendant turns share wall-clock generation time; keeping parent-only ms inflates tok/s.
     merged.pop("generation_ms", None)
     return merged
+
+
+def collect_usage_from_watcher(
+    outcome_watcher: PromptOutcomeWatcher,
+    *,
+    effective_model: str,
+    base_usage: dict[str, Any] | None = None,
+    has_prompt_result_usage: bool = False,
+    normalizer_generation_ms: int = 0,
+    normalizer_avg_ttft_ms: int = 0,
+    normalizer_ttft_samples: int = 0,
+    orchestrator_planner: str | None = None,
+    orchestrator_executor: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate metrics, step transcript backfills, subagent costs, and breakdowns from a turn watcher."""
+    usage = dict(base_usage or {})
+    model_calls, db_gen_ms = outcome_watcher.turn_model_metrics()
+    if model_calls > 0:
+        usage["model_calls"] = model_calls
+    gen_ms = db_gen_ms if db_gen_ms > 0 else (normalizer_generation_ms if model_calls <= 1 else 0)
+    if gen_ms > 0:
+        usage["generation_ms"] = gen_ms
+    if normalizer_avg_ttft_ms > 0:
+        usage["avg_ttft_ms"] = normalizer_avg_ttft_ms
+        if normalizer_ttft_samples > 0:
+            usage["ttft_samples"] = normalizer_ttft_samples
+    step_usages = outcome_watcher.turn_step_usages()
+    subagent_step_usages = outcome_watcher.turn_subagent_step_usages()
+    usage = _backfill_usage_from_step_usages(
+        usage,
+        step_usages,
+        has_prompt_result_usage=has_prompt_result_usage,
+    )
+    if subagent_step_usages:
+        usage = _merge_subagent_usage(
+            usage,
+            subagent_step_usages,
+            parent_step_usages=step_usages,
+        )
+        step_usages = [*step_usages, *subagent_step_usages]
+    cost_info = agy_pricing.calculate_run_cost(
+        model=effective_model,
+        usage=usage,
+        step_usages=step_usages,
+        orchestrator_planner=orchestrator_planner,
+        orchestrator_executor=orchestrator_executor,
+    )
+    usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
+    usage["model_breakdown"] = cost_info["model_breakdown"]
+    return usage
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1391,7 @@ class AgySessionWorker:
         fallback_handoff_context: str | None = None,
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
+        on_turn_prepared: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Execute a complete conversational/editing turn inside the persistent ACP session."""
         if self._abort_event.is_set() or self._closed:
@@ -1417,9 +1531,26 @@ class AgySessionWorker:
                     "usage": {},
                 }
 
+            eff_planner = orchestrator_planner if orchestrator_planner is not None else (
+                self.loaded_orchestrator[0] if self.loaded_orchestrator else None
+            )
+            eff_executor = orchestrator_executor if orchestrator_executor is not None else (
+                self.loaded_orchestrator[1] if self.loaded_orchestrator else None
+            )
             app_data_dir = agy_profile.workspace_app_data_dir()
             outcome_watcher = PromptOutcomeWatcher(app_data_dir, acp_sid)
             outcome_watcher.prepare()
+            if on_turn_prepared is not None:
+                cursor_payload = outcome_watcher.export_cursor()
+                cursor_payload["effective_model"] = effective_model
+                if eff_planner is not None:
+                    cursor_payload["orchestrator_planner"] = eff_planner
+                if eff_executor is not None:
+                    cursor_payload["orchestrator_executor"] = eff_executor
+                try:
+                    on_turn_prepared(cursor_payload)
+                except Exception:
+                    log.debug("Failed to persist Agy turn recovery cursor for run %s", run_id, exc_info=True)
             disk_tracker = DiskTaskActivityTracker(app_data_dir, acp_sid)
             disk_tracker.prepare()
             disk_state = DiskActivitySnapshot(progressed=False, has_running_tasks=False)
@@ -1637,6 +1768,19 @@ class AgySessionWorker:
                     continue
                 break
 
+            def _finalize_usage(*, has_prompt_result_usage: bool) -> dict[str, Any]:
+                return collect_usage_from_watcher(
+                    outcome_watcher,
+                    effective_model=effective_model,
+                    base_usage=turn.normalizer.usage,
+                    has_prompt_result_usage=has_prompt_result_usage,
+                    normalizer_generation_ms=turn.normalizer.generation_ms,
+                    normalizer_avg_ttft_ms=turn.normalizer.avg_ttft_ms,
+                    normalizer_ttft_samples=len(turn.normalizer.ttft_samples_ms),
+                    orchestrator_planner=eff_planner,
+                    orchestrator_executor=eff_executor,
+                )
+
             req_id, ev, box, _ = turn.current_prompt_state()
             assert req_id is not None and ev is not None
 
@@ -1648,6 +1792,7 @@ class AgySessionWorker:
                 with turn.event_lock:
                     for evt in turn.normalizer.finish_turn():
                         turn.on_event(evt)
+                timeout_usage = _finalize_usage(has_prompt_result_usage=False)
                 self._retire(force=True)
                 return {
                     "status": "timeout",
@@ -1657,7 +1802,7 @@ class AgySessionWorker:
                     "error": "Agy 任务响应超时，已重置后台进程，可继续发送消息续接上下文",
                     "effective_model": effective_model,
                     "fallback_notice": "；".join(notices) if notices else None,
-                    "usage": dict(turn.normalizer.usage),
+                    "usage": timeout_usage,
                 }
 
             if turn.cancelled and not ev.is_set():
@@ -1684,6 +1829,7 @@ class AgySessionWorker:
 
             with turn.prompt_lock:
                 superseded_boxes = [b for _, e, b in turn.superseded_prompts if e.is_set()]
+            has_prompt_result_usage = False
             if superseded_boxes:
                 prompt_usage: dict[str, int] = {}
                 for sb in superseded_boxes:
@@ -1692,50 +1838,16 @@ class AgySessionWorker:
                     _merge_prompt_usage(prompt_usage, box.get("result"))
                 if prompt_usage:
                     turn.normalizer.usage = prompt_usage
+                    has_prompt_result_usage = True
             elif ev.is_set():
                 prompt_usage = normalize_usage_payload(box.get("result"))
                 if prompt_usage:
                     turn.normalizer.usage = prompt_usage
+                    has_prompt_result_usage = True
 
             answer = turn.normalizer.final_answer
             progress_messages = list(turn.normalizer.progress_messages)
-            usage = dict(turn.normalizer.usage)
-            model_calls, db_gen_ms = outcome_watcher.turn_model_metrics()
-            if model_calls > 0:
-                usage["model_calls"] = model_calls
-            gen_ms = db_gen_ms if db_gen_ms > 0 else (turn.normalizer.generation_ms if model_calls <= 1 else 0)
-            if gen_ms > 0:
-                usage["generation_ms"] = gen_ms
-            avg_ttft_ms = turn.normalizer.avg_ttft_ms
-            ttft_samples = len(turn.normalizer.ttft_samples_ms)
-            if avg_ttft_ms > 0:
-                usage["avg_ttft_ms"] = avg_ttft_ms
-                if ttft_samples > 0:
-                    usage["ttft_samples"] = ttft_samples
-            eff_planner = orchestrator_planner if orchestrator_planner is not None else (
-                self.loaded_orchestrator[0] if self.loaded_orchestrator else None
-            )
-            eff_executor = orchestrator_executor if orchestrator_executor is not None else (
-                self.loaded_orchestrator[1] if self.loaded_orchestrator else None
-            )
-            step_usages = outcome_watcher.turn_step_usages()
-            subagent_step_usages = outcome_watcher.turn_subagent_step_usages()
-            if subagent_step_usages:
-                usage = _merge_subagent_usage(
-                    usage,
-                    subagent_step_usages,
-                    parent_step_usages=step_usages,
-                )
-                step_usages = [*step_usages, *subagent_step_usages]
-            cost_info = agy_pricing.calculate_run_cost(
-                model=effective_model,
-                usage=usage,
-                step_usages=step_usages,
-                orchestrator_planner=eff_planner,
-                orchestrator_executor=eff_executor,
-            )
-            usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
-            usage["model_breakdown"] = cost_info["model_breakdown"]
+            usage = _finalize_usage(has_prompt_result_usage=has_prompt_result_usage)
             notice_text = "；".join(notices) if notices else None
             if turn.cancelled:
                 return {

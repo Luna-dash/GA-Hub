@@ -459,6 +459,15 @@ def create_app() -> FastAPI:
         except Exception:
             log.debug("agy runtime unavailable during startup", exc_info=True)
 
+        try:
+            from .services.anti_engine import AntiSessions
+
+            recovered_runs = await asyncio.to_thread(lambda: AntiSessions().recover_orphaned_runs())
+            if recovered_runs:
+                log.info("recovered %d orphaned Agy run(s) after restart", recovered_runs)
+        except Exception:
+            log.debug("agy orphan run recovery skipped during startup", exc_info=True)
+
         # One-shot legacy title migration: blocking catalogue walk + sidecar
         # unlink, so it belongs to startup (off the event loop) instead of the
         # first point-lookup request.

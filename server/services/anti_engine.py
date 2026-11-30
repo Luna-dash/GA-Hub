@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from .. import _paths
 from ..event_topics import ANTI_RUNTIME
-from . import agy_models, agy_pricing, agy_profile
+from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime
 from .agy_profile import AgyProfileError as AntiError
 from .agy_protocol import PERMISSION_MODES, default_permission_mode
 from .agy_runtime import AgyRuntimeManager, runtime as default_runtime
@@ -176,7 +176,7 @@ class AntiSessions:
                 references_json TEXT, error_detail TEXT, profile_id TEXT,
                 attachments_json TEXT, mode TEXT, permission_mode TEXT, usage_json TEXT,
                 started_at TEXT, finished_at TEXT, progress_messages_json TEXT,
-                effective_model TEXT, fallback_notice TEXT,
+                effective_model TEXT, fallback_notice TEXT, recovery_cursor_json TEXT,
                 UNIQUE(session_id, operation)
             );
             CREATE TABLE IF NOT EXISTS run_events (
@@ -191,7 +191,7 @@ class AntiSessions:
             "model", "effort", "references_json", "error_detail",
             "profile_id", "attachments_json", "mode", "permission_mode", "usage_json",
             "started_at", "finished_at", "progress_messages_json",
-            "effective_model", "fallback_notice",
+            "effective_model", "fallback_notice", "recovery_cursor_json",
         )
         if not set(run_columns).issubset(columns):
             with conn:
@@ -692,6 +692,7 @@ class AntiSessions:
     @staticmethod
     def _decode_run(row: sqlite3.Row) -> dict:
         item = dict(row)
+        item.pop("recovery_cursor_json", None)
         raw_attachments = item.get("attachments_json")
         if raw_attachments:
             try:
@@ -975,6 +976,24 @@ class AntiSessions:
                                     eff_executor = orch_cfg.get("executor")
                                 except Exception:
                                     pass
+                            def _on_turn_prepared(cursor: dict[str, Any]) -> None:
+                                cursor_json = json.dumps(cursor, ensure_ascii=False)
+                                prepared_conv = str(cursor.get("conversation_id") or "").strip()
+                                prepared_model = str(cursor.get("effective_model") or "").strip() or None
+                                with self.connect() as db, db:
+                                    db.execute(
+                                        "UPDATE runs SET recovery_cursor_json=?, effective_model=COALESCE(?, effective_model) "
+                                        "WHERE id=? AND status IN ('submitting','queued','running','unknown')",
+                                        (cursor_json, prepared_model, rid),
+                                    )
+                                    if prepared_conv:
+                                        db.execute("UPDATE sessions SET conversation=? WHERE id=?", (prepared_conv, sid))
+                                        db.execute(
+                                            "INSERT INTO profile_conversations (session_id,profile_id,conversation) VALUES (?,?,?) "
+                                            "ON CONFLICT(session_id,profile_id) DO UPDATE SET conversation=excluded.conversation",
+                                            (sid, profile_id, prepared_conv),
+                                        )
+
                             try:
                                 params = inspect.signature(worker.run_turn).parameters
                                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -984,6 +1003,8 @@ class AntiSessions:
                                     turn_kwargs["orchestrator_planner"] = eff_planner
                                 if eff_executor is not None and ("orchestrator_executor" in params or accepts_var_kw):
                                     turn_kwargs["orchestrator_executor"] = eff_executor
+                                if "on_turn_prepared" in params:
+                                    turn_kwargs["on_turn_prepared"] = _on_turn_prepared
                             except (ValueError, TypeError):
                                 pass
                             result = worker.run_turn(**turn_kwargs)
@@ -1066,6 +1087,19 @@ class AntiSessions:
                     ),
                 )
                 updated = cur.rowcount > 0
+                if not updated and (
+                    usage_json or answer or progress_messages_json or effective_model or fallback_notice
+                ):
+                    db.execute(
+                        "UPDATE runs SET "
+                        "usage_json = COALESCE(usage_json, ?), "
+                        "answer = COALESCE(answer, ?), "
+                        "progress_messages_json = COALESCE(progress_messages_json, ?), "
+                        "effective_model = COALESCE(effective_model, ?), "
+                        "fallback_notice = COALESCE(fallback_notice, ?) "
+                        "WHERE id=? AND status='cancelled' AND usage_json IS NULL",
+                        (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
+                    )
                 if updated:
                     db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -1100,23 +1134,15 @@ class AntiSessions:
             cooldown = max(60, min(int(reset_seconds), 3600))
         else:
             cooldown = 60 if status == "rate_limited" else 0
-        self.ledger.record_run(
+        self._record_ledger_run(
             rid,
-            effective_model,
-            status,
+            effective_model=effective_model,
+            status=status,
             profile_id=profile_id,
-            input_tokens=int(usage.get("input_tokens") or 0),
-            output_tokens=int(usage.get("output_tokens") or 0),
-            cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
-            cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
-            thinking_tokens=int(usage.get("thinking_tokens") or 0),
-            model_calls=int(usage.get("model_calls") or 0),
-            generation_ms=int(usage.get("generation_ms") or 0),
+            usage=usage,
+            eff_planner=eff_planner,
+            eff_executor=eff_executor,
             cooldown_seconds=cooldown,
-            estimated_cost_usd=usage.get("estimated_cost_usd"),
-            model_breakdown=usage.get("model_breakdown"),
-            orchestrator_planner=eff_planner,
-            orchestrator_executor=eff_executor,
         )
         if updated:
             self._handle_queue_after_run(
@@ -1335,14 +1361,128 @@ class AntiSessions:
             alive = (self._db_key, rid) in self._local_runs
         if alive:
             return run
+        self._finalize_orphaned_run(sid, rid)
+        return self.run(sid, rid)
+
+    def _record_ledger_run(
+        self,
+        rid: str,
+        *,
+        effective_model: str,
+        status: str,
+        profile_id: str,
+        usage: dict[str, Any],
+        eff_planner: str | None = None,
+        eff_executor: str | None = None,
+        cooldown_seconds: int = 0,
+    ) -> None:
+        self.ledger.record_run(
+            rid,
+            effective_model,
+            status,
+            profile_id=profile_id,
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+            cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
+            thinking_tokens=int(usage.get("thinking_tokens") or 0),
+            model_calls=int(usage.get("model_calls") or 0),
+            generation_ms=int(usage.get("generation_ms") or 0),
+            cooldown_seconds=cooldown_seconds,
+            estimated_cost_usd=usage.get("estimated_cost_usd"),
+            model_breakdown=usage.get("model_breakdown"),
+            orchestrator_planner=eff_planner,
+            orchestrator_executor=eff_executor,
+        )
+
+    @staticmethod
+    def _has_recorded_usage_metrics(usage: dict[str, Any]) -> bool:
+        return any(
+            int(usage.get(k) or 0) > 0
+            for k in (
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "thinking_tokens",
+                "model_calls",
+            )
+        )
+
+    def _recover_orphan_run_usage(
+        self,
+        *,
+        raw_cursor: str | None,
+        fallback_model: str,
+    ) -> tuple[dict[str, Any] | None, str, str | None, str | None]:
+        if not raw_cursor:
+            return None, fallback_model, None, None
+        try:
+            cursor = json.loads(raw_cursor)
+        except ValueError:
+            return None, fallback_model, None, None
+        if not isinstance(cursor, dict):
+            return None, fallback_model, None, None
+        watcher = agy_protocol.PromptOutcomeWatcher.from_cursor(
+            agy_profile.workspace_app_data_dir(),
+            cursor,
+        )
+        raw_model = cursor.get("effective_model")
+        eff_model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else fallback_model
+        raw_planner = cursor.get("orchestrator_planner")
+        eff_planner = str(raw_planner).strip() if isinstance(raw_planner, str) and raw_planner.strip() else None
+        raw_executor = cursor.get("orchestrator_executor")
+        eff_executor = str(raw_executor).strip() if isinstance(raw_executor, str) and raw_executor.strip() else None
+        if watcher is None:
+            return None, eff_model, eff_planner, eff_executor
+        try:
+            usage = agy_runtime.collect_usage_from_watcher(
+                watcher,
+                effective_model=eff_model,
+                has_prompt_result_usage=False,
+                orchestrator_planner=eff_planner,
+                orchestrator_executor=eff_executor,
+            )
+        except Exception:
+            log.debug("Failed recovering orphan Agy usage from cursor", exc_info=True)
+            return None, eff_model, eff_planner, eff_executor
+        if not self._has_recorded_usage_metrics(usage):
+            return None, eff_model, eff_planner, eff_executor
+        return usage, eff_model, eff_planner, eff_executor
+
+    def _finalize_orphaned_run(self, sid: str, rid: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id, session_id, status, model, effective_model, profile_id, usage_json, recovery_cursor_json "
+                "FROM runs WHERE id=? AND session_id=?",
+                (rid, sid),
+            ).fetchone()
+        if row is None or row["status"] not in ACTIVE:
+            return False
+
+        fallback_model = str(row["effective_model"] or row["model"] or DEFAULT_MODEL)
+        profile_id = str(row["profile_id"] or agy_profile.DEFAULT)
+        recovered_usage: dict[str, Any] | None = None
+        eff_model = fallback_model
+        eff_planner: str | None = None
+        eff_executor: str | None = None
+        if row["usage_json"] is None:
+            recovered_usage, eff_model, eff_planner, eff_executor = self._recover_orphan_run_usage(
+                raw_cursor=row["recovery_cursor_json"],
+                fallback_model=fallback_model,
+            )
+
+        usage_json = json.dumps(recovered_usage, ensure_ascii=False) if recovered_usage else None
         finished_at = _now()
         dead_error = "原 Agy 会话已断开，可继续发送消息自动恢复上下文"
         updated = False
         session_title = ""
         with self.connect() as db, db:
             cur = db.execute(
-                "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status IN ('submitting','queued','running','unknown')",
-                ("cli_error", dead_error, finished_at, rid),
+                "UPDATE runs SET status=?, error=?, usage_json=COALESCE(usage_json, ?), "
+                "effective_model=COALESCE(effective_model, ?), finished_at=? "
+                "WHERE id=? AND status IN ('submitting','queued','running','unknown')",
+                ("cli_error", dead_error, usage_json, eff_model, finished_at, rid),
             )
             updated = cur.rowcount > 0
             if updated:
@@ -1367,7 +1507,36 @@ class AntiSessions:
                 "error": dead_error,
                 "updated_at": finished_at,
             })
-        return self.run(sid, rid)
+            if recovered_usage:
+                self._record_ledger_run(
+                    rid,
+                    effective_model=eff_model,
+                    status="cli_error",
+                    profile_id=profile_id,
+                    usage=recovered_usage,
+                    eff_planner=eff_planner,
+                    eff_executor=eff_executor,
+                )
+        return updated
+
+    def recover_orphaned_runs(self) -> int:
+        """Finalize active runs orphaned by an earlier process exit and backfill their ledger usage."""
+        placeholders = ",".join("?" * len(ACTIVE))
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT session_id, id FROM runs WHERE status IN ({placeholders}) ORDER BY rowid",
+                tuple(ACTIVE),
+            ).fetchall()
+        recovered = 0
+        for row in rows:
+            sid, rid = str(row["session_id"]), str(row["id"])
+            with self._local_lock:
+                alive = (self._db_key, rid) in self._local_runs
+            if alive or self.runtime.active_turn_approval(self._db_key, rid) is not None:
+                continue
+            if self._finalize_orphaned_run(sid, rid):
+                recovered += 1
+        return recovered
 
     def events(self, sid: str, rid: str, after: int = 0) -> list[dict]:
         key = (self._db_key, rid)

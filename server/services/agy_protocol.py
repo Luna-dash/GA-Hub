@@ -2841,6 +2841,58 @@ class PromptOutcomeWatcher:
             if reset_turn:
                 self._turn_start_index = idx[0]
 
+    def export_cursor(self) -> dict[str, Any]:
+        """Serialize incremental turn cursors so orphaned runs can recover usage after restart."""
+        return {
+            "conversation_id": self.session_id,
+            "turn_start_index": self._turn_start_index,
+            "transcript_offset": self._turn_transcript_offset,
+            "descendant_offsets": dict(self._turn_descendant_offsets),
+        }
+
+    @classmethod
+    def from_cursor(cls, app_data_dir: Path, cursor: dict[str, Any]) -> "PromptOutcomeWatcher | None":
+        """Reconstruct a watcher from a persisted cursor dict, failing closed on invalid inputs."""
+        if not isinstance(cursor, dict):
+            return None
+        cid = str(cursor.get("conversation_id") or "").strip()
+        if not cid or not _NATIVE_ID_RE.fullmatch(cid):
+            return None
+        watcher = cls(app_data_dir, cid)
+        watcher._untrusted = False
+        watcher._identity = None
+
+        raw_start_idx = cursor.get("turn_start_index")
+        start_idx = (
+            raw_start_idx
+            if isinstance(raw_start_idx, int) and not isinstance(raw_start_idx, bool)
+            else -1
+        )
+        raw_transcript_off = cursor.get("transcript_offset")
+        transcript_off = (
+            raw_transcript_off
+            if isinstance(raw_transcript_off, int) and not isinstance(raw_transcript_off, bool) and raw_transcript_off >= 0
+            else 0
+        )
+        cleaned_descendants: dict[str, int] = {}
+        raw_descendants = cursor.get("descendant_offsets")
+        if isinstance(raw_descendants, dict):
+            for k, v in raw_descendants.items():
+                if (
+                    isinstance(k, str)
+                    and _NATIVE_ID_RE.fullmatch(k)
+                    and isinstance(v, int)
+                    and not isinstance(v, bool)
+                    and v >= 0
+                ):
+                    cleaned_descendants[k] = v
+
+        watcher._start_index = start_idx
+        watcher._turn_start_index = start_idx
+        watcher._turn_transcript_offset = transcript_off
+        watcher._turn_descendant_offsets = cleaned_descendants
+        return watcher
+
     def check(self, prompt_result: dict[str, Any] | None) -> dict[str, Any] | None:
         stop_reason = prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
         if not isinstance(stop_reason, str):

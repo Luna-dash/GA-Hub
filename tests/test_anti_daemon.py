@@ -1,6 +1,7 @@
 """Standalone Agy runtime, profile isolation, login, and CloudCode usage ledger tests."""
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2914,6 +2915,7 @@ def test_worker_session_load_fallback_and_broken_thread_run_turn(tmp_path, monke
     monkeypatch.setattr(agy_runtime.agy_profile, "claim_workspace_lock", lambda: None)
     monkeypatch.setattr(agy_runtime.agy_profile, "release_workspace_lock", lambda: None)
     monkeypatch.setattr(agy_runtime.child_job, "spawn", lambda *a, **kw: DummyProc())
+    real_thread_cls = threading.Thread
     monkeypatch.setattr(agy_runtime.threading, "Thread", lambda *a, **kw: SimpleNamespace(start=lambda: None))
 
     sid = worker.ensure_started(resume_conversation="conv-load-1", add_dirs=())
@@ -3094,6 +3096,7 @@ def test_worker_run_turn_prefers_db_generation_ms_over_partial_stream(tmp_path, 
     monkeypatch.setattr(agy_runtime.agy_profile, "claim_workspace_lock", lambda: None)
     monkeypatch.setattr(agy_runtime.agy_profile, "release_workspace_lock", lambda: None)
     monkeypatch.setattr(agy_runtime.child_job, "spawn", lambda *a, **kw: DummyProc())
+    real_thread_cls = threading.Thread
     monkeypatch.setattr(agy_runtime.threading, "Thread", lambda *a, **kw: SimpleNamespace(start=lambda: None))
 
     mono = [1000.0]
@@ -3588,6 +3591,204 @@ def test_merge_subagent_usage_and_ledger_role_ordering(tmp_path, monkeypatch):
     assert by_model["gemini-3.8-flash"]["roles"] == ["subagent", "compaction"]
     assert by_model["gemini-3.8-flash"]["calls"] == 3
     assert by_model["gemini-4-neon"]["calls"] == 1
+
+
+def test_backfill_usage_from_step_usages_covers_cancelled_and_stale_updates():
+    steps = [
+        {
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-4-neon",
+            "input_tokens": 500,
+            "cache_read_tokens": 1_500,
+            "cache_write_tokens": 200,
+            "output_tokens": 120,
+            "thinking_tokens": 40,
+        },
+        {
+            "kind": "PLANNER_RESPONSE",
+            "step_index": 2,
+            "model": "gemini-4-neon",
+            "input_tokens": 300,
+            "cache_read_tokens": 2_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 80,
+            "thinking_tokens": 20,
+        },
+    ]
+
+    # 1. Empty ACP usage (e.g., cancelled before session/prompt responds) backfills inclusive totals + calls.
+    from_empty = agy_runtime._backfill_usage_from_step_usages({}, steps, has_prompt_result_usage=False)
+    assert from_empty["input_tokens"] == 4_500
+    assert from_empty["cache_read_tokens"] == 3_500
+    assert from_empty["cache_write_tokens"] == 200
+    assert from_empty["output_tokens"] == 200
+    assert from_empty["thinking_tokens"] == 60
+    assert from_empty["model_calls"] == 2
+
+    # 2. Stale mid-turn usage_update (< step totals) is upgraded when no final prompt result arrived.
+    from_stale = agy_runtime._backfill_usage_from_step_usages(
+        {"input_tokens": 2_200, "cache_read_tokens": 1_500, "output_tokens": 120},
+        steps,
+        has_prompt_result_usage=False,
+    )
+    assert from_stale["input_tokens"] == 4_500
+    assert from_stale["output_tokens"] == 200
+    assert from_stale["model_calls"] == 2
+
+    # 3. Canonical final prompt result usage is preserved verbatim even if step sums differ.
+    preserved = agy_runtime._backfill_usage_from_step_usages(
+        {"input_tokens": 2_000, "cache_read_tokens": 1_000, "output_tokens": 150, "model_calls": 2},
+        steps,
+        has_prompt_result_usage=True,
+    )
+    assert preserved["input_tokens"] == 2_000
+    assert preserved["output_tokens"] == 150
+    assert preserved["model_calls"] == 2
+
+
+def test_cancelled_turn_backfills_usage_calls_ttft_and_cost_when_acp_omits_usage(tmp_path, monkeypatch):
+    import json
+    from server.services import agy_protocol
+
+    conv_id = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    log_dir = app_dir / "brain" / conv_id / ".system_generated" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-cancel-usage",
+        workspace=tmp_path,
+        executable="agy",
+        version="1.5.2",
+    )
+
+    class DummyProc:
+        pid = 999
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    def fake_rpc(method, params=None, *, timeout=60.0, cancel_event=None):
+        if method == "initialize":
+            return {"agentInfo": {"version": "1.5.2"}, "agentCapabilities": {"loadSession": True}}
+        if method == "session/resume":
+            raise agy_profile.AgyProfileError(502, "resume unsupported")
+        if method == "session/load":
+            return {
+                "sessionId": conv_id,
+                "models": {"currentModelId": "gemini-4-neon-high", "availableModels": [{"modelId": "gemini-4-neon-high"}]},
+            }
+        return {}
+
+    rt_tmp = tmp_path / "rt-cancel-usage"
+    rt_tmp.mkdir()
+    monkeypatch.setattr(worker, "_rpc", fake_rpc)
+    monkeypatch.setattr(agy_runtime.agy_profile, "activate_profile_in_workspace", lambda pid: None)
+    monkeypatch.setattr(agy_runtime.agy_profile, "acp_spawn_command", lambda *a, **kw: ["agy"])
+    monkeypatch.setattr(agy_runtime.agy_profile, "clean_agy_env", lambda *a, **kw: {})
+    monkeypatch.setattr(agy_runtime.agy_profile, "make_runtime_temp_dir", lambda pid: rt_tmp)
+    monkeypatch.setattr(agy_runtime.agy_profile, "claim_workspace_lock", lambda: None)
+    monkeypatch.setattr(agy_runtime.agy_profile, "release_workspace_lock", lambda: None)
+    monkeypatch.setattr(agy_runtime.child_job, "spawn", lambda *a, **kw: DummyProc())
+    real_thread_cls = threading.Thread
+    monkeypatch.setattr(agy_runtime.threading, "Thread", lambda *a, **kw: SimpleNamespace(start=lambda: None))
+
+    mono = [2000.0]
+    monkeypatch.setattr(agy_protocol.time, "monotonic", lambda: mono[0])
+
+    assert worker.ensure_started(resume_conversation=conv_id, add_dirs=()) == conv_id
+
+    prompt_sent = threading.Event()
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            mono[0] += 0.75
+            worker._handle_session_update({
+                "sessionId": conv_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial "}},
+            })
+            # Write incremental transcript steps before abrupt cancel without ever resolving session/prompt.
+            transcript.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 1,
+                        "model": "gemini-4-neon",
+                        "input_tokens": 10_000,
+                        "cache_read_tokens": 20_000,
+                        "output_tokens": 300,
+                        "thinking_tokens": 50,
+                    }),
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 2,
+                        "model": "gemini-4-neon",
+                        "input_tokens": 5_000,
+                        "cache_read_tokens": 10_000,
+                        "output_tokens": 200,
+                        "thinking_tokens": 0,
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            prompt_sent.set()
+        elif method == "session/cancel":
+            # Force-cancel does not wait for prompt RPC reply; normal path can also leave RPC unresolved.
+            pass
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    prepared_cursors: list[dict] = []
+    box: dict = {}
+    t = real_thread_cls(
+        target=lambda: box.setdefault("res", worker.run_turn(
+            run_id="run-cancel-usage",
+            prompt_text="work then cancel",
+            model="gemini-4-neon-high",
+            effort="high",
+            mode="accept-edits",
+            permission_mode="auto",
+            resume_conversation=conv_id,
+            add_dirs=(),
+            staged_paths=[],
+            attachments=[],
+            allowed_roots=[tmp_path],
+            on_event=lambda e: None,
+            on_turn_prepared=prepared_cursors.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    assert prompt_sent.wait(2.0)
+    assert len(prepared_cursors) == 1
+    assert prepared_cursors[0]["conversation_id"] == conv_id
+    assert prepared_cursors[0]["effective_model"] == "gemini-4-neon-high"
+    assert prepared_cursors[0]["transcript_offset"] == 0
+    worker.cancel_turn(force=True)
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+
+    res = box["res"]
+    assert res["status"] == "cancelled"
+    usage = res["usage"]
+    assert usage["input_tokens"] == 45_000
+    assert usage["cache_read_tokens"] == 30_000
+    assert usage["output_tokens"] == 500
+    assert usage["thinking_tokens"] == 50
+    assert usage["model_calls"] == 2
+    assert usage["avg_ttft_ms"] == 750
+    assert usage["ttft_samples"] == 1
+    assert usage["estimated_cost_usd"] > 0
+    assert usage["model_breakdown"][0]["calls"] == 2
 
 
 def test_models_sync_prunes_stale_prefers_acp_and_filters_legacy_safely(tmp_path, monkeypatch):

@@ -210,7 +210,8 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
   const generationMs = Math.max(0, Math.round(usage.generation_ms ?? 0))
   const avgTtftMs = Math.max(0, Math.round(usage.avg_ttft_ms ?? 0))
   const ttftSamples = Math.max(0, Math.round(usage.ttft_samples ?? 0))
-  if (!rawIn && !totalOut && !thinking && !cached && !cacheWrite) return null
+  const hasTokens = Boolean(rawIn || totalOut || thinking || cached || cacheWrite)
+  if (!hasTokens && !modelCalls && !avgTtftMs) return null
 
   const totalIn = (cached + cacheWrite) > rawIn ? rawIn + cached + cacheWrite : rawIn
   const freshIn = Math.max(0, totalIn - cached - cacheWrite)
@@ -223,11 +224,11 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
     : null
   const breakdown = Array.isArray(usage.model_breakdown) ? usage.model_breakdown : []
 
-  const parts = [
-    `${formatCompactTokens(totalIn)} in`,
-    `${formatCompactTokens(totalOut)} out`,
-  ]
-  if (totalIn > 0 && cached > 0) parts.push(`缓存 ${hitPct}%`)
+  const parts: string[] = []
+  if (hasTokens) {
+    parts.push(`${formatCompactTokens(totalIn)} in`, `${formatCompactTokens(totalOut)} out`)
+    if (totalIn > 0 && cached > 0) parts.push(`缓存 ${hitPct}%`)
+  }
   if (modelCalls > 0) parts.push(`${modelCalls} 次调用`)
   if (avgTtftMs > 0) parts.push(`首字均值 ${formatTtftMs(avgTtftMs)}`)
   if (tokPerSec !== null) parts.push(`${tokPerSec >= 100 ? Math.round(tokPerSec) : tokPerSec.toFixed(1)} tok/s`)
@@ -255,9 +256,9 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
   })()
 
   const titleParts = [
-    `总输入 ${totalIn.toLocaleString('en-US')}${cached > 0 || cacheWrite > 0 ? `（${inBreakdown}）` : ''}`,
-    `输出 ${totalOut.toLocaleString('en-US')}`,
-    totalIn > 0 && cached > 0 ? `缓存命中率 ${((cached / totalIn) * 100).toFixed(1)}%` : null,
+    hasTokens ? `总输入 ${totalIn.toLocaleString('en-US')}${cached > 0 || cacheWrite > 0 ? `（${inBreakdown}）` : ''}` : null,
+    hasTokens ? `输出 ${totalOut.toLocaleString('en-US')}` : null,
+    hasTokens && totalIn > 0 && cached > 0 ? `缓存命中率 ${((cached / totalIn) * 100).toFixed(1)}%` : null,
     modelCalls > 0 ? `模型调用 ${modelCalls} 次` : null,
     avgTtftMs > 0
       ? `首字平均时间 ${formatTtftMs(avgTtftMs)}${ttftSamples > 1 ? `（${ttftSamples} 次调用平均）` : ''}`

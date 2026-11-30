@@ -1488,3 +1488,79 @@ def test_session_update_normalizer_tracks_average_ttft_across_calls_and_skips_wa
     assert norm.avg_ttft_ms == 1000
 
 
+def test_prompt_outcome_watcher_cursor_export_and_from_cursor_recovery(tmp_path):
+    import json
+    import sqlite3
+
+    app_data = tmp_path / "antigravity-cli"
+    cid = "11111111-1111-1111-1111-111111111111"
+    sub_cid = "22222222-2222-2222-2222-222222222222"
+
+    (app_data / "conversations").mkdir(parents=True)
+    conv_db = app_data / "conversations" / f"{cid}.db"
+    c = sqlite3.connect(conv_db)
+    c.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+    c.execute("INSERT INTO steps VALUES (0, 15, ?)", (b"prior",))
+    c.commit()
+
+    sum_db = app_data / "conversation_summaries.db"
+    sc = sqlite3.connect(sum_db)
+    sc.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)")
+    sc.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (sub_cid, cid))
+    sc.commit()
+    sc.close()
+
+    parent_log = app_data / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    parent_log.parent.mkdir(parents=True)
+    parent_log.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "step_index": 0, "model": "gemini-4-neon", "input_tokens": 999, "output_tokens": 99}) + "\n",
+        encoding="utf-8",
+    )
+
+    sub_log = app_data / "brain" / sub_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_log.parent.mkdir(parents=True)
+    sub_log.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "step_index": 0, "model": "gemini-3.8-flash", "input_tokens": 888, "output_tokens": 88}) + "\n",
+        encoding="utf-8",
+    )
+
+    watcher = proto.PromptOutcomeWatcher(app_data, cid)
+    watcher.prepare()
+    cursor = watcher.export_cursor()
+    assert cursor["conversation_id"] == cid
+    assert cursor["turn_start_index"] == 0
+    assert cursor["transcript_offset"] == parent_log.stat().st_size
+    assert cursor["descendant_offsets"][sub_cid] == sub_log.stat().st_size
+
+    # Append post-restart/post-dispatch steps for the active turn only.
+    c.execute("INSERT INTO steps VALUES (1, 15, ?)", (b"turn-step-1",))
+    c.execute("INSERT INTO steps VALUES (2, 15, ?)", (b"turn-step-2",))
+    c.commit()
+    c.close()
+
+    with parent_log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-4-neon",
+            "input_tokens": 100, "cache_read_tokens": 400, "output_tokens": 25, "thinking_tokens": 5,
+        }) + "\n")
+    with sub_log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-3.8-flash",
+            "input_tokens": 50, "cache_read_tokens": 150, "output_tokens": 15, "thinking_tokens": 0,
+        }) + "\n")
+
+    restored = proto.PromptOutcomeWatcher.from_cursor(app_data, cursor)
+    assert restored is not None
+    assert restored.turn_model_metrics() == (2, 0)
+    p_steps = restored.turn_step_usages()
+    s_steps = restored.turn_subagent_step_usages()
+    assert len(p_steps) == 1 and p_steps[0]["input_tokens"] == 100 and p_steps[0]["cache_read_tokens"] == 400
+    assert len(s_steps) == 1 and s_steps[0]["input_tokens"] == 50 and s_steps[0]["role"] == "subagent"
+
+    # Reject invalid / traversal conversation IDs.
+    assert proto.PromptOutcomeWatcher.from_cursor(app_data, {"conversation_id": "../escape"}) is None
+    assert proto.PromptOutcomeWatcher.from_cursor(app_data, {"conversation_id": ""}) is None
+    assert proto.PromptOutcomeWatcher.from_cursor(app_data, "not-a-dict") is None  # type: ignore[arg-type]
+
+
+
