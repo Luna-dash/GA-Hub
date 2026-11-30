@@ -71,7 +71,9 @@ POST_SETTLE_COMMAND_HOLD_TIMEOUT = 1800.0
 SCHEDULE_WAIT_GRACE = 120.0
 MAX_BACKGROUND_WAIT_TIMEOUT = 14400.0
 DISK_PROGRESS_POLL_INTERVAL = 1.0
-WAIT_HEARTBEAT_INITIAL_DELAY = 3.0
+WAIT_HEARTBEAT_INITIAL_DELAY = 60.0
+WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD = 60.0
+WAIT_HEARTBEAT_SCHEDULE_EARLY_DELAY = 3.0
 WAIT_HEARTBEAT_INTERVAL = 30.0
 APPROVAL_TIMEOUT = 900.0
 INIT_TIMEOUT = 120.0
@@ -101,6 +103,18 @@ def _compute_background_timeout(
     return budget
 
 
+def _format_elapsed_cn(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        minutes, rem = divmod(sec, 60)
+        return f"{minutes} 分 {rem} 秒" if rem else f"{minutes} 分钟"
+    hours, rem = divmod(sec, 3600)
+    minutes = rem // 60
+    return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+
+
 def _format_wait_heartbeat(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, now_mono: float) -> str:
     summary = turn.normalizer.scheduled_wait_summary(now_mono)
     if summary:
@@ -110,10 +124,10 @@ def _format_wait_heartbeat(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot
         if rem > 0:
             return f"正在等待后台定时检查（预计剩余约 {rem}s）"
         return "正在等待后台定时检查唤醒"
-    elapsed = max(0, int(round(now_mono - turn.last_progress_at)))
+    elapsed_label = _format_elapsed_cn(int(round(now_mono - turn.last_progress_at)))
     if disk_state.has_running_tasks:
-        return f"后台任务运行中（{disk_state.running_task_count} 项，已静默 {elapsed}s）"
-    return f"正在等待后台工具执行（已等待 {elapsed}s）"
+        return f"后台任务运行中（{disk_state.running_task_count} 项，已静默 {elapsed_label}）"
+    return f"正在等待后台工具执行（已等待 {elapsed_label}）"
 
 
 def _wait_heartbeat_meta(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, now_mono: float) -> tuple[str, float | None]:
@@ -128,20 +142,44 @@ def _wait_heartbeat_meta(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, 
     return "tool", None
 
 
+def _wait_heartbeat_initial_delay(
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+) -> tuple[float, bool]:
+    base_delay = max(0.0, float(WAIT_HEARTBEAT_INITIAL_DELAY))
+    long_threshold = max(0.0, float(WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD))
+    early_delay = min(base_delay, max(0.0, float(WAIT_HEARTBEAT_SCHEDULE_EARLY_DELAY)))
+    schedule_durations = [
+        v
+        for v in (
+            turn.normalizer.max_schedule_wait_duration(now_mono),
+            disk_state.wait_duration_seconds,
+            disk_state.wait_remaining_seconds,
+        )
+        if v is not None
+    ]
+    if schedule_durations and max(schedule_durations) > long_threshold:
+        return early_delay, True
+    return base_delay, False
+
+
 def _emit_wait_heartbeat_if_due(
     turn: "_ActiveTurn",
     disk_state: DiskActivitySnapshot,
     now_mono: float,
     last_heartbeat: float,
 ) -> float:
-    initial_delay = min(float(WAIT_HEARTBEAT_INTERVAL), float(WAIT_HEARTBEAT_INITIAL_DELAY))
     with turn.event_lock:
         has_active_hb = turn.normalizer._wait_heartbeat_idx is not None
+        initial_delay, is_long_schedule = _wait_heartbeat_initial_delay(turn, disk_state, now_mono)
+        last_ref = getattr(turn, "last_acp_activity", turn.last_progress_at) if is_long_schedule else turn.last_progress_at
+        idle_for = now_mono - last_ref
         if not has_active_hb:
-            if now_mono - turn.last_progress_at < initial_delay:
+            if idle_for < initial_delay:
                 return last_heartbeat
         elif (
-            now_mono - turn.last_progress_at < WAIT_HEARTBEAT_INTERVAL
+            idle_for < WAIT_HEARTBEAT_INTERVAL
             or now_mono - last_heartbeat < WAIT_HEARTBEAT_INTERVAL
         ):
             return last_heartbeat
@@ -153,6 +191,20 @@ def _emit_wait_heartbeat_if_due(
         except Exception:
             log.debug("Failed to deliver Agy wait heartbeat", exc_info=True)
     return now_mono
+
+
+def _wait_heartbeat_wake_step(
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+) -> float:
+    with turn.event_lock:
+        if turn.normalizer._wait_heartbeat_idx is not None:
+            return max(0.02, float(WAIT_HEARTBEAT_INTERVAL))
+        initial_delay, is_long_schedule = _wait_heartbeat_initial_delay(turn, disk_state, now_mono)
+        last_ref = getattr(turn, "last_acp_activity", turn.last_progress_at) if is_long_schedule else turn.last_progress_at
+        idle_for = now_mono - last_ref
+        return max(0.02, initial_delay - idle_for)
 
 
 def _close_wait_heartbeat_if_active(turn: "_ActiveTurn") -> None:
@@ -427,6 +479,7 @@ class _ActiveTurn:
         self.read_repair = ReadRepair()
         now = time.monotonic()
         self.last_activity = now
+        self.last_acp_activity = now
         self.last_progress_at = now
         self.cancelled = False
         self.force_cancelled = False
@@ -449,6 +502,7 @@ class _ActiveTurn:
     def touch(self) -> None:
         now = time.monotonic()
         self.last_activity = now
+        self.last_acp_activity = now
         self.last_progress_at = now
         self.wake_event.set()
 
@@ -1631,8 +1685,7 @@ class AgySessionWorker:
                             last_heartbeat,
                         )
                         remaining = wait_budget - silent_tool
-                        initial_delay = min(float(WAIT_HEARTBEAT_INTERVAL), float(WAIT_HEARTBEAT_INITIAL_DELAY))
-                        wake_step = initial_delay if turn.normalizer._wait_heartbeat_idx is None else float(WAIT_HEARTBEAT_INTERVAL)
+                        wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                         turn.wake_event.wait(min(1.0, DISK_PROGRESS_POLL_INTERVAL, wake_step, max(0.02, remaining)))
                         continue
                     _close_wait_heartbeat_if_active(turn)
@@ -1738,8 +1791,7 @@ class AgySessionWorker:
                             now_mono,
                             last_heartbeat,
                         )
-                        initial_delay = min(float(WAIT_HEARTBEAT_INTERVAL), float(WAIT_HEARTBEAT_INITIAL_DELAY))
-                        wake_step = initial_delay if turn.normalizer._wait_heartbeat_idx is None else float(WAIT_HEARTBEAT_INTERVAL)
+                        wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                         wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
                     else:
                         _close_wait_heartbeat_if_active(turn)

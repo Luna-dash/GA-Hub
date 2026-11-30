@@ -12,12 +12,17 @@ export type AntiEvent =
   | (Omit<components['schemas']['AntiMessageDelta'], 'step'> & { step?: Step | null })
   | (Omit<components['schemas']['AntiStepUpdate'], 'step'> & { step: Step })
 
+export const WAIT_BANNER_TOOL_DELAY_MS = 60_000
+export const WAIT_BANNER_SLOW_START_DELAY_MS = 20_000
+
 export interface AntiLiveWaitState {
   kind: 'schedule' | 'task' | 'tool' | 'queued'
   title: string
   detail: string
   waitUntilMs: number | null
   source: 'heartbeat' | 'tool' | 'run'
+  key?: string
+  promoteAfterMs?: number
 }
 
 type TimelineStep = Omit<Step, 'text_delta'> & { description: string; image_path?: string | null }
@@ -115,6 +120,7 @@ function collectEvents(events: AntiEvent[] = []) {
 
 function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
   const tool = (step.tool || '').trim().toLowerCase()
+  const key = `tool:${step.index}`
   if (tool.includes('schedule')) {
     return {
       kind: 'schedule',
@@ -122,6 +128,8 @@ function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
       detail: step.detail?.trim() || '等待后台定时器唤醒…',
       waitUntilMs: null,
       source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
     }
   }
   if (tool.includes('subagent')) {
@@ -131,6 +139,8 @@ function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
       detail: step.detail?.trim() || '子智能体正在执行后台任务…',
       waitUntilMs: null,
       source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
     }
   }
   if (tool.includes('run_command') || tool.includes('command_status') || step.kind === 'execute' || Boolean(step.command)) {
@@ -140,6 +150,8 @@ function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
       detail: step.command?.trim() || step.detail?.trim() || '等待命令执行完成…',
       waitUntilMs: null,
       source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
     }
   }
   return null
@@ -169,10 +181,12 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
       detail: step.detail?.trim() || '正在等待后台任务完成…',
       waitUntilMs,
       source: 'heartbeat',
+      key: `heartbeat:${step.index}`,
+      promoteAfterMs: 0,
     }
   }
 
-  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming, surface it cleanly.
+  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming, track it (promoted to foreground only after threshold).
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const step = steps[i]
     if (step.tool === 'agy_wait') continue
@@ -183,6 +197,48 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
       return classifyWaitTool(step)
     }
   }
+  return null
+}
+
+export function usePromotedWaitState(
+  wait: AntiLiveWaitState | null,
+  startedAtMs?: number | null,
+): AntiLiveWaitState | null {
+  const waitKey = wait ? (wait.key ?? `${wait.source}:${wait.kind}`) : null
+  const thresholdMs = wait ? Math.max(0, wait.promoteAfterMs ?? 0) : 0
+  const stableStartedAtMs =
+    typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) ? startedAtMs : null
+
+  const [promotedKey, setPromotedKey] = useState<string | null>(() => {
+    if (!waitKey) return null
+    if (thresholdMs <= 0) return waitKey
+    if (stableStartedAtMs !== null && Date.now() - stableStartedAtMs >= thresholdMs) return waitKey
+    return null
+  })
+
+  useEffect(() => {
+    if (!waitKey) {
+      setPromotedKey(null)
+      return
+    }
+    const elapsedMs = stableStartedAtMs !== null ? Math.max(0, Date.now() - stableStartedAtMs) : 0
+    const remainingMs = thresholdMs <= 0
+      ? 0
+      : stableStartedAtMs !== null
+        ? Math.min(thresholdMs, Math.max(0, thresholdMs - elapsedMs))
+        : thresholdMs
+    if (remainingMs <= 0) {
+      setPromotedKey(waitKey)
+      return
+    }
+    setPromotedKey(prev => (prev === waitKey ? prev : null))
+    const timer = window.setTimeout(() => setPromotedKey(waitKey), remainingMs)
+    return () => window.clearTimeout(timer)
+  }, [waitKey, thresholdMs, stableStartedAtMs])
+
+  if (!wait || !waitKey) return null
+  if (thresholdMs <= 0 || promotedKey === waitKey) return wait
+  if (stableStartedAtMs !== null && Date.now() - stableStartedAtMs >= thresholdMs) return wait
   return null
 }
 
@@ -247,7 +303,7 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
-  children: (partial: string, progressMessages: string[], liveWait: AntiLiveWaitState | null) => ReactNode
+  children: (partial: string, progressMessages: string[], liveWait: AntiLiveWaitState | null, awaitingFirstActivity: boolean) => ReactNode
 }) {
   const [open, setOpen] = useState(false)
   const [collapseVersion, setCollapseVersion] = useState(0)
@@ -355,10 +411,22 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     if (active || startedLive) onEventsChangedRef.current()
   }, [events, active, startedLive])
   const { steps, partial, progressMessages } = useMemo(() => collectEvents(events), [events])
-  const liveWait = useMemo(() => (active ? deriveLiveWaitState(steps) : null), [active, steps])
+  const rawLiveWait = useMemo(() => (active ? deriveLiveWaitState(steps) : null), [active, steps])
   useEffect(() => {
-    onWaitStateChangeRef.current?.(liveWait)
-  }, [liveWait])
+    onWaitStateChangeRef.current?.(rawLiveWait)
+  }, [rawLiveWait])
+  const promotedLiveWait = usePromotedWaitState(rawLiveWait)
+  const foregroundLiveWait = useMemo(
+    () => (promotedLiveWait ? { ...promotedLiveWait, promoteAfterMs: 0 } : null),
+    [promotedLiveWait],
+  )
+  const awaitingFirstActivity = Boolean(
+    active
+    && (!isPending || streamEvents.length > 0)
+    && steps.length === 0
+    && !partial.trim()
+    && progressMessages.length === 0,
+  )
   const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
   const latest = visibleSteps.at(-1)
 
@@ -367,7 +435,7 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
         <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
         <span className="shrink-0 whitespace-nowrap">{open ? '收起任务过程' : '查看任务过程'}</span>
-        {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : liveWait ? liveWait.title : '等待步骤事件…'}</span>}
+        {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : foregroundLiveWait ? foregroundLiveWait.title : '等待步骤事件…'}</span>}
         {visibleSteps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {visibleSteps.length} 步</span>}
         {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', visibleSteps.length === 0 && 'ml-auto')} />}
       </summary>
@@ -467,6 +535,6 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     </details>
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {children(partial, progressMessages, liveWait)}
+    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity)}
   </>
 }

@@ -4,7 +4,7 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, type AntiEvent, type AntiLiveWaitState } from './AntiTaskProgress'
+import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiEvent, type AntiLiveWaitState } from './AntiTaskProgress'
 import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
@@ -282,33 +282,43 @@ function formatDuration(milliseconds: number): string {
     : `${minutes}:${String(rest).padStart(2, '0')}`
 }
 
-function AntiLiveWaitBanner({ wait }: { wait: AntiLiveWaitState }) {
+function AntiLiveWaitBanner({
+  wait,
+  startedMs,
+}: {
+  wait: AntiLiveWaitState | null
+  startedMs?: number | null
+}) {
+  const promoted = usePromotedWaitState(wait, wait?.source === 'run' ? startedMs : null)
   const [now, setNow] = useState(Date.now)
-  const hasDeadline = typeof wait.waitUntilMs === 'number' && Number.isFinite(wait.waitUntilMs)
+  const waitUntilMs = promoted?.waitUntilMs ?? null
+  const hasDeadline = typeof waitUntilMs === 'number' && Number.isFinite(waitUntilMs)
   useEffect(() => {
     if (!hasDeadline) return
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [hasDeadline, wait.waitUntilMs])
+  }, [hasDeadline, waitUntilMs])
 
-  const remainingLabel = hasDeadline && wait.waitUntilMs !== null
-    ? (wait.waitUntilMs > now ? `预计剩余 ${formatDuration(wait.waitUntilMs - now)}` : '即将到期唤醒')
+  if (!promoted) return null
+
+  const remainingLabel = hasDeadline && waitUntilMs !== null
+    ? (waitUntilMs > now ? `预计剩余 ${formatDuration(waitUntilMs - now)}` : '即将到期唤醒')
     : null
 
   return (
     <div
-      data-anti-live-wait-banner={wait.kind}
+      data-anti-live-wait-banner={promoted.kind}
       role="status"
       className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/20 px-3 py-2 text-xs text-ink"
     >
       <span className="inline-flex min-w-0 flex-1 items-center gap-2">
         <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
         <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />
-        <span className="shrink-0 font-medium text-ink">{wait.title}</span>
-        {wait.detail && (
-          <span className="min-w-0 truncate text-ink-muted" title={wait.detail}>
-            · {wait.detail}
+        <span className="shrink-0 font-medium text-ink">{promoted.title}</span>
+        {promoted.detail && (
+          <span className="min-w-0 truncate text-ink-muted" title={promoted.detail}>
+            · {promoted.detail}
           </span>
         )}
       </span>
@@ -1686,7 +1696,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                               void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
                             }}
                           >
-                            {(partial, liveProgressMessages, liveWait) => {
+                            {(partial, liveProgressMessages, liveWait, awaitingFirstActivity) => {
                               const persistedProgress = displayRun.progress_messages ?? []
                               const liveTrailing = isRunActive && partial.trim() ? partial : ''
                               const progressMessages = isRunActive
@@ -1702,12 +1712,38 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                                 : liveWait
                                   ? liveWait
                                   : displayRun.status === 'queued'
-                                    ? { kind: 'queued', title: '排队等待执行', detail: '等待前序任务完成后自动开始', waitUntilMs: null, source: 'run' }
+                                    ? {
+                                        kind: 'queued',
+                                        title: '排队等待执行',
+                                        detail: '等待前序任务完成后自动开始',
+                                        waitUntilMs: null,
+                                        source: 'run',
+                                        key: 'run:queued',
+                                        promoteAfterMs: 0,
+                                      }
                                     : displayRun.status === 'submitting'
-                                      ? { kind: 'queued', title: '正在启动任务', detail: '正在连接并派发请求至 Agy…', waitUntilMs: null, source: 'run' }
-                                      : null
+                                      ? {
+                                          kind: 'queued',
+                                          title: '任务启动偏慢',
+                                          detail: '正在连接并派发请求至 Agy…',
+                                          waitUntilMs: null,
+                                          source: 'run',
+                                          key: 'run:submitting',
+                                          promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
+                                        }
+                                      : displayRun.status === 'running' && awaitingFirstActivity
+                                        ? {
+                                            kind: 'queued',
+                                            title: '响应启动偏慢',
+                                            detail: '正在连接 Agy 或等待模型首字响应…',
+                                            waitUntilMs: null,
+                                            source: 'run',
+                                            key: 'run:starting',
+                                            promoteAfterMs: WAIT_BANNER_SLOW_START_DELAY_MS,
+                                          }
+                                        : null
                               return <>
-                                {bannerWait && <AntiLiveWaitBanner wait={bannerWait} />}
+                                <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} />
                                 {hasProgress && (
                                   <section
                                     data-anti-progress-outputs

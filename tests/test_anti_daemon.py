@@ -4000,6 +4000,7 @@ def test_schedule_wait_survives_inactivity_and_holds_post_settle(tmp_path, monke
     monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 0.18)
     monkeypatch.setattr(agy_runtime, "SCHEDULE_WAIT_GRACE", 0.25)
     monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.04)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 0.05)
     monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 0.08)
 
     mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
@@ -4296,4 +4297,120 @@ def test_wait_heartbeat_fast_initial_delay_and_immediate_close(tmp_path, monkeyp
     ]
     assert done_hbs
     mgr.shutdown()
+
+
+def test_wait_heartbeat_tiered_thresholds_long_schedule_vs_short_wait(tmp_path):
+    from server.services import agy_protocol
+
+    assert agy_runtime.WAIT_HEARTBEAT_INITIAL_DELAY == 60.0
+    assert agy_runtime.WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD == 60.0
+    assert agy_runtime.WAIT_HEARTBEAT_SCHEDULE_EARLY_DELAY == 3.0
+    assert agy_runtime.WAIT_HEARTBEAT_INTERVAL == 30.0
+
+    assert agy_runtime._format_elapsed_cn(15) == "15s"
+    assert agy_runtime._format_elapsed_cn(60) == "1 分钟"
+    assert agy_runtime._format_elapsed_cn(75) == "1 分 15 秒"
+    assert agy_runtime._format_elapsed_cn(3600) == "1 小时"
+    assert agy_runtime._format_elapsed_cn(3900) == "1 小时 5 分"
+
+    events: list[dict] = []
+    turn = agy_runtime._ActiveTurn("r-tier", "accept-edits", "auto", tmp_path, [tmp_path], events.append)
+    clock = [1000.0]
+    turn.normalizer = agy_protocol.SessionUpdateNormalizer(clock=lambda: clock[0])
+    turn.last_activity = 1000.0
+    turn.last_acp_activity = 1000.0
+    turn.last_progress_at = 1000.0
+    empty_disk = agy_protocol.DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+
+    # 1. Normal command (even with NotificationTimeoutSeconds=300) stays quiet below 60s and emits at 60s.
+    turn.normalizer.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-cmd",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "in_progress",
+        "rawInput": {"CommandLine": "npm run build", "NotificationTimeoutSeconds": 300},
+    })
+    assert agy_runtime._wait_heartbeat_initial_delay(turn, empty_disk, 1005.0) == (60.0, False)
+    assert agy_runtime._wait_heartbeat_wake_step(turn, empty_disk, 1010.0) == pytest.approx(50.0)
+    last_hb = agy_runtime._emit_wait_heartbeat_if_due(turn, empty_disk, 1059.0, 1000.0)
+    assert last_hb == 1000.0
+    assert events == []
+
+    # 2. Boundary explicit schedule == 60s does NOT promote early (strictly > 60s required).
+    clock[0] = 1010.0
+    turn.last_progress_at = 1010.0
+    turn.last_acp_activity = 1010.0
+    turn.normalizer.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-60",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "in_progress",
+        "rawInput": {"DurationSeconds": "60"},
+    })
+    turn.normalizer.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sched-60",
+        "status": "completed",
+    })
+    assert agy_runtime._wait_heartbeat_initial_delay(turn, empty_disk, 1015.0) == (60.0, False)
+    last_hb = agy_runtime._emit_wait_heartbeat_if_due(turn, empty_disk, 1015.0, 1010.0)
+    assert events == []
+
+    # Clear boundary schedule via manage_task, advance normal command past 60s -> emits with minute text.
+    turn.normalizer.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-manage-clear",
+        "kind": "other",
+        "title": "Run manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "status", "TaskId": "t-1"},
+    })
+    events.clear()
+    clock[0] = 1070.0
+    turn.normalizer._scheduled_waits.clear()
+    last_hb = agy_runtime._emit_wait_heartbeat_if_due(turn, empty_disk, 1070.0, 1010.0)
+    assert last_hb == 1070.0
+    assert len(events) == 1
+    assert events[0]["step"]["tool"] == "agy_wait"
+    assert "1 分钟" in events[0]["step"]["detail"]
+
+    # 3. Explicit long schedule (> 60s) emits after 3s of ACP quiet even when disk logs bump last_progress_at.
+    events2: list[dict] = []
+    turn2 = agy_runtime._ActiveTurn("r-tier-long", "accept-edits", "auto", tmp_path, [tmp_path], events2.append)
+    clock2 = [2000.0]
+    turn2.normalizer = agy_protocol.SessionUpdateNormalizer(clock=lambda: clock2[0])
+    turn2.last_activity = 2000.0
+    turn2.last_acp_activity = 2000.0
+    turn2.last_progress_at = 2002.5  # Recent disk log activity
+    turn2.normalizer.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-long",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "in_progress",
+        "rawInput": {"DurationSeconds": "120"},
+    })
+    turn2.normalizer.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sched-long",
+        "status": "completed",
+    })
+    disk_timer = agy_protocol.DiskActivitySnapshot(
+        progressed=True,
+        has_running_tasks=True,
+        wait_remaining_seconds=117.0,
+        running_task_count=1,
+        wait_duration_seconds=120.0,
+    )
+    assert agy_runtime._wait_heartbeat_initial_delay(turn2, disk_timer, 2002.9) == (3.0, True)
+    assert agy_runtime._emit_wait_heartbeat_if_due(turn2, disk_timer, 2002.9, 2000.0) == 2000.0
+    assert events2 == []
+
+    clock2[0] = 2003.1
+    assert agy_runtime._emit_wait_heartbeat_if_due(turn2, disk_timer, 2003.1, 2000.0) == 2003.1
+    assert len(events2) == 1
+    assert events2[0]["step"]["tool"] == "agy_wait"
+    assert events2[0]["step"]["wait_kind"] == "schedule"
 

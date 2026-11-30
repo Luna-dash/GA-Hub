@@ -475,4 +475,117 @@ describe('AntiTaskProgress SSE stability', () => {
       expect(host.querySelector('[data-testid="reply"]')?.textContent).toBe('定时检查已完成，继续执行。')
     })
   })
+
+  it('keeps tool/command wait banners hidden below 60s while preserving summary and healthyWaitState, then promotes at 60s', async () => {
+    vi.useFakeTimers()
+    try {
+      FakeEventSource.instances = []
+      const reportedRawWaits: Array<string | null> = []
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <AntiTaskProgress
+              active
+              runKey="sid-1/run-tool-threshold"
+              streamUrl="/api/anti/sessions/sid-1/runs/run-tool-threshold/events/stream"
+              loadEvents={() => Promise.resolve([])}
+              onEventsChanged={() => {}}
+              onWaitStateChange={(w) => reportedRawWaits.push(w ? `${w.source}:${w.kind}` : null)}
+            >
+              {(partial, _progressMessages, liveWait) => (
+                <div>
+                  {liveWait && <div data-testid="outside-wait">{liveWait.title}</div>}
+                  <div data-testid="reply">{partial}</div>
+                </div>
+              )}
+            </AntiTaskProgress>
+          </QueryClientProvider>,
+        )
+        await Promise.resolve()
+      })
+
+      const source = FakeEventSource.instances[0]
+      await act(async () => {
+        source.onopen?.()
+        source.emit('step.update', {
+          seq: 1,
+          type: 'step.update',
+          step: {
+            index: 0,
+            kind: 'tool_call',
+            tool: 'run_command',
+            state: 'ACTIVE',
+            command: 'npm test',
+          },
+        })
+        await vi.advanceTimersByTimeAsync(100)
+      })
+
+      // Folded summary and raw healthyWaitState update immediately, while foreground banner stays hidden.
+      expect(host.querySelector('summary')?.textContent).toContain('运行命令')
+      expect(reportedRawWaits.at(-1)).toBe('tool:tool')
+      expect(host.querySelector('[data-testid="outside-wait"]')).toBeNull()
+
+      // Streaming terminal output updates on the same step must NOT reset the 60s threshold timer.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000)
+        source.emit('step.update', {
+          seq: 2,
+          type: 'step.update',
+          step: {
+            index: 0,
+            kind: 'tool_call',
+            tool: 'run_command',
+            state: 'ACTIVE',
+            command: 'npm test',
+            output: 'still running...',
+          },
+        })
+        await vi.advanceTimersByTimeAsync(29_500)
+      })
+      expect(host.querySelector('[data-testid="outside-wait"]')).toBeNull()
+
+      // Reaching continuous 60s promotes the tool wait banner to foreground.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(host.querySelector('[data-testid="outside-wait"]')?.textContent).toBe('正在执行命令')
+
+      // Switching directly to a new subagent step resets the foreground dwell threshold.
+      await act(async () => {
+        source.emit('step.update', {
+          seq: 3,
+          type: 'step.update',
+          step: { index: 0, kind: 'tool_call', tool: 'run_command', state: 'DONE', command: 'npm test' },
+        })
+        source.emit('step.update', {
+          seq: 4,
+          type: 'step.update',
+          step: { index: 1, kind: 'tool_call', tool: 'invoke_subagent', state: 'ACTIVE' },
+        })
+        await vi.advanceTimersByTimeAsync(100)
+      })
+      expect(host.querySelector('summary')?.textContent).toContain('子智能体')
+      expect(host.querySelector('[data-testid="outside-wait"]')).toBeNull()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_500)
+      })
+      expect(host.querySelector('[data-testid="outside-wait"]')?.textContent).toBe('等待子智能体返回')
+
+      // Completing the step clears the banner immediately.
+      await act(async () => {
+        source.emit('step.update', {
+          seq: 5,
+          type: 'step.update',
+          step: { index: 1, kind: 'tool_call', tool: 'invoke_subagent', state: 'DONE' },
+        })
+        await vi.advanceTimersByTimeAsync(100)
+      })
+      expect(host.querySelector('[data-testid="outside-wait"]')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

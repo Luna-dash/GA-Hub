@@ -1190,6 +1190,7 @@ def test_scheduled_wait_and_notification_timeout_normalizer():
     assert norm.has_active_scheduled_wait() is True
     assert norm.has_outliving_background_work() is True
     assert norm.next_wait_deadline() == 220.0
+    assert norm.max_schedule_wait_duration() == 120.0
     assert "120s" in (norm.scheduled_wait_summary() or "")
 
     # Heartbeat reuses a single synthetic index and closes when agent resumes or turn finishes.
@@ -1242,12 +1243,73 @@ def test_scheduled_wait_and_notification_timeout_normalizer():
         "rawInput": {"CommandLine": "pytest", "NotificationTimeoutSeconds": 300},
     })
     assert norm.next_wait_deadline() == 500.0
+    assert norm.max_schedule_wait_duration() is None
     norm.normalize({
         "sessionUpdate": "tool_call_update",
         "toolCallId": "tc-cmd-1",
         "status": "completed",
     })
     assert norm.next_wait_deadline() is None
+
+
+def test_max_schedule_wait_duration_requires_explicit_args_and_disk_timer_tracks_duration(tmp_path):
+    import json
+
+    now = [100.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: now[0])
+
+    # Un-explicit streaming `schedule` tool_call before rawInput arrives must NOT claim an explicit long duration.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-stream",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "in_progress",
+    })
+    assert norm.has_active_scheduled_wait(now[0]) is True
+    assert norm.max_schedule_wait_duration(now[0]) is None
+
+    # Short explicit schedule <= 60s reports its exact duration; > 60s overrides with explicit duration.
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-sched-stream",
+        "status": "in_progress",
+        "rawInput": {"DurationSeconds": "30"},
+    })
+    assert norm.max_schedule_wait_duration(now[0]) == 30.0
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-cron",
+        "kind": "other",
+        "title": "Run schedule",
+        "status": "in_progress",
+        "rawInput": {"CronExpression": "*/5 * * * *"},
+    })
+    assert norm.max_schedule_wait_duration(now[0]) == 1800.0
+
+    # Disk timer entry records declared window into DiskActivitySnapshot.wait_duration_seconds.
+    app_dir = tmp_path / "antigravity-cli"
+    root = "sess-disk-dur"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+    wall = [1_764_000_010.0]
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+    transcript.write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-1\nTask Description: Timer: 180s, Prompt: recheck",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    snap = tracker.poll()
+    assert snap.has_running_tasks is True
+    assert snap.wait_duration_seconds == 180.0
 
 
 def test_disk_task_activity_tracker_progress_and_timers(tmp_path):

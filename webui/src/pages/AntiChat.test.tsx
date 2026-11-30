@@ -4463,3 +4463,124 @@ it('renders call and TTFT usage stats on cancelled Agy runs', async () => {
     vi.unstubAllGlobals()
   }
 })
+
+it('suppresses wait banners for fresh starts and short commands, surfaces queued immediately, and promotes slow starts at 20s', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (data: unknown, status = 200) => ({
+    ok: status < 400,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  const session = { id: 's-wait-tier', title: '分级等待会话', project: 'demo', workspace: 'D:/demo', has_conversation: false }
+  let activeRun: Record<string, unknown> = {
+    id: 'run-tier-1',
+    prompt: '执行短命令',
+    status: 'running',
+    started_at: new Date().toISOString(),
+    model: 'claude-sonnet-4',
+    mode: 'accept-edits',
+    permission_mode: 'auto',
+  }
+  let runEvents: AntiEvent[] = [
+    {
+      seq: 1,
+      type: 'step.update',
+      step: { index: 0, kind: 'tool_call', tool: 'run_command', state: 'ACTIVE', command: 'git status' },
+    },
+  ]
+
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'p-1', profiles: [{ id: 'p-1', name: '主力', has_credentials: true, auth_state: 'authenticated' }] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs`) return Promise.resolve(reply([activeRun]))
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}`) return Promise.resolve(reply(activeRun))
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}/events`) return Promise.resolve(reply(runEvents))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path === '/api/anti/models') return Promise.resolve(reply({ items: [{ id: 'claude-sonnet-4', name: 'Claude Sonnet 4', family: 'claude' }] }))
+    if (path === '/api/anti/models/config') return Promise.resolve(reply({ orchestrator_presets: [], hidden_models: [] }))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+
+    // 1. Fresh running run with active short command -> summary visible, foreground banner suppressed.
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-turn="0"] summary')?.textContent).toContain('运行命令')
+    })
+    expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
+
+    // 2. Queued run -> foreground banner renders immediately.
+    activeRun = { ...activeRun, status: 'queued' }
+    runEvents = []
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-live', session.id, activeRun.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-run-events', `${session.id}/${activeRun.id}`] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector('[data-anti-live-wait-banner="queued"]')
+      expect(banner?.textContent).toContain('排队等待执行')
+    })
+
+    // 3. Fresh submitting run (<20s) -> foreground banner suppressed.
+    activeRun = { ...activeRun, status: 'submitting', started_at: new Date().toISOString() }
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-live', session.id, activeRun.id] })
+    })
+    await flush()
+    expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
+
+    // 4. Submitting elapsed >= 20s (e.g. reload) -> promotes to slow-start banner immediately.
+    activeRun = { ...activeRun, status: 'submitting', started_at: new Date(Date.now() - 25_000).toISOString() }
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-live', session.id, activeRun.id] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector('[data-anti-live-wait-banner="queued"]')
+      expect(banner?.textContent).toContain('任务启动偏慢')
+    })
+
+    // 5. Running with zero events and elapsed >= 20s -> promotes to response slow-start banner.
+    activeRun = { ...activeRun, status: 'running', started_at: new Date(Date.now() - 25_000).toISOString() }
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', session.id] })
+      await cache.invalidateQueries({ queryKey: ['anti-live', session.id, activeRun.id] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector('[data-anti-live-wait-banner="queued"]')
+      expect(banner?.textContent).toContain('响应启动偏慢')
+    })
+
+    // 6. As soon as first model step/text arrives -> slow-start banner clears immediately.
+    runEvents = [{ seq: 1, type: 'message.delta', text: '首字到达', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } }]
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-run-events', `${session.id}/${activeRun.id}`] })
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.textContent).toContain('首字到达')
+      expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

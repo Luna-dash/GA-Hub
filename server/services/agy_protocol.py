@@ -1119,6 +1119,17 @@ class SessionUpdateNormalizer:
         has_schedule = any(entry.get("kind") == "schedule" for entry in self._scheduled_waits.values())
         return ("schedule" if has_schedule else "tool"), max(0.0, float(deadline) - cur)
 
+    def max_schedule_wait_duration(self, now: float | None = None) -> float | None:
+        self._prune_expired_waits(now)
+        durations = [
+            float(entry["duration"])
+            for entry in self._scheduled_waits.values()
+            if entry.get("kind") == "schedule"
+            and entry.get("explicit") is True
+            and isinstance(entry.get("duration"), (int, float))
+        ]
+        return max(durations) if durations else None
+
     def _sync_scheduled_wait(
         self,
         tid: str,
@@ -1153,6 +1164,7 @@ class SessionUpdateNormalizer:
                 started_at = float(existing["started_at"]) if existing else now
                 self._scheduled_waits[tid] = {
                     "kind": "schedule",
+                    "explicit": bool(dur is not None or cron_expr),
                     "started_at": started_at,
                     "deadline": started_at + window,
                     "duration": window,
@@ -3228,6 +3240,7 @@ class DiskActivitySnapshot:
     has_running_tasks: bool
     wait_remaining_seconds: float | None = None
     running_task_count: int = 0
+    wait_duration_seconds: float | None = None
 
 
 def _parse_iso_epoch(raw: Any) -> float | None:
@@ -3322,6 +3335,7 @@ class DiskTaskActivityTracker:
                             "kind": "timer",
                             "created_ts": created_ts,
                             "deadline_wall": created_ts + window,
+                            "duration": window,
                         }
                 else:
                     self._tasks[task_id] = {"kind": "command", "created_ts": created_ts}
@@ -3443,16 +3457,21 @@ class DiskTaskActivityTracker:
         self._baseline_ready = True
 
         wait_rem: float | None = None
+        wait_dur: float | None = None
         for info in self._tasks.values():
             if info.get("kind") == "timer":
                 rem = float(info["deadline_wall"]) - now_wall
                 if wait_rem is None or rem > wait_rem:
                     wait_rem = rem
+                dur = info.get("duration")
+                if isinstance(dur, (int, float)) and (wait_dur is None or float(dur) > wait_dur):
+                    wait_dur = float(dur)
 
         return DiskActivitySnapshot(
             progressed=progressed,
             has_running_tasks=bool(self._tasks),
             wait_remaining_seconds=wait_rem,
             running_task_count=len(self._tasks),
+            wait_duration_seconds=wait_dur,
         )
 
