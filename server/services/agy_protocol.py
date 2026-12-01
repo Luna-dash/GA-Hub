@@ -1419,6 +1419,7 @@ class SessionUpdateNormalizer:
         }
         if wait_kind:
             step["wait_kind"] = wait_kind
+        self._wait_heartbeat_kind: str | None = wait_kind
         if isinstance(wait_until, (int, float)):
             step["wait_until"] = float(wait_until)
         return self._emit("step.update", step=step)
@@ -1443,6 +1444,7 @@ class SessionUpdateNormalizer:
                 )
             )
             self._wait_heartbeat_idx = None
+            self._wait_heartbeat_kind = None
 
     def finish_turn(self) -> list[dict[str, Any]]:
         self._flush_generation_burst()
@@ -3608,19 +3610,165 @@ def _apply_subagent_transcript_step(
     return stop_step, False
 
 
-def inspect_session_subagents_on_disk(
+_WAITING_USER_STEP_STATUSES = frozenset({
+    "WAITING",
+    "WAITING_FOR_USER",
+    "CORTEX_STEP_STATUS_WAITING",
+    "PENDING_APPROVAL",
+})
+_WAITING_USER_STEP_STATUS_INT = 6
+
+
+@dataclass(frozen=True)
+class SubagentDiskItem:
+    conversation_id: str
+    role: str = ""
+    type_name: str = ""
+    state: Literal["working", "standby", "blocked"] = "standby"
+    blocked_reason: str | None = None
+    last_activity_at: float | None = None
+
+    def label(self) -> str:
+        return self.role or self.type_name or self.conversation_id[:8]
+
+
+@dataclass(frozen=True)
+class SubagentDiskSummary:
+    state: Literal["none", "working", "standby", "blocked"] = "none"
+    items: tuple[SubagentDiskItem, ...] = ()
+
+    @property
+    def has_live(self) -> bool:
+        return bool(self.items)
+
+    @property
+    def has_busy(self) -> bool:
+        return self.state in ("working", "blocked")
+
+    @property
+    def working_count(self) -> int:
+        return sum(1 for item in self.items if item.state == "working")
+
+    @property
+    def standby_count(self) -> int:
+        return sum(1 for item in self.items if item.state == "standby")
+
+    @property
+    def blocked_count(self) -> int:
+        return sum(1 for item in self.items if item.state == "blocked")
+
+
+def _extract_subagent_descriptor(record: dict[str, Any]) -> tuple[str, str]:
+    desc = record.get("subagentDescriptor")
+    if isinstance(desc, dict):
+        role = str(desc.get("role") or "").strip()
+        type_name = str(desc.get("typeName") or desc.get("type_name") or "").strip()
+        if role or type_name:
+            return role, type_name
+    role = str(record.get("role") or "").strip()
+    type_name = str(record.get("typeName") or record.get("type_name") or "").strip()
+    return role, type_name
+
+
+def _read_tail_transcript_step(app_data_dir: Path, session_id: str) -> tuple[dict[str, Any] | None, float | None]:
+    t_res = _resolve_managed_path(
+        app_data_dir,
+        ("brain", session_id, ".system_generated", "logs", "transcript.jsonl"),
+        "file",
+    )
+    if t_res is None:
+        return None, None
+    t_path, t_st = t_res
+    mtime = float(t_st.st_mtime)
+    if t_st.st_size <= 0:
+        return None, mtime
+    try:
+        with t_path.open("rb") as fh:
+            for byte_cap in (_PENDING_REPLY_TAIL_BYTES, _TRANSCRIPT_BYTE_CAP):
+                start = max(0, int(t_st.st_size) - byte_cap)
+                fh.seek(start)
+                raw = fh.read(int(t_st.st_size) - start).rstrip(b"\r\n")
+                if not raw:
+                    if start == 0:
+                        return None, mtime
+                    continue
+                nl = raw.rfind(b"\n")
+                if nl == -1 and start > 0:
+                    continue
+                line = raw[nl + 1 :].decode("utf-8", errors="replace").strip()
+                if not line:
+                    return None, mtime
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    return None, mtime
+                return (parsed if isinstance(parsed, dict) else None), mtime
+    except OSError:
+        return None, mtime
+    return None, mtime
+
+
+def _inspect_child_waiting_for_user(
+    app_data_dir: Path,
+    child_id: str,
+    *,
+    check_blocked: bool = True,
+) -> tuple[str | None, float | None]:
+    """Check whether a child subagent is stalled in `WAITING_FOR_USER` on disk."""
+    last_step, last_activity_at = _read_tail_transcript_step(app_data_dir, child_id)
+    if not check_blocked:
+        return None, last_activity_at
+
+    if isinstance(last_step, dict):
+        raw_status = str(last_step.get("status") or "").strip().upper()
+        if raw_status in _WAITING_USER_STEP_STATUSES:
+            step_type = str(last_step.get("type") or "").strip()
+            detail = f"等待用户审批或输入（{step_type}）" if step_type else "等待用户审批或输入"
+            return detail, last_activity_at
+
+    db_res = _resolve_managed_path(app_data_dir, ("conversations", f"{child_id}.db"), "file")
+    if db_res is not None:
+        db_path, db_st = db_res
+        if last_activity_at is None or float(db_st.st_mtime) > last_activity_at:
+            last_activity_at = float(db_st.st_mtime)
+
+        def _query_latest_status(conn: sqlite3.Connection) -> Any:
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(steps)").fetchall()
+                if len(row) > 1
+            }
+            if "status" not in cols:
+                return None
+            row = conn.execute("SELECT status FROM steps ORDER BY idx DESC LIMIT 1").fetchone()
+            return row[0] if row else None
+
+        latest_status = _read_steps_readonly(db_path, _query_latest_status)
+        if latest_status == _WAITING_USER_STEP_STATUS_INT or (
+            isinstance(latest_status, str) and latest_status.strip().upper() in _WAITING_USER_STEP_STATUSES
+        ):
+            return "等待用户审批或输入", last_activity_at
+    return None, last_activity_at
+
+
+def summarize_session_subagents_on_disk(
     app_data_dir: Path,
     root_session_id: str,
-) -> tuple[bool, bool]:
-    """Return `(has_live_subagents, has_busy_subagents)` for idle reaper safety checks."""
+    *,
+    extra_reported_senders: set[str] | frozenset[str] | None = None,
+    extra_awakened_subagents: set[str] | frozenset[str] | None = None,
+    killed_subagents: set[str] | frozenset[str] | None = None,
+    stop_before_step: int | None = None,
+) -> SubagentDiskSummary:
+    """Inspect live subagents for `root_session_id`, classifying working, standby, and blocked states."""
     if not _NATIVE_ID_RE.fullmatch(root_session_id):
-        return (False, False)
+        return SubagentDiskSummary()
     live_records = _iter_live_subagent_records(app_data_dir, root_session_id)
     if not live_records:
-        return (False, False)
+        return SubagentDiskSummary()
 
-    stop_step: int | None = None
-    killed_cids: set[str] = set()
+    stop_step: int | None = stop_before_step
+    killed_cids: set[str] = set(killed_subagents) if killed_subagents else set()
     reported_senders: set[str] = set()
     awakened_cids: set[str] = set()
     revived_cids: set[str] = set()
@@ -3695,8 +3843,16 @@ def inspect_session_subagents_on_disk(
                     awakened_cids.discard(sender)
                     reported_senders.add(sender)
 
-    has_live = False
-    has_busy = False
+    if extra_reported_senders:
+        reported_senders.update(extra_reported_senders)
+        awakened_cids.difference_update(extra_reported_senders)
+    if extra_awakened_subagents:
+        for cid in extra_awakened_subagents:
+            if cid not in killed_cids:
+                awakened_cids.add(cid)
+                revived_cids.add(cid)
+
+    items: list[SubagentDiskItem] = []
     for child_id, record in live_records:
         if child_id in killed_cids:
             continue
@@ -3706,10 +3862,50 @@ def inspect_session_subagents_on_disk(
             alive_after_stop = isinstance(spawn_step, int) and not isinstance(spawn_step, bool) and spawn_step > stop_step
         if not alive_after_stop:
             continue
-        has_live = True
-        if child_id in awakened_cids or child_id not in reported_senders:
-            has_busy = True
-    return (has_live, has_busy)
+        role, type_name = _extract_subagent_descriptor(record)
+        is_busy = child_id in awakened_cids or child_id not in reported_senders
+        blocked_reason, last_activity_at = _inspect_child_waiting_for_user(
+            app_data_dir,
+            child_id,
+            check_blocked=is_busy,
+        )
+        if is_busy and blocked_reason:
+            item_state: Literal["working", "standby", "blocked"] = "blocked"
+        elif is_busy:
+            item_state = "working"
+        else:
+            item_state = "standby"
+        items.append(
+            SubagentDiskItem(
+                conversation_id=child_id,
+                role=role,
+                type_name=type_name,
+                state=item_state,
+                blocked_reason=blocked_reason,
+                last_activity_at=last_activity_at,
+            )
+        )
+
+    if not items:
+        return SubagentDiskSummary()
+    order = {"blocked": 0, "working": 1, "standby": 2}
+    items.sort(key=lambda it: (order.get(it.state, 9), it.conversation_id))
+    if any(it.state == "blocked" for it in items):
+        overall: Literal["none", "working", "standby", "blocked"] = "blocked"
+    elif any(it.state == "working" for it in items):
+        overall = "working"
+    else:
+        overall = "standby"
+    return SubagentDiskSummary(state=overall, items=tuple(items))
+
+
+def inspect_session_subagents_on_disk(
+    app_data_dir: Path,
+    root_session_id: str,
+) -> tuple[bool, bool]:
+    """Return `(has_live_subagents, has_busy_subagents)` for idle reaper safety checks."""
+    summary = summarize_session_subagents_on_disk(app_data_dir, root_session_id)
+    return (summary.has_live, summary.has_busy)
 
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*([\w-]+)/(task-\d+)")

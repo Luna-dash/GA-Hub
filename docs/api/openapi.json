@@ -11907,6 +11907,41 @@
             ],
             "title": "Queued Count"
           },
+          "subagent_state": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "working",
+                  "standby",
+                  "blocked"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subagent State"
+          },
+          "subagent_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subagent Count"
+          },
+          "active_subagents": {
+            "items": {
+              "$ref": "#/components/schemas/AntiSubagentItem"
+            },
+            "type": "array",
+            "title": "Active Subagents"
+          },
           "engine": {
             "type": "string",
             "const": "anti",
@@ -12096,6 +12131,50 @@
           "step"
         ],
         "title": "AntiStepUpdate"
+      },
+      "AntiSubagentItem": {
+        "properties": {
+          "conversation_id": {
+            "type": "string",
+            "title": "Conversation Id"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "default": ""
+          },
+          "type_name": {
+            "type": "string",
+            "title": "Type Name",
+            "default": ""
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "working",
+              "standby",
+              "blocked"
+            ],
+            "title": "State",
+            "default": "standby"
+          },
+          "blocked_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocked Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "conversation_id"
+        ],
+        "title": "AntiSubagentItem"
       },
       "AntiUsageModelBreakdown": {
         "properties": {
@@ -12328,6 +12407,40 @@
             "type": "boolean",
             "title": "Exit Pending",
             "default": false
+          },
+          "subagent_state": {
+            "type": "string",
+            "enum": [
+              "none",
+              "working",
+              "standby",
+              "blocked"
+            ],
+            "title": "Subagent State",
+            "default": "none"
+          },
+          "subagent_count": {
+            "type": "integer",
+            "title": "Subagent Count",
+            "default": 0
+          },
+          "active_subagents": {
+            "items": {
+              "$ref": "#/components/schemas/AntiSubagentItem"
+            },
+            "type": "array",
+            "title": "Active Subagents"
+          },
+          "pinned_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned Reason"
           }
         },
         "type": "object",

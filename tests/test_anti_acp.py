@@ -2006,5 +2006,82 @@ def test_collect_send_message_and_awakened_subagents_at_work(tmp_path):
     ) == [child]
 
 
+def test_summarize_session_subagents_detects_roles_and_waiting_for_user(tmp_path):
+    import json
+    import sqlite3
+
+    app_dir = tmp_path / "antigravity-cli"
+    root = "33333333-3333-3333-3333-333333333333"
+    c_blocked_t = "44444444-4444-4444-4444-444444444444"
+    c_blocked_db = "55555555-5555-5555-5555-555555555555"
+    c_standby = "66666666-6666-6666-6666-666666666666"
+
+    p_sub = app_dir / "brain" / root / ".system_generated" / "subagents"
+    p_msg = app_dir / "brain" / root / ".system_generated" / "messages"
+    convs = app_dir / "conversations"
+    for d in (p_sub, p_msg, convs):
+        d.mkdir(parents=True)
+
+    (p_sub / f"{c_blocked_t}.json").write_text(
+        json.dumps({
+            "conversationId": c_blocked_t,
+            "subagentDescriptor": {"typeName": "research", "role": "Auditor"},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 1,
+        }),
+        encoding="utf-8",
+    )
+    (p_sub / f"{c_blocked_db}.json").write_text(
+        json.dumps({
+            "conversationId": c_blocked_db,
+            "subagentDescriptor": {"typeName": "self", "role": "Runner"},
+            "state": "SUBAGENT_STATE_RUNNING",
+            "spawnStepIndex": 2,
+        }),
+        encoding="utf-8",
+    )
+    (p_sub / f"{c_standby}.json").write_text(
+        json.dumps({
+            "conversationId": c_standby,
+            "subagentDescriptor": {"typeName": "research", "role": "Helper"},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 3,
+        }),
+        encoding="utf-8",
+    )
+    (p_msg / "helper_done.json").write_text(json.dumps({"sender": c_standby, "content": "done"}), encoding="utf-8")
+
+    # c_blocked_t stalls in transcript WAITING_FOR_USER.
+    t_path = app_dir / "brain" / c_blocked_t / ".system_generated" / "logs" / "transcript.jsonl"
+    t_path.parent.mkdir(parents=True, exist_ok=True)
+    t_path.write_text(
+        json.dumps({"step_index": 5, "type": "RUN_COMMAND", "status": "WAITING_FOR_USER"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # c_blocked_db stalls with status=6 in conversations/<cid>.db.
+    conn = sqlite3.connect(convs / f"{c_blocked_db}.db")
+    try:
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+        conn.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 1, 6, X'')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    summary = proto.summarize_session_subagents_on_disk(app_dir, root)
+    assert summary.state == "blocked"
+    assert summary.blocked_count == 2
+    assert summary.standby_count == 1
+    assert summary.working_count == 0
+    by_id = {it.conversation_id: it for it in summary.items}
+    assert by_id[c_blocked_t].role == "Auditor"
+    assert by_id[c_blocked_t].state == "blocked"
+    assert "RUN_COMMAND" in (by_id[c_blocked_t].blocked_reason or "")
+    assert by_id[c_blocked_db].role == "Runner"
+    assert by_id[c_blocked_db].state == "blocked"
+    assert by_id[c_standby].role == "Helper"
+    assert by_id[c_standby].state == "standby"
+
+
 
 

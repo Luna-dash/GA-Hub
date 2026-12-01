@@ -368,19 +368,34 @@ function AntiLiveWaitBanner({
     ? (waitUntilMs > now ? `预计剩余 ${formatDuration(waitUntilMs - now)}` : '即将到期唤醒')
     : null
 
+  const isBlockedSubagent = promoted.kind === 'subagent_blocked'
+
   return (
     <div
       data-anti-live-wait-banner={promoted.kind}
-      role="status"
+      role={isBlockedSubagent ? 'alert' : 'status'}
       className={clsx(
         className,
-        'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/20 px-3 py-2 text-xs text-ink',
+        'flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs text-ink',
+        isBlockedSubagent
+          ? 'border-status-warning-line bg-status-warning-soft/75'
+          : 'border-accent/30 bg-accent-soft/20',
       )}
     >
       <span className="inline-flex min-w-0 flex-1 items-center gap-2">
-        <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
-        <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />
-        <span className="shrink-0 font-medium text-ink">{promoted.title}</span>
+        <span
+          aria-hidden="true"
+          className={clsx(
+            'h-2 w-2 shrink-0 animate-pulse rounded-full',
+            isBlockedSubagent ? 'bg-status-warning' : 'bg-accent',
+          )}
+        />
+        {isBlockedSubagent
+          ? <AlertTriangle size={13} className="shrink-0 text-status-warning" aria-hidden="true" />
+          : <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />}
+        <span className={clsx('shrink-0 font-medium', isBlockedSubagent ? 'text-status-warning' : 'text-ink')}>
+          {promoted.title}
+        </span>
         {promoted.detail && (
           <span className="min-w-0 truncate text-ink-muted" title={promoted.detail}>
             · {promoted.detail}

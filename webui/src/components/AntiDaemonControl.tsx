@@ -485,7 +485,10 @@ export function AntiDaemonControl({
                   ) : workerItems.length > 0 ? (
                     <ul className="space-y-1">
                       {workerItems.map(worker => {
-                        const forceReset = worker.busy || worker.exit_pending || worker.dirty
+                        const subCount = worker.subagent_count ?? 0
+                        const subState = worker.subagent_state ?? 'none'
+                        const hasBusySubagent = subState === 'working' || subState === 'blocked'
+                        const forceReset = worker.busy || worker.exit_pending || worker.dirty || hasBusySubagent
                         const stateLabel = worker.state === 'running' ? '运行中'
                           : worker.state === 'retiring' ? '退出中'
                           : worker.state === 'idle' ? `空闲 ${formatIdleSeconds(worker.idle_seconds)}`
@@ -493,6 +496,27 @@ export function AntiDaemonControl({
                         const stateTone = worker.state === 'running' ? 'text-accent font-medium'
                           : worker.state === 'retiring' ? 'text-status-warning font-medium'
                           : 'text-ink-muted'
+                        const subBadge = subCount > 0
+                          ? subState === 'blocked'
+                            ? { label: `子代理阻塞 (${subCount})`, tone: 'border border-status-warning-line bg-status-warning-soft text-status-warning' }
+                            : subState === 'working'
+                              ? { label: `子代理运行中 (${subCount})`, tone: 'border border-accent/35 bg-accent-soft/40 text-accent' }
+                              : { label: `子代理待命 (${subCount})`, tone: 'bg-bg-card text-ink-muted' }
+                          : null
+                        const subNames = (worker.active_subagents ?? [])
+                          .map(s => s.role || s.type_name || s.conversation_id.slice(0, 8))
+                          .filter(Boolean)
+                        const subTooltip = subBadge
+                          ? [
+                              subNames.length > 0 ? `子代理：${subNames.join('、')}` : undefined,
+                              worker.pinned_reason ? '已保活，避免中断子代理' : undefined,
+                            ].filter(Boolean).join('；')
+                          : undefined
+                        const resetTooltip = hasBusySubagent
+                          ? '存在活跃子代理，强制重连将终止运行中的子代理'
+                          : subCount > 0
+                            ? '将释放常驻进程并终止待命子代理'
+                            : undefined
                         const isResetting = resetWorker.isPending && resettingSid === worker.session_id
                         return (
                           <li key={`${worker.profile_id}:${worker.session_id}`} className="flex items-center justify-between gap-2 rounded bg-bg-soft px-2.5 py-1.5">
@@ -506,13 +530,23 @@ export function AntiDaemonControl({
                                 )}
                                 <span className="shrink-0 rounded bg-bg-card px-1 py-0.5 text-[10px] text-ink-muted">{worker.profile_name || worker.profile_id}</span>
                               </div>
-                              <div className="flex items-center gap-2 text-[11px] text-ink-muted tabular-nums">
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted tabular-nums">
                                 <span>PID {worker.pid ?? '—'}</span>
                                 <span className={stateTone}>{stateLabel}</span>
+                                {subBadge && (
+                                  <span
+                                    data-anti-worker-subagent-badge={subState}
+                                    title={subTooltip}
+                                    className={clsx('shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium', subBadge.tone)}
+                                  >
+                                    {subBadge.label}
+                                  </span>
+                                )}
                               </div>
                             </div>
                             <button
                               type="button"
+                              title={resetTooltip}
                               className={forceReset ? 'ga-btn-sm-danger shrink-0' : 'ga-btn-sm shrink-0'}
                               disabled={resetWorker.isPending}
                               onClick={() => resetWorker.mutate({ sid: worker.session_id, force: forceReset })}

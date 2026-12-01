@@ -16,7 +16,7 @@ export const WAIT_BANNER_TOOL_DELAY_MS = 60_000
 export const WAIT_BANNER_SLOW_START_DELAY_MS = 20_000
 
 export interface AntiLiveWaitState {
-  kind: 'schedule' | 'task' | 'tool' | 'queued'
+  kind: 'schedule' | 'task' | 'tool' | 'queued' | 'subagent' | 'subagent_blocked'
   title: string
   detail: string
   waitUntilMs: number | null
@@ -38,6 +38,7 @@ const toolLabels = new Map([
   ['manage_task', '后台任务'],
   ['invoke_subagent', '子智能体'],
   ['start_subagent', '子智能体'],
+  ['send_message', '子智能体通信'],
   ['command_status', '命令状态'],
 ])
 
@@ -172,9 +173,17 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
       .some(later => later.state === 'ACTIVE' && (later.kind === 'thought' || later.kind === 'agent_response'))
     if (hasNewerStreaming) return null
     const kind: AntiLiveWaitState['kind'] =
-      step.wait_kind === 'schedule' ? 'schedule' : step.wait_kind === 'task' ? 'task' : 'tool'
+      step.wait_kind === 'schedule' ? 'schedule'
+        : step.wait_kind === 'subagent_blocked' ? 'subagent_blocked'
+        : step.wait_kind === 'subagent' ? 'subagent'
+        : step.wait_kind === 'task' ? 'task'
+        : 'tool'
     const title =
-      kind === 'schedule' ? '定时唤醒等待' : kind === 'task' ? '后台任务等待' : '后台工具等待'
+      kind === 'schedule' ? '定时唤醒等待'
+        : kind === 'subagent_blocked' ? '子智能体疑似阻塞'
+        : kind === 'subagent' ? '子智能体运行中'
+        : kind === 'task' ? '后台任务等待'
+        : '后台工具等待'
     const waitUntilMs =
       typeof step.wait_until === 'number' && Number.isFinite(step.wait_until)
         ? step.wait_until * 1000

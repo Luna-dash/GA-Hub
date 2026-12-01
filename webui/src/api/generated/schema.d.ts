@@ -4520,6 +4520,12 @@ export interface components {
             grants?: string[];
             /** Queued Count */
             queued_count?: number | null;
+            /** Subagent State */
+            subagent_state?: ("none" | "working" | "standby" | "blocked") | null;
+            /** Subagent Count */
+            subagent_count?: number | null;
+            /** Active Subagents */
+            active_subagents?: components["schemas"]["AntiSubagentItem"][];
             /**
              * Engine
              * @default anti
@@ -4570,6 +4576,29 @@ export interface components {
              */
             type: "step.update";
             step: components["schemas"]["AntiStep"];
+        };
+        /** AntiSubagentItem */
+        AntiSubagentItem: {
+            /** Conversation Id */
+            conversation_id: string;
+            /**
+             * Role
+             * @default
+             */
+            role: string;
+            /**
+             * Type Name
+             * @default
+             */
+            type_name: string;
+            /**
+             * State
+             * @default standby
+             * @enum {string}
+             */
+            state: "working" | "standby" | "blocked";
+            /** Blocked Reason */
+            blocked_reason?: string | null;
         };
         /** AntiUsageModelBreakdown */
         AntiUsageModelBreakdown: {
@@ -4745,6 +4774,21 @@ export interface components {
              * @default false
              */
             exit_pending: boolean;
+            /**
+             * Subagent State
+             * @default none
+             * @enum {string}
+             */
+            subagent_state: "none" | "working" | "standby" | "blocked";
+            /**
+             * Subagent Count
+             * @default 0
+             */
+            subagent_count: number;
+            /** Active Subagents */
+            active_subagents?: components["schemas"]["AntiSubagentItem"][];
+            /** Pinned Reason */
+            pinned_reason?: string | null;
         };
         /** AntiWorkerList */
         AntiWorkerList: {

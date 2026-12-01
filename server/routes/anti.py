@@ -39,6 +39,14 @@ class AntiDaemonStatus(BaseModel):
     supports_steering: bool | None = None
 
 
+class AntiSubagentItem(BaseModel):
+    conversation_id: str
+    role: str = ""
+    type_name: str = ""
+    state: Literal["working", "standby", "blocked"] = "standby"
+    blocked_reason: str | None = None
+
+
 class AntiWorkerItem(BaseModel):
     profile_id: str
     profile_name: str = ""
@@ -56,6 +64,10 @@ class AntiWorkerItem(BaseModel):
     dirty: bool = False
     retired: bool = False
     exit_pending: bool = False
+    subagent_state: Literal["none", "working", "standby", "blocked"] = "none"
+    subagent_count: int = 0
+    active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
+    pinned_reason: str | None = None
 
 
 class AntiWorkerList(BaseModel):
@@ -248,6 +260,9 @@ class AntiSessionResp(BaseModel):
     permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
     grants: list[str] = Field(default_factory=list)
     queued_count: int | None = None
+    subagent_state: Literal["none", "working", "standby", "blocked"] | None = None
+    subagent_count: int | None = None
+    active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
     engine: Literal["anti"] = "anti"
 
 

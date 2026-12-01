@@ -4,7 +4,7 @@ import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AntiTaskProgress, type AntiEvent } from './AntiTaskProgress'
+import { AntiTaskProgress, deriveLiveWaitState, type AntiEvent } from './AntiTaskProgress'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -619,5 +619,35 @@ describe('AntiTaskProgress SSE stability', () => {
       expect(host.querySelector('[data-testid="partial"]')?.textContent).toBe('这是最终回答')
       expect(host.querySelectorAll('[data-testid="progress"] li').length).toBe(0)
     })
+  })
+
+  it('maps subagent and subagent_blocked wait heartbeats to distinct live wait states', () => {
+    const working = deriveLiveWaitState([
+      {
+        index: 1,
+        kind: 'tool_call',
+        state: 'ACTIVE',
+        tool: 'agy_wait',
+        wait_kind: 'subagent',
+        detail: '子智能体运行中（1 个：Code Auditor，已静默 30s）',
+        description: '',
+      },
+    ])
+    expect(working?.kind).toBe('subagent')
+    expect(working?.title).toBe('子智能体运行中')
+
+    const blocked = deriveLiveWaitState([
+      {
+        index: 2,
+        kind: 'tool_call',
+        state: 'ACTIVE',
+        tool: 'agy_wait',
+        wait_kind: 'subagent_blocked',
+        detail: '子智能体（Code Auditor）疑似等待审批或输入',
+        description: '',
+      },
+    ])
+    expect(blocked?.kind).toBe('subagent_blocked')
+    expect(blocked?.title).toBe('子智能体疑似阻塞')
   })
 })

@@ -5332,3 +5332,81 @@ def test_idle_reaper_skips_workers_with_live_subagents_and_loop2_exits_on_eof(tm
     mgr2.shutdown()
 
 
+def test_worker_snapshot_session_summary_and_blocked_subagent_heartbeat(tmp_path, monkeypatch):
+    import json
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    root_sid = "12121212-1212-1212-1212-121212121212"
+    child_cid = "34343434-3434-3434-3434-343434343434"
+    sub_dir = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    child_logs = app_dir / "brain" / child_cid / ".system_generated" / "logs"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    child_logs.mkdir(parents=True, exist_ok=True)
+    (sub_dir / f"{child_cid}.json").write_text(
+        json.dumps({
+            "conversationId": child_cid,
+            "subagentDescriptor": {"typeName": "research", "role": "Code Auditor"},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 1,
+        }),
+        encoding="utf-8",
+    )
+    (child_logs / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 2, "type": "RUN_COMMAND", "status": "WAITING_FOR_USER"}) + "\n",
+        encoding="utf-8",
+    )
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=60, reaper_interval=3600)
+    try:
+        worker = mgr.get_worker("db-sub", "default", "s-sub", tmp_path)
+        worker.acp_session_id = root_sid
+        worker.proc = SimpleNamespace(pid=8101, stdin=None, stdout=None, poll=lambda: None)
+
+        snap = worker.snapshot()
+        assert snap["subagent_state"] == "blocked"
+        assert snap["subagent_count"] == 1
+        assert snap["pinned_reason"] == "subagent_blocked"
+        assert snap["active_subagents"][0]["role"] == "Code Auditor"
+
+        sess_sum = mgr.session_subagent_summary("db-sub", "s-sub")
+        assert sess_sum["subagent_state"] == "blocked"
+        assert sess_sum["subagent_count"] == 1
+        assert mgr.list_workers("db-sub")[0]["subagent_state"] == "blocked"
+
+        # Blocked subagent emits immediate heartbeat even before WAIT_HEARTBEAT_INITIAL_DELAY.
+        emitted: list[dict] = []
+        turn = agy_runtime._ActiveTurn(
+            run_id="r-hb",
+            mode="accept-edits",
+            permission_mode="auto",
+            workspace=tmp_path,
+            allowed_roots=[tmp_path],
+            on_event=emitted.append,
+        )
+        now_mono = time.monotonic()
+        turn.last_progress_at = now_mono
+        turn.last_acp_activity = now_mono
+        summary = agy_runtime.summarize_session_subagents_on_disk(app_dir, root_sid)
+        disk_snap = agy_runtime.DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+        agy_runtime._emit_wait_heartbeat_if_due(
+            turn,
+            disk_snap,
+            now_mono + 0.1,
+            now_mono,
+            subagent_summary=summary,
+        )
+        assert len(emitted) == 1
+        step = emitted[0]["step"]
+        assert step["tool"] == "agy_wait"
+        assert step["wait_kind"] == "subagent_blocked"
+        assert "Code Auditor" in step["detail"]
+    finally:
+        mgr.shutdown()
+
+

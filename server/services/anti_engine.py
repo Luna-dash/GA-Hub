@@ -364,10 +364,21 @@ class AntiSessions:
 
     def _enrich_session(self, item: dict) -> dict:
         fn = getattr(self.runtime, "session_connected", None)
-        item["acp_connected"] = bool(fn(str(self._db_key), item["id"])) if callable(fn) else False
+        connected = bool(fn(str(self._db_key), item["id"])) if callable(fn) else False
+        item["acp_connected"] = connected
         item["profile_id"] = None
         grants_fn = getattr(self.runtime, "session_grants", None)
         item["grants"] = list(grants_fn(str(self._db_key), item["id"])) if callable(grants_fn) else []
+        sub_fn = getattr(self.runtime, "session_subagent_summary", None)
+        if connected and callable(sub_fn):
+            sub_info = sub_fn(str(self._db_key), item["id"]) or {}
+            item["subagent_state"] = sub_info.get("subagent_state", "none")
+            item["subagent_count"] = int(sub_info.get("subagent_count", 0) or 0)
+            item["active_subagents"] = list(sub_info.get("active_subagents") or [])
+        else:
+            item["subagent_state"] = "none"
+            item["subagent_count"] = 0
+            item["active_subagents"] = []
         if item.get("active_run_id"):
             item["completed_run_id"] = None
             item["last_outcome"] = None

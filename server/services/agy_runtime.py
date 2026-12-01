@@ -34,6 +34,7 @@ from .agy_protocol import (
     RuntimeGrants,
     ReadRepair,
     SessionUpdateNormalizer,
+    SubagentDiskSummary,
     build_prompt_blocks,
     classify_poisoned_thread_error,
     client_info_for_version,
@@ -57,6 +58,7 @@ from .agy_protocol import (
     select_effort_call_for_config,
     select_model_and_effort_calls,
     session_mode_for_policy,
+    summarize_session_subagents_on_disk,
     supports_prompt_steering,
 )
 
@@ -120,7 +122,59 @@ def _format_elapsed_cn(seconds: int) -> str:
     return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
 
 
-def _format_wait_heartbeat(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, now_mono: float) -> str:
+_MAX_SERIALIZED_SUBAGENTS = 12
+
+
+def _serialize_subagent_summary(summary: SubagentDiskSummary | None) -> dict[str, Any]:
+    if summary is None or not summary.items:
+        return {
+            "subagent_state": "none",
+            "subagent_count": 0,
+            "active_subagents": [],
+            "pinned_reason": None,
+        }
+    pinned_map = {
+        "blocked": "subagent_blocked",
+        "working": "subagent_working",
+        "standby": "subagent_standby",
+    }
+    return {
+        "subagent_state": summary.state,
+        "subagent_count": len(summary.items),
+        "active_subagents": [
+            {
+                "conversation_id": it.conversation_id,
+                "role": it.role,
+                "type_name": it.type_name,
+                "state": it.state,
+                "blocked_reason": it.blocked_reason,
+            }
+            for it in summary.items[:_MAX_SERIALIZED_SUBAGENTS]
+        ],
+        "pinned_reason": pinned_map.get(summary.state),
+    }
+
+
+def _format_subagent_labels(summary: SubagentDiskSummary, states: tuple[str, ...]) -> str:
+    matched = [it.label() for it in summary.items if it.state in states]
+    if not matched:
+        return ""
+    if len(matched) <= 2:
+        return "、".join(matched)
+    return f"{'、'.join(matched[:2])} 等 {len(matched)} 个"
+
+
+def _format_wait_heartbeat(
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+    *,
+    subagent_summary: SubagentDiskSummary | None = None,
+) -> str:
+    elapsed_label = _format_elapsed_cn(int(round(now_mono - turn.last_progress_at)))
+    if subagent_summary is not None and subagent_summary.state == "blocked":
+        names = _format_subagent_labels(subagent_summary, ("blocked",)) or "子智能体"
+        return f"子智能体（{names}）疑似等待审批或输入（已静默 {elapsed_label}），请检查或中止重试"
     summary = turn.normalizer.scheduled_wait_summary(now_mono)
     if summary:
         return summary
@@ -129,19 +183,34 @@ def _format_wait_heartbeat(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot
         if rem > 0:
             return f"正在等待后台定时检查（预计剩余约 {rem}s）"
         return "正在等待后台定时检查唤醒"
-    elapsed_label = _format_elapsed_cn(int(round(now_mono - turn.last_progress_at)))
+    if subagent_summary is not None and subagent_summary.state == "working":
+        working_count = subagent_summary.working_count
+        names = _format_subagent_labels(subagent_summary, ("working",))
+        if names:
+            return f"子智能体运行中（{working_count} 个：{names}，已静默 {elapsed_label}）"
+        return f"子智能体运行中（{working_count} 个，已静默 {elapsed_label}）"
     if disk_state.has_running_tasks:
         return f"后台任务运行中（{disk_state.running_task_count} 项，已静默 {elapsed_label}）"
     return f"正在等待后台工具执行（已等待 {elapsed_label}）"
 
 
-def _wait_heartbeat_meta(turn: "_ActiveTurn", disk_state: DiskActivitySnapshot, now_mono: float) -> tuple[str, float | None]:
+def _wait_heartbeat_meta(
+    turn: "_ActiveTurn",
+    disk_state: DiskActivitySnapshot,
+    now_mono: float,
+    *,
+    subagent_summary: SubagentDiskSummary | None = None,
+) -> tuple[str, float | None]:
+    if subagent_summary is not None and subagent_summary.state == "blocked":
+        return "subagent_blocked", None
     sched_kind, rem_sec = turn.normalizer.scheduled_wait_info(now_mono)
     if sched_kind is not None:
         return sched_kind, (time.time() + rem_sec) if rem_sec and rem_sec > 0 else None
     if disk_state.wait_remaining_seconds is not None:
         rem = max(0.0, float(disk_state.wait_remaining_seconds))
         return "schedule", (time.time() + rem) if rem > 0 else None
+    if subagent_summary is not None and subagent_summary.state == "working":
+        return "subagent", None
     if disk_state.has_running_tasks:
         return "task", None
     return "tool", None
@@ -174,22 +243,29 @@ def _emit_wait_heartbeat_if_due(
     disk_state: DiskActivitySnapshot,
     now_mono: float,
     last_heartbeat: float,
+    *,
+    subagent_summary: SubagentDiskSummary | None = None,
 ) -> float:
     with turn.event_lock:
         has_active_hb = turn.normalizer._wait_heartbeat_idx is not None
+        prev_kind = getattr(turn.normalizer, "_wait_heartbeat_kind", None)
+        wait_kind, wait_until = _wait_heartbeat_meta(
+            turn, disk_state, now_mono, subagent_summary=subagent_summary
+        )
+        urgent_blocked = wait_kind == "subagent_blocked" and prev_kind != "subagent_blocked"
         initial_delay, is_long_schedule = _wait_heartbeat_initial_delay(turn, disk_state, now_mono)
         last_ref = getattr(turn, "last_acp_activity", turn.last_progress_at) if is_long_schedule else turn.last_progress_at
         idle_for = now_mono - last_ref
-        if not has_active_hb:
-            if idle_for < initial_delay:
+        if not urgent_blocked:
+            if not has_active_hb:
+                if idle_for < initial_delay:
+                    return last_heartbeat
+            elif (
+                idle_for < WAIT_HEARTBEAT_INTERVAL
+                or now_mono - last_heartbeat < WAIT_HEARTBEAT_INTERVAL
+            ):
                 return last_heartbeat
-        elif (
-            idle_for < WAIT_HEARTBEAT_INTERVAL
-            or now_mono - last_heartbeat < WAIT_HEARTBEAT_INTERVAL
-        ):
-            return last_heartbeat
-        detail = _format_wait_heartbeat(turn, disk_state, now_mono)
-        wait_kind, wait_until = _wait_heartbeat_meta(turn, disk_state, now_mono)
+        detail = _format_wait_heartbeat(turn, disk_state, now_mono, subagent_summary=subagent_summary)
         evt = turn.normalizer.emit_wait_heartbeat(detail, wait_kind=wait_kind, wait_until=wait_until)
         try:
             turn.on_event(evt)
@@ -1671,6 +1747,22 @@ class AgySessionWorker:
                     )
                 )
 
+            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
+                _, send_recipients = turn.normalizer.collect_send_message_calls()
+                extra_awake = set(d_state.awakened_subagents)
+                for cid in send_recipients:
+                    if cid not in d_state.turn_reported_subagents:
+                        extra_awake.add(cid)
+                summary = summarize_session_subagents_on_disk(
+                    app_data_dir,
+                    acp_sid,
+                    extra_reported_senders=d_state.reported_subagents,
+                    extra_awakened_subagents=extra_awake,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                )
+                return summary if summary.has_live else None
+
             def _disk_post_settle_state(
                 *,
                 propagate_loop1_progress: bool = False,
@@ -1766,6 +1858,7 @@ class AgySessionWorker:
             timed_out = False
             disk_settled_in_loop1 = False
             disk_child_working = False
+            subagent_summary: SubagentDiskSummary | None = None
             wall_mono_gap = time.time() - time.monotonic()
             last_disk_poll = time.monotonic()
             last_post_settle_probe = -1e9
@@ -1810,6 +1903,7 @@ class AgySessionWorker:
                             turn.last_activity = now_mono
                             usage_dirty = True
                         disk_child_working = _has_working_detached_children(disk_state)
+                        subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
                     has_bg_wait = (
                         turn.inactivity_paused()
                         or disk_state.has_running_tasks
@@ -1835,6 +1929,7 @@ class AgySessionWorker:
                             disk_state,
                             now_mono,
                             last_heartbeat,
+                            subagent_summary=subagent_summary,
                         )
                         remaining = wait_budget - silent_tool
                         wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
@@ -1929,6 +2024,7 @@ class AgySessionWorker:
                     break
 
                 disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
+                subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
                 has_disk_bg = disk_child_working or disk_state.has_running_tasks
                 if not turn.has_post_settle_work() and not has_disk_bg and not disk_pending_reply:
                     break
@@ -1970,6 +2066,7 @@ class AgySessionWorker:
                     disk_progressed = False
                     if now_mono - last_disk_check >= 0.4:
                         disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
+                        subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
                         if disk_pending_reply:
                             turn.normalizer.reply_open = True
                         disk_progressed = disk_state.progressed
@@ -2023,6 +2120,7 @@ class AgySessionWorker:
                             disk_state,
                             now_mono,
                             last_heartbeat,
+                            subagent_summary=subagent_summary,
                         )
                         wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                         wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
@@ -2460,6 +2558,11 @@ class AgySessionWorker:
             state = "idle"
         else:
             state = "stopped"
+        sub_info = _serialize_subagent_summary(
+            summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), self.acp_session_id)
+            if (proc_alive and not self._closed and not self._dirty and isinstance(self.acp_session_id, str) and self.acp_session_id)
+            else None
+        )
         return {
             "profile_id": self.profile_id,
             "session_id": self.session_id,
@@ -2473,6 +2576,7 @@ class AgySessionWorker:
             "dirty": bool(self._dirty),
             "retired": bool(self._retired),
             "exit_pending": bool(exit_pending),
+            **sub_info,
         }
 
 
@@ -3192,6 +3296,20 @@ class AgyRuntimeManager:
                 for k, w in self._workers.items()
             )
 
+    def session_subagent_summary(self, db_key: str, session_id: str) -> dict[str, Any]:
+        acp_sid: str | None = None
+        with self._lock:
+            for (w_db, _, w_sid), worker in self._workers.items():
+                if w_db == db_key and w_sid == session_id and worker.is_alive() and not worker._dirty:
+                    if isinstance(worker.acp_session_id, str) and worker.acp_session_id:
+                        acp_sid = worker.acp_session_id
+                        break
+        if not acp_sid:
+            return _serialize_subagent_summary(None)
+        return _serialize_subagent_summary(
+            summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
+        )
+
     def session_grants(self, db_key: str, session_id: str) -> list[str]:
         grants: set[str] = set()
         with self._lock:
@@ -3342,26 +3460,29 @@ class AgyRuntimeManager:
 
     def list_workers(self, db_key: str | None = None, *, now: float | None = None) -> list[dict[str, Any]]:
         current = time.monotonic() if now is None else now
-        items: list[dict[str, Any]] = []
+        candidates: list[tuple[AgySessionWorker, bool]] = []
         seen_workers: set[int] = set()
+        idle_ttl = int(self._idle_ttl)
         with self._lock:
             self._prune_retiring_locked()
             for (w_db, _, _), worker in list(self._workers.items()):
                 if db_key is not None and w_db != db_key:
                     continue
                 seen_workers.add(id(worker))
-                snap = worker.snapshot(now=current)
-                snap["idle_ttl"] = int(self._idle_ttl)
-                items.append(snap)
+                candidates.append((worker, False))
             for (w_db, _, _), (worker, _) in list(self._retiring.items()):
                 if db_key is not None and w_db != db_key:
                     continue
                 if id(worker) in seen_workers:
                     continue
-                snap = worker.snapshot(now=current)
+                candidates.append((worker, True))
+        items: list[dict[str, Any]] = []
+        for worker, is_retiring in candidates:
+            snap = worker.snapshot(now=current)
+            if is_retiring:
                 snap["state"] = "retiring"
-                snap["idle_ttl"] = int(self._idle_ttl)
-                items.append(snap)
+            snap["idle_ttl"] = idle_ttl
+            items.append(snap)
         order = {"running": 0, "retiring": 1, "idle": 2, "stopped": 3}
         items.sort(key=lambda item: (order.get(item["state"], 9), -item["idle_seconds"]))
         return items
