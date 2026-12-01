@@ -1,7 +1,8 @@
 import type { RefObject } from 'react'
-import { ChevronDown, ChevronUp, CircleHelp, ShieldAlert } from 'lucide-react'
+import { ChevronDown, ChevronUp, CircleHelp, Minimize2, ShieldAlert, Terminal } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiApprovalPrompt } from '@/api/client'
+import { AntiDiffView } from '@/components/AntiDiffView'
 
 export interface AntiApprovalDockProps {
   approval: AntiApprovalPrompt
@@ -11,6 +12,8 @@ export interface AntiApprovalDockProps {
   pending: boolean
   collapsed: boolean
   onToggleCollapsed: () => void
+  onMinimize?: () => void
+  embedded?: boolean
   onDecide: (decision: 'allow' | 'allow_always' | 'reject' | 'cancel', optionId?: string, persist?: boolean) => void
   dockRef?: RefObject<HTMLElement>
 }
@@ -23,6 +26,8 @@ export function AntiApprovalDock({
   pending,
   collapsed,
   onToggleCollapsed,
+  onMinimize,
+  embedded = false,
   onDecide,
   dockRef,
 }: AntiApprovalDockProps) {
@@ -30,8 +35,13 @@ export function AntiApprovalDock({
   const questionOptions = isQuestion ? (approval.question?.options ?? []) : []
   const questionText = isQuestion ? approval.question?.question?.trim() : undefined
   const detailText = approval.details?.trim()
+  const commandText = approval.command?.trim()
+  const showCommand = Boolean(commandText && commandText !== detailText)
   const showQuestionText = Boolean(questionText && questionText !== detailText)
-  const hasBody = Boolean(detailText || showQuestionText || approval.diff || approval.security_warning)
+  const hasOptionDescriptions = questionOptions.some(opt => Boolean(opt.description?.trim()))
+  const hasBody = Boolean(
+    detailText || showCommand || showQuestionText || hasOptionDescriptions || approval.diff || approval.security_warning,
+  )
   const Icon = isQuestion ? CircleHelp : ShieldAlert
   const subagentLabel = approval.source_subagent_label?.trim() || null
   const persistableRule = approval.persistable_rule?.trim() || null
@@ -45,11 +55,12 @@ export function AntiApprovalDock({
       aria-label="交互审批"
       data-anti-approval-dock
       className={clsx(
-        'mx-3 mt-2 flex max-h-[42vh] shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)] outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
+        'flex max-h-[38vh] shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)] outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
+        !embedded && 'mx-3 mt-2',
         isQuestion ? 'border-accent/45' : 'border-status-warning-line/85',
       )}
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 py-2 text-xs">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span
             aria-hidden="true"
@@ -86,54 +97,85 @@ export function AntiApprovalDock({
             {approval.title}
           </span>
         </div>
-        {showQueueNav && (
-          <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
+          {showQueueNav && (
+            <>
+              <button
+                type="button"
+                className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+                disabled={queueIndex <= 0}
+                onClick={() => onSelectIndex?.(Math.max(0, queueIndex - 1))}
+              >
+                上一项
+              </button>
+              <button
+                type="button"
+                className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+                disabled={queueIndex >= queueCount - 1}
+                onClick={() => onSelectIndex?.(Math.min(queueCount - 1, queueIndex + 1))}
+              >
+                下一项
+              </button>
+            </>
+          )}
+          {hasBody && (
             <button
               type="button"
-              className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-              disabled={queueIndex <= 0}
-              onClick={() => onSelectIndex?.(Math.max(0, queueIndex - 1))}
+              className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? '展开审批详情' : '收起审批详情'}
+              onClick={onToggleCollapsed}
             >
-              上一项
+              <span>{collapsed ? '展开详情' : '收起详情'}</span>
+              {collapsed
+                ? <ChevronUp size={13} aria-hidden="true" />
+                : <ChevronDown size={13} aria-hidden="true" />}
             </button>
+          )}
+          {onMinimize && (
             <button
               type="button"
-              className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-              disabled={queueIndex >= queueCount - 1}
-              onClick={() => onSelectIndex?.(Math.min(queueCount - 1, queueIndex + 1))}
+              data-anti-dock-minimize="approval"
+              className="ga-btn-icon h-6 w-6 rounded-md text-ink-muted hover:text-ink"
+              title="最小化以便查看上方对话"
+              aria-label="最小化交互审批"
+              onClick={onMinimize}
             >
-              下一项
+              <Minimize2 size={12} aria-hidden="true" />
             </button>
-          </div>
-        )}
-        {hasBody && (
-          <button
-            type="button"
-            className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? '展开审批详情' : '收起审批详情'}
-            onClick={onToggleCollapsed}
-          >
-            <span>{collapsed ? '展开详情' : '收起详情'}</span>
-            {collapsed
-              ? <ChevronUp size={13} aria-hidden="true" />
-              : <ChevronDown size={13} aria-hidden="true" />}
-          </button>
-        )}
+          )}
+        </div>
       </div>
 
       {!collapsed && hasBody && (
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3.5 pb-2.5 text-xs">
-          {detailText && (
+          {commandText && (
+            <div
+              data-anti-approval-command
+              className="flex items-start gap-1.5 rounded-lg border border-line/65 bg-bg-soft px-2.5 py-1.5 font-mono text-[11px] text-ink"
+            >
+              <Terminal size={12} className="mt-0.5 shrink-0 text-ink-faint" aria-hidden="true" />
+              <code className="min-w-0 flex-1 whitespace-pre-wrap break-all">{commandText}</code>
+            </div>
+          )}
+          {detailText && detailText !== commandText && (
             <div className="break-all font-mono text-[11px] text-ink-muted">{detailText}</div>
           )}
           {showQuestionText && (
             <p className="text-xs text-ink">{questionText}</p>
           )}
+          {hasOptionDescriptions && (
+            <ul className="space-y-1 rounded-lg border border-line/55 bg-bg-soft/60 px-2.5 py-1.5 text-[11px]">
+              {questionOptions.map(opt => (
+                <li key={opt.id} className="text-ink-muted">
+                  <span className="font-medium text-ink">{opt.label}</span>
+                  {opt.description?.trim() && <span>：{opt.description.trim()}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
           {approval.diff && (
-            <pre className="max-h-40 overflow-auto rounded-lg border border-line/60 bg-bg-soft p-2 font-mono text-[11px] text-ink whitespace-pre-wrap break-all">
-              {approval.diff}
-            </pre>
+            <AntiDiffView diff={approval.diff} maxHeightClass="max-h-40" />
           )}
           {approval.security_warning && (
             <p className="rounded-md border border-status-warning-line/60 bg-status-warning-soft/60 px-2 py-1 text-[11px] text-status-warning">
@@ -165,6 +207,7 @@ export function AntiApprovalDock({
                   type="button"
                   className="ga-btn-sm-primary"
                   disabled={pending}
+                  title={opt.description?.trim() || opt.label}
                   onClick={() => onDecide('allow', opt.id)}
                 >
                   {opt.label}

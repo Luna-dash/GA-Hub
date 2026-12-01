@@ -233,6 +233,7 @@ export interface KnownEventPayloadMap {
   'session:runtime': SessionRuntime
   'anti:runtime': {
     session_id: string
+    event_kind?: 'transition' | 'patch'
     title?: string
     status: 'running' | 'idle' | 'waiting_input'
     run_id: string | null
@@ -240,8 +241,11 @@ export interface KnownEventPayloadMap {
     outcome?: 'completed' | 'cancelled' | 'failed' | null
     error?: string | null
     updated_at?: string | null
+    acp_connected?: boolean
     background_watching?: boolean | null
     subagent_state?: 'none' | 'working' | 'standby' | 'blocked' | null
+    subagent_count?: number
+    active_subagents?: ApiSchemas['AntiSubagentItem'][]
     pending_approval_count?: number
     pending_approvals?: ApiSchemas['AntiApprovalPrompt'][]
     task_steps?: ApiSchemas['AntiTaskStep'][]
@@ -249,6 +253,9 @@ export interface KnownEventPayloadMap {
     context_used?: number | null
     context_size?: number | null
     mode?: 'plan' | 'accept-edits' | null
+    permission_mode?: 'approval-required' | 'auto-accept-edits' | 'full-access' | null
+    artifacts?: ApiSchemas['AntiArtifactItem'][]
+    prompt_type?: 'approval' | 'question'
   }
   'chat:error': { session_id: string; run_id: string; stream_id: string; code: string; detail: string }
   'chat:rewound': { session_id: string; removed_sids: string[]; kept: number; history_lines: number }

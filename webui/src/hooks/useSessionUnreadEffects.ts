@@ -137,23 +137,46 @@ export function useSessionUnreadEffects() {
       const payload = event.payload
       if (!payload || typeof payload.session_id !== 'string' || !payload.session_id) return
       const sid = payload.session_id
+      const isPatch = payload.event_kind === 'patch'
 
       let matched = false
+      let prevActiveRunId: string | null = null
       qc.setQueryData<AntiSession[]>(queryKeys.antiSessions, (current) => {
         if (!Array.isArray(current)) return current
         return current.map((row) => {
           if (row.id !== sid) return row
           matched = true
+          prevActiveRunId = row.active_run_id ?? null
+          const nextActiveRunId =
+            payload.status === 'running' || payload.status === 'waiting_input'
+              ? (payload.run_id ?? row.active_run_id ?? null)
+              : null
+          const isTerminalIdle = payload.status === 'idle' && !isPatch
           return {
             ...row,
             ...(payload.title ? { title: payload.title } : {}),
             ...(payload.updated_at ? { updated_at: payload.updated_at } : {}),
+            ...(typeof payload.acp_connected === 'boolean'
+              ? { acp_connected: payload.acp_connected }
+              : {}),
             ...(typeof payload.background_watching === 'boolean'
               ? { background_watching: payload.background_watching }
               : {}),
             ...(payload.subagent_state !== undefined && payload.subagent_state !== null
               ? { subagent_state: payload.subagent_state }
-              : {}),
+              : isTerminalIdle && payload.background_watching === false
+                ? { subagent_state: 'none' as const }
+                : {}),
+            ...(typeof payload.subagent_count === 'number'
+              ? { subagent_count: payload.subagent_count }
+              : isTerminalIdle && payload.background_watching === false
+                ? { subagent_count: 0 }
+                : {}),
+            ...(Array.isArray(payload.active_subagents)
+              ? { active_subagents: payload.active_subagents }
+              : isTerminalIdle && payload.background_watching === false
+                ? { active_subagents: [] }
+                : {}),
             ...(Array.isArray(payload.pending_approvals)
               ? { pending_approvals: payload.pending_approvals }
               : {}),
@@ -163,16 +186,24 @@ export function useSessionUnreadEffects() {
             ...(payload.task_focus !== undefined
               ? { task_focus: payload.task_focus }
               : {}),
-            ...(typeof payload.context_used === 'number'
+            ...(payload.context_used !== undefined
               ? { context_used: payload.context_used }
               : {}),
-            ...(typeof payload.context_size === 'number'
+            ...(payload.context_size !== undefined
               ? { context_size: payload.context_size }
               : {}),
             ...(payload.mode === 'plan' || payload.mode === 'accept-edits'
               ? { mode: payload.mode }
               : {}),
-            active_run_id: payload.status === 'running' ? payload.run_id : null,
+            ...(payload.permission_mode === 'approval-required'
+              || payload.permission_mode === 'auto-accept-edits'
+              || payload.permission_mode === 'full-access'
+              ? { permission_mode: payload.permission_mode }
+              : {}),
+            ...(Array.isArray(payload.artifacts)
+              ? { artifacts: payload.artifacts }
+              : {}),
+            active_run_id: nextActiveRunId,
             completed_run_id: payload.status === 'idle'
               ? (payload.completed_run_id ?? row.completed_run_id ?? null)
               : (payload.status === 'waiting_input' ? (row.completed_run_id ?? null) : null),
@@ -189,17 +220,29 @@ export function useSessionUnreadEffects() {
         void qc.invalidateQueries({ queryKey: queryKeys.antiSessions, exact: true })
       }
 
-      if (payload.status === 'running') {
+      if (payload.status === 'running' || payload.status === 'waiting_input') {
         markSessionActive('anti', sid)
+        // Only invalidate run/queue lists on state transition (e.g. new run started), never on
+        // high-frequency streaming patches (steps/context/title/mode/approval queue updates).
+        const runStarted = !isPatch && payload.status === 'running' && payload.run_id !== prevActiveRunId
+        if (runStarted) {
+          void qc.invalidateQueries({ queryKey: ['anti-runs', sid] })
+          void qc.invalidateQueries({ queryKey: ['anti-queue', sid] })
+        }
+      } else if (payload.status === 'idle' && !isPatch) {
+        if (payload.completed_run_id) {
+          recordSessionTerminal(
+            'anti',
+            sid,
+            payload.completed_run_id,
+            payload.outcome ?? (payload.error ? 'failed' : 'completed'),
+          )
+        }
+        // Targeted refresh on terminal/disconnect/reset transitions so new artifacts, grants,
+        // queue pause reasons, and run summaries appear immediately without waiting for 5s poll.
         void qc.invalidateQueries({ queryKey: ['anti-runs', sid] })
         void qc.invalidateQueries({ queryKey: ['anti-queue', sid] })
-      } else if (payload.completed_run_id) {
-        recordSessionTerminal(
-          'anti',
-          sid,
-          payload.completed_run_id,
-          payload.outcome ?? (payload.error ? 'failed' : 'completed'),
-        )
+        void qc.invalidateQueries({ queryKey: queryKeys.antiSessions, exact: true })
       }
     })
 

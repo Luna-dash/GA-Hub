@@ -19,11 +19,7 @@ import { AntiDaemonControl, useAntiDaemonStatus } from '@/components/AntiDaemonC
 import { AntiAgyProfiles, useAgyProfiles } from '@/components/AntiAgyProfiles'
 import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
-import { AntiApprovalDock } from '@/components/AntiApprovalDock'
-import { AntiArtifactBar } from '@/components/AntiArtifactBar'
-import { AntiQueuedDock } from '@/components/AntiQueuedDock'
-import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
-import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
+import { AntiDockTray } from '@/components/AntiDockTray'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -53,7 +49,7 @@ import type { HubSession, PasteAttachment, SessionRuntime } from '@/api/types'
 import { useTranscriptViewport } from '@/hooks/useTranscriptViewport'
 import { useOverlayRegistration } from '@/hooks/useOverlayRegistration'
 import { hasHigherLayerOverlay } from '@/utils/overlayStack'
-import { usePageState } from '@/utils/pageState'
+import { deletePageStateByPrefix, usePageState } from '@/utils/pageState'
 import { getFirstVisibleDomItemIndex, scrollDomItemIntoView } from '@/utils/transcriptViewport'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
@@ -77,6 +73,7 @@ import {
 type Session = AntiSession
 type Run = AntiRun
 const active = (run: Run) => ['submitting', 'queued', 'running', 'unknown'].includes(run.status)
+const isCancelledStatus = (status?: string | null) => status === 'cancelled' || status === 'canceled'
 const sessionsKey = queryKeys.antiSessions
 type Submission = AntiSubmission
 const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
@@ -590,9 +587,21 @@ export default function AntiChat() {
     onSuccess: async (_, id) => {
       markSessionRead('anti', id)
       await updateList(rows => rows.filter(row => row.id !== id))
-      setSid(current => current === id ? '' : current)
-      if (sid === id) syncUrlRef.current?.('', { replace: true })
+      setSid(current => {
+        if (current === id) {
+          syncUrlRef.current?.('', { replace: true })
+          return ''
+        }
+        return current
+      })
       cache.removeQueries({ queryKey: ['anti-runs', id] })
+      cache.removeQueries({ queryKey: ['anti-queue', id] })
+      cache.removeQueries({ queryKey: ['anti-live', id] })
+      cache.removeQueries({
+        predicate: q => Array.isArray(q.queryKey) && q.queryKey[0] === 'anti-run-events' && String(q.queryKey[1] ?? '').startsWith(`${id}/`),
+      })
+      useDraftStore.getState().clearDraft(`antiChat:${id}`)
+      deletePageStateByPrefix(`antiChat.session.${id}.`)
     },
     onError: error => {
       markErrorHandled(error)
@@ -794,8 +803,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [recoveryDismissed, setRecoveryDismissed] = useState(false)
   const [rateLimitDismissed, setRateLimitDismissed] = useState(false)
   const [dismissedQueryError, setDismissedQueryError] = useState<string | null>(null)
-  const [queueCollapsed, setQueueCollapsed] = useState(false)
   const [pendingEditItem, setPendingEditItem] = useState<AntiQueuedPromptItem | null>(null)
+  const [focusApprovalNonce, setFocusApprovalNonce] = useState(0)
   const effectiveProfileId = profileId ?? 'default'
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
   const [forceStopEligible, setForceStopEligible] = useState(false)
@@ -808,17 +817,48 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [preferredEffort, setEffort] = usePageState(`antiChat.session.${sid}.effort`, initialPrefs.effort)
   const [mode, setMode] = usePageState<AntiMode>(`antiChat.session.${sid}.mode`, initialPrefs.mode)
   const [permissionMode, setPermissionMode] = usePageState<AntiPermissionMode>(`antiChat.session.${sid}.permissionMode`, initialPrefs.permissionMode)
-  const prevServerModeRef = useRef<AntiMode | undefined>(session.mode ?? undefined)
+  const prevServerPrefsRef = useRef<{
+    sid: string
+    mode?: AntiMode
+    permissionMode?: AntiPermissionMode
+    model?: string
+    effort?: string
+  }>({ sid: '' })
   useEffect(() => {
-    prevServerModeRef.current = session.mode ?? undefined
-  }, [sid])
-  useEffect(() => {
-    const serverMode = session.mode
-    if (serverMode !== 'plan' && serverMode !== 'accept-edits') return
-    if (prevServerModeRef.current === serverMode) return
-    prevServerModeRef.current = serverMode
-    setMode(serverMode)
-  }, [session.mode, setMode])
+    const prev = prevServerPrefsRef.current
+    const switchedSession = prev.sid !== sid
+    const serverMode = session.mode === 'plan' || session.mode === 'accept-edits' ? session.mode : undefined
+    const serverPerm = session.permission_mode === 'approval-required'
+      || session.permission_mode === 'auto-accept-edits'
+      || session.permission_mode === 'full-access'
+      ? session.permission_mode
+      : undefined
+    const serverModel = typeof session.model === 'string' && session.model.trim() ? session.model.trim() : undefined
+    const serverEffort = typeof session.effort === 'string' && session.effort.trim() ? session.effort.trim() : undefined
+
+    if (serverMode && (switchedSession || prev.mode !== serverMode)) {
+      setMode(serverMode)
+    }
+    if (serverPerm && (switchedSession || prev.permissionMode !== serverPerm)) {
+      if (serverMode !== 'plan' || switchedSession) {
+        setPermissionMode(serverPerm)
+      }
+    }
+    if (serverModel && (switchedSession || prev.model !== serverModel)) {
+      const parsed = splitModelVariantId(serverModel)
+      if (parsed.familyKey) setFamilyKey(parsed.familyKey)
+    }
+    if (serverEffort && (switchedSession || prev.effort !== serverEffort)) {
+      setEffort(toAntiEffort(serverEffort))
+    }
+    prevServerPrefsRef.current = {
+      sid,
+      mode: serverMode,
+      permissionMode: serverPerm,
+      model: serverModel,
+      effort: serverEffort,
+    }
+  }, [sid, session.mode, session.permission_mode, session.model, session.effort, setMode, setPermissionMode, setFamilyKey, setEffort])
   const [slashActiveIndex, setSlashActiveIndex] = useState(0)
   const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null)
   const [policyOpen, setPolicyOpen] = useState(false)
@@ -829,7 +869,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const activePolicy = mode === 'plan'
     ? EXECUTION_POLICIES[0]
     : (EXECUTION_POLICIES.find(p => p.mode === 'accept-edits' && p.permissionMode === permissionMode)
-      ?? EXECUTION_POLICIES.find(p => p.id === 'accept-edits:auto')
+      ?? EXECUTION_POLICIES.find(p => p.id === 'accept-edits:auto-accept-edits')
       ?? EXECUTION_POLICIES[1])
 
   useOverlayRegistration({
@@ -888,31 +928,71 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     staleTime: 60_000,
     retry: false,
   })
-  const allUpstreamItems = models.data?.items ?? [DEFAULT_MODEL]
-  const normalizedPresets = normalizeOrchestratorPresets(modelsConfig.data?.orchestrator_presets)
-  const hiddenModels = Array.isArray(modelsConfig.data?.hidden_models) ? modelsConfig.data.hidden_models : []
-  const families = buildSelectorFamilies(allUpstreamItems, normalizedPresets, hiddenModels)
-  const resolvedFamilyKey = normalizeSelectedFamilyKey(familyKey, families, normalizedPresets)
-  const family = families.find(item => item.key === resolvedFamilyKey) ?? families[0]
-  const isOrchestratorSelected = Boolean(family?.isOrchestrator)
-  const selectedOrchPreset = family?.preset
-  const effortOptions = isOrchestratorSelected
-    ? []
-    : family?.efforts?.length
-      ? EFFORT_OPTIONS.filter(option => family.efforts!.includes(option.key))
-      : EFFORT_OPTIONS.filter(option => family?.plain || family?.variants[option.key])
+  const modelsCatalogReady = Boolean(models.data?.items && models.data.items.length > 0)
+  const allUpstreamItems = useMemo(
+    () => models.data?.items ?? [DEFAULT_MODEL],
+    [models.data?.items],
+  )
+  const normalizedPresets = useMemo(
+    () => normalizeOrchestratorPresets(modelsConfig.data?.orchestrator_presets),
+    [modelsConfig.data?.orchestrator_presets],
+  )
+  const hiddenModels = useMemo(
+    () => (Array.isArray(modelsConfig.data?.hidden_models) ? modelsConfig.data.hidden_models : []),
+    [modelsConfig.data?.hidden_models],
+  )
+  const families = useMemo(
+    () => buildSelectorFamilies(allUpstreamItems, normalizedPresets, hiddenModels),
+    [allUpstreamItems, normalizedPresets, hiddenModels],
+  )
+  const resolvedFamilyKey = useMemo(
+    () => (modelsCatalogReady ? normalizeSelectedFamilyKey(familyKey, families, normalizedPresets) : familyKey),
+    [modelsCatalogReady, familyKey, families, normalizedPresets],
+  )
+  const family = useMemo(
+    () => families.find(item => item.key === resolvedFamilyKey) ?? families[0],
+    [families, resolvedFamilyKey],
+  )
+  const isOrchestratorSelected = Boolean(
+    modelsCatalogReady ? family?.isOrchestrator : isOrchestratorModelKey(familyKey),
+  )
+  const selectedOrchPreset = useMemo(() => {
+    if (family?.preset) return family.preset
+    if (!modelsCatalogReady && familyKey?.startsWith(ORCH_PRESET_KEY_PREFIX)) {
+      const pid = familyKey.slice(ORCH_PRESET_KEY_PREFIX.length)
+      return normalizedPresets.find(p => p.id === pid) ?? normalizedPresets[0]
+    }
+    return undefined
+  }, [family?.preset, modelsCatalogReady, familyKey, normalizedPresets])
+  const effortOptions = useMemo(() => (
+    isOrchestratorSelected
+      ? []
+      : family?.efforts?.length
+        ? EFFORT_OPTIONS.filter(option => family.efforts!.includes(option.key))
+        : EFFORT_OPTIONS.filter(option => family?.plain || family?.variants[option.key])
+  ), [isOrchestratorSelected, family])
   const effort = isOrchestratorSelected
     ? (family?.defaultEffort ?? DEFAULT_EFFORT)
-    : (effortOptions.find(option => option.key === preferredEffort)?.key
-      ?? effortOptions.find(option => option.key === (family?.defaultEffort ?? DEFAULT_EFFORT))?.key
-      ?? effortOptions[0]?.key ?? DEFAULT_EFFORT)
-  const model = isOrchestratorSelected
-    ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
-    : (family?.variants[effort] ?? family?.plain ?? DEFAULT_MODEL.id)
+    : (!modelsCatalogReady
+      ? toAntiEffort(preferredEffort)
+      : (effortOptions.find(option => option.key === preferredEffort)?.key
+        ?? effortOptions.find(option => option.key === (family?.defaultEffort ?? DEFAULT_EFFORT))?.key
+        ?? effortOptions[0]?.key ?? DEFAULT_EFFORT))
+  const preservedSessionModel = typeof session.model === 'string' && session.model.trim() ? session.model.trim() : null
+  const model = !modelsCatalogReady
+    ? (isOrchestratorSelected
+      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
+      : (preservedSessionModel && !isOrchestratorModelKey(preservedSessionModel)
+        ? preservedSessionModel
+        : composeModelVariantId(familyKey || DEFAULT_FAMILY, effort)))
+    : (isOrchestratorSelected
+      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
+      : (family?.variants[effort] ?? family?.plain ?? DEFAULT_MODEL.id))
   const sessionModelToPersist = isOrchestratorSelected ? (resolvedFamilyKey || DEFAULT_FAMILY) : model
   const sessionEffortToPersist = toAntiEffort(effort)
   const sessionPermissionToPersist: AntiPermissionMode = mode === 'plan' ? 'approval-required' : permissionMode
   useEffect(() => {
+    if (models.isPending) return
     onPreferencesChange?.({
       sid,
       familyKey: resolvedFamilyKey ?? familyKey,
@@ -923,7 +1003,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         permission_mode: sessionPermissionToPersist,
       },
     })
-  }, [familyKey, mode, onPreferencesChange, resolvedFamilyKey, sessionEffortToPersist, sessionModelToPersist, sessionPermissionToPersist, sid])
+  }, [familyKey, mode, models.isPending, onPreferencesChange, resolvedFamilyKey, sessionEffortToPersist, sessionModelToPersist, sessionPermissionToPersist, sid])
   const prefSaveSeqRef = useRef(0)
   const persistSessionPreferences = useCallback((patch: SessionPreferencePatch) => {
     const seq = ++prefSaveSeqRef.current
@@ -950,7 +1030,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       : resolveEffortForFamily(nextFamily, preferredEffort)
     const nextModel = nextIsOrch
       ? nextKey
-      : composeModelVariantId(nextKey, nextEffort, nextFamily)
+      : (nextFamily?.variants[nextEffort] ?? nextFamily?.plain ?? composeModelVariantId(nextKey, nextEffort, nextFamily))
     persistSessionPreferences({ model: nextModel, effort: toAntiEffort(nextEffort) })
     if (nextFamily?.preset && effectiveProfileId) {
       void antiApi.updateProfileOrchestrator(effectiveProfileId, {
@@ -969,7 +1049,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     const activeFamilyKeyNow = family?.key ?? resolvedFamilyKey ?? familyKey ?? DEFAULT_FAMILY
     const nextModel = (isOrchestratorSelected || isOrchestratorModelKey(activeFamilyKeyNow))
       ? activeFamilyKeyNow
-      : composeModelVariantId(activeFamilyKeyNow, validEffort, family)
+      : (family?.variants[validEffort] ?? family?.plain ?? composeModelVariantId(activeFamilyKeyNow, validEffort, family))
     persistSessionPreferences({ model: nextModel, effort: validEffort })
   }, [family, familyKey, isOrchestratorSelected, persistSessionPreferences, resolvedFamilyKey, setEffort])
   const key = ['anti-runs', sid]
@@ -990,8 +1070,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     refetchIntervalInBackground: false,
   })
   const queueItems = Array.isArray(queueQuery.data?.items) ? queueQuery.data.items : EMPTY_QUEUED_ITEMS
-  const queuePaused = !current && queueItems.length > 0
   const queuePauseReason = queueQuery.data?.pause_reason ?? null
+  const queuePaused = Boolean(
+    !current && queueItems.length > 0 && (queueQuery.data?.paused || Boolean(queuePauseReason)),
+  )
   useEffect(() => {
     if (pendingEditItem && !queueItems.some(item => item.id === pendingEditItem.id)) {
       setPendingEditItem(null)
@@ -1050,9 +1132,18 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         setLastRateLimitedInput(variables)
         setRateLimitDismissed(false)
       }
-      if (error instanceof HttpError && (error.status === 422 || error.status === 429 || error.status === 409 || error.status === 503)) {
+      // Only keep `pending` (uncertain delivery retry bar) for transport failures or gateway
+      // timeouts where we cannot tell whether the backend accepted the request. Deterministic
+      // HTTP responses (4xx/500/503) release the composer immediately and show the real error.
+      const isUncertainDelivery =
+        !(error instanceof HttpError)
+        || error.status === 0
+        || error.status === 408
+        || error.status === 502
+        || error.status === 504
+      if (!isUncertainDelivery) {
         setPending(undefined)
-        if (error.status !== 429) {
+        if (error instanceof HttpError && error.status !== 429) {
           toast.error(extractErrorMessage(error, '发送失败，请稍后重试'))
           send.reset()
         }
@@ -1075,10 +1166,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
   useEffect(() => {
     setLiveChecklist(null)
-  }, [sid, activeRunId])
-  useEffect(() => {
     setLiveContext(null)
-  }, [sid])
+  }, [sid, activeRunId])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
     if (liveContext && liveContext.size > 0) return liveContext
     if (typeof session.context_used === 'number' && typeof session.context_size === 'number' && session.context_size > 0) {
@@ -1094,7 +1183,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       permission_mode: sessionPermissionToPersist,
     }),
     onSuccess: (run) => {
-      cache.setQueryData<Run[]>(key, old => (old ? [...old, run] : [run]))
+      setLiveContext(null)
+      cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
+      followTail()
       void cache.invalidateQueries({ queryKey: key })
       void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
     },
@@ -1183,6 +1274,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     onSuccess: (res, vars) => {
       if (res.kind === 'run') {
         cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === res.run.id ? res.run : row))
+        // Optimistically remove the resolved approval from session.pending_approvals so rapid clicks
+        // cannot re-submit the same approval_id and hit 409 before the next poll arrives.
+        cache.setQueryData<Session[]>(sessionsKey, old =>
+          old?.map(row => (row.id === sid
+            ? {
+                ...row,
+                pending_approvals: (row.pending_approvals ?? []).filter(item => item.id !== vars.approval_id),
+              }
+            : row)),
+        )
         void cache.invalidateQueries({ queryKey: ['anti-live', sid, res.run.id] })
       } else {
         cache.setQueryData<Session[]>(sessionsKey, old =>
@@ -1204,6 +1305,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       setStoppingRunId(null)
       setForceStopEligible(false)
       setRecoveryDismissed(false)
+      setLiveContext(null)
+      setLiveChecklist(null)
       cache.setQueryData<Session[]>(sessionsKey, old => old?.map(row => row.id === updated.id ? { ...row, ...updated } : row))
       void cache.invalidateQueries({ queryKey: key })
       void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
@@ -1215,18 +1318,25 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   })
   const slashMatch = /^\/(\S*)$/.exec(prompt.trimStart())
   const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : ''
-  const showSlashMenu = !current && !pending && Boolean(slashMatch) && dismissedSlashText !== prompt
+  const showSlashMenu = !pending && Boolean(slashMatch) && dismissedSlashText !== prompt
   const commands = useQuery({
     queryKey: ['anti-commands', effectiveProfileId],
     enabled: Boolean(effectiveProfileId && (showSlashMenu || session.has_conversation)),
     queryFn: ({ signal }) => antiApi.commands(signal),
-    staleTime: showSlashMenu ? 0 : 60_000,
+    staleTime: 60_000,
     retry: false,
   })
   const { refetch: refetchCommands } = commands
+  const prevShowSlashRef = useRef(false)
   useEffect(() => {
-    if (showSlashMenu && effectiveProfileId) void refetchCommands()
-  }, [showSlashMenu, effectiveProfileId, refetchCommands])
+    const openedNow = showSlashMenu && !prevShowSlashRef.current
+    prevShowSlashRef.current = showSlashMenu
+    // Refetch once only on false -> true opening transition when already fetched previously,
+    // avoiding duplicate fetches on initial mount while staying fresh on reopen.
+    if (openedNow && effectiveProfileId && commands.dataUpdatedAt > 0) {
+      void refetchCommands()
+    }
+  }, [showSlashMenu, effectiveProfileId, commands.dataUpdatedAt, refetchCommands])
   const rawCommands = commands.data?.items ?? DEFAULT_ANTI_COMMANDS
   const {
     items: filteredCommands,
@@ -1236,6 +1346,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     () => filterAntiSlashCommands(rawCommands, slashQuery),
     [rawCommands, slashQuery],
   )
+  const safeSlashActiveIndex = filteredCommands.length > 0
+    ? Math.max(0, Math.min(slashActiveIndex, filteredCommands.length - 1))
+    : 0
 
   useEffect(() => {
     setSlashActiveIndex(0)
@@ -1331,6 +1444,13 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     return out
   }, [session.pending_approvals, current, live.data?.approval])
   const [approvalQueueIndex, setApprovalQueueIndex] = useState(0)
+  useEffect(() => {
+    if (pendingApprovals.length === 0) {
+      setApprovalQueueIndex(0)
+    } else if (approvalQueueIndex >= pendingApprovals.length) {
+      setApprovalQueueIndex(pendingApprovals.length - 1)
+    }
+  }, [pendingApprovals.length, approvalQueueIndex])
   const clampedApprovalIndex = pendingApprovals.length > 0
     ? Math.min(approvalQueueIndex, pendingApprovals.length - 1)
     : 0
@@ -1343,26 +1463,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   useEffect(() => {
     setApprovalCollapsed(false)
   }, [activeApprovalId])
-  useLayoutEffect(() => {
-    if (!activeApprovalId) return
-    pinScrollToBottom()
-  }, [activeApprovalId, approvalCollapsed, pinScrollToBottom])
-  useLayoutEffect(() => {
-    if (queueItems.length === 0) return
-    pinScrollToBottom()
-  }, [queueItems.length, queueCollapsed, Boolean(pendingEditItem), pinScrollToBottom])
-  useEffect(() => {
-    const dock = approvalDockRef.current
-    const el = transcript.current
-    if (!dock || !el || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      if (transcript.current === el) {
-        pinScrollToBottom()
-      }
-    })
-    observer.observe(dock)
-    return () => observer.disconnect()
-  }, [activeApprovalId, pinScrollToBottom])
   const [silentNow, setSilentNow] = useState(Date.now)
   useEffect(() => {
     if (!current || activeApprovalId) return
@@ -1399,24 +1499,45 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     mutationFn: async (targetProfileId: string) => {
       const updatedProfiles = await antiApi.switchProfile(targetProfileId)
       cache.setQueryData(['agy-profiles'], updatedProfiles)
+      const fromPendingDraft = Boolean(lastRateLimitedInput)
       const lastRateRun = !lastRateLimitedInput ? [...runs].reverse().find(r => r.status === 'rate_limited') : undefined
       const baseBody = lastRateLimitedInput ?? (lastRateRun
-        ? createSubmission(lastRateRun.prompt, toUserAttachments(lastRateRun.id, lastRateRun.attachments))
+        ? {
+            ...createSubmission(lastRateRun.prompt, toUserAttachments(lastRateRun.id, lastRateRun.attachments)),
+            ...(Array.isArray(lastRateRun.references) && lastRateRun.references.length > 0
+              ? { references: lastRateRun.references }
+              : {}),
+          }
         : null)
-      if (!baseBody) return null
+      if (!baseBody) return { run: null as Run | null, fromPendingDraft, switched: true }
       const retryBody: Submission = {
         ...baseBody,
         operation: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       }
-      return await antiApi.submitRun(sid, retryBody)
+      try {
+        const run = await antiApi.submitRun(sid, retryBody)
+        return { run, fromPendingDraft, switched: true }
+      } catch (err) {
+        // Profile already switched: refresh profile-scoped caches before surfacing submit error.
+        void cache.invalidateQueries({ queryKey: ['agy-profiles'], exact: true })
+        void cache.invalidateQueries({ queryKey: ['anti-daemon-status'] })
+        void cache.invalidateQueries({ queryKey: ['anti-models'] })
+        void cache.invalidateQueries({ queryKey: ['anti-commands'] })
+        void cache.invalidateQueries({ queryKey: ['anti-workers'] })
+        throw err
+      }
     },
-    onSuccess: (run, targetProfileId) => {
+    onSuccess: ({ run, fromPendingDraft }, targetProfileId) => {
       setLastRateLimitedInput(null)
       setRateLimitDismissed(false)
       send.reset()
       if (run) {
         cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
-        useDraftStore.getState().clearDraft(draftKey)
+        // Only clear composer draft when retrying the composer's own rate-limited submission;
+        // retrying a historical rate-limited run must never wipe an unrelated unsent draft.
+        if (fromPendingDraft) {
+          useDraftStore.getState().clearDraft(draftKey)
+        }
       }
       void cache.invalidateQueries({ queryKey: ['agy-profiles'], exact: true })
       void cache.invalidateQueries({ queryKey: ['anti-daemon-status'] })
@@ -1605,13 +1726,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       body: AntiSteerSubmission
       rawPrompt: string
       rawAttachments: PasteAttachment[]
+      successMessage?: string
     }) => antiApi.steerRun(sid, rid, body),
-    onSuccess: (updated, { rid, rawPrompt, rawAttachments }) => {
+    onSuccess: (updated, { rid, rawPrompt, rawAttachments, successMessage }) => {
       useDraftStore.getState().clearDraftIfMatch(draftKey, rawPrompt, rawAttachments)
       cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === updated.id ? updated : row))
       void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
       void cache.invalidateQueries({ queryKey: key })
-      toast.success('已向当前任务发送插话纠偏')
+      toast.success(successMessage ?? '已向当前任务发送插话纠偏')
     },
     onError: (error, vars) => {
       if (error instanceof HttpError && error.status === 409) {
@@ -1692,6 +1814,13 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         if (!(err instanceof HttpError && err.status === 409)) {
           return
         }
+        // Re-check whether the run is still active after 409 (the turn may have already ended).
+        try {
+          const latestRun = targetRunId ? await antiApi.run(sid, targetRunId) : null
+          runStillActive = Boolean(latestRun && active(latestRun))
+        } catch {
+          runStillActive = false
+        }
       }
       if (runStillActive && targetRunId) {
         if (supportsSteering !== false && !canForceStop) {
@@ -1700,6 +1829,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
             body: buildRunInputs(rawPrompt, rawAttachments),
             rawPrompt,
             rawAttachments,
+            successMessage: '已跳过预设选项并发送自定义回答',
           })
         } else {
           enqueue.mutate({
@@ -1943,13 +2073,47 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             </span>
                           )}
                         </span>
-                        {displayRun.status === 'success' && displayRun.answer?.trim() && (
+                        {!isRunActive && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && !current && !pending && !send.isPending)) && (
                           <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                            <ReplyActions text={displayRun.answer} engine="anti" project={project} canSave />
+                            {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && !current && !pending && !send.isPending && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
+                              <button
+                                type="button"
+                                data-anti-retry-turn
+                                className="ga-btn-link inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-accent"
+                                title="使用相同输入重新发送本轮"
+                                onClick={() => {
+                                  const base = createSubmission(
+                                    displayRun.prompt,
+                                    toUserAttachments(displayRun.id, displayRun.attachments),
+                                  )
+                                  const body: Submission = {
+                                    ...base,
+                                    ...(Array.isArray(displayRun.references) && displayRun.references.length > 0
+                                      ? { references: displayRun.references }
+                                      : {}),
+                                  }
+                                  pendingCancelRequestedRef.current = false
+                                  setPendingCancelling(false)
+                                  setRateLimitDismissed(false)
+                                  send.reset()
+                                  cancel.reset()
+                                  resetAcp.reset()
+                                  followTail()
+                                  setPending(body)
+                                  send.mutate(body)
+                                }}
+                              >
+                                <RefreshCw size={11} aria-hidden="true" />
+                                <span>重试</span>
+                              </button>
+                            )}
+                            {displayRun.answer?.trim() && (
+                              <ReplyActions text={displayRun.answer} engine="anti" project={project} canSave={displayRun.status === 'success'} />
+                            )}
                           </div>
                         )}
                       </div>
-                      {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && displayRun.status !== 'cancelled' && (
+                      {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && !isCancelledStatus(displayRun.status) && (
                         <p role="status" className="mb-2 text-xs text-ink-muted">
                           {formatRunStatusLabel(displayRun.status)}{displayRun.error ? ` · ${displayRun.error}` : ''}
                           {displayRun.error_detail && <span className="mt-1 block text-sm text-ink">{displayRun.error_detail}</span>}
@@ -2095,7 +2259,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             type="button"
                             className="ga-btn-link shrink-0 text-[11px] font-medium text-accent"
                             onClick={() => {
+                              const idx = pendingApprovals.findIndex(item => item.id === approval.id)
+                              if (idx >= 0) setApprovalQueueIndex(idx)
                               setApprovalCollapsed(false)
+                              setFocusApprovalNonce(n => n + 1)
                               requestAnimationFrame(() => approvalDockRef.current?.focus())
                             }}
                           >
@@ -2103,7 +2270,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                           </button>
                         </div>
                       )}
-                      {displayRun.status === 'cancelled' && (
+                      {isCancelledStatus(displayRun.status) && (
                         <p className="mt-2 flex items-center gap-1.5 text-xs italic leading-5 text-status-warning-muted">
                           <Square size={10} className="shrink-0 fill-current" aria-hidden="true" />
                           <span>任务中止</span>
@@ -2136,91 +2303,83 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       </div>
     </div>
     </ConversationCollapseProvider>
-    {activeApproval && (
-      <AntiApprovalDock
-        dockRef={approvalDockRef}
-        approval={activeApproval}
-        queueCount={pendingApprovals.length}
-        queueIndex={clampedApprovalIndex}
-        onSelectIndex={setApprovalQueueIndex}
-        pending={approve.isPending}
-        collapsed={approvalCollapsed}
-        onToggleCollapsed={() => setApprovalCollapsed(prev => !prev)}
-        onDecide={(decision, optionId, persist) =>
-          approve.mutate({
-            rid: current?.id ?? null,
-            approval_id: activeApproval.id,
-            decision,
-            ...(optionId ? { option_id: optionId } : {}),
-            ...(persist ? { persist: true } : {}),
-          })}
-      />
-    )}
-    {queueItems.length > 0 && (
-      <AntiQueuedDock
-        items={queueItems}
-        paused={queuePaused}
-        pauseReason={queuePauseReason}
-        hasActiveRun={Boolean(current)}
-        canNativeSteer={canNativeSteer}
-        subagentWaiting={
-          (session.background_watching || hasLiveSubagents)
-            ? {
-                state: session.subagent_state === 'blocked' ? 'blocked' : 'working',
-                count: Math.max(session.subagent_count ?? 0, activeSubagents.length),
-              }
-            : null
-        }
-        collapsed={queueCollapsed}
-        busy={enqueue.isPending || removeQueued.isPending || clearQueue.isPending || moveQueued.isPending}
-        steerPending={steerQueued.isPending}
-        dispatchPending={dispatchQueued.isPending}
-        pendingEditItem={pendingEditItem}
-        onToggleCollapsed={() => setQueueCollapsed(prev => !prev)}
-        onClearAll={() => { void confirmClearQueue() }}
-        onMoveItem={(qid, direction) => moveQueued.mutate({ qid, direction })}
-        onSteerItem={(item) => steerQueued.mutate(item.id)}
-        onDispatchItem={(item) => dispatchQueued.mutate(item.id)}
-        onEditItem={handleEditQueuedItem}
-        onRemoveItem={(qid) => removeQueued.mutate(qid)}
-        onConfirmEditStashDraft={() => {
-          if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, true).catch(() => undefined)
-        }}
-        onConfirmEditOverwriteDraft={() => {
-          if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, false).catch(() => undefined)
-        }}
-        onCancelPendingEdit={() => setPendingEditItem(null)}
-      />
-    )}
-    <AntiArtifactBar
+    <AntiDockTray
       sessionId={sid}
-      artifacts={session.artifacts ?? []}
-    />
-    <AntiTaskChecklistDock
-      steps={(current && liveChecklist && liveChecklist.steps.length > 0 ? liveChecklist.steps : session.task_steps) ?? []}
-      focus={(current && liveChecklist ? liveChecklist.focus : session.task_focus) ?? null}
-      running={Boolean(current || session.background_watching)}
-    />
-    <AntiSubagentStrip
-      backgroundWatching={Boolean(session.background_watching)}
       hasActiveRun={Boolean(current)}
+      onLayoutChange={pinScrollToBottom}
+      approval={activeApproval}
+      approvalQueueCount={pendingApprovals.length}
+      approvalQueueIndex={clampedApprovalIndex}
+      onSelectApprovalIndex={setApprovalQueueIndex}
+      approvalPending={approve.isPending}
+      approvalCollapsed={approvalCollapsed}
+      onToggleApprovalCollapsed={() => setApprovalCollapsed(prev => !prev)}
+      onDecideApproval={(decision, optionId, persist) => {
+        if (!activeApproval) return
+        approve.mutate({
+          rid: current?.id ?? null,
+          approval_id: activeApproval.id,
+          decision,
+          ...(optionId ? { option_id: optionId } : {}),
+          ...(persist ? { persist: true } : {}),
+        })
+      }}
+      approvalDockRef={approvalDockRef}
+      focusApprovalNonce={focusApprovalNonce}
+      queueItems={queueItems}
+      queuePaused={queuePaused}
+      queuePauseReason={queuePauseReason}
+      canNativeSteer={canNativeSteer}
+      queueSubagentWaiting={
+        (session.background_watching || hasLiveSubagents)
+          ? {
+              state: session.subagent_state === 'blocked' ? 'blocked' : 'working',
+              count: Math.max(session.subagent_count ?? 0, activeSubagents.length),
+            }
+          : null
+      }
+      queueBusy={enqueue.isPending || removeQueued.isPending || clearQueue.isPending || moveQueued.isPending}
+      steerPending={steerQueued.isPending}
+      dispatchPending={dispatchQueued.isPending}
+      pendingEditItem={pendingEditItem}
+      onClearQueue={() => { void confirmClearQueue() }}
+      onMoveQueueItem={(qid, direction) => moveQueued.mutate({ qid, direction })}
+      onSteerQueueItem={(item) => steerQueued.mutate(item.id)}
+      onDispatchQueueItem={(item) => dispatchQueued.mutate(item.id)}
+      onEditQueueItem={handleEditQueuedItem}
+      onRemoveQueueItem={(qid) => removeQueued.mutate(qid)}
+      onConfirmEditStashDraft={() => {
+        if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, true).catch(() => undefined)
+      }}
+      onConfirmEditOverwriteDraft={() => {
+        if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, false).catch(() => undefined)
+      }}
+      onCancelPendingEdit={() => setPendingEditItem(null)}
+      checklistSteps={(current && liveChecklist !== null ? liveChecklist.steps : session.task_steps) ?? []}
+      checklistFocus={(current && liveChecklist !== null ? liveChecklist.focus : session.task_focus) ?? null}
+      backgroundWatching={Boolean(session.background_watching)}
       subagentState={session.subagent_state}
       subagentCount={session.subagent_count ?? 0}
-      items={activeSubagents}
-      onGuideBlocked={(item) => {
+      subagentItems={activeSubagents}
+      onGuideBlockedSubagent={(item) => {
         const label = item.role || item.type_name || item.conversation_id.slice(0, 8)
         const hint = item.blocked_reason
           ? `请检查并处理子代理「${label}」的阻塞状态（${item.blocked_reason}），协助其继续推进任务。`
           : `请检查并处理子代理「${label}」的等待状态，协助其继续推进任务。`
-        setPrompt(hint)
+        const existing = useDraftStore.getState().texts[draftKey] ?? ''
+        const nextText = existing.trim() && !existing.includes(hint)
+          ? `${existing.trimEnd()}\n${hint}`
+          : hint
+        setPrompt(nextText)
         composerWrapRef.current?.querySelector('textarea')?.focus()
       }}
+      artifacts={session.artifacts ?? []}
     />
     {cancelSubagentConfirmOpen && current && (
       <div
         data-anti-cancel-subagent-confirm
         role="alert"
-        className="mx-auto mb-1.5 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning-line bg-status-warning-soft/85 px-3 py-1.5 text-xs text-ink"
+        className="mx-3 mt-1.5 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warning-line bg-status-warning-soft/85 px-3 py-1.5 text-xs text-ink"
       >
         <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
           <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
@@ -2538,10 +2697,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
               ? `已折叠 ${hiddenCommandCount} 个低频命令，继续输入关键词可搜索`
               : undefined,
             itemCount: filteredCommands.length,
-            activeIndex: slashActiveIndex,
+            activeIndex: safeSlashActiveIndex,
             onActiveIndexChange: setSlashActiveIndex,
             onSelectIndex: (idx) => {
-              const picked = filteredCommands[idx]
+              const clamped = filteredCommands.length > 0 ? Math.max(0, Math.min(idx, filteredCommands.length - 1)) : -1
+              const picked = clamped >= 0 ? filteredCommands[clamped] : undefined
               if (picked) applySlashCommand(picked.name)
             },
             onClose: () => {
@@ -2556,7 +2716,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                   type="button"
                   disabled={Boolean(current || pending)}
                   aria-label="执行与审批模式"
-                  aria-haspopup="listbox"
+                  aria-haspopup="dialog"
                   aria-expanded={policyOpen}
                   title={`${activePolicy.label}：${activePolicy.description}`}
                   onClick={() => setPolicyOpen(v => !v)}
@@ -2571,45 +2731,47 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                 {policyOpen && (
                   <div
                     ref={policyMenuRef}
-                    role="listbox"
-                    aria-label="执行与审批模式选项"
+                    role="dialog"
+                    aria-label="执行与审批模式面板"
                     style={{ zIndex: Z_LAYERS.contextMenu }}
-                    className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 rounded-xl p-1.5"
+                    className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl p-1.5"
                   >
-                    {EXECUTION_POLICIES.map(option => {
-                      const selected = option.id === activePolicy.id
-                      const isPlan = option.mode === 'plan'
-                      return (
-                        <button
-                          key={option.id}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          onClick={() => {
-                            setMode(option.mode)
-                            if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
-                            persistSessionPreferences({
-                              mode: option.mode,
-                              permission_mode: option.permissionMode,
-                            })
-                            setPolicyOpen(false)
-                          }}
-                          className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${selected
-                            ? 'bg-accent-soft/75 text-ink ring-1 ring-accent/30'
-                            : 'hover:bg-bg-card/85 text-ink'
-                            }`}
-                        >
-                          <span className="mt-0.5 shrink-0 text-accent">
-                            {isPlan ? <ClipboardList size={14} className="text-ink-muted" aria-hidden="true" /> : <Pencil size={14} aria-hidden="true" />}
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="block text-xs font-semibold leading-tight">{option.label}</span>
-                            <span className="mt-0.5 block text-[11px] leading-snug text-ink-muted">{option.description}</span>
-                          </span>
-                          {selected && <Check size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />}
-                        </button>
-                      )
-                    })}
+                    <div role="listbox" aria-label="执行与审批模式选项">
+                      {EXECUTION_POLICIES.map(option => {
+                        const selected = option.id === activePolicy.id
+                        const isPlan = option.mode === 'plan'
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setMode(option.mode)
+                              if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
+                              persistSessionPreferences({
+                                mode: option.mode,
+                                permission_mode: option.permissionMode,
+                              })
+                              setPolicyOpen(false)
+                            }}
+                            className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${selected
+                              ? 'bg-accent-soft/75 text-ink ring-1 ring-accent/30'
+                              : 'hover:bg-bg-card/85 text-ink'
+                              }`}
+                          >
+                            <span className="mt-0.5 shrink-0 text-accent">
+                              {isPlan ? <ClipboardList size={14} className="text-ink-muted" aria-hidden="true" /> : <Pencil size={14} aria-hidden="true" />}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-xs font-semibold leading-tight">{option.label}</span>
+                              <span className="mt-0.5 block text-[11px] leading-snug text-ink-muted">{option.description}</span>
+                            </span>
+                            {selected && <Check size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />}
+                          </button>
+                        )
+                      })}
+                    </div>
                     <div
                       data-anti-allowlist-section
                       className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1"

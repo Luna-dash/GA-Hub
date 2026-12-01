@@ -3,7 +3,7 @@
 // usePageState() mirrors useState, but writes through to a per-key store:
 // an in-module cache (state survives route unmount/remount) plus
 // sessionStorage (state survives full reloads within the browser session).
-import { useState, type SetStateAction } from 'react'
+import { useCallback, useState, type SetStateAction } from 'react'
 import { pageStatePrefix } from '@/config/storageKeys'
 
 const PREFIX = pageStatePrefix
@@ -48,18 +48,47 @@ export function resetPageState(): void {
   }
 }
 
+export function deletePageState(key: string): void {
+  cache.delete(key)
+  try {
+    window.sessionStorage.removeItem(PREFIX + key)
+  } catch {
+    // Storage unavailable: clearing memory layer is enough.
+  }
+}
+
+export function deletePageStateByPrefix(keyPrefix: string): void {
+  for (const k of Array.from(cache.keys())) {
+    if (k.startsWith(keyPrefix)) cache.delete(k)
+  }
+  try {
+    const fullPrefix = PREFIX + keyPrefix
+    const drop: string[] = []
+    for (let i = 0; i < window.sessionStorage.length; i++) {
+      const k = window.sessionStorage.key(i)
+      if (k?.startsWith(fullPrefix)) drop.push(k)
+    }
+    drop.forEach((k) => window.sessionStorage.removeItem(k))
+  } catch {
+    // Storage unavailable.
+  }
+}
+
 export function usePageState<T>(
   key: string,
   initial: T,
 ): [T, (next: SetStateAction<T>) => void] {
   const [value, setValue] = useState<T>(() => readPageState(key, initial))
-  const update = (next: SetStateAction<T>) => {
-    setValue((prev) => {
-      const resolved =
-        typeof next === 'function' ? (next as (p: T) => T)(prev) : next
-      writePageState(key, resolved)
-      return resolved
-    })
-  }
+  const update = useCallback(
+    (next: SetStateAction<T>) => {
+      setValue((prev) => {
+        const resolved =
+          typeof next === 'function' ? (next as (p: T) => T)(prev) : next
+        writePageState(key, resolved)
+        return resolved
+      })
+    },
+    [key],
+  )
   return [value, update]
 }

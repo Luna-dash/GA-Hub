@@ -6,8 +6,9 @@ import clsx from 'clsx'
 import { CollapseToLatestButton } from '@/components/CollapseToLatestButton'
 import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
+import { AntiDiffView } from '@/components/AntiDiffView'
 
-type Step = components['schemas']['AntiStep'] & { image_path?: string | null; wait_kind?: string | null; wait_until?: number | null }
+type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
 export type AntiTaskChecklistState = { steps: AntiTaskStep[]; focus: string | null }
 export type AntiContextWindowState = { used: number; size: number }
@@ -128,6 +129,7 @@ function collectEvents(events: AntiEvent[] = []) {
       output: update.output ?? previous?.output,
       exit_code: update.exit_code ?? previous?.exit_code,
       diff: update.diff ?? previous?.diff,
+      diff_omitted: update.diff_omitted ?? previous?.diff_omitted,
       detail: update.detail ?? previous?.detail,
       image_path: update.image_path ?? previous?.image_path,
     })
@@ -219,7 +221,8 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
     }
   }
 
-  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming, track it (promoted to foreground only after threshold).
+  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming,
+  // keep scanning across parallel active tools (do not bail out on concurrent read/search calls).
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const step = steps[i]
     if (step.tool === 'agy_wait') continue
@@ -227,7 +230,8 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
       return null
     }
     if (step.state === 'ACTIVE') {
-      return classifyWaitTool(step)
+      const classified = classifyWaitTool(step)
+      if (classified) return classified
     }
   }
   return null
@@ -372,11 +376,24 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   const [streamEvents, setStreamEvents] = useState<AntiEvent[]>([])
   const [streamConnected, setStreamConnected] = useState(false)
   const [expandedCodeSteps, setExpandedCodeSteps] = useState<Record<number, boolean>>({})
+  const [expandedDiffSteps, setExpandedDiffSteps] = useState<Record<number, boolean>>({})
+  const prevRunKeyRef = useRef(runKey)
+  const lastEventsRef = useRef<AntiEvent[] | undefined>(undefined)
   useEffect(() => {
     setExpandedCodeSteps({})
+    setExpandedDiffSteps({})
+    if (prevRunKeyRef.current !== runKey) {
+      prevRunKeyRef.current = runKey
+      lastEventsRef.current = undefined
+      setStreamEvents([])
+      setStreamConnected(false)
+    }
   }, [runKey])
   const toggleStepCode = useCallback((index: number) => {
     setExpandedCodeSteps(prev => ({ ...prev, [index]: !prev[index] }))
+  }, [])
+  const toggleStepDiff = useCallback((index: number) => {
+    setExpandedDiffSteps(prev => ({ ...prev, [index]: !prev[index] }))
   }, [])
   const onEventsChangedRef = useRef(onEventsChanged)
   const onApprovalRequestedRef = useRef(onApprovalRequested)
@@ -392,10 +409,12 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   onContextChangeRef.current = onContextChange
 
   useEffect(() => {
-    setStreamEvents([])
     setStreamConnected(false)
     if (!active || !streamUrl || typeof EventSource === 'undefined') return
-    const source = new EventSource(streamUrl)
+    let disposed = false
+    let source: EventSource | null = null
+    let reconnectTimer: number | null = null
+    let reconnectAttempts = 0
     const pending: AntiEvent[] = []
     let flushTimer: number | null = null
     let lastFlushAt = 0
@@ -408,7 +427,12 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
       if (pending.length === 0) return
       const batch = pending.splice(0, pending.length)
       lastFlushAt = performance.now()
-      setStreamEvents(old => (old.length === 0 ? batch : [...old, ...batch]))
+      setStreamEvents((old) => {
+        if (old.length === 0) return batch
+        const maxSeq = old.reduce((acc, item) => Math.max(acc, Number(item.seq ?? 0)), 0)
+        const fresh = batch.filter(item => Number(item.seq ?? 0) === 0 || Number(item.seq ?? 0) > maxSeq)
+        return fresh.length > 0 ? [...old, ...fresh] : old
+      })
     }
 
     const onPayload = (raw: string) => {
@@ -428,26 +452,51 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
       }
     }
     const handleEvent = (event: MessageEvent<string>) => onPayload(event.data)
-    source.onopen = () => setStreamConnected(true)
-    source.onmessage = handleEvent
-    source.addEventListener('message.delta', handleEvent as EventListener)
-    source.addEventListener('step.update', handleEvent as EventListener)
-    source.addEventListener('steps.update', handleEvent as EventListener)
-    source.addEventListener('context.update', handleEvent as EventListener)
-    source.addEventListener('approval.requested', (() => {
+    const handleApprovalEvent = () => {
       flush()
       onApprovalRequestedRef.current?.()
-    }) as EventListener)
-    source.onerror = () => {
-      flush()
-      setStreamConnected(false)
-      source.close()
-      onStreamEndedRef.current?.()
     }
+
+    const connect = () => {
+      if (disposed) return
+      const next = new EventSource(streamUrl)
+      source = next
+      next.onopen = () => {
+        reconnectAttempts = 0
+        setStreamConnected(true)
+      }
+      next.onmessage = handleEvent
+      next.addEventListener('message.delta', handleEvent as EventListener)
+      next.addEventListener('step.update', handleEvent as EventListener)
+      next.addEventListener('steps.update', handleEvent as EventListener)
+      next.addEventListener('context.update', handleEvent as EventListener)
+      next.addEventListener('approval.requested', handleApprovalEvent as EventListener)
+      next.addEventListener('approval.queue_updated', handleApprovalEvent as EventListener)
+      next.onerror = () => {
+        flush()
+        setStreamConnected(false)
+        next.close()
+        if (disposed) return
+        // Notify parent immediately on first disconnect so terminal runs settle promptly,
+        // while scheduling bounded reconnects in case of transient network hiccups while active.
+        if (reconnectAttempts === 0) {
+          onStreamEndedRef.current?.()
+        }
+        if (reconnectAttempts < 3) {
+          const delayMs = Math.min(4000, 1000 * (2 ** reconnectAttempts))
+          reconnectAttempts += 1
+          reconnectTimer = window.setTimeout(connect, delayMs)
+        }
+      }
+    }
+    connect()
+
     return () => {
+      disposed = true
       if (flushTimer !== null) window.clearTimeout(flushTimer)
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       setStreamConnected(false)
-      source.close()
+      source?.close()
     }
   }, [active, runKey, streamUrl])
 
@@ -460,10 +509,18 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     placeholderData: keepPreviousData,
     retry: false,
   })
-  const events = streamEvents.length >= (data?.length ?? 0) && streamEvents.length > 0 ? streamEvents : data
+  if (data && data.length > 0) {
+    lastEventsRef.current = data
+  }
+  // Keep streamEvents or last settled events visible across active -> terminal queryKey swap
+  // so the timeline never flashes "此轮没有步骤记录" while the final HTTP log is loading.
+  const effectiveData = data ?? lastEventsRef.current
+  const events = streamEvents.length >= (effectiveData?.length ?? 0) && streamEvents.length > 0
+    ? streamEvents
+    : effectiveData
   useEffect(() => {
-    if (active || startedLive) onEventsChangedRef.current()
-  }, [events, active, startedLive])
+    if (active) onEventsChangedRef.current()
+  }, [events, active])
   const { steps, partial, progressMessages, checklist, contextWindow } = useMemo(() => collectEvents(events), [events])
   useEffect(() => {
     if (active && checklist) {
@@ -515,6 +572,8 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
             const isLiveOutput = step.state === 'ACTIVE' && Boolean(step.output)
             const hasCodeBlock = Boolean(step.command || step.output)
             const codeOpen = Boolean(expandedCodeSteps[step.index])
+            const hasDiffPreview = Boolean(step.diff || step.diff_omitted)
+            const diffOpen = Boolean(expandedDiffSteps[step.index])
             const showDetail = Boolean(
               step.detail
               && !(step.image_path && step.detail === step.image_path)
@@ -554,12 +613,28 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
                     实时输出
                   </span>
                 )}
+                {hasDiffPreview && (
+                  <button
+                    type="button"
+                    data-step-diff-toggle
+                    aria-expanded={diffOpen}
+                    onClick={() => toggleStepDiff(step.index)}
+                    className="rounded border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium text-ink-muted transition-colors hover:border-accent/45 hover:text-ink"
+                  >
+                    {diffOpen ? '收起 Diff' : '查看 Diff'}
+                  </button>
+                )}
                 {typeof step.exit_code === 'number' && <span className={step.exit_code === 0 ? 'text-status-success' : 'text-status-danger'}>exit {step.exit_code}</span>}
                 {typeof step.duration_seconds === 'number' && <span>{step.duration_seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} 秒</span>}
               </div>
               {codeOpen && step.command && (
                 <div data-step-command className="mt-1 rounded bg-bg-soft px-2 py-1 font-mono text-[11px] text-ink">
-                  {step.command}
+                  {step.cwd && (
+                    <div data-step-cwd className="mb-0.5 truncate text-[10px] text-ink-faint" title={step.cwd}>
+                      cwd: {step.cwd}
+                    </div>
+                  )}
+                  <div>{step.command}</div>
                 </div>
               )}
               {showDetail && !isSteer && (
@@ -590,6 +665,16 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
                     <p key={idx} className="whitespace-pre-wrap">{paragraph}</p>
                   ))}
                 </div>
+              )}
+              {diffOpen && step.diff && (
+                <div data-step-diff className="mt-1">
+                  <AntiDiffView diff={step.diff} maxHeightClass="max-h-56" />
+                </div>
+              )}
+              {diffOpen && !step.diff && step.diff_omitted && (
+                <p data-step-diff-omitted className="mt-1 text-[11px] italic text-ink-faint">
+                  修改内容过大或被截断，已省略 Diff 预览。
+                </p>
               )}
               {codeOpen && step.output && (
                 <TerminalOutputPre output={step.output} active={isLiveOutput} />

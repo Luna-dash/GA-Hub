@@ -181,4 +181,88 @@ describe('useSessionUnreadEffects', () => {
     act(() => markSessionRead('chat', 'c1', 'rc1'))
     expect(hasUnreadSessions('chat')).toBe(false)
   })
+
+  it('preserves active_run_id on waiting_input, skips invalidation storm on patch events, and refreshes on terminal idle', async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <Probe />
+        </QueryClientProvider>,
+      )
+    })
+
+    qc.setQueryData(queryKeys.antiSessions, [
+      {
+        id: 'a1',
+        project: 'p',
+        title: 'Agy',
+        workspace: 'D:/p',
+        updated_at: '2026-08-05T09:00:00Z',
+        active_run_id: 'r-1',
+        subagent_state: 'working',
+        subagent_count: 2,
+        active_subagents: [{ conversation_id: 'sub-1', state: 'working' }],
+      },
+    ])
+
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries')
+
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a1',
+          event_kind: 'patch',
+          status: 'running',
+          run_id: 'r-1',
+          context_used: 120000,
+          context_size: 1000000,
+        },
+      })
+    })
+    expect(invalidateSpy).not.toHaveBeenCalled()
+    let cached = qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0]
+    expect(cached?.context_used).toBe(120000)
+    expect(cached?.active_run_id).toBe('r-1')
+
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a1',
+          event_kind: 'transition',
+          status: 'waiting_input',
+          run_id: 'r-1',
+          prompt_type: 'approval',
+        },
+      })
+    })
+    cached = qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0]
+    expect(cached?.active_run_id).toBe('r-1')
+
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a1',
+          event_kind: 'transition',
+          status: 'idle',
+          run_id: null,
+          completed_run_id: 'r-1',
+          outcome: 'completed',
+          background_watching: false,
+          subagent_state: 'none',
+          subagent_count: 0,
+          active_subagents: [],
+        },
+      })
+    })
+    cached = qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0]
+    expect(cached?.active_run_id).toBeNull()
+    expect(cached?.subagent_state).toBe('none')
+    expect(cached?.subagent_count).toBe(0)
+    expect(cached?.active_subagents).toEqual([])
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-runs', 'a1'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-queue', 'a1'] })
+  })
 })

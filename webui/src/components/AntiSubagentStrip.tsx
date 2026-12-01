@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, Clock, MessageSquarePlus, Users } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { AlertTriangle, ChevronDown, ChevronUp, Clock, MessageSquarePlus, Minimize2, Users } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiSubagentItem } from '@/api/client'
 
@@ -9,6 +9,8 @@ export interface AntiSubagentStripProps {
   subagentState: 'none' | 'working' | 'standby' | 'blocked' | null | undefined
   subagentCount: number
   items: AntiSubagentItem[]
+  embedded?: boolean
+  onMinimize?: () => void
   onGuideBlocked?: (item: AntiSubagentItem) => void
 }
 
@@ -18,12 +20,47 @@ const STATE_LABELS: Record<string, string> = {
   standby: '待命',
 }
 
+export function orderSubagentTree(items: AntiSubagentItem[]): AntiSubagentItem[] {
+  const orderedItems: AntiSubagentItem[] = []
+  const byParent = new Map<string, AntiSubagentItem[]>()
+  const roots: AntiSubagentItem[] = []
+  const itemIds = new Set(items.map(i => i.conversation_id))
+  for (const item of items) {
+    const pid = item.parent_conversation_id
+    if ((item.depth ?? 1) > 1 && pid && pid !== item.conversation_id && itemIds.has(pid)) {
+      const list = byParent.get(pid) ?? []
+      list.push(item)
+      byParent.set(pid, list)
+    } else {
+      roots.push(item)
+    }
+  }
+  const visited = new Set<string>()
+  const appendTree = (node: AntiSubagentItem) => {
+    if (visited.has(node.conversation_id)) return
+    visited.add(node.conversation_id)
+    orderedItems.push(node)
+    const children = byParent.get(node.conversation_id)
+    if (children) {
+      for (const child of children) appendTree(child)
+    }
+  }
+  for (const root of roots) appendTree(root)
+  // Fallback: emit any items stuck inside a parent cycle.
+  for (const item of items) {
+    if (!visited.has(item.conversation_id)) appendTree(item)
+  }
+  return orderedItems
+}
+
 export function AntiSubagentStrip({
   backgroundWatching,
   hasActiveRun,
   subagentState,
   subagentCount,
   items,
+  embedded = false,
+  onMinimize,
   onGuideBlocked,
 }: AntiSubagentStripProps) {
   const effectiveState = subagentState && subagentState !== 'none'
@@ -36,9 +73,14 @@ export function AntiSubagentStrip({
 
   const isBlocked = effectiveState === 'blocked'
   const [expanded, setExpanded] = useState(isBlocked)
+  const userToggledRef = useRef(false)
 
   useEffect(() => {
-    if (isBlocked) setExpanded(true)
+    if (isBlocked) {
+      setExpanded(true)
+    } else if (!userToggledRef.current) {
+      setExpanded(false)
+    }
   }, [isBlocked])
 
   if (!shouldShow) return null
@@ -51,7 +93,6 @@ export function AntiSubagentStrip({
       ? `后台子代理运行中${displayCount > 0 ? ` (${displayCount})` : ''}`
       : `子代理并行运行中${displayCount > 0 ? ` (${displayCount})` : ''}`
 
-  // Build concise inline status preview of top active subagents for collapsed bar.
   const inlineSummary = items
     .slice(0, 2)
     .map((it) => {
@@ -70,29 +111,8 @@ export function AntiSubagentStrip({
         ? '· 完成后将自动汇总回复；你也可以直接发送新消息'
         : '· 停止本轮将同时中止运行中的子代理'
 
-  // Order items so grandchildren appear right below their parent when possible.
-  const orderedItems: AntiSubagentItem[] = []
-  const byParent = new Map<string, AntiSubagentItem[]>()
-  const roots: AntiSubagentItem[] = []
-  const itemIds = new Set(items.map(i => i.conversation_id))
-  for (const item of items) {
-    const pid = item.parent_conversation_id
-    if ((item.depth ?? 1) > 1 && pid && itemIds.has(pid)) {
-      const list = byParent.get(pid) ?? []
-      list.push(item)
-      byParent.set(pid, list)
-    } else {
-      roots.push(item)
-    }
-  }
-  const appendTree = (node: AntiSubagentItem) => {
-    orderedItems.push(node)
-    const children = byParent.get(node.conversation_id)
-    if (children) {
-      for (const child of children) appendTree(child)
-    }
-  }
-  for (const root of roots) appendTree(root)
+  const orderedItems = orderSubagentTree(items)
+  const showDetails = (onMinimize ? true : expanded) && orderedItems.length > 0
 
   return (
     <div
@@ -100,10 +120,11 @@ export function AntiSubagentStrip({
       data-anti-subagent-strip={effectiveState}
       role={isBlocked ? 'alert' : 'status'}
       className={clsx(
-        'mx-auto mb-1.5 flex w-full max-w-4xl flex-col rounded-lg border text-xs',
+        'flex w-full flex-col rounded-xl border text-xs',
+        !embedded && 'mx-auto mb-1.5 max-w-4xl',
         isBlocked
           ? 'border-status-warning-line bg-status-warning-soft/75 text-status-warning'
-          : 'border-accent/30 bg-accent-soft/20 text-ink',
+          : 'border-accent/30 bg-bg-card text-ink',
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
@@ -133,26 +154,43 @@ export function AntiSubagentStrip({
             {subtitle}
           </span>
         </span>
-        {items.length > 0 && (
-          <button
-            type="button"
-            className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(prev => !prev)}
-          >
-            <span>{expanded ? '收起详情' : '展开详情'}</span>
-            {expanded
-              ? <ChevronUp size={12} aria-hidden="true" />
-              : <ChevronDown size={12} aria-hidden="true" />}
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-1">
+          {!onMinimize && items.length > 0 && (
+            <button
+              type="button"
+              className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              aria-expanded={expanded}
+              onClick={() => {
+                userToggledRef.current = true
+                setExpanded(prev => !prev)
+              }}
+            >
+              <span>{expanded ? '收起详情' : '展开详情'}</span>
+              {expanded
+                ? <ChevronUp size={12} aria-hidden="true" />
+                : <ChevronDown size={12} aria-hidden="true" />}
+            </button>
+          )}
+          {onMinimize && (
+            <button
+              type="button"
+              data-anti-dock-minimize="subagents"
+              className="ga-btn-icon h-6 w-6 rounded-md text-ink-muted hover:text-ink"
+              title="最小化子代理面板"
+              aria-label="最小化子代理面板"
+              onClick={onMinimize}
+            >
+              <Minimize2 size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
-      {expanded && orderedItems.length > 0 && (
+      {showDetails && (
         <div
           data-anti-subagent-details
           className={clsx(
-            'divide-y border-t px-3 py-1.5',
+            'max-h-48 overflow-y-auto divide-y border-t px-3 py-1.5',
             isBlocked ? 'divide-status-warning-line/40 border-status-warning-line/50' : 'divide-line/45 border-accent/20',
           )}
         >

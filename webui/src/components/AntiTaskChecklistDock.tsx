@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, MinusCircle } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, Minimize2, MinusCircle } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiTaskStep } from '@/api/client'
 
@@ -7,57 +7,94 @@ export interface AntiTaskChecklistDockProps {
   steps: AntiTaskStep[]
   focus?: string | null
   running?: boolean
+  sessionKey?: string
+  embedded?: boolean
+  onMinimize?: () => void
+}
+
+export function summarizeChecklist(steps: AntiTaskStep[], focus?: string | null) {
+  const total = steps.length
+  const doneCount = steps.filter(s => s.status === 'done').length
+  const skippedCount = steps.filter(s => s.status === 'skipped').length
+  const terminalCount = doneCount + skippedCount
+  const failedStep = steps.find(s => s.status === 'failed')
+  const activeStep = steps.find(s => s.status === 'in_progress')
+  const allCompleted = total > 0 && terminalCount === total
+  const pct = total > 0 ? Math.round((terminalCount / total) * 100) : 0
+  const headline = failedStep
+    ? `步骤失败：${failedStep.title}`
+    : activeStep
+      ? activeStep.title
+      : allCompleted
+        ? (skippedCount > 0
+            ? `任务已结束（${doneCount} 完成 / ${skippedCount} 跳过）`
+            : `已完成全部 ${doneCount}/${total} 项任务`)
+        : (focus || '任务进度清单')
+  const statusTag = allCompleted ? 'done' : failedStep ? 'failed' : activeStep ? 'in_progress' : 'pending'
+  return { total, doneCount, skippedCount, terminalCount, failedStep, activeStep, allCompleted, pct, headline, statusTag }
 }
 
 export function AntiTaskChecklistDock({
   steps,
   focus = null,
   running = false,
+  sessionKey = '',
+  embedded = false,
+  onMinimize,
 }: AntiTaskChecklistDockProps) {
-  const total = steps.length
-  const doneCount = steps.filter(s => s.status === 'done').length
-  const terminalCount = steps.filter(s => s.status === 'done' || s.status === 'skipped').length
-  const failedStep = steps.find(s => s.status === 'failed')
-  const activeStep = steps.find(s => s.status === 'in_progress')
-  const allCompleted = total > 0 && terminalCount === total
+  const { total, doneCount, failedStep, activeStep, allCompleted, pct, headline, statusTag } = summarizeChecklist(steps, focus)
 
   const [collapsed, setCollapsed] = useState(allCompleted && !running)
   const [userToggled, setUserToggled] = useState(false)
+  const prevHadStepsRef = useRef(total > 0)
 
-  // Auto-collapse when a checklist finishes; auto-expand when a new in-progress checklist starts (unless user toggled).
+  // Only reset manual toggle lock when switching session or starting a brand-new checklist from empty.
   useEffect(() => {
-    if (userToggled) return
+    setUserToggled(false)
+    setCollapsed(allCompleted && !running)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey])
+
+  useEffect(() => {
+    const hadSteps = prevHadStepsRef.current
+    prevHadStepsRef.current = total > 0
+    if (!hadSteps && total > 0) {
+      setUserToggled(false)
+      if (!allCompleted || running) setCollapsed(false)
+    }
+  }, [total, allCompleted, running])
+
+  // Auto-collapse when a checklist finishes; auto-expand when active/failed (unless user manually toggled).
+  useEffect(() => {
+    if (userToggled || onMinimize) return
     if (allCompleted && !running) {
       setCollapsed(true)
     } else if (activeStep || failedStep) {
       setCollapsed(false)
     }
-  }, [allCompleted, running, activeStep, failedStep, userToggled])
-
-  // Reset manual toggle lock when a fresh checklist begins.
-  const checklistKey = steps.map(s => s.title).join('\n')
-  useEffect(() => {
-    setUserToggled(false)
-  }, [checklistKey])
+  }, [allCompleted, running, activeStep, failedStep, userToggled, onMinimize])
 
   if (total === 0) return null
 
-  const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0
-  const headline = failedStep
-    ? `步骤失败：${failedStep.title}`
-    : activeStep
-      ? activeStep.title
-      : allCompleted
-        ? `已完成全部 ${doneCount}/${total} 项任务`
-        : (focus || '任务进度清单')
+  const isExpanded = onMinimize ? true : !collapsed
+
+  const handleToggle = () => {
+    if (onMinimize) {
+      onMinimize()
+      return
+    }
+    setUserToggled(true)
+    setCollapsed(prev => !prev)
+  }
 
   return (
     <section
       role="region"
       aria-label="任务进度清单"
-      data-anti-task-checklist={allCompleted ? 'done' : failedStep ? 'failed' : activeStep ? 'in_progress' : 'pending'}
+      data-anti-task-checklist={statusTag}
       className={clsx(
-        'mx-auto mb-1.5 flex w-full max-w-4xl flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
+        'flex w-full flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
+        !embedded && 'mx-auto mb-1.5 max-w-4xl',
         failedStep
           ? 'border-status-danger-line/80'
           : allCompleted
@@ -66,15 +103,7 @@ export function AntiTaskChecklistDock({
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs">
-        <button
-          type="button"
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-          aria-expanded={!collapsed}
-          onClick={() => {
-            setUserToggled(true)
-            setCollapsed(prev => !prev)
-          }}
-        >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {failedStep ? (
             <AlertCircle size={14} className="shrink-0 text-status-danger" aria-hidden="true" />
           ) : allCompleted ? (
@@ -97,7 +126,7 @@ export function AntiTaskChecklistDock({
           >
             {headline}
           </span>
-        </button>
+        </div>
 
         <div className="flex shrink-0 items-center gap-2">
           <div
@@ -127,26 +156,31 @@ export function AntiTaskChecklistDock({
           </span>
           <button
             type="button"
+            data-anti-dock-minimize={onMinimize ? 'checklist' : undefined}
             className="ga-btn-link inline-flex shrink-0 items-center gap-0.5 px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? '展开任务进度清单' : '收起任务进度清单'}
-            onClick={() => {
-              setUserToggled(true)
-              setCollapsed(prev => !prev)
-            }}
+            aria-expanded={isExpanded}
+            aria-label={onMinimize ? '收起任务进度清单' : (collapsed ? '展开任务进度清单' : '收起任务进度清单')}
+            title={onMinimize ? '最小化任务进度清单' : undefined}
+            onClick={handleToggle}
           >
-            <span>{collapsed ? '展开' : '收起'}</span>
-            {collapsed
-              ? <ChevronUp size={13} aria-hidden="true" />
-              : <ChevronDown size={13} aria-hidden="true" />}
+            {onMinimize ? (
+              <Minimize2 size={12} aria-hidden="true" />
+            ) : (
+              <>
+                <span>{collapsed ? '展开' : '收起'}</span>
+                {collapsed
+                  ? <ChevronUp size={13} aria-hidden="true" />
+                  : <ChevronDown size={13} aria-hidden="true" />}
+              </>
+            )}
           </button>
         </div>
       </div>
 
-      {!collapsed && (
+      {isExpanded && (
         <div
           data-anti-checklist-body
-          className="max-h-52 overflow-y-auto border-t border-line/45 px-3 py-2 text-xs"
+          className="max-h-48 overflow-y-auto border-t border-line/45 px-3 py-2 text-xs"
         >
           {focus && (
             <p className="mb-1.5 truncate text-[11px] text-ink-muted" title={focus}>

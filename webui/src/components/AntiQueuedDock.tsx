@@ -1,4 +1,4 @@
-import { ArrowUp, ChevronDown, ChevronUp, Clock, Paperclip, PauseCircle, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpToLine, ChevronDown, ChevronUp, Clock, Minimize2, Paperclip, PauseCircle, X } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiQueuedPromptItem } from '@/api/client'
 
@@ -10,6 +10,8 @@ export interface AntiQueuedDockProps {
   canNativeSteer: boolean
   subagentWaiting?: { state: 'working' | 'blocked'; count: number } | null
   collapsed: boolean
+  embedded?: boolean
+  onMinimize?: () => void
   busy?: boolean
   steerPending?: boolean
   dispatchPending?: boolean
@@ -34,6 +36,8 @@ export function AntiQueuedDock({
   canNativeSteer,
   subagentWaiting = null,
   collapsed,
+  embedded = false,
+  onMinimize,
   busy = false,
   steerPending = false,
   dispatchPending = false,
@@ -61,7 +65,8 @@ export function AntiQueuedDock({
       aria-label="待发队列"
       data-anti-queued-dock
       className={clsx(
-        'mx-3 mt-2 flex shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)]',
+        'flex shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)]',
+        !embedded && 'mx-3 mt-2',
         paused ? 'border-status-warning-line/85' : 'border-accent/35',
       )}
     >
@@ -118,18 +123,20 @@ export function AntiQueuedDock({
               继续发送
             </button>
           )}
-          <button
-            type="button"
-            className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? '展开待发队列' : '收起待发队列'}
-            onClick={onToggleCollapsed}
-          >
-            <span>{collapsed ? '展开' : '收起'}</span>
-            {collapsed
-              ? <ChevronUp size={13} aria-hidden="true" />
-              : <ChevronDown size={13} aria-hidden="true" />}
-          </button>
+          {!onMinimize && (
+            <button
+              type="button"
+              className="ga-btn-link inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? '展开待发队列' : '收起待发队列'}
+              onClick={onToggleCollapsed}
+            >
+              <span>{collapsed ? '展开' : '收起'}</span>
+              {collapsed
+                ? <ChevronUp size={13} aria-hidden="true" />
+                : <ChevronDown size={13} aria-hidden="true" />}
+            </button>
+          )}
           <button
             type="button"
             className="ga-btn-link shrink-0 px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-status-danger disabled:opacity-45"
@@ -138,6 +145,18 @@ export function AntiQueuedDock({
           >
             清空
           </button>
+          {onMinimize && (
+            <button
+              type="button"
+              data-anti-dock-minimize="queue"
+              className="ga-btn-icon h-6 w-6 rounded-md text-ink-muted hover:text-ink"
+              title="最小化待发队列"
+              aria-label="最小化待发队列"
+              onClick={onMinimize}
+            >
+              <Minimize2 size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -224,6 +243,18 @@ export function AntiQueuedDock({
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {idx > 1 && (
+                    <button
+                      type="button"
+                      className="ga-btn-icon h-6 w-6 rounded-md text-ink-muted hover:text-ink"
+                      title="置顶"
+                      aria-label="置顶排队消息"
+                      disabled={busy}
+                      onClick={() => onMoveItem(item.id, 'top')}
+                    >
+                      <ArrowUpToLine size={12} aria-hidden="true" />
+                    </button>
+                  )}
                   {idx > 0 && (
                     <button
                       type="button"
@@ -234,6 +265,18 @@ export function AntiQueuedDock({
                       onClick={() => onMoveItem(item.id, 'up')}
                     >
                       <ArrowUp size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                  {idx < items.length - 1 && (
+                    <button
+                      type="button"
+                      className="ga-btn-icon h-6 w-6 rounded-md text-ink-muted hover:text-ink"
+                      title="下移"
+                      aria-label="下移排队消息"
+                      disabled={busy}
+                      onClick={() => onMoveItem(item.id, 'down')}
+                    >
+                      <ArrowDown size={12} aria-hidden="true" />
                     </button>
                   )}
                   {hasActiveRun && canNativeSteer && (
