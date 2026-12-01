@@ -4844,3 +4844,134 @@ it('renders session-level concurrent subagent approvals without an active run an
     cache.clear()
   }
 })
+
+it('renders all-phase subagent strip with blocked guidance, queue subagent badge, and stop confirmation guard', async () => {
+  const session = {
+    id: 's-sub-ui',
+    project: 'demo',
+    title: '子代理状态条测试',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    background_watching: false,
+    subagent_state: 'blocked',
+    subagent_count: 2,
+    active_subagents: [
+      {
+        conversation_id: 'aaaa1111-1111-1111-1111-111111111111',
+        role: 'DeepTester',
+        type_name: 'self',
+        state: 'blocked',
+        blocked_reason: '等待命令审批',
+      },
+      {
+        conversation_id: 'bbbb2222-2222-2222-2222-222222222222',
+        role: 'Indexer',
+        type_name: 'research',
+        state: 'working',
+        blocked_reason: null,
+      },
+    ],
+    engine: 'anti',
+  }
+  const activeRun = {
+    id: 'run-sub-1',
+    session_id: 's-sub-ui',
+    operation: 'op-sub',
+    prompt: '并行测试并索引',
+    status: 'running',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-01T08:00:00Z',
+  }
+  const calls: Array<{ method: string; path: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    calls.push({ method, path })
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-sub-ui/runs') return reply([activeRun])
+    if (path === '/api/anti/sessions/s-sub-ui/runs/run-sub-1') return reply(activeRun)
+    if (path.startsWith('/api/anti/sessions/s-sub-ui/runs/run-sub-1/events')) return reply([])
+    if (path === '/api/anti/sessions/s-sub-ui/runs/run-sub-1/cancel' && method === 'POST') {
+      activeRun.status = 'cancelled'
+      return reply(activeRun)
+    }
+    if (path === '/api/anti/sessions/s-sub-ui/queue') {
+      return reply({
+        items: [{ id: 'q1', prompt: '下一步汇报', references: [], attachments: [], mode: 'accept-edits', permission_mode: 'auto-accept-edits' }],
+        paused: true,
+        pause_reason: '正在等待后台子代理汇总结果，已暂缓自动发送排队消息',
+      })
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const strip = host.querySelector('[data-anti-subagent-strip="blocked"]')
+      expect(strip).not.toBeNull()
+      expect(strip?.textContent).toContain('子代理等待处理 (2)')
+      expect(strip?.textContent).toContain('DeepTester')
+      expect(strip?.textContent).toContain('等待命令审批')
+      expect(strip?.textContent).toContain('Indexer')
+      const badge = host.querySelector('[data-anti-queue-subagent-badge="blocked"]')
+      expect(badge).not.toBeNull()
+      expect(badge?.textContent).toContain('子代理阻塞 · 2')
+    })
+
+    // Click one-click guidance on blocked subagent -> prefills composer
+    const guideBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-subagent-details] button')]
+      .find(b => b.textContent?.includes('引导处理'))!
+    await act(async () => { guideBtn.click() })
+    await flush()
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea')
+    expect(textarea?.value).toContain('DeepTester')
+    expect(textarea?.value).toContain('等待命令审批')
+
+    // Click Stop while subagents are active -> opens inline confirmation instead of immediately cancelling
+    const stopBtn = host.querySelector<HTMLButtonElement>('button[title*="将同时中止运行中的子代理"]')!
+    expect(stopBtn).not.toBeNull()
+    await act(async () => { stopBtn.click() })
+    await flush()
+    expect(host.querySelector('[data-anti-cancel-subagent-confirm]')).not.toBeNull()
+    expect(calls.some(c => c.path.endsWith('/cancel'))).toBe(false)
+
+    // Confirm stop -> actually posts /cancel
+    const confirmBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-cancel-subagent-confirm] button')]
+      .find(b => b.textContent === '确认停止')!
+    await act(async () => { confirmBtn.click() })
+    await flush()
+    expect(calls.some(c => c.method === 'POST' && c.path === '/api/anti/sessions/s-sub-ui/runs/run-sub-1/cancel')).toBe(true)
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

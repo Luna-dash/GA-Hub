@@ -21,6 +21,7 @@ import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
+import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -1050,6 +1051,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     },
   })
   const activeRunId = current?.id ?? null
+  const activeSubagents = session.active_subagents ?? []
+  const hasLiveSubagents = Boolean(
+    session.subagent_state === 'working'
+    || session.subagent_state === 'blocked'
+    || activeSubagents.some(it => it.state === 'working' || it.state === 'blocked'),
+  )
+  const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
+  useEffect(() => {
+    setCancelSubagentConfirmOpen(false)
+  }, [activeRunId, hasLiveSubagents])
   useEffect(() => {
     const now = Date.now()
     lastActivityAtRef.current = now
@@ -2013,6 +2024,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         pauseReason={queuePauseReason}
         hasActiveRun={Boolean(current)}
         canNativeSteer={canNativeSteer}
+        subagentWaiting={
+          (session.background_watching || hasLiveSubagents)
+            ? {
+                state: session.subagent_state === 'blocked' ? 'blocked' : 'working',
+                count: Math.max(session.subagent_count ?? 0, activeSubagents.length),
+              }
+            : null
+        }
         collapsed={queueCollapsed}
         busy={enqueue.isPending || removeQueued.isPending || clearQueue.isPending || moveQueued.isPending}
         steerPending={steerQueued.isPending}
@@ -2034,39 +2053,52 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         onCancelPendingEdit={() => setPendingEditItem(null)}
       />
     )}
-    {!current && session.background_watching && (
+    <AntiSubagentStrip
+      backgroundWatching={Boolean(session.background_watching)}
+      hasActiveRun={Boolean(current)}
+      subagentState={session.subagent_state}
+      subagentCount={session.subagent_count ?? 0}
+      items={activeSubagents}
+      onGuideBlocked={(item) => {
+        const label = item.role || item.type_name || item.conversation_id.slice(0, 8)
+        const hint = item.blocked_reason
+          ? `请检查并处理子代理「${label}」的阻塞状态（${item.blocked_reason}），协助其继续推进任务。`
+          : `请检查并处理子代理「${label}」的等待状态，协助其继续推进任务。`
+        setPrompt(hint)
+        composerWrapRef.current?.querySelector('textarea')?.focus()
+      }}
+    />
+    {cancelSubagentConfirmOpen && current && (
       <div
-        data-anti-bg-watch-bar={session.subagent_state ?? 'working'}
-        role={session.subagent_state === 'blocked' ? 'alert' : 'status'}
-        className={clsx(
-          'mx-auto mb-1.5 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs',
-          session.subagent_state === 'blocked'
-            ? 'border-status-warning-line bg-status-warning-soft/75 text-status-warning'
-            : 'border-accent/30 bg-accent-soft/20 text-ink',
-        )}
+        data-anti-cancel-subagent-confirm
+        role="alert"
+        className="mx-auto mb-1.5 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning-line bg-status-warning-soft/85 px-3 py-1.5 text-xs text-ink"
       >
-        <span className="inline-flex min-w-0 flex-1 items-center gap-2">
-          <span
-            aria-hidden="true"
-            className={clsx(
-              'h-2 w-2 shrink-0 animate-pulse rounded-full',
-              session.subagent_state === 'blocked' ? 'bg-status-warning' : 'bg-accent',
-            )}
-          />
-          {session.subagent_state === 'blocked'
-            ? <AlertTriangle size={13} className="shrink-0 text-status-warning" aria-hidden="true" />
-            : <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />}
-          <span className="font-medium">
-            {session.subagent_state === 'blocked'
-              ? `后台子代理疑似阻塞${(session.subagent_count ?? 0) > 0 ? ` (${session.subagent_count})` : ''}`
-              : `后台子代理运行中${(session.subagent_count ?? 0) > 0 ? ` (${session.subagent_count})` : ''}`}
-          </span>
-          <span className="min-w-0 truncate text-ink-muted">
-            {session.subagent_state === 'blocked'
-              ? '· 疑似等待权限或输入，请检查或直接发消息处理'
-              : '· 完成后将自动汇总回复；你也可以直接发送新消息'}
+        <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
+          <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+          <span className="min-w-0">
+            当前有 {Math.max(session.subagent_count ?? 0, activeSubagents.length) || 1} 个子代理仍在运行，停止本轮将同时中止这些子代理，确认停止？
           </span>
         </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            className="ga-btn-sm-danger"
+            onClick={() => {
+              setCancelSubagentConfirmOpen(false)
+              cancel.mutate({ rid: current.id, force: false })
+            }}
+          >
+            确认停止
+          </button>
+          <button
+            type="button"
+            className="ga-btn-sm"
+            onClick={() => setCancelSubagentConfirmOpen(false)}
+          >
+            继续等待
+          </button>
+        </div>
       </div>
     )}
     <div ref={composerWrapRef}>
@@ -2381,9 +2413,18 @@ function Conversation({ session, headerActions, profileId, profilesData, support
             ? '强制终止当前任务并重置 ACP 进程'
             : (composerStopState === 'stopping'
               ? '正在停止当前任务…'
-              : (isStoppingPending ? '取消本次发送' : '停止当前会话任务'))}
+              : (isStoppingPending
+                ? '取消本次发送'
+                : (hasLiveSubagents
+                  ? '停止当前任务（将同时中止运行中的子代理）'
+                  : '停止当前会话任务')))}
           onStop={() => {
             if (current) {
+              if (hasLiveSubagents && !canForceStop && !cancelSubagentConfirmOpen) {
+                setCancelSubagentConfirmOpen(true)
+                return
+              }
+              setCancelSubagentConfirmOpen(false)
               cancel.mutate({ rid: current.id, force: canForceStop })
               return
             }

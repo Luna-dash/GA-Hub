@@ -8,6 +8,7 @@ export interface AntiQueuedDockProps {
   pauseReason: string | null
   hasActiveRun: boolean
   canNativeSteer: boolean
+  subagentWaiting?: { state: 'working' | 'blocked'; count: number } | null
   collapsed: boolean
   busy?: boolean
   steerPending?: boolean
@@ -31,6 +32,7 @@ export function AntiQueuedDock({
   pauseReason,
   hasActiveRun,
   canNativeSteer,
+  subagentWaiting = null,
   collapsed,
   busy = false,
   steerPending = false,
@@ -81,6 +83,20 @@ export function AntiQueuedDock({
           >
             {items.length} 条
           </span>
+          {subagentWaiting && (
+            <span
+              data-anti-queue-subagent-badge={subagentWaiting.state}
+              className={clsx(
+                'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                subagentWaiting.state === 'blocked'
+                  ? 'bg-status-warning-soft text-status-warning'
+                  : 'bg-accent-soft/70 text-accent',
+              )}
+            >
+              {subagentWaiting.state === 'blocked' ? '子代理阻塞' : '等待子代理'}
+              {subagentWaiting.count > 0 ? ` · ${subagentWaiting.count}` : ''}
+            </span>
+          )}
           <span
             className={clsx(
               'min-w-0 truncate text-[11px]',
