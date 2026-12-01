@@ -1739,6 +1739,7 @@ def acp_spawn_command(
     *,
     add_dirs: list[str] | tuple[str, ...] = (),
     sandbox: bool = False,
+    skip_permissions: bool = False,
     login: bool = False,
 ) -> list[str]:
     """Build `agy acp` argv matching T3 Code's --gemini-dir + --app-data-dir contract."""
@@ -1755,6 +1756,8 @@ def acp_spawn_command(
         cmd.append("--login")
     if sandbox:
         cmd.append("--sandbox")
+    if skip_permissions and not login:
+        cmd.append("--dangerously-skip-permissions")
     for directory in add_dirs:
         if directory:
             cmd.extend(["--add-dir", directory])
@@ -1954,6 +1957,61 @@ def _workspace_settings_file() -> Path:
     if app_dir.is_symlink() or settings_file.is_symlink():
         raise AgyProfileError(409, "Agy 设置文件不得使用符号链接")
     return settings_file
+
+
+def ensure_workspace_trusted_dir(workspace: Path) -> bool:
+    """Register `workspace` in ACP `settings.json` `trustedWorkspaces` so subagents are not blocked."""
+    try:
+        resolved = str(workspace.resolve())
+    except OSError:
+        resolved = str(workspace)
+    if not resolved:
+        return False
+    with _profile_metadata_lock:
+        try:
+            settings_file = _workspace_settings_file()
+            data = _read_settings_dict(settings_file)
+            existing = data.get("trustedWorkspaces")
+            trusted = [str(x) for x in existing if isinstance(x, str) and x.strip()] if isinstance(existing, list) else []
+            norm_target = os.path.normcase(resolved)
+            if any(os.path.normcase(item) == norm_target for item in trusted):
+                return False
+            trusted.append(resolved)
+            data["trustedWorkspaces"] = trusted
+            _atomic_write_json(settings_file, data, mode=0o600, indent=2)
+            return True
+        except (AgyProfileError, OSError):
+            log.debug("Failed registering trusted workspace %s in Agy settings.json", resolved, exc_info=True)
+            return False
+
+
+def append_workspace_permission_allow(rule: str) -> bool:
+    """Persist an `action(target)` allow rule into ACP workspace `settings.json` `permissions.allow`."""
+    cleaned = str(rule or "").strip()
+    if not cleaned:
+        return False
+    with _profile_metadata_lock:
+        try:
+            settings_file = _workspace_settings_file()
+            data = _read_settings_dict(settings_file)
+            raw_perms = data.get("permissions")
+            perms = dict(raw_perms) if isinstance(raw_perms, dict) else {}
+            raw_deny = perms.get("deny")
+            deny_list = [str(x).strip() for x in raw_deny if isinstance(x, str) and x.strip()] if isinstance(raw_deny, list) else []
+            if cleaned in deny_list:
+                return False
+            raw_allow = perms.get("allow")
+            allow_list = [str(x).strip() for x in raw_allow if isinstance(x, str) and x.strip()] if isinstance(raw_allow, list) else []
+            if cleaned in allow_list:
+                return False
+            allow_list.append(cleaned)
+            perms["allow"] = allow_list
+            data["permissions"] = perms
+            _atomic_write_json(settings_file, data, mode=0o600, indent=2)
+            return True
+        except (AgyProfileError, OSError):
+            log.debug("Failed persisting permission allow rule %s into Agy settings.json", cleaned, exc_info=True)
+            return False
 
 
 def get_orchestrator_settings(profile_id: str) -> dict[str, str | None]:

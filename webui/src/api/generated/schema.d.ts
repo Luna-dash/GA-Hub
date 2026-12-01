@@ -3106,6 +3106,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/sessions/{sid}/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Session Approvals */
+        get: operations["list_session_approvals_api_anti_sessions__sid__approvals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/anti/sessions/{sid}/approvals/{approval_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Session Approval */
+        post: operations["decide_session_approval_api_anti_sessions__sid__approvals__approval_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/sessions/{sid}/runs/{rid}/approval": {
         parameters: {
             query?: never;
@@ -3836,6 +3870,11 @@ export interface components {
             decision: "allow" | "allow_always" | "reject";
             /** Option Id */
             option_id?: string | null;
+            /**
+             * Persist
+             * @default false
+             */
+            persist: boolean;
         };
         /** AntiApprovalPrompt */
         AntiApprovalPrompt: {
@@ -3868,6 +3907,12 @@ export interface components {
             /** Diff */
             diff?: string | null;
             question?: components["schemas"]["AntiApprovalQuestion"] | null;
+            /** Source Subagent Id */
+            source_subagent_id?: string | null;
+            /** Source Subagent Label */
+            source_subagent_label?: string | null;
+            /** Persistable Rule */
+            persistable_rule?: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -4137,7 +4182,7 @@ export interface components {
              */
             mode: "plan" | "accept-edits";
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
             /** Orchestrator Planner */
             orchestrator_planner?: string | null;
             /** Orchestrator Executor */
@@ -4194,10 +4239,10 @@ export interface components {
             mode: "plan" | "accept-edits";
             /**
              * Permission Mode
-             * @default auto
+             * @default auto-accept-edits
              * @enum {string}
              */
-            permission_mode: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+            permission_mode: "approval-required" | "auto-accept-edits" | "full-access";
             /** Orchestrator Planner */
             orchestrator_planner?: string | null;
             /** Orchestrator Executor */
@@ -4271,7 +4316,7 @@ export interface components {
              */
             mode: "plan" | "accept-edits";
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
             /** Orchestrator Planner */
             orchestrator_planner?: string | null;
             /** Orchestrator Executor */
@@ -4363,10 +4408,10 @@ export interface components {
             mode: "plan" | "accept-edits";
             /**
              * Permission Mode
-             * @default auto
+             * @default auto-accept-edits
              * @enum {string}
              */
-            permission_mode: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+            permission_mode: "approval-required" | "auto-accept-edits" | "full-access";
             approval?: components["schemas"]["AntiApprovalPrompt"] | null;
             usage?: components["schemas"]["AntiRunUsage"] | null;
             /** Attachments */
@@ -4432,6 +4477,21 @@ export interface components {
             /** Model Breakdown */
             model_breakdown?: components["schemas"]["AntiRunModelUsage"][] | null;
         };
+        /** AntiSessionApprovalDecision */
+        AntiSessionApprovalDecision: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "allow" | "allow_always" | "reject";
+            /** Option Id */
+            option_id?: string | null;
+            /**
+             * Persist
+             * @default false
+             */
+            persist: boolean;
+        };
         /** AntiSessionCompactReq */
         AntiSessionCompactReq: {
             /** Model */
@@ -4445,7 +4505,7 @@ export interface components {
              */
             mode: "plan" | "accept-edits";
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
         };
         /** AntiSessionCreate */
         AntiSessionCreate: {
@@ -4464,7 +4524,7 @@ export interface components {
              */
             mode: "plan" | "accept-edits";
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
         };
         /** AntiSessionPreferencesUpdate */
         AntiSessionPreferencesUpdate: {
@@ -4475,7 +4535,7 @@ export interface components {
             /** Mode */
             mode?: ("plan" | "accept-edits") | null;
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
         };
         /** AntiSessionRename */
         AntiSessionRename: {
@@ -4515,7 +4575,7 @@ export interface components {
             /** Mode */
             mode?: ("plan" | "accept-edits") | null;
             /** Permission Mode */
-            permission_mode?: ("approval-required" | "auto-accept-edits" | "auto" | "full-access") | null;
+            permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
             /** Grants */
             grants?: string[];
             /** Queued Count */
@@ -4528,6 +4588,8 @@ export interface components {
             active_subagents?: components["schemas"]["AntiSubagentItem"][];
             /** Background Watching */
             background_watching?: boolean | null;
+            /** Pending Approvals */
+            pending_approvals?: components["schemas"]["AntiApprovalPrompt"][];
             /**
              * Engine
              * @default anti
@@ -13694,6 +13756,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiRunResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_session_approvals_api_anti_sessions__sid__approvals_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiApprovalPrompt"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_session_approval_api_anti_sessions__sid__approvals__approval_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sid: string;
+                approval_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntiSessionApprovalDecision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiApprovalPrompt"][];
                 };
             };
             /** @description Validation Error */

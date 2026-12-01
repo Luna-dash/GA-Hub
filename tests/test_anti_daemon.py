@@ -5581,3 +5581,153 @@ def test_async_background_watch_handoff_wakeup_continuation_and_queue_pause(tmp_
         mgr.shutdown()
 
 
+
+
+def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_persistence(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.20")
+    agy_profile.ensure_workspace_ready()
+
+    # 1. acp_spawn_command passes --dangerously-skip-permissions iff skip_permissions=True and not login
+    cmd_norm = agy_profile.acp_spawn_command("fake-agy", "default", skip_permissions=False)
+    cmd_skip = agy_profile.acp_spawn_command("fake-agy", "default", skip_permissions=True)
+    cmd_login = agy_profile.acp_spawn_command("fake-agy", "default", skip_permissions=True, login=True)
+    assert "--dangerously-skip-permissions" not in cmd_norm
+    assert "--dangerously-skip-permissions" in cmd_skip
+    assert "--dangerously-skip-permissions" not in cmd_login
+
+    # 2. Workspace trustedWorkspaces & settings.json permissions.allow persistence
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    assert agy_profile.ensure_workspace_trusted_dir(ws) is True
+    assert agy_profile.ensure_workspace_trusted_dir(ws) is False  # idempotent
+    assert agy_profile.append_workspace_permission_allow("command(git status)") is True
+    assert agy_profile.append_workspace_permission_allow("command(git status)") is False
+    settings = json.loads((agy_profile.workspace_app_data_dir() / "settings.json").read_text(encoding="utf-8"))
+    assert str(ws.resolve()) in settings["trustedWorkspaces"]
+    assert "command(git status)" in settings["permissions"]["allow"]
+
+    # 3. Worker skip_permissions isolation on AgyRuntimeManager.get_worker
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    w_restricted = mgr.get_worker(str(db), "default", "s-iso", ws, skip_permissions=False)
+    assert w_restricted.skip_permissions is False
+    assert mgr.get_worker(str(db), "default", "s-iso", ws, skip_permissions=False) is w_restricted
+
+    # When idle, switching to skip_permissions=True replaces the worker cleanly
+    w_full = mgr.get_worker(str(db), "default", "s-iso", ws, skip_permissions=True)
+    assert w_full is not w_restricted
+    assert w_full.skip_permissions is True
+
+    # 4. Concurrent parent + subagent permission requests during BACKGROUND_WATCH (active_turn is None)
+    w_perm = mgr.get_worker(str(db), "default", "s-perm", ws, skip_permissions=False)
+    w_perm.acp_session_id = "11111111-1111-1111-1111-111111111111"
+    w_perm._policy_mode = "accept-edits"
+    w_perm._policy_permission_mode = "auto-accept-edits"
+    w_perm._policy_allowed_roots = [ws]
+    w_perm.proc = SimpleNamespace(pid=9991, stdin=None, stdout=None, poll=lambda: None)
+
+    replies: dict[str, dict] = {}
+    reply_lock = threading.Lock()
+
+    def fake_reply(req_id, result=None, error=None):
+        with reply_lock:
+            replies[str(req_id)] = {"result": result, "error": error}
+
+    monkeypatch.setattr(w_perm, "_reply", fake_reply)
+
+    # First: auto-allowed edit inside workspace succeeds immediately even with active_turn=None & only allow_always option!
+    edit_params = {
+        "sessionId": w_perm.acp_session_id,
+        "toolCall": {
+            "toolCallId": "call-edit-1",
+            "kind": "edit",
+            "title": "Edit app.py",
+            "locations": [{"path": str(ws / "app.py")}],
+        },
+        "options": [{"optionId": "always_allow", "kind": "allow_always"}],
+    }
+    w_perm._handle_incoming_request("edit-1", "session/request_permission", edit_params)
+    assert replies["edit-1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "always_allow"}}
+
+    # Second: two concurrent execute requests (parent + subagent) queue cleanly without overwriting each other!
+    child_cid = "535ad909-1f69-46ab-8c96-0eaf54280a0d"
+    sub_dir = agy_profile.workspace_app_data_dir() / "brain" / w_perm.acp_session_id / ".system_generated" / "subagents"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    (sub_dir / f"{child_cid}.json").write_text(
+        json.dumps({"conversationId": child_cid, "subagentDescriptor": {"role": "SubWorker"}}),
+        encoding="utf-8",
+    )
+
+    req_parent = {
+        "sessionId": w_perm.acp_session_id,
+        "toolCall": {
+            "toolCallId": "call-parent",
+            "kind": "execute",
+            "title": "pytest -q",
+            "rawInput": {"CommandLine": "pytest -q"},
+        },
+        "options": [
+            {"optionId": "yes", "kind": "allow_once"},
+            {"optionId": "always", "kind": "allow_always"},
+            {"optionId": "no", "kind": "reject_once"},
+        ],
+    }
+    req_sub = {
+        "sessionId": w_perm.acp_session_id,
+        "toolCall": {
+            "toolCallId": f"{child_cid}:call-sub",
+            "kind": "execute",
+            "title": "cargo test",
+            "rawInput": {"CommandLine": "cargo test"},
+        },
+        "options": [
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "deny", "kind": "reject_once"},
+        ],
+    }
+
+    t1 = threading.Thread(target=w_perm._handle_incoming_request, args=("p1", "session/request_permission", req_parent), daemon=True)
+    t2 = threading.Thread(target=w_perm._handle_incoming_request, args=("s1", "session/request_permission", req_sub), daemon=True)
+    t1.start()
+    t2.start()
+
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if len(mgr.session_pending_approvals(str(db), "s-perm")) == 2:
+                break
+            time.sleep(0.02)
+
+        pending_views = mgr.session_pending_approvals(str(db), "s-perm")
+        assert len(pending_views) == 2
+        by_title = {v["title"]: v for v in pending_views}
+        assert by_title["cargo test"]["source_subagent_label"] == "SubWorker"
+        assert by_title["cargo test"]["allow_always"] is True
+        assert by_title["cargo test"]["persistable_rule"] == "command(cargo test)"
+
+        # Switching skip_permissions while approvals are pending is rejected with 409
+        with pytest.raises(agy_profile.AgyProfileError) as exc_info:
+            mgr.get_worker(str(db), "default", "s-perm", ws, skip_permissions=True)
+        assert exc_info.value.status == 409
+
+        # Approve subagent with allow_always + persist=True -> persists rule to settings.json and replies allow_once
+        assert mgr.approve_session(str(db), "s-perm", by_title["cargo test"]["id"], "allow_always", persist=True) is True
+        assert mgr.approve_session(str(db), "s-perm", by_title["pytest -q"]["id"], "allow") is True
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+
+        assert replies["s1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+        assert replies["p1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "yes"}}
+        settings_after = json.loads((agy_profile.workspace_app_data_dir() / "settings.json").read_text(encoding="utf-8"))
+        assert "command(cargo test)" in settings_after["permissions"]["allow"]
+    finally:
+        w_perm.approvals.cancel_all()
+        t1.join(timeout=1.0)
+        t2.join(timeout=1.0)

@@ -702,7 +702,7 @@ export type AntiQueuedPromptItem = ApiComponents['schemas']['AntiQueuedPromptIte
 export type AntiQueueState = ApiComponents['schemas']['AntiQueueStateResp']
 export type AntiQueuePromoteResponse = ApiComponents['schemas']['AntiQueuePromoteResp']
 export type AntiMode = 'plan' | 'accept-edits'
-export type AntiPermissionMode = 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access'
+export type AntiPermissionMode = 'approval-required' | 'auto-accept-edits' | 'full-access'
 export type AntiSubmission = {
   prompt: string
   operation: string
@@ -944,10 +944,23 @@ export const antiApi = {
     antiHttp<AntiQueuePromoteResponse>('POST', `/api/anti/sessions/${sessionId}/queue/${queueId}/steer`),
   dispatchQueuedPrompt: (sessionId: string, itemId?: string) =>
     antiHttp<AntiQueuePromoteResponse>('POST', `/api/anti/sessions/${sessionId}/queue/dispatch`, itemId ? { item_id: itemId } : {}),
+  listSessionApprovals: (sessionId: string, signal?: AbortSignal) =>
+    antiHttp<AntiApprovalPrompt[]>('GET', `/api/anti/sessions/${sessionId}/approvals`, undefined, { signal }),
+  decideSessionApproval: (
+    sessionId: string,
+    approvalId: string,
+    body: { decision: 'allow' | 'allow_always' | 'reject'; option_id?: string; persist?: boolean },
+  ) =>
+    antiHttp<AntiApprovalPrompt[]>(
+      'POST',
+      `/api/anti/sessions/${sessionId}/approvals/${encodeURIComponent(approvalId)}`,
+      body,
+      { headers: { 'X-GA-Hub-Action': 'approve-agy' } },
+    ),
   approveRun: (
     sessionId: string,
     runId: string,
-    body: { approval_id: string; decision: 'allow' | 'allow_always' | 'reject'; option_id?: string },
+    body: { approval_id: string; decision: 'allow' | 'allow_always' | 'reject'; option_id?: string; persist?: boolean },
   ) =>
     antiHttp<AntiRun>('POST', `/api/anti/sessions/${sessionId}/runs/${runId}/approval`, body, {
       headers: { 'X-GA-Hub-Action': 'approve-agy' },

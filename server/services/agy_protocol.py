@@ -24,9 +24,22 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 from urllib.parse import unquote, urlsplit
 
+from .agy_approvals import (  # noqa: F401
+    ApprovalBroker,
+    PERMISSION_MODES,
+    PendingApproval,
+    RuntimeGrants,
+    build_persistent_permission_rule,
+    default_permission_mode,
+    evaluate_permission,
+    is_user_input_request,
+    parse_subagent_source_id,
+    resolve_subagent_label,
+    session_mode_for_policy,
+    should_skip_permissions,
+)
 from .agy_profile import AgyProfileError
 
-PERMISSION_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")
 EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 PROMPT_ACTIVITY_UPDATES = frozenset({
@@ -109,34 +122,6 @@ def supports_prompt_steering(init_result: dict[str, Any]) -> bool:
     return parsed is not None and parsed >= (1, 5, 0)
 
 
-def default_permission_mode(mode: str, permission_mode: str | None) -> str:
-    if permission_mode in PERMISSION_MODES:
-        return permission_mode
-    return "approval-required" if mode == "plan" else "auto"
-
-
-def session_mode_for_policy(
-    mode: str,
-    permission_mode: str,
-    available_modes: list[dict[str, Any]] | None = None,
-) -> str:
-    """Resolve the ACP `session/set_mode` wire ID (T3 Code antigravitySessionMode).
-
-    The agy CLI rejects `yolo` and `auto_edit`; those stay in `default` where
-    GA-Hub evaluates `session/request_permission` against live `permission_mode`.
-    """
-    available = {str(m.get("id")) for m in (available_modes or []) if isinstance(m, dict) and m.get("id")}
-    if mode == "plan":
-        if not available or "plan" in available:
-            return "plan"
-        return "default"
-    if permission_mode == "auto" and "auto" in available:
-        return "auto"
-    if "default" in available or not available:
-        return "default"
-    return "accept-edits" if "accept-edits" in available else next(iter(available))
-
-
 def _bound_text(text: str, limit: int = _TOOL_TEXT_LIMIT, *, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
@@ -178,88 +163,6 @@ class AgyModelSelectionError(AgyProfileError):
         super().__init__(422, detail or f"当前账号不支持模型「{model}」，请切换其他可用模型后重试。")
 
 
-@dataclass
-class RuntimeGrants:
-    """Session-level allow_always grants accumulated during a conversation."""
-
-    allow_all_kinds: set[str] = field(default_factory=set)
-    allow_all_session: bool = False
-
-    def record(self, kind: str) -> None:
-        if kind:
-            self.allow_all_kinds.add(kind)
-        else:
-            self.allow_all_session = True
-
-    def allows(self, kind: str) -> bool:
-        return self.allow_all_session or (kind in self.allow_all_kinds)
-
-    def snapshot(self) -> list[str]:
-        if self.allow_all_session:
-            return ["*"]
-        return sorted(self.allow_all_kinds)
-
-    def clear(self, kind: str | None = None) -> None:
-        if kind is None or kind == "*":
-            self.allow_all_kinds.clear()
-            self.allow_all_session = False
-        else:
-            self.allow_all_kinds.discard(kind)
-
-
-def is_user_input_request(params: dict[str, Any]) -> bool:
-    """Native agy questions share `session/request_permission` with id `interaction_*`."""
-    tool_call = params.get("toolCall")
-    tid = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
-    return isinstance(tid, str) and tid.startswith("interaction_")
-
-
-def evaluate_permission(
-    mode: str,
-    permission_mode: str,
-    params: dict[str, Any],
-    grants: RuntimeGrants,
-    workspace: Path | None,
-    extra_roots: list[Path] | None = None,
-) -> str:
-    """Return 'allow', 'ask', or 'deny' per T3 Code's `clientPolicy` + `antigravityPermissionDisposition`."""
-    if is_user_input_request(params):
-        return "ask"
-    tool_call = params.get("toolCall") or {}
-    kind = str(tool_call.get("kind") or "other")
-    if kind in _READ_KINDS:
-        return "allow"
-    if permission_mode == "full-access":
-        return "allow"
-    if grants.allows(kind):
-        return "allow"
-    if permission_mode == "auto":
-        # agy's native Auto only sends what still needs confirmation.
-        return "ask"
-    if permission_mode == "auto-accept-edits":
-        if kind in _MUTATION_KINDS:
-            locations = tool_call.get("locations") or []
-            roots = [r for r in [workspace, *(extra_roots or [])] if r is not None]
-            if not locations and workspace is not None:
-                raw_input = tool_call.get("rawInput") or {}
-                for key in ("path", "TargetFile", "target_file", "file_path", "AbsolutePath"):
-                    val = raw_input.get(key) if isinstance(raw_input, dict) else None
-                    if isinstance(val, str) and val.strip():
-                        locations = [{"path": val.strip()}]
-                        break
-            if roots and locations and all(
-                isinstance(loc, dict)
-                and isinstance(loc.get("path"), str)
-                and (resolved := _resolve_permission_path(loc["path"], workspace)) is not None
-                and _is_within_roots(resolved, roots)
-                for loc in locations
-            ):
-                return "allow"
-        return "ask"
-    # approval-required (or plan mode falling through)
-    return "ask"
-
-
 def _security_warning(option: dict[str, Any]) -> str | None:
     meta = option.get("_meta")
     if not isinstance(meta, dict):
@@ -274,11 +177,21 @@ def _security_warning(option: dict[str, Any]) -> str | None:
 def extract_permission_prompt(
     params: dict[str, Any],
     pre_edit_reader: Any = None,
+    *,
+    app_data_dir: Path | None = None,
+    root_session_id: str | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Build structured UI/Nova prompt + wire option mapping from ACP `session/request_permission`."""
     tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
     options = [o for o in (params.get("options") or []) if isinstance(o, dict) and o.get("optionId")]
     kind = str(tool_call.get("kind") or "other")
+    source_subagent_id = parse_subagent_source_id(tool_call.get("toolCallId"))
+    source_subagent_label = (
+        resolve_subagent_label(app_data_dir, root_session_id, source_subagent_id)
+        if source_subagent_id
+        else None
+    )
 
     if is_user_input_request(params):
         question_text = str(tool_call.get("title") or "请选择一个选项").strip()
@@ -289,7 +202,7 @@ def extract_permission_prompt(
             }
             for opt in options
         ]
-        return {
+        prompt_out: dict[str, Any] = {
             "prompt_type": "question",
             "tool_kind": kind,
             "title": "Agy 提问",
@@ -301,6 +214,11 @@ def extract_permission_prompt(
             "option_map": {opt["id"]: opt["id"] for opt in q_options},
             "default_option": q_options[-1]["id"] if q_options else None,
         }
+        if source_subagent_id:
+            prompt_out["source_subagent_id"] = source_subagent_id
+        if source_subagent_label:
+            prompt_out["source_subagent_label"] = source_subagent_label
+        return prompt_out
 
     option_map: dict[str, str] = {}
     warning: str | None = None
@@ -339,18 +257,30 @@ def extract_permission_prompt(
         if target_path:
             diff_preview = build_edit_patch(target_path, raw_input, locations, pre_edit_reader)
 
-    return {
+    # Subagent forwarded requests only include `allow_once` + `reject_once`; GA-Hub's
+    # session grants & workspace settings.json still support "always allow" for them.
+    allow_always_capable = ("allow_always" in option_map) or (bool(source_subagent_id) and "allow" in option_map)
+
+    result: dict[str, Any] = {
         "prompt_type": "approval",
         "tool_kind": kind,
         "title": _bound_text(title, 200),
         "details": _bound_text(details, 1000),
-        "allow_always": "allow_always" in option_map,
+        "allow_always": allow_always_capable,
         "security_warning": warning,
         "command": cmd,
         "diff": diff_preview,
         "option_map": option_map,
         "default_option": option_map.get("reject") or (str(options[-1]["optionId"]) if options else None),
     }
+    if source_subagent_id:
+        result["source_subagent_id"] = source_subagent_id
+    if source_subagent_label:
+        result["source_subagent_label"] = source_subagent_label
+    persistable = build_persistent_permission_rule(result, workspace=workspace)
+    if persistable:
+        result["persistable_rule"] = persistable
+    return result
 
 
 def handle_read_text_file(params: dict[str, Any], allowed_roots: list[Path]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:

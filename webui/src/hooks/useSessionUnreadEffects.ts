@@ -154,10 +154,19 @@ export function useSessionUnreadEffects() {
             ...(payload.subagent_state !== undefined && payload.subagent_state !== null
               ? { subagent_state: payload.subagent_state }
               : {}),
+            ...(Array.isArray(payload.pending_approvals)
+              ? { pending_approvals: payload.pending_approvals }
+              : {}),
             active_run_id: payload.status === 'running' ? payload.run_id : null,
-            completed_run_id: payload.status === 'idle' ? (payload.completed_run_id ?? null) : null,
-            last_outcome: payload.status === 'idle' ? (payload.outcome ?? null) : null,
-            last_error: payload.status === 'idle' ? (payload.error ?? null) : null,
+            completed_run_id: payload.status === 'idle'
+              ? (payload.completed_run_id ?? row.completed_run_id ?? null)
+              : (payload.status === 'waiting_input' ? (row.completed_run_id ?? null) : null),
+            last_outcome: payload.status === 'idle'
+              ? (payload.outcome ?? row.last_outcome ?? null)
+              : (payload.status === 'waiting_input' ? (row.last_outcome ?? null) : null),
+            last_error: payload.status === 'idle'
+              ? (payload.error ?? row.last_error ?? null)
+              : (payload.status === 'waiting_input' ? (row.last_error ?? null) : null),
           }
         })
       })

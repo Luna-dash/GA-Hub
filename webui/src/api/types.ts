@@ -234,7 +234,7 @@ export interface KnownEventPayloadMap {
   'anti:runtime': {
     session_id: string
     title?: string
-    status: 'running' | 'idle'
+    status: 'running' | 'idle' | 'waiting_input'
     run_id: string | null
     completed_run_id?: string | null
     outcome?: 'completed' | 'cancelled' | 'failed' | null
@@ -242,6 +242,8 @@ export interface KnownEventPayloadMap {
     updated_at?: string | null
     background_watching?: boolean | null
     subagent_state?: 'none' | 'working' | 'standby' | 'blocked' | null
+    pending_approval_count?: number
+    pending_approvals?: ApiSchemas['AntiApprovalPrompt'][]
   }
   'chat:error': { session_id: string; run_id: string; stream_id: string; code: string; detail: string }
   'chat:rewound': { session_id: string; removed_sids: string[]; kept: number; history_lines: number }

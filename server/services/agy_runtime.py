@@ -28,9 +28,11 @@ from . import agy_models, agy_pricing, agy_profile, agy_usage, child_job
 from .agy_profile import AgyProfileError, CodeLoginFlow
 from .agy_protocol import (
     AgyModelSelectionError,
+    ApprovalBroker,
     DiskActivitySnapshot,
     DiskTaskActivityTracker,
     PROMPT_ACTIVITY_UPDATES,
+    PendingApproval,
     RuntimeGrants,
     ReadRepair,
     SessionUpdateNormalizer,
@@ -58,6 +60,7 @@ from .agy_protocol import (
     select_effort_call_for_config,
     select_model_and_effort_calls,
     session_mode_for_policy,
+    should_skip_permissions,
     summarize_session_subagents_on_disk,
     supports_prompt_steering,
 )
@@ -518,32 +521,7 @@ def _append_log(line: str) -> None:
         pass
 
 
-class _PendingPermission:
-    def __init__(self, prompt: dict[str, Any]):
-        self.id = uuid4().hex
-        self.prompt = prompt
-        self.event = threading.Event()
-        self.decision: str | None = None
-        self.option_id: str | None = None
-
-    def public_view(self) -> dict[str, Any]:
-        view: dict[str, Any] = {
-            "id": self.id,
-            "title": self.prompt["title"],
-            "details": self.prompt["details"],
-            "prompt_type": self.prompt.get("prompt_type", "approval"),
-            "tool_kind": self.prompt.get("tool_kind", "other"),
-            "allow_always": bool(self.prompt.get("allow_always")),
-        }
-        if self.prompt.get("security_warning"):
-            view["security_warning"] = self.prompt["security_warning"]
-        if self.prompt.get("command"):
-            view["command"] = self.prompt["command"]
-        if self.prompt.get("diff"):
-            view["diff"] = self.prompt["diff"]
-        if self.prompt.get("question"):
-            view["question"] = self.prompt["question"]
-        return view
+_PendingPermission = PendingApproval
 
 
 class _ActiveTurn:
@@ -555,6 +533,7 @@ class _ActiveTurn:
         workspace: Path,
         allowed_roots: list[Path],
         on_event: Callable[[dict[str, Any]], None],
+        approvals: ApprovalBroker | None = None,
     ):
         self.run_id = run_id
         self.mode = mode
@@ -562,6 +541,7 @@ class _ActiveTurn:
         self.workspace = workspace
         self.allowed_roots = allowed_roots
         self.on_event = on_event
+        self.approvals = approvals if approvals is not None else ApprovalBroker()
         self.normalizer = SessionUpdateNormalizer(read_pre_edit_file)
         self.read_repair = ReadRepair()
         now = time.monotonic()
@@ -583,7 +563,6 @@ class _ActiveTurn:
         self.superseded_prompts: list[tuple[int, threading.Event, dict[str, Any]]] = []
         self._perm_lock = threading.Lock()
         self._open_incoming_requests = 0
-        self.pending_permission: _PendingPermission | None = None
         self.done_event = threading.Event()
 
     def touch(self) -> None:
@@ -611,15 +590,13 @@ class _ActiveTurn:
 
     def inactivity_paused(self) -> bool:
         with self._perm_lock:
-            has_pending = self.pending_permission is not None
             has_open_req = self._open_incoming_requests > 0
-        return has_pending or has_open_req or self.normalizer.has_active_tools()
+        return self.approvals.has_pending() or has_open_req or self.normalizer.has_active_tools()
 
     def has_post_settle_work(self) -> bool:
         with self._perm_lock:
-            has_pending = self.pending_permission is not None
             has_open_req = self._open_incoming_requests > 0
-        return has_pending or has_open_req or self.normalizer.has_outliving_background_work()
+        return self.approvals.has_pending() or has_open_req or self.normalizer.has_outliving_background_work()
 
     def current_prompt_state(self) -> tuple[int | None, threading.Event | None, dict[str, Any], int]:
         with self.prompt_lock:
@@ -631,40 +608,31 @@ class _ActiveTurn:
             )
 
     def current_approval(self) -> dict[str, Any] | None:
-        with self._perm_lock:
-            return self.pending_permission.public_view() if self.pending_permission else None
+        return self.approvals.first_view()
 
-    def decide(self, approval_id: str, decision: str, option_id: str | None = None) -> bool:
-        with self._perm_lock:
-            pending = self.pending_permission
-            if pending is None or pending.id != approval_id:
-                return False
-            pending.decision = decision
-            pending.option_id = option_id
-            self.pending_permission = None
-            pending.event.set()
-            return True
+    def current_approvals(self) -> list[dict[str, Any]]:
+        return self.approvals.list_views()
+
+    def decide(
+        self,
+        approval_id: str,
+        decision: str,
+        option_id: str | None = None,
+        *,
+        persist: bool = False,
+    ) -> bool:
+        return self.approvals.decide(approval_id, decision, option_id=option_id, persist=persist)
 
     def cancel_pending(self, *, force: bool = False) -> None:
         self.cancelled = True
         if force:
             self.force_cancelled = True
-        with self._perm_lock:
-            pending = self.pending_permission
-            if pending is not None:
-                pending.decision = "cancel"
-                self.pending_permission = None
-                pending.event.set()
+        self.approvals.cancel_all()
         self.cancel_event.set()
         self.wake_event.set()
 
     def wake_on_disconnect(self) -> None:
-        with self._perm_lock:
-            pending = self.pending_permission
-            if pending is not None:
-                pending.decision = "cancel"
-                self.pending_permission = None
-                pending.event.set()
+        self.approvals.cancel_all()
         self.wake_event.set()
 
 
@@ -679,23 +647,27 @@ class AgySessionWorker:
         workspace: Path,
         executable: str,
         version: str | None,
+        skip_permissions: bool = False,
         grants: RuntimeGrants | None = None,
         on_models: Callable[[list[dict[str, str]]], None] | None = None,
         on_commands: Callable[[list[dict[str, Any]]], None] | None = None,
         on_retire: Callable[["AgySessionWorker"], None] | None = None,
         on_async_wakeup: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
         on_async_disconnect: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
+        on_approval_changed: Callable[["AgySessionWorker"], None] | None = None,
     ):
         self.profile_id = profile_id
         self.session_id = session_id
         self.workspace = workspace
         self.executable = executable
         self.version = version
+        self.skip_permissions = bool(skip_permissions)
         self._on_models = on_models
         self._on_commands = on_commands
         self._on_retire = on_retire
         self._on_async_wakeup = on_async_wakeup
         self._on_async_disconnect = on_async_disconnect
+        self._on_approval_changed = on_approval_changed
 
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
@@ -714,6 +686,10 @@ class AgySessionWorker:
         self.init_result: dict[str, Any] = {}
         self.setup_result: dict[str, Any] = {}
         self.grants = grants if grants is not None else RuntimeGrants()
+        self.approvals = ApprovalBroker()
+        self._policy_mode: str = "accept-edits"
+        self._policy_permission_mode: str = "full-access" if self.skip_permissions else "auto-accept-edits"
+        self._policy_allowed_roots: list[Path] = [workspace]
         self.active_turn: _ActiveTurn | None = None
         self.add_dirs: tuple[str, ...] = ()
         self.last_used = time.monotonic()
@@ -913,8 +889,9 @@ class AgySessionWorker:
                 self._watch_buffer.clear()
                 self._watch_context = None
                 self._watch_attach_event.set()
-            # Wake any pending RPC callers on unexpected exit.
+            # Wake any pending RPC callers and approvals on unexpected exit.
             self._wake_pending_rpcs("Agy ACP 连接已关闭")
+            self.approvals.cancel_all()
             if turn is not None:
                 if self._abort_event.is_set():
                     turn.cancel_pending(force=True)
@@ -988,13 +965,21 @@ class AgySessionWorker:
                 daemon=True,
             ).start()
 
+    def _notify_approval_changed(self) -> None:
+        cb = self._on_approval_changed
+        if cb is not None:
+            try:
+                cb(self)
+            except Exception:
+                log.debug("Failed notifying approval queue change for session %s", self.session_id, exc_info=True)
+
     def _handle_incoming_request(self, req_id: Any, method: Any, params: dict[str, Any]) -> None:
         turn = self.active_turn
         if method == "fs/read_text_file":
             if turn is not None:
                 turn.begin_incoming_request()
             try:
-                roots = turn.allowed_roots if turn else [self.workspace]
+                roots = turn.allowed_roots if turn else list(self._policy_allowed_roots)
                 res, err = handle_read_text_file(params, roots)
                 target_path = str(params.get("path") or "")
                 if turn is not None and target_path:
@@ -1025,64 +1010,75 @@ class AgySessionWorker:
             return
 
         if method == "session/request_permission":
-            if turn is None and not self._closed:
-                wake_cb = None
-                wake_ctx = None
-                wait_ev = None
-                with self._watch_lock:
-                    turn = self.active_turn
-                    if turn is None and self._watch_state in ("watching", "waking"):
-                        wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
-                        wait_ev = self._watch_attach_event
-                if wake_cb is not None and wake_ctx is not None:
-                    threading.Thread(
-                        target=wake_cb,
-                        args=(self, wake_ctx),
-                        name="agy-async-wakeup",
-                        daemon=True,
-                    ).start()
-                if turn is None and wait_ev is not None:
-                    wait_ev.wait(_WATCH_PERMISSION_ATTACH_TIMEOUT)
-                    turn = self.active_turn
-            if turn is None or turn.cancelled or self._closed:
-                if not self._closed:
-                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+            if self._closed or self._abort_event.is_set():
+                return
+            if turn is not None and turn.cancelled:
+                self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                 return
 
-            turn.begin_incoming_request()
+            eff_mode = turn.mode if turn is not None else self._policy_mode
+            eff_perm = turn.permission_mode if turn is not None else self._policy_permission_mode
+            eff_roots = list(turn.allowed_roots) if turn is not None else list(self._policy_allowed_roots)
+            eff_workspace = turn.workspace if turn is not None else self.workspace
+
+            if turn is not None:
+                turn.begin_incoming_request()
             try:
                 disposition = evaluate_permission(
-                    turn.mode,
-                    turn.permission_mode,
+                    eff_mode,
+                    eff_perm,
                     params,
                     self.grants,
-                    turn.workspace,
-                    turn.allowed_roots[1:],
+                    eff_workspace,
+                    eff_roots[1:],
                 )
-                prompt_info = extract_permission_prompt(params, read_pre_edit_file)
+                prompt_info = extract_permission_prompt(
+                    params,
+                    read_pre_edit_file,
+                    app_data_dir=agy_profile.workspace_app_data_dir(),
+                    root_session_id=self.acp_session_id,
+                    workspace=eff_workspace,
+                )
                 option_map = prompt_info["option_map"]
 
-                if disposition == "allow" and option_map.get("allow"):
-                    self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": option_map["allow"]}})
-                    return
+                if disposition == "allow":
+                    allow_oid = option_map.get("allow") or option_map.get("allow_always")
+                    if allow_oid:
+                        self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": allow_oid}})
+                        return
                 if disposition == "deny":
                     oid = prompt_info.get("default_option") or "reject"
                     self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": oid}})
                     return
 
-                pending = _PendingPermission(prompt_info)
-                with turn._perm_lock:
-                    turn.pending_permission = pending
-                turn.touch()
-                turn.on_event({"seq": 0, "type": "approval.requested", "approval": pending.public_view()})
+                # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.
+                pending = self.approvals.enqueue(prompt_info)
+                try:
+                    view = pending.public_view()
+                    queue_views = self.approvals.list_views()
+                    active_turn = self.active_turn
+                    if active_turn is not None and not active_turn.cancelled:
+                        active_turn.touch()
+                        active_turn.on_event({"seq": 0, "type": "approval.requested", "approval": view})
+                        active_turn.on_event({"seq": 0, "type": "approval.queue_updated", "approvals": queue_views})
+                    self._notify_approval_changed()
 
-                pending.event.wait(APPROVAL_TIMEOUT)
-                with turn._perm_lock:
-                    if turn.pending_permission is pending:
-                        turn.pending_permission = None
-                turn.touch()
+                    pending.event.wait(APPROVAL_TIMEOUT)
+                finally:
+                    self.approvals.remove(pending.id)
+                    active_turn = self.active_turn
+                    if active_turn is not None:
+                        active_turn.touch()
+                        if not active_turn.cancelled:
+                            active_turn.on_event({
+                                "seq": 0,
+                                "type": "approval.queue_updated",
+                                "approvals": self.approvals.list_views(),
+                            })
+                    self._notify_approval_changed()
 
-                if pending.decision == "cancel" or turn.cancelled or self._closed:
+                active_turn = self.active_turn
+                if pending.decision == "cancel" or self._closed or self._abort_event.is_set() or (active_turn is not None and active_turn.cancelled):
                     if not self._closed:
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
@@ -1094,6 +1090,10 @@ class AgySessionWorker:
                     chosen_oid = option_map.get("allow_always") or option_map.get("allow")
                     if chosen_oid:
                         self.grants.record(str(prompt_info.get("tool_kind") or "other"))
+                        if pending.persist:
+                            rule = prompt_info.get("persistable_rule")
+                            if isinstance(rule, str) and rule.strip():
+                                agy_profile.append_workspace_permission_allow(rule)
                 elif pending.decision == "allow":
                     chosen_oid = option_map.get("allow") or option_map.get("allow_always")
                 elif pending.decision is None and not pending.option_id:
@@ -1105,7 +1105,8 @@ class AgySessionWorker:
 
                 self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": chosen_oid}})
             finally:
-                turn.end_incoming_request()
+                if turn is not None:
+                    turn.end_incoming_request()
             return
 
         self._reply(req_id, error={"code": -32601, "message": f"Method not implemented: {method}"})
@@ -1134,6 +1135,7 @@ class AgySessionWorker:
             self._profile_lock_held = True
             try:
                 agy_profile.prepare_workspace(self.profile_id)
+                agy_profile.ensure_workspace_trusted_dir(self.workspace)
                 if self._abort_event.is_set():
                     self._dirty = True
                     raise AgyProfileError(499, "Agy 任务已取消")
@@ -1151,9 +1153,13 @@ class AgySessionWorker:
                     self.profile_id,
                     add_dirs=self.add_dirs,
                     sandbox=False,
+                    skip_permissions=self.skip_permissions,
                 )
                 env = agy_profile.clean_agy_env(self.profile_id, temp_dir=self.temp_dir)
-                _append_log(f"spawn acp profile={self.profile_id} session={self.session_id} cwd={self.workspace}")
+                _append_log(
+                    f"spawn acp profile={self.profile_id} session={self.session_id} "
+                    f"skip_permissions={self.skip_permissions} cwd={self.workspace}"
+                )
 
                 log_fp = None
                 try:
@@ -1204,7 +1210,7 @@ class AgySessionWorker:
                     {
                         "protocolVersion": 1,
                         "clientCapabilities": {
-                            "fs": {"readTextFile": True, "writeTextFile": False},
+                            "fs": {"readTextFile": False, "writeTextFile": False},
                             "terminal": False,
                         },
                         "clientInfo": client_info_for_version(self.version),
@@ -1685,6 +1691,10 @@ class AgySessionWorker:
         self.resumed_fallback = False
         self._resume_fallback_reason = None
 
+        permission_mode = default_permission_mode(mode, permission_mode)
+        self._policy_mode = mode
+        self._policy_permission_mode = permission_mode
+        self._policy_allowed_roots = list(allowed_roots)
         turn = _ActiveTurn(
             run_id=run_id,
             mode=mode,
@@ -1692,6 +1702,7 @@ class AgySessionWorker:
             workspace=self.workspace,
             allowed_roots=allowed_roots,
             on_event=on_event,
+            approvals=self.approvals,
         )
         with self._watch_lock:
             self._watch_state = "none"
@@ -2051,7 +2062,7 @@ class AgySessionWorker:
                             and (now_mono - last_post_settle_probe) >= DISK_PROGRESS_POLL_INTERVAL
                         ):
                             with turn._perm_lock:
-                                has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
+                                has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
                             has_reply_text = bool(turn.normalizer.final_answer.strip() or turn.normalizer.answer_chunks)
                             if (
                                 not has_open_req
@@ -2193,7 +2204,7 @@ class AgySessionWorker:
                     _emit_usage_snapshot_if_due(now_mono)
 
                     with turn._perm_lock:
-                        has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
+                        has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
                     in_bg_hold = (
                         turn.normalizer.has_outliving_background_work(now_mono)
                         or disk_child_working
@@ -2228,6 +2239,8 @@ class AgySessionWorker:
                             self._on_async_wakeup is not None
                             and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
                             and disk_child_working
+                            and not self.approvals.has_pending()
+                            and (subagent_summary is None or subagent_summary.state != "blocked")
                             and not turn.normalizer.has_active_tools()
                             and not disk_pending_reply
                             and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
@@ -2502,6 +2515,11 @@ class AgySessionWorker:
                     "acp_session_id": acp_sid,
                     "handoff_cursor": outcome_watcher.export_cursor(),
                 }
+            final_subagent_state = (
+                subagent_summary.state
+                if subagent_summary is not None
+                else ("working" if pending_watch_ctx is not None else None)
+            )
             return {
                 "status": "success",
                 "conversation_id": acp_sid,
@@ -2511,6 +2529,7 @@ class AgySessionWorker:
                 "fallback_notice": notice_text,
                 "usage": usage,
                 "handoff_to_background": bool(pending_watch_ctx is not None),
+                "subagent_state": final_subagent_state,
             }
         finally:
             with self._watch_lock:
@@ -2568,6 +2587,10 @@ class AgySessionWorker:
     ) -> dict[str, Any]:
         """Attach to an async subagent wakeup stream on a live worker without sending `session/prompt`."""
         acp_sid = self.acp_session_id or ""
+        permission_mode = default_permission_mode(mode, permission_mode)
+        self._policy_mode = mode
+        self._policy_permission_mode = permission_mode
+        self._policy_allowed_roots = list(allowed_roots)
         turn = _ActiveTurn(
             run_id=run_id,
             mode=mode,
@@ -2575,6 +2598,7 @@ class AgySessionWorker:
             workspace=self.workspace,
             allowed_roots=allowed_roots,
             on_event=on_event,
+            approvals=self.approvals,
         )
         turn.normalizer.prompt_settled = True
         turn.normalizer.reply_open = True
@@ -2805,7 +2829,7 @@ class AgySessionWorker:
                 _emit_usage_snapshot_if_due(now_mono)
 
                 with turn._perm_lock:
-                    has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
+                    has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
                 in_bg_hold = (
                     turn.normalizer.has_outliving_background_work(now_mono)
                     or turn.normalizer.has_active_tools()
@@ -2837,6 +2861,8 @@ class AgySessionWorker:
                         self._on_async_wakeup is not None
                         and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
                         and disk_child_working
+                        and not self.approvals.has_pending()
+                        and (subagent_summary is None or subagent_summary.state != "blocked")
                         and not turn.normalizer.has_active_tools()
                         and not disk_pending_reply
                         and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
@@ -2942,6 +2968,11 @@ class AgySessionWorker:
                     "acp_session_id": acp_sid,
                     "handoff_cursor": outcome_watcher.export_cursor(),
                 }
+            final_subagent_state = (
+                subagent_summary.state
+                if subagent_summary is not None
+                else ("working" if pending_watch_ctx is not None else None)
+            )
             return {
                 "status": "success",
                 "conversation_id": acp_sid,
@@ -2951,6 +2982,7 @@ class AgySessionWorker:
                 "fallback_notice": notice_text,
                 "usage": usage,
                 "handoff_to_background": bool(pending_watch_ctx is not None),
+                "subagent_state": final_subagent_state,
             }
         finally:
             with self._watch_lock:
@@ -2980,6 +3012,7 @@ class AgySessionWorker:
         self._dirty = True
         self._abort_event.set()
         self.cancel_watch_mode()
+        self.approvals.cancel_all()
         turn = self.active_turn
         if turn is not None:
             turn.cancel_pending(force=True)
@@ -3184,6 +3217,7 @@ class AgyRuntimeManager:
         self._active_turns: dict[tuple[Path, str], AgySessionWorker] = {}
         self._async_wakeup_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._async_disconnect_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
+        self._approval_changed_handlers: dict[str, Callable[[AgySessionWorker], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
         self._lifecycle_lock = threading.Lock()
@@ -3452,6 +3486,7 @@ class AgyRuntimeManager:
             and worker.active_turn is None
             and not worker._closed
             and not getattr(worker, "is_background_watching", lambda: False)()
+            and not getattr(worker.approvals, "has_pending", lambda: False)()
             and not any(self._worker_subagent_state(worker))
         ]
         if len(idle) <= self._max_idle_workers:
@@ -3475,6 +3510,8 @@ class AgyRuntimeManager:
                     stale_keys.append(key)
                     continue
                 if getattr(worker, "is_background_watching", lambda: False)():
+                    continue
+                if getattr(worker.approvals, "has_pending", lambda: False)():
                     continue
                 has_live_sub, has_busy_sub = self._worker_subagent_state(worker)
                 if has_busy_sub:
@@ -3768,8 +3805,17 @@ class AgyRuntimeManager:
         if any(key[0] == db_key and key[2] == session_id for key in self._retiring):
             raise AgyProfileError(409, "Agy 正在关闭旧会话，请稍后重试")
 
-    def get_worker(self, db_key: str, profile_id: str, session_id: str, workspace: Path) -> AgySessionWorker:
+    def get_worker(
+        self,
+        db_key: str,
+        profile_id: str,
+        session_id: str,
+        workspace: Path,
+        *,
+        skip_permissions: bool = False,
+    ) -> AgySessionWorker:
         key = (db_key, profile_id, session_id)
+        want_skip = bool(skip_permissions)
         self._wait_session_retiring(db_key, profile_id, session_id)
         with self._lock:
             self._require_session_available_locked(*key)
@@ -3778,6 +3824,7 @@ class AgyRuntimeManager:
             if (
                 worker is not None
                 and worker.workspace == workspace
+                and bool(getattr(worker, "skip_permissions", False)) == want_skip
                 and not worker._closed
                 and not worker._dirty
                 and not worker._retired
@@ -3799,6 +3846,7 @@ class AgyRuntimeManager:
                         workspace=workspace,
                         executable=executable,
                         version=version,
+                        skip_permissions=want_skip,
                         grants=grants,
                         on_models=lambda models, pid=profile_id: self._record_models(pid, models),
                         on_commands=lambda cmds, pid=profile_id: self._record_commands(pid, cmds),
@@ -3813,6 +3861,11 @@ class AgyRuntimeManager:
                             if db_key in self._async_disconnect_handlers
                             else None
                         ),
+                        on_approval_changed=(
+                            (lambda w, key_db=db_key: self._dispatch_approval_changed(key_db, w))
+                            if db_key in self._approval_changed_handlers
+                            else None
+                        ),
                     )
                     self._workers[key] = worker
                     self._ensure_reaper_locked()
@@ -3821,6 +3874,7 @@ class AgyRuntimeManager:
                     break
                 if (
                     worker.workspace == workspace
+                    and bool(getattr(worker, "skip_permissions", False)) == want_skip
                     and not worker._closed
                     and not worker._dirty
                     and not worker._retired
@@ -3828,8 +3882,16 @@ class AgyRuntimeManager:
                 ):
                     worker.last_used = time.monotonic()
                     return worker
-                if worker in self._active_turns.values():
-                    raise AgyProfileError(409, "Agy 会话仍有任务运行，请稍后重试")
+                if (
+                    worker in self._active_turns.values()
+                    or worker.active_turn is not None
+                    or getattr(worker, "is_background_watching", lambda: False)()
+                    or getattr(worker.approvals, "has_pending", lambda: False)()
+                ):
+                    raise AgyProfileError(
+                        409,
+                        "当前会话仍有活跃任务、后台子代理或待审批项，无法切换进程权限边界，请等待完成或先停止。",
+                    )
                 detached = self._detach_workers_locked([key])
             self._close_detached(detached)
         if evicted:
@@ -3937,6 +3999,34 @@ class AgyRuntimeManager:
             log.exception("Async subagent wakeup handler failed for session %s", worker.session_id)
             worker.abort_watch_waking()
 
+    def set_approval_changed_handler(
+        self,
+        db_key: str,
+        handler: Callable[[AgySessionWorker], None] | None,
+    ) -> None:
+        with self._lock:
+            if handler is None:
+                self._approval_changed_handlers.pop(db_key, None)
+            else:
+                self._approval_changed_handlers[db_key] = handler
+            for (w_db, _, _), worker in self._workers.items():
+                if w_db != db_key:
+                    continue
+                worker._on_approval_changed = (
+                    (lambda w, key_db=db_key: self._dispatch_approval_changed(key_db, w))
+                    if handler is not None
+                    else None
+                )
+
+    def _dispatch_approval_changed(self, db_key: str, worker: AgySessionWorker) -> None:
+        with self._lock:
+            handler = self._approval_changed_handlers.get(db_key)
+        if handler is not None:
+            try:
+                handler(worker)
+            except Exception:
+                log.debug("Approval changed handler failed for session %s", worker.session_id, exc_info=True)
+
     def _dispatch_async_disconnect(self, db_key: str, worker: AgySessionWorker, ctx: dict[str, Any]) -> None:
         with self._lock:
             handler = self._async_disconnect_handlers.get(db_key)
@@ -4011,8 +4101,55 @@ class AgyRuntimeManager:
     def active_turn_approval(self, db_path: Path, run_id: str) -> dict[str, Any] | None:
         with self._lock:
             worker = self._active_turns.get((db_path, run_id))
-            turn = worker.active_turn if worker else None
+            if worker is None:
+                return None
+            approvals = getattr(worker, "approvals", None)
+            if approvals is not None:
+                return approvals.first_view()
+            turn = worker.active_turn
             return turn.current_approval() if turn else None
+
+    def session_pending_approvals(self, db_key: str, session_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            workers = [
+                w
+                for (w_db, _, w_sid), w in self._workers.items()
+                if w_db == db_key and w_sid == session_id and not getattr(w, "_closed", False)
+            ]
+        views: list[dict[str, Any]] = []
+        for worker in workers:
+            approvals = getattr(worker, "approvals", None)
+            if approvals is not None:
+                views.extend(approvals.list_views())
+            elif worker.active_turn is not None:
+                single = worker.active_turn.current_approval()
+                if single is not None:
+                    views.append(single)
+        return views
+
+    def approve_session(
+        self,
+        db_key: str,
+        session_id: str,
+        approval_id: str,
+        decision: str,
+        option_id: str | None = None,
+        *,
+        persist: bool = False,
+    ) -> bool:
+        with self._lock:
+            workers = [
+                w
+                for (w_db, _, w_sid), w in self._workers.items()
+                if w_db == db_key and w_sid == session_id and not getattr(w, "_closed", False)
+            ]
+        for worker in workers:
+            approvals = getattr(worker, "approvals", None)
+            if approvals is not None and approvals.decide(approval_id, decision, option_id=option_id, persist=persist):
+                return True
+            if worker.active_turn is not None and worker.active_turn.decide(approval_id, decision, option_id=option_id):
+                return True
+        return False
 
     def approve_turn(
         self,
@@ -4021,10 +4158,17 @@ class AgyRuntimeManager:
         approval_id: str,
         decision: str,
         option_id: str | None = None,
+        *,
+        persist: bool = False,
     ) -> bool:
         with self._lock:
             worker = self._active_turns.get((db_path, run_id))
-            turn = worker.active_turn if worker else None
+        if worker is None:
+            return False
+        approvals = getattr(worker, "approvals", None)
+        if approvals is not None and approvals.decide(approval_id, decision, option_id=option_id, persist=persist):
+            return True
+        turn = worker.active_turn
         if turn is None:
             return False
         return turn.decide(approval_id, decision, option_id=option_id)

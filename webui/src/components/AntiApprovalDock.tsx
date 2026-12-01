@@ -5,15 +5,21 @@ import type { AntiApprovalPrompt } from '@/api/client'
 
 export interface AntiApprovalDockProps {
   approval: AntiApprovalPrompt
+  queueCount?: number
+  queueIndex?: number
+  onSelectIndex?: (index: number) => void
   pending: boolean
   collapsed: boolean
   onToggleCollapsed: () => void
-  onDecide: (decision: 'allow' | 'allow_always' | 'reject', optionId?: string) => void
+  onDecide: (decision: 'allow' | 'allow_always' | 'reject', optionId?: string, persist?: boolean) => void
   dockRef?: RefObject<HTMLElement>
 }
 
 export function AntiApprovalDock({
   approval,
+  queueCount = 1,
+  queueIndex = 0,
+  onSelectIndex,
   pending,
   collapsed,
   onToggleCollapsed,
@@ -27,6 +33,9 @@ export function AntiApprovalDock({
   const showQuestionText = Boolean(questionText && questionText !== detailText)
   const hasBody = Boolean(detailText || showQuestionText || approval.diff || approval.security_warning)
   const Icon = isQuestion ? CircleHelp : ShieldAlert
+  const subagentLabel = approval.source_subagent_label?.trim() || null
+  const persistableRule = approval.persistable_rule?.trim() || null
+  const showQueueNav = queueCount > 1 && Boolean(onSelectIndex)
 
   return (
     <section
@@ -63,11 +72,40 @@ export function AntiApprovalDock({
             )}
           >
             {isQuestion ? '待选择' : '待审批'}
+            {queueCount > 1 ? ` ${queueIndex + 1}/${queueCount}` : ''}
           </span>
+          {subagentLabel && (
+            <span
+              className="shrink-0 rounded-full bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-muted"
+              title={`来自子代理 ${subagentLabel}`}
+            >
+              子代理: {subagentLabel}
+            </span>
+          )}
           <span className="min-w-0 truncate font-semibold text-ink" title={approval.title}>
             {approval.title}
           </span>
         </div>
+        {showQueueNav && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              disabled={queueIndex <= 0}
+              onClick={() => onSelectIndex?.(Math.max(0, queueIndex - 1))}
+            >
+              上一项
+            </button>
+            <button
+              type="button"
+              className="ga-btn-link px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              disabled={queueIndex >= queueCount - 1}
+              onClick={() => onSelectIndex?.(Math.min(queueCount - 1, queueIndex + 1))}
+            >
+              下一项
+            </button>
+          </div>
+        )}
         {hasBody && (
           <button
             type="button"
@@ -133,9 +171,20 @@ export function AntiApprovalDock({
                 type="button"
                 className="ga-btn-sm"
                 disabled={pending}
-                onClick={() => onDecide('allow_always')}
+                onClick={() => onDecide('allow_always', undefined, false)}
               >
                 本会话始终允许
+              </button>
+            )}
+            {approval.allow_always && persistableRule && (
+              <button
+                type="button"
+                className="ga-btn-sm"
+                disabled={pending}
+                title={`将 ${persistableRule} 写入工作区 settings.json 白名单（跨会话与子代理生效）`}
+                onClick={() => onDecide('allow_always', undefined, true)}
+              >
+                永久写入白名单
               </button>
             )}
             <button

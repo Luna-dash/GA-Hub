@@ -240,34 +240,6 @@ class AntiCommandList(BaseModel):
     items: list[AntiCommandItem]
 
 
-class AntiSessionResp(BaseModel):
-    model_config = {"extra": "allow"}
-
-    id: str
-    project: str
-    title: str
-    workspace: str
-    updated_at: str | None = None
-    active_run_id: str | None = None
-    completed_run_id: str | None = None
-    last_outcome: Literal["completed", "cancelled", "failed"] | None = None
-    last_error: str | None = None
-    has_conversation: bool | None = None
-    acp_connected: bool | None = None
-    profile_id: str | None = None
-    model: str | None = None
-    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
-    mode: Literal["plan", "accept-edits"] | None = None
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
-    grants: list[str] = Field(default_factory=list)
-    queued_count: int | None = None
-    subagent_state: Literal["none", "working", "standby", "blocked"] | None = None
-    subagent_count: int | None = None
-    active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
-    background_watching: bool | None = None
-    engine: Literal["anti"] = "anti"
-
-
 class AntiQuestionOption(BaseModel):
     id: str
     label: str
@@ -291,6 +263,38 @@ class AntiApprovalPrompt(BaseModel):
     command: str | None = None
     diff: str | None = None
     question: AntiApprovalQuestion | None = None
+    source_subagent_id: str | None = None
+    source_subagent_label: str | None = None
+    persistable_rule: str | None = None
+
+
+class AntiSessionResp(BaseModel):
+    model_config = {"extra": "allow"}
+
+    id: str
+    project: str
+    title: str
+    workspace: str
+    updated_at: str | None = None
+    active_run_id: str | None = None
+    completed_run_id: str | None = None
+    last_outcome: Literal["completed", "cancelled", "failed"] | None = None
+    last_error: str | None = None
+    has_conversation: bool | None = None
+    acp_connected: bool | None = None
+    profile_id: str | None = None
+    model: str | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    mode: Literal["plan", "accept-edits"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
+    grants: list[str] = Field(default_factory=list)
+    queued_count: int | None = None
+    subagent_state: Literal["none", "working", "standby", "blocked"] | None = None
+    subagent_count: int | None = None
+    active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
+    background_watching: bool | None = None
+    pending_approvals: list[AntiApprovalPrompt] = Field(default_factory=list)
+    engine: Literal["anti"] = "anti"
 
 
 class AntiRunModelUsage(BaseModel):
@@ -338,7 +342,7 @@ class AntiRunResp(BaseModel):
     effective_model: str | None = None
     fallback_notice: str | None = None
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] = "auto"
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "auto-accept-edits"
     approval: AntiApprovalPrompt | None = None
     usage: AntiRunUsage | None = None
     attachments: list[AttachmentRef] = Field(default_factory=list)
@@ -353,7 +357,7 @@ class AntiSessionCreate(BaseModel):
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
 
 
 class AntiSessionRename(BaseModel):
@@ -364,7 +368,7 @@ class AntiSessionPreferencesUpdate(BaseModel):
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     mode: Literal["plan", "accept-edits"] | None = None
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
 
     @model_validator(mode="after")
     def _require_any(self) -> "AntiSessionPreferencesUpdate":
@@ -386,7 +390,7 @@ class AntiRunCreate(BaseModel):
     references: list[AntiFileReference] = Field(default_factory=list, max_length=8)
     attachments: list[AttachmentRef] = Field(default_factory=list, max_length=256)
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
     orchestrator_planner: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
     orchestrator_executor: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
 
@@ -401,7 +405,7 @@ class AntiSessionCompactReq(BaseModel):
     model: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
 
 
 class AntiRunSteer(BaseModel):
@@ -426,7 +430,7 @@ class AntiQueuedPromptItem(BaseModel):
     references: list[AntiFileReference] = Field(default_factory=list)
     attachments: list[AttachmentRef] = Field(default_factory=list)
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] = "auto"
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "auto-accept-edits"
     orchestrator_planner: str | None = None
     orchestrator_executor: str | None = None
     created_at: str
@@ -445,7 +449,7 @@ class AntiQueueEnqueueReq(BaseModel):
     references: list[AntiFileReference] = Field(default_factory=list, max_length=8)
     attachments: list[AttachmentRef] = Field(default_factory=list, max_length=256)
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "auto", "full-access"] | None = None
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
     orchestrator_planner: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
     orchestrator_executor: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
 
@@ -1179,12 +1183,31 @@ class AntiApprovalDecision(BaseModel):
     approval_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
     decision: Literal["allow", "allow_always", "reject"]
     option_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    persist: bool = False
+
+
+class AntiSessionApprovalDecision(BaseModel):
+    model_config = {"extra": "forbid"}
+    decision: Literal["allow", "allow_always", "reject"]
+    option_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    persist: bool = False
+
+
+@router.get("/sessions/{sid}/approvals", response_model=list[AntiApprovalPrompt])
+def list_session_approvals(sid: str):
+    return _call("pending_approvals", sid)
+
+
+@router.post("/sessions/{sid}/approvals/{approval_id}", response_model=list[AntiApprovalPrompt])
+def decide_session_approval(sid: str, approval_id: str, body: AntiSessionApprovalDecision, request: Request):
+    _require_action(request, "approve-agy", "Approval action header required")
+    return _call("approve_session", sid, approval_id, body.decision, body.option_id, persist=body.persist)
 
 
 @router.post("/sessions/{sid}/runs/{rid}/approval", response_model=AntiRunResp)
 def approve(sid: str, rid: str, body: AntiApprovalDecision, request: Request):
     _require_action(request, "approve-agy", "Approval action header required")
-    return _call("approve", sid, rid, body.approval_id, body.decision, body.option_id)
+    return _call("approve", sid, rid, body.approval_id, body.decision, body.option_id, persist=body.persist)
 
 
 @router.get("/sessions/{sid}/queue", response_model=AntiQueueStateResp)

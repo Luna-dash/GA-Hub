@@ -19,7 +19,7 @@ from .. import _paths
 from ..event_topics import ANTI_RUNTIME
 from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime
 from .agy_profile import AgyProfileError as AntiError
-from .agy_protocol import PERMISSION_MODES, default_permission_mode
+from .agy_protocol import PERMISSION_MODES, default_permission_mode, should_skip_permissions
 from .agy_runtime import AgyRuntimeManager, runtime as default_runtime
 from .agy_usage import AgyLedger
 from .anti_references import ReferenceError, prepare_inputs
@@ -145,6 +145,9 @@ class AntiSessions:
                 self._handle_worker_async_wakeup,
                 on_disconnect=self._handle_worker_async_disconnect,
             )
+        set_approval = getattr(self.runtime, "set_approval_changed_handler", None)
+        if callable(set_approval):
+            set_approval(str(self._db_key), self._handle_worker_approval_changed)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -264,6 +267,26 @@ class AntiSessions:
                                 (r_model, r_effort, eff_mode, eff_perm, s_id),
                             )
         self.ledger.ensure_schema(conn)
+        # Clean up legacy impure `auto` permission_mode rows in place.
+        has_legacy_auto = (
+            conn.execute("SELECT 1 FROM sessions WHERE permission_mode='auto' LIMIT 1").fetchone()
+            or conn.execute("SELECT 1 FROM runs WHERE permission_mode='auto' LIMIT 1").fetchone()
+            or conn.execute("SELECT 1 FROM queued_prompts WHERE permission_mode='auto' LIMIT 1").fetchone()
+        )
+        if has_legacy_auto:
+            with conn:
+                conn.execute(
+                    "UPDATE sessions SET permission_mode=CASE WHEN mode='plan' THEN 'approval-required' ELSE 'auto-accept-edits' END "
+                    "WHERE permission_mode='auto'"
+                )
+                conn.execute(
+                    "UPDATE runs SET permission_mode=CASE WHEN mode='plan' THEN 'approval-required' ELSE 'auto-accept-edits' END "
+                    "WHERE permission_mode='auto'"
+                )
+                conn.execute(
+                    "UPDATE queued_prompts SET permission_mode=CASE WHEN mode='plan' THEN 'approval-required' ELSE 'auto-accept-edits' END "
+                    "WHERE permission_mode='auto'"
+                )
         missing_convs = conn.execute(
             "SELECT id, profile_id FROM sessions "
             "WHERE (conversation IS NULL OR conversation='') "
@@ -388,6 +411,12 @@ class AntiSessions:
             item["subagent_count"] = 0
             item["active_subagents"] = []
             item["background_watching"] = False
+        pending_fn = getattr(self.runtime, "session_pending_approvals", None)
+        item["pending_approvals"] = (
+            list(pending_fn(str(self._db_key), item["id"])) if callable(pending_fn) else []
+        )
+        if item.get("permission_mode") not in (None, *PERMISSION_MODES):
+            item["permission_mode"] = default_permission_mode(str(item.get("mode") or "accept-edits"), item.get("permission_mode"))
         if item.get("active_run_id"):
             item["completed_run_id"] = None
             item["last_outcome"] = None
@@ -752,8 +781,8 @@ class AntiSessions:
             item["progress_messages"] = []
         if not item.get("mode"):
             item["mode"] = "accept-edits"
-        if not item.get("permission_mode"):
-            item["permission_mode"] = default_permission_mode(item["mode"], None)
+        if item.get("permission_mode") not in PERMISSION_MODES:
+            item["permission_mode"] = default_permission_mode(item["mode"], item.get("permission_mode"))
         return item
 
     def history(self, sid: str) -> list[dict]:
@@ -960,11 +989,20 @@ class AntiSessions:
                         "usage": {},
                     }
                 else:
-                    worker = (
-                        continuation_worker
-                        if continuation_worker is not None
-                        else self.runtime.get_worker(str(self._db_key), profile_id, sid, workspace)
-                    )
+                    if continuation_worker is not None:
+                        worker = continuation_worker
+                    else:
+                        want_skip = should_skip_permissions(mode, permission_mode)
+                        try:
+                            worker = self.runtime.get_worker(
+                                str(self._db_key),
+                                profile_id,
+                                sid,
+                                workspace,
+                                skip_permissions=want_skip,
+                            )
+                        except TypeError:
+                            worker = self.runtime.get_worker(str(self._db_key), profile_id, sid, workspace)
                     if self._is_cancel_requested(key):
                         if continuation_worker is not None:
                             continuation_worker.abort_watch_waking()
@@ -1285,6 +1323,7 @@ class AntiSessions:
             _EVENT_BUS.notify(key, finished=True)
 
         handoff_to_background = bool(result.get("handoff_to_background"))
+        final_subagent_state = result.get("subagent_state") or ("working" if handoff_to_background else None)
         if updated:
             self._publish_anti_runtime({
                 "session_id": sid,
@@ -1296,7 +1335,7 @@ class AntiSessions:
                 "error": terminal_error,
                 "updated_at": finished_at,
                 "background_watching": handoff_to_background,
-                "subagent_state": "working" if handoff_to_background else None,
+                "subagent_state": final_subagent_state,
             })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
@@ -1405,6 +1444,24 @@ class AntiSessions:
                 "updated_at": now,
                 "background_watching": False,
             })
+
+    def _handle_worker_approval_changed(self, worker: Any) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid:
+            return
+        approvals = getattr(worker, "approvals", None)
+        pending = approvals.list_views() if approvals is not None else []
+        is_watching = bool(getattr(worker, "is_background_watching", lambda: False)())
+        active_turn = getattr(worker, "active_turn", None)
+        self._publish_anti_runtime({
+            "session_id": sid,
+            "status": "running" if active_turn is not None else ("waiting_input" if pending else "idle"),
+            "run_id": getattr(active_turn, "run_id", None) if active_turn is not None else None,
+            "updated_at": _now(),
+            "background_watching": is_watching,
+            "pending_approval_count": len(pending),
+            "pending_approvals": pending,
+        })
 
     def _handle_worker_async_disconnect(self, worker: Any, _ctx: dict[str, Any]) -> None:
         sid = str(getattr(worker, "session_id", "") or "")
@@ -1611,11 +1668,58 @@ class AntiSessions:
         with self._local_lock:
             return len(self._local_runs)
 
-    def approve(self, sid: str, rid: str, approval_id: str, decision: str, option_id: str | None = None) -> dict:
+    def pending_approvals(self, sid: str) -> list[dict]:
+        self.session(sid)
+        fn = getattr(self.runtime, "session_pending_approvals", None)
+        return list(fn(str(self._db_key), sid)) if callable(fn) else []
+
+    def approve_session(
+        self,
+        sid: str,
+        approval_id: str,
+        decision: str,
+        option_id: str | None = None,
+        *,
+        persist: bool = False,
+    ) -> list[dict]:
+        self.session(sid)
+        fn = getattr(self.runtime, "approve_session", None)
+        if not callable(fn) or not fn(
+            str(self._db_key),
+            sid,
+            approval_id,
+            decision,
+            option_id=option_id,
+            persist=persist,
+        ):
+            raise AntiError(409, "该审批请求已过期或已完成")
+        return self.pending_approvals(sid)
+
+    def approve(
+        self,
+        sid: str,
+        rid: str,
+        approval_id: str,
+        decision: str,
+        option_id: str | None = None,
+        *,
+        persist: bool = False,
+    ) -> dict:
         run = self.run(sid, rid)
         if run["status"] not in ACTIVE:
             raise AntiError(409, "当前运行已经结束，无法再提交审批")
-        if not self.runtime.approve_turn(self._db_key, rid, approval_id, decision, option_id=option_id):
+        try:
+            ok = self.runtime.approve_turn(
+                self._db_key,
+                rid,
+                approval_id,
+                decision,
+                option_id=option_id,
+                persist=persist,
+            )
+        except TypeError:
+            ok = self.runtime.approve_turn(self._db_key, rid, approval_id, decision, option_id=option_id)
+        if not ok:
             raise AntiError(409, "该审批请求已过期或已完成")
         return self.refresh(sid, rid)
 
@@ -2183,7 +2287,7 @@ class AntiSessions:
         item["attachments"] = decoded_atts
         mode = item.get("mode") if item.get("mode") in {"plan", "accept-edits"} else "accept-edits"
         item["mode"] = mode
-        item["permission_mode"] = item.get("permission_mode") or default_permission_mode(mode, None)
+        item["permission_mode"] = default_permission_mode(mode, item.get("permission_mode"))
         return item
 
     def _session_queue_state_locked(

@@ -98,7 +98,6 @@ const VALID_EFFORTS = new Set<AntiEffort>(['low', 'medium', 'high', 'xhigh', 'ma
 const VALID_PERMISSION_MODES = new Set<AntiPermissionMode>([
   'approval-required',
   'auto-accept-edits',
-  'auto',
   'full-access',
 ])
 
@@ -138,7 +137,7 @@ function deriveInitialSessionPreferences(session: Session): {
     ? session.mode
     : 'accept-edits'
   const rawPerm = (session.permission_mode || '').trim() as AntiPermissionMode
-  const fallbackPerm: AntiPermissionMode = initialMode === 'plan' ? 'approval-required' : 'auto'
+  const fallbackPerm: AntiPermissionMode = initialMode === 'plan' ? 'approval-required' : 'auto-accept-edits'
   const initialPerm: AntiPermissionMode = VALID_PERMISSION_MODES.has(rawPerm) ? rawPerm : fallbackPerm
   return {
     familyKey: initialFamily,
@@ -195,7 +194,6 @@ function AntiRouteSessionSync({
 const permissionLabels: Record<AntiPermissionMode, string> = {
   'approval-required': '逐次审批',
   'auto-accept-edits': '自动改文件',
-  auto: 'Auto',
   'full-access': '全放行',
 }
 
@@ -234,20 +232,12 @@ const EXECUTION_POLICIES: readonly ExecutionPolicyOption[] = [
     description: '工作区内改写自动放行，命令行或跨目录仍需确认',
   },
   {
-    id: 'accept-edits:auto',
-    mode: 'accept-edits',
-    permissionMode: 'auto',
-    label: 'Edit · Auto',
-    triggerLabel: 'Edit · Auto',
-    description: '由 Agy 自动评估风险，仅高风险操作需要确认',
-  },
-  {
     id: 'accept-edits:full-access',
     mode: 'accept-edits',
     permissionMode: 'full-access',
     label: 'Edit · 全放行',
     triggerLabel: 'Edit · 全放行',
-    description: '自动允许所有文件与命令操作，无需逐次审批',
+    description: '服务端直通所有文件、命令与子代理工具，无需逐次审批',
   },
 ]
 
@@ -1112,12 +1102,38 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     },
   })
   const approve = useMutation({
-    mutationFn: ({ rid, approval_id, decision, option_id }: {
-      rid: string; approval_id: string; decision: 'allow' | 'allow_always' | 'reject'; option_id?: string
-    }) => antiApi.approveRun(sid, rid, { approval_id, decision, ...(option_id ? { option_id } : {}) }),
-    onSuccess: run => {
-      cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === run.id ? run : row))
-      void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
+    mutationFn: async ({ rid, approval_id, decision, option_id, persist }: {
+      rid?: string | null
+      approval_id: string
+      decision: 'allow' | 'allow_always' | 'reject'
+      option_id?: string
+      persist?: boolean
+    }) => {
+      if (rid) {
+        const run = await antiApi.approveRun(sid, rid, {
+          approval_id,
+          decision,
+          ...(option_id ? { option_id } : {}),
+          ...(persist ? { persist: true } : {}),
+        })
+        return { kind: 'run' as const, run }
+      }
+      const remaining = await antiApi.decideSessionApproval(sid, approval_id, {
+        decision,
+        ...(option_id ? { option_id } : {}),
+        ...(persist ? { persist: true } : {}),
+      })
+      return { kind: 'session' as const, remaining }
+    },
+    onSuccess: res => {
+      if (res.kind === 'run') {
+        cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === res.run.id ? res.run : row))
+        void cache.invalidateQueries({ queryKey: ['anti-live', sid, res.run.id] })
+      } else {
+        cache.setQueryData<Session[]>(sessionsKey, old =>
+          old?.map(row => row.id === sid ? { ...row, pending_approvals: res.remaining } : row))
+      }
+      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
     },
     onError: error => {
       toast.error(extractErrorMessage(error, '审批提交失败，请重试'))
@@ -1239,9 +1255,28 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     }
     pinScrollToBottom()
   }, [pinScrollToBottom])
-  const activeApproval: AntiApprovalPrompt | null = current
-    ? (live.data?.approval ?? current.approval ?? null)
-    : null
+  const pendingApprovals: AntiApprovalPrompt[] = useMemo(() => {
+    const out: AntiApprovalPrompt[] = []
+    const seen = new Set<string>()
+    const addItem = (item?: AntiApprovalPrompt | null) => {
+      if (!item || !item.id || seen.has(item.id)) return
+      seen.add(item.id)
+      out.push(item)
+    }
+    for (const item of session.pending_approvals ?? []) {
+      addItem(item)
+    }
+    if (current) {
+      addItem(live.data?.approval ?? null)
+      addItem(current.approval ?? null)
+    }
+    return out
+  }, [session.pending_approvals, current, live.data?.approval])
+  const [approvalQueueIndex, setApprovalQueueIndex] = useState(0)
+  const clampedApprovalIndex = pendingApprovals.length > 0
+    ? Math.min(approvalQueueIndex, pendingApprovals.length - 1)
+    : 0
+  const activeApproval: AntiApprovalPrompt | null = pendingApprovals[clampedApprovalIndex] ?? null
   const activeApprovalId = activeApproval?.id ?? null
   const [approvalCollapsed, setApprovalCollapsed] = useState(false)
   const approvalDockRef = useRef<HTMLElement>(null)
@@ -1951,19 +1986,23 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       </div>
     </div>
     </ConversationCollapseProvider>
-    {current && activeApproval && (
+    {activeApproval && (
       <AntiApprovalDock
         dockRef={approvalDockRef}
         approval={activeApproval}
+        queueCount={pendingApprovals.length}
+        queueIndex={clampedApprovalIndex}
+        onSelectIndex={setApprovalQueueIndex}
         pending={approve.isPending}
         collapsed={approvalCollapsed}
         onToggleCollapsed={() => setApprovalCollapsed(prev => !prev)}
-        onDecide={(decision, optionId) =>
+        onDecide={(decision, optionId, persist) =>
           approve.mutate({
-            rid: current.id,
+            rid: current?.id ?? null,
             approval_id: activeApproval.id,
             decision,
             ...(optionId ? { option_id: optionId } : {}),
+            ...(persist ? { persist: true } : {}),
           })}
       />
     )}

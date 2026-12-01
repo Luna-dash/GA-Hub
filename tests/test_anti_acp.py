@@ -12,14 +12,19 @@ def test_session_mode_and_permission_policy_decoupling(tmp_path):
     inside = workspace / "app.py"
     inside.write_text("x = 1\n", encoding="utf-8")
 
-    # Plan mode uses ACP 'plan'; edit modes keep ACP 'default' unless native 'auto' is selected & advertised.
+    # Plan mode uses ACP 'plan'; auto-accept-edits & full-access use native 'accept-edits'; approval-required uses 'default'.
     assert proto.session_mode_for_policy("plan", "approval-required") == "plan"
-    assert proto.session_mode_for_policy("accept-edits", "auto-accept-edits") == "default"
-    assert proto.session_mode_for_policy("accept-edits", "full-access") == "default"
-    assert proto.session_mode_for_policy("accept-edits", "auto", [{"id": "default"}, {"id": "auto"}]) == "auto"
-    assert proto.session_mode_for_policy("accept-edits", "auto", [{"id": "default"}]) == "default"
-    assert proto.default_permission_mode("accept-edits", None) == "auto"
+    assert proto.session_mode_for_policy("accept-edits", "approval-required") == "default"
+    assert proto.session_mode_for_policy("accept-edits", "auto-accept-edits") == "accept-edits"
+    assert proto.session_mode_for_policy("accept-edits", "auto-accept-edits", [{"id": "default"}]) == "default"
+    assert proto.session_mode_for_policy("accept-edits", "full-access", [{"id": "default"}, {"id": "accept-edits"}]) == "accept-edits"
+    assert proto.default_permission_mode("accept-edits", None) == "auto-accept-edits"
+    assert proto.default_permission_mode("accept-edits", "auto") == "auto-accept-edits"
     assert proto.default_permission_mode("plan", None) == "approval-required"
+    assert proto.default_permission_mode("plan", "full-access") == "approval-required"
+    assert proto.should_skip_permissions("accept-edits", "full-access") is True
+    assert proto.should_skip_permissions("plan", "full-access") is False
+    assert proto.should_skip_permissions("accept-edits", "auto-accept-edits") is False
 
     grants = proto.RuntimeGrants()
     read_req = {"toolCall": {"toolCallId": "t1", "kind": "read", "locations": [{"path": str(inside)}]}}
@@ -2085,3 +2090,85 @@ def test_summarize_session_subagents_detects_roles_and_waiting_for_user(tmp_path
 
 
 
+
+
+def test_subagent_permission_attribution_and_persistent_rule_builder(tmp_path):
+    app_dir = tmp_path / "antigravity-cli"
+    root_sid = "11111111-1111-1111-1111-111111111111"
+    child_sid = "535ad909-1f69-46ab-8c96-0eaf54280a0d"
+    sub_dir = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / f"{child_sid}.json").write_text(
+        '{"conversationId": "' + child_sid + '", "subagentDescriptor": {"role": "PermTester", "typeName": "self"}}',
+        encoding="utf-8",
+    )
+
+    params = {
+        "sessionId": root_sid,
+        "toolCall": {
+            "toolCallId": f"{child_sid}:call_2179451098155160267",
+            "kind": "execute",
+            "title": "python -m pytest tests/test_anti_acp.py",
+            "rawInput": {"CommandLine": "python -m pytest tests/test_anti_acp.py"},
+        },
+        # Upstream subagent requests only carry allow_once + reject_once
+        "options": [
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+        ],
+    }
+    prompt = proto.extract_permission_prompt(
+        params,
+        app_data_dir=app_dir,
+        root_session_id=root_sid,
+        workspace=tmp_path,
+    )
+    assert prompt["source_subagent_id"] == child_sid
+    assert prompt["source_subagent_label"] == "PermTester"
+    assert prompt["allow_always"] is True
+    assert prompt["persistable_rule"] == "command(python -m pytest)"
+
+    # Dangerous / shell-wrapper / chained commands must NOT produce a persistent rule
+    for unsafe_cmd in (
+        "powershell -Command 'echo hi'",
+        "git status && rm -rf /",
+        "python -c 'print(1)'",
+        "rm -rf dist",
+    ):
+        unsafe = proto.build_persistent_permission_rule(
+            {"prompt_type": "approval", "tool_kind": "execute", "command": unsafe_cmd},
+            workspace=tmp_path,
+        )
+        assert unsafe is None, f"unexpected persistent rule for {unsafe_cmd}: {unsafe}"
+
+    # Safe narrow commands produce clean rules
+    assert (
+        proto.build_persistent_permission_rule(
+            {"prompt_type": "approval", "tool_kind": "execute", "command": "git status --short"},
+            workspace=tmp_path,
+        )
+        == "command(git status)"
+    )
+
+
+def test_approval_broker_concurrent_fifo_queue_no_overwrite():
+    broker = proto.ApprovalBroker()
+    p1 = broker.enqueue({"title": "Cmd 1", "details": "git status", "prompt_type": "approval", "tool_kind": "execute", "allow_always": True})
+    p2 = broker.enqueue({"title": "Cmd 2", "details": "pytest", "prompt_type": "approval", "tool_kind": "execute", "allow_always": True, "source_subagent_label": "WorkerA"})
+
+    views = broker.list_views()
+    assert [v["id"] for v in views] == [p1.id, p2.id]
+    assert views[1]["source_subagent_label"] == "WorkerA"
+    assert broker.first_view()["id"] == p1.id
+    assert broker.count() == 2
+
+    # Deciding p2 out-of-order wakes ONLY p2 and keeps p1 intact
+    assert broker.decide(p2.id, "allow_always", persist=True) is True
+    assert p2.event.is_set() and p2.decision == "allow_always" and p2.persist is True
+    assert not p1.event.is_set()
+    assert [v["id"] for v in broker.list_views()] == [p1.id]
+
+    # Deciding p1 drains queue cleanly
+    assert broker.decide(p1.id, "allow") is True
+    assert p1.event.is_set() and p1.decision == "allow"
+    assert broker.has_pending() is False

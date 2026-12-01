@@ -274,7 +274,7 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
     const transcript = host.querySelector('[data-anti-chat-scroll]')!
     expect(transcript.parentElement?.contains(control('中转箱'))).toBe(true)
     expect(transcript.contains(control('中转箱'))).toBe(false)
-    expect(control('发送').previousElementSibling?.textContent).toBe('Edit · Auto')
+    expect(control('发送').previousElementSibling?.textContent).toBe('Edit · 自动改文件')
     expect(control('发送').previousElementSibling?.querySelector('button')?.className).toContain('h-10')
     expect(control('发送').previousElementSibling?.className).toContain('mb-0.5')
     expect(control('发送').className).toContain('mb-0.5')
@@ -328,14 +328,14 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
         model: 'gemini-4-hydrogen-high',
         effort: 'high',
         mode: 'accept-edits',
-        permission_mode: 'auto',
+        permission_mode: 'auto-accept-edits',
       },
       {
         prompt: 'Read the project',
         model: outcome === 'success' ? 'gemini-4-neon-xhigh' : 'alternate-medium',
         effort: outcome === 'success' ? 'xhigh' : 'medium',
         mode: 'accept-edits',
-        permission_mode: 'auto',
+        permission_mode: 'auto-accept-edits',
         operation: expect.any(String),
       },
     ])
@@ -939,7 +939,7 @@ it('supports Edit mode switching, permission policy selection, and interactive A
     await flush()
 
     const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
-    expect(policyBtn.textContent).toBe('Edit · Auto')
+    expect(policyBtn.textContent).toBe('Edit · 自动改文件')
     await act(async () => { policyBtn.click() })
     await flush()
 
@@ -1156,10 +1156,10 @@ it('wires slash commands, ACP session reset, run usage footer, quota calibration
 
   try {
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
-    await wait(() => expect(host.textContent).toContain('Edit · 自动改文件'))
+    await wait(() => expect(host.textContent).toContain('120 in · 30 out · 缓存 50%'))
 
     // 1. History run badge & token usage footer
-    expect(host.textContent).toContain('120 in · 30 out · 缓存 50%')
+    expect(host.textContent).toContain('Edit · 自动改文件')
 
     // 2. Duplicate header buttons ("重连 ACP 会话", "压缩会话上下文", "同步上游模型") are removed from header
     expect(host.querySelector('button[aria-label="重连 ACP 会话"]')).toBeNull()
@@ -4255,7 +4255,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
       model: 'gemini-4-hydrogen-high',
       effort: 'high',
       mode: 'accept-edits',
-      permission_mode: 'auto',
+      permission_mode: 'auto-accept-edits',
       engine: 'anti',
     },
   ]
@@ -4297,7 +4297,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
         model: String(body?.model ?? 'gemini-4-hydrogen-high'),
         effort: String(body?.effort ?? 'high'),
         mode: String(body?.mode ?? 'accept-edits'),
-        permission_mode: String(body?.permission_mode ?? 'auto'),
+        permission_mode: String(body?.permission_mode ?? 'auto-accept-edits'),
         engine: 'anti',
       }
       sessionsState.unshift(created)
@@ -4340,7 +4340,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
       const policyBtn = host.querySelector('button[aria-label="执行与审批模式"]')
       expect(modelBtn?.textContent).toContain('Gemini 4 Hydrogen')
       expect(modelBtn?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('High')
-      expect(policyBtn?.textContent).toContain('Edit · Auto')
+      expect(policyBtn?.textContent).toContain('Edit · 自动改文件')
     })
 
     // Change session 2 to Claude Sonnet 5.5 + Edit · 逐次审批
@@ -4739,5 +4739,108 @@ it('renders 进行中 N, bypasses 30s staleTime on reopen, and polls local stats
     host.remove()
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  }
+})
+
+
+it('renders session-level concurrent subagent approvals without an active run and supports persistent allowlist', async () => {
+  const session = {
+    id: 's-bg-perm',
+    project: 'demo',
+    title: '后台子代理审批',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    background_watching: true,
+    subagent_state: 'working',
+    pending_approvals: [
+      {
+        id: '11111111111111111111111111111111',
+        title: 'cargo test',
+        details: 'cargo test',
+        prompt_type: 'approval',
+        tool_kind: 'execute',
+        allow_always: true,
+        source_subagent_id: '535ad909-1f69-46ab-8c96-0eaf54280a0d',
+        source_subagent_label: 'PermTester',
+        persistable_rule: 'command(cargo test)',
+      },
+      {
+        id: '22222222222222222222222222222222',
+        title: 'git status',
+        details: 'git status',
+        prompt_type: 'approval',
+        tool_kind: 'execute',
+        allow_always: true,
+        source_subagent_label: 'Reviewer',
+        persistable_rule: 'command(git status)',
+      },
+    ],
+    engine: 'anti',
+  }
+  const calls: Array<{ method: string; path: string; body?: unknown }> = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ method, path, body })
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-bg-perm/runs') return reply([])
+    if (path === '/api/anti/sessions/s-bg-perm/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path === '/api/anti/sessions/s-bg-perm/approvals/11111111111111111111111111111111' && method === 'POST') {
+      session.pending_approvals = session.pending_approvals.slice(1)
+      return reply(session.pending_approvals)
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const dock = host.querySelector('[data-anti-approval-dock]')
+      expect(dock).not.toBeNull()
+      expect(dock?.textContent).toContain('待审批 1/2')
+      expect(dock?.textContent).toContain('子代理: PermTester')
+      expect(dock?.textContent).toContain('永久写入白名单')
+    })
+
+    const persistBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-approval-dock] button')]
+      .find(b => b.textContent === '永久写入白名单')!
+    await act(async () => { persistBtn.click() })
+    await flush()
+
+    expect(calls.some(c =>
+      c.method === 'POST'
+      && c.path === '/api/anti/sessions/s-bg-perm/approvals/11111111111111111111111111111111'
+      && (c.body as { decision?: string; persist?: boolean })?.decision === 'allow_always'
+      && (c.body as { persist?: boolean })?.persist === true
+    )).toBe(true)
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
   }
 })

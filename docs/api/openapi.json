@@ -7600,6 +7600,117 @@
         }
       }
     },
+    "/api/anti/sessions/{sid}/approvals": {
+      "get": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "List Session Approvals",
+        "operationId": "list_session_approvals_api_anti_sessions__sid__approvals_get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AntiApprovalPrompt"
+                  },
+                  "title": "Response List Session Approvals Api Anti Sessions  Sid  Approvals Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/anti/sessions/{sid}/approvals/{approval_id}": {
+      "post": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Decide Session Approval",
+        "operationId": "decide_session_approval_api_anti_sessions__sid__approvals__approval_id__post",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "approval_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Approval Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AntiSessionApprovalDecision"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AntiApprovalPrompt"
+                  },
+                  "title": "Response Decide Session Approval Api Anti Sessions  Sid  Approvals  Approval Id  Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/sessions/{sid}/runs/{rid}/approval": {
       "post": {
         "tags": [
@@ -9531,6 +9642,11 @@
               }
             ],
             "title": "Option Id"
+          },
+          "persist": {
+            "type": "boolean",
+            "title": "Persist",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -9616,6 +9732,39 @@
                 "type": "null"
               }
             ]
+          },
+          "source_subagent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Subagent Id"
+          },
+          "source_subagent_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Subagent Label"
+          },
+          "persistable_rule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Persistable Rule"
           }
         },
         "additionalProperties": true,
@@ -10637,7 +10786,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -10806,11 +10954,10 @@
             "enum": [
               "approval-required",
               "auto-accept-edits",
-              "auto",
               "full-access"
             ],
             "title": "Permission Mode",
-            "default": "auto"
+            "default": "auto-accept-edits"
           },
           "orchestrator_planner": {
             "anyOf": [
@@ -11067,7 +11214,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -11281,11 +11427,10 @@
             "enum": [
               "approval-required",
               "auto-accept-edits",
-              "auto",
               "full-access"
             ],
             "title": "Permission Mode",
-            "default": "auto"
+            "default": "auto-accept-edits"
           },
           "approval": {
             "anyOf": [
@@ -11482,6 +11627,43 @@
         "type": "object",
         "title": "AntiRunUsage"
       },
+      "AntiSessionApprovalDecision": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "allow_always",
+              "reject"
+            ],
+            "title": "Decision"
+          },
+          "option_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Option Id"
+          },
+          "persist": {
+            "type": "boolean",
+            "title": "Persist",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "title": "AntiSessionApprovalDecision"
+      },
       "AntiSessionCompactReq": {
         "properties": {
           "model": {
@@ -11532,7 +11714,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -11615,7 +11796,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -11688,7 +11868,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -11879,7 +12058,6 @@
                 "enum": [
                   "approval-required",
                   "auto-accept-edits",
-                  "auto",
                   "full-access"
                 ]
               },
@@ -11952,6 +12130,13 @@
               }
             ],
             "title": "Background Watching"
+          },
+          "pending_approvals": {
+            "items": {
+              "$ref": "#/components/schemas/AntiApprovalPrompt"
+            },
+            "type": "array",
+            "title": "Pending Approvals"
           },
           "engine": {
             "type": "string",

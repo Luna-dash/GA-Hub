@@ -194,7 +194,7 @@ def test_unified_acp_round_trip_mode_switch_and_resume(tmp_path, monkeypatch):
         assert completed["answer"] == "完整结果"
         assert completed["progress_messages"] == []
         assert runtime.calls[0]["mode"] == "accept-edits"
-        assert runtime.calls[0]["permission_mode"] == "auto"
+        assert runtime.calls[0]["permission_mode"] == "auto-accept-edits"
         assert runtime.calls[0]["conversation"] is None
 
         ev = client.get(path + "/events").json()
@@ -1160,7 +1160,7 @@ def test_session_queued_prompts_auto_dispatch_reorder_steer_pause_and_cleanup(tm
         # Enqueue two items while r1 is running
         q_res1 = client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "step 2"}).json()
         q1_id = q_res1["items"][0]["id"]
-        q_res2 = client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "step 3", "mode": "accept-edits", "permission_mode": "auto"}).json()
+        q_res2 = client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "step 3", "mode": "accept-edits", "permission_mode": "auto-accept-edits"}).json()
         assert q_res2["paused"] is False
         assert [item["prompt"] for item in q_res2["items"]] == ["step 2", "step 3"]
         q2_id = q_res2["items"][1]["id"]
@@ -1187,7 +1187,7 @@ def test_session_queued_prompts_auto_dispatch_reorder_steer_pause_and_cleanup(tm
         r2 = runs_after_1[1]
         assert r2["prompt"] == "step 3"
         assert r2["mode"] == "accept-edits"
-        assert r2["permission_mode"] == "auto"
+        assert r2["permission_mode"] == "auto-accept-edits"
 
         # Finish r2 -> background auto-dispatches q1 ("step 2")
         runtime.turn_entered.setdefault(r2["id"], threading.Event()).wait(2.0)
@@ -1456,7 +1456,7 @@ def test_session_preferences_persistence_inheritance_and_legacy_backfill(tmp_pat
         assert s2.status_code == 200
         s2_data = s2.json()
         assert s2_data["mode"] == "accept-edits"
-        assert s2_data["permission_mode"] == "auto"
+        assert s2_data["permission_mode"] == "auto-accept-edits"
 
         # Patch s2 to an orchestrator preset + approval-required without affecting s1.
         patched = client.patch(
@@ -1894,3 +1894,102 @@ def test_mid_run_usage_snapshots_persist_and_survive_exception_cancel_race_and_o
 
 
 
+
+
+def test_legacy_auto_db_migration_and_session_level_approvals_api(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti.sqlite"
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "data")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    # Pre-seed legacy DB with impure `permission_mode = 'auto'` rows across all 3 tables
+    eng_seed = engine.AntiSessions(db, FakeRuntime())
+    with eng_seed.connect() as conn, conn:
+        conn.execute(
+            "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("s-old-edit", "project", str(workspace), "Legacy Edit", "2026-11-28T00:00:00Z", "gemini-4-hydrogen-high", "high", "accept-edits", "auto"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("s-old-plan", "project", str(workspace), "Legacy Plan", "2026-11-28T00:00:00Z", "gemini-4-hydrogen-high", "high", "plan", "auto"),
+        )
+        conn.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,mode,permission_mode,started_at) VALUES (?,?,?,?,?,?,?,?)",
+            ("r-old", "s-old-edit", "op1", "hi", "success", "accept-edits", "auto", "2026-11-28T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO queued_prompts (id,session_id,position,prompt,mode,permission_mode,created_at) VALUES (?,?,?,?,?,?,?)",
+            ("q-old", "s-old-edit", 0, "later", "accept-edits", "auto", "2026-11-28T00:00:00Z"),
+        )
+    # Force schema re-check as on fresh restart
+    engine.AntiSessions._initialized_dbs.clear()
+
+    class SessionApprovalRuntime(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.pending_map = {
+                "s-old-edit": [
+                    {
+                        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "title": "cargo test",
+                        "details": "cargo test",
+                        "prompt_type": "approval",
+                        "tool_kind": "execute",
+                        "allow_always": True,
+                        "source_subagent_id": "535ad909-1f69-46ab-8c96-0eaf54280a0d",
+                        "source_subagent_label": "PermTester",
+                        "persistable_rule": "command(cargo test)",
+                    }
+                ]
+            }
+            self.decisions = []
+
+        def session_pending_approvals(self, db_key, session_id):
+            return list(self.pending_map.get(session_id, []))
+
+        def approve_session(self, db_key, session_id, approval_id, decision, option_id=None, *, persist=False):
+            items = self.pending_map.get(session_id, [])
+            for idx, item in enumerate(items):
+                if item["id"] == approval_id:
+                    items.pop(idx)
+                    self.decisions.append((session_id, approval_id, decision, persist))
+                    return True
+            return False
+
+    runtime = SessionApprovalRuntime()
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda profile_id=None: nullcontext(profile_id or "default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        rows = {r["id"]: r for r in client.get("/api/anti/sessions").json()}
+        assert rows["s-old-edit"]["permission_mode"] == "auto-accept-edits"
+        assert rows["s-old-plan"]["permission_mode"] == "approval-required"
+        assert len(rows["s-old-edit"]["pending_approvals"]) == 1
+        assert rows["s-old-edit"]["pending_approvals"][0]["source_subagent_label"] == "PermTester"
+
+        # Verify runs & queue migrated in place too
+        assert client.get("/api/anti/sessions/s-old-edit/runs").json()[0]["permission_mode"] == "auto-accept-edits"
+        assert client.get("/api/anti/sessions/s-old-edit/queue").json()["items"][0]["permission_mode"] == "auto-accept-edits"
+
+        # Session-level approval list + decision with persist=True
+        listed = client.get("/api/anti/sessions/s-old-edit/approvals")
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+        decided = client.post(
+            "/api/anti/sessions/s-old-edit/approvals/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            json={"decision": "allow_always", "persist": True},
+            headers={"Origin": "http://localhost:5173", "X-GA-Hub-Action": "approve-agy"},
+        )
+        assert decided.status_code == 200
+        assert decided.json() == []
+        assert runtime.decisions == [("s-old-edit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "allow_always", True)]
+
+        # Rejects removed impure `auto` on new session creation with 422
+        bad = client.post(
+            "/api/anti/sessions",
+            json={"project": "project", "title": "Bad", "permission_mode": "auto"},
+        )
+        assert bad.status_code == 422
