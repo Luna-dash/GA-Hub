@@ -11942,6 +11942,17 @@
             "type": "array",
             "title": "Active Subagents"
           },
+          "background_watching": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Background Watching"
+          },
           "engine": {
             "type": "string",
             "const": "anti",
@@ -12441,6 +12452,11 @@
               }
             ],
             "title": "Pinned Reason"
+          },
+          "background_watching": {
+            "type": "boolean",
+            "title": "Background Watching",
+            "default": false
           }
         },
         "type": "object",

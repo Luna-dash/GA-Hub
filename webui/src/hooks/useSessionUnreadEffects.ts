@@ -148,6 +148,12 @@ export function useSessionUnreadEffects() {
             ...row,
             ...(payload.title ? { title: payload.title } : {}),
             ...(payload.updated_at ? { updated_at: payload.updated_at } : {}),
+            ...(typeof payload.background_watching === 'boolean'
+              ? { background_watching: payload.background_watching }
+              : {}),
+            ...(payload.subagent_state !== undefined && payload.subagent_state !== null
+              ? { subagent_state: payload.subagent_state }
+              : {}),
             active_run_id: payload.status === 'running' ? payload.run_id : null,
             completed_run_id: payload.status === 'idle' ? (payload.completed_run_id ?? null) : null,
             last_outcome: payload.status === 'idle' ? (payload.outcome ?? null) : null,
@@ -161,6 +167,8 @@ export function useSessionUnreadEffects() {
 
       if (payload.status === 'running') {
         markSessionActive('anti', sid)
+        void qc.invalidateQueries({ queryKey: ['anti-runs', sid] })
+        void qc.invalidateQueries({ queryKey: ['anti-queue', sid] })
       } else if (payload.completed_run_id) {
         recordSessionTerminal(
           'anti',

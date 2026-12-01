@@ -138,6 +138,13 @@ class AntiSessions:
         self.runtime = runtime or default_runtime
         self._db_key = self.db.resolve()
         self.ledger = AgyLedger(self.db)
+        set_wakeup = getattr(self.runtime, "set_async_wakeup_handler", None)
+        if callable(set_wakeup):
+            set_wakeup(
+                str(self._db_key),
+                self._handle_worker_async_wakeup,
+                on_disconnect=self._handle_worker_async_disconnect,
+            )
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -375,10 +382,12 @@ class AntiSessions:
             item["subagent_state"] = sub_info.get("subagent_state", "none")
             item["subagent_count"] = int(sub_info.get("subagent_count", 0) or 0)
             item["active_subagents"] = list(sub_info.get("active_subagents") or [])
+            item["background_watching"] = bool(sub_info.get("background_watching", False))
         else:
             item["subagent_state"] = "none"
             item["subagent_count"] = 0
             item["active_subagents"] = []
+            item["background_watching"] = False
         if item.get("active_run_id"):
             item["completed_run_id"] = None
             item["last_outcome"] = None
@@ -830,6 +839,8 @@ class AntiSessions:
         fallback_handoff_context: str | None = None,
         orchestrator_planner: str | None = None,
         orchestrator_executor: str | None = None,
+        continuation_worker: Any = None,
+        continuation_cursor: dict[str, Any] | None = None,
     ) -> None:
         key = (self._db_key, rid)
         add_dirs = tuple(str(d) for d in staging_dirs)
@@ -925,7 +936,7 @@ class AntiSessions:
                     "usage": {},
                 }
             else:
-                if agy_models.is_orchestrator_model(model) and (
+                if continuation_worker is None and agy_models.is_orchestrator_model(model) and (
                     orchestrator_planner is not None or orchestrator_executor is not None
                 ):
                     if hasattr(self.runtime, "ensure_orchestrator_roles"):
@@ -937,6 +948,8 @@ class AntiSessions:
                             executor=orchestrator_executor,
                         )
                 if self._is_cancel_requested(key):
+                    if continuation_worker is not None:
+                        continuation_worker.abort_watch_waking()
                     result = {
                         "status": "cancelled",
                         "conversation_id": conversation,
@@ -947,8 +960,14 @@ class AntiSessions:
                         "usage": {},
                     }
                 else:
-                    worker = self.runtime.get_worker(str(self._db_key), profile_id, sid, workspace)
+                    worker = (
+                        continuation_worker
+                        if continuation_worker is not None
+                        else self.runtime.get_worker(str(self._db_key), profile_id, sid, workspace)
+                    )
                     if self._is_cancel_requested(key):
+                        if continuation_worker is not None:
+                            continuation_worker.abort_watch_waking()
                         result = {
                             "status": "cancelled",
                             "conversation_id": conversation,
@@ -962,6 +981,8 @@ class AntiSessions:
                         self.runtime.register_turn(self._db_key, rid, worker)
                         registered = True
                         if self._is_cancel_requested(key):
+                            if continuation_worker is not None:
+                                continuation_worker.abort_watch_waking()
                             result = {
                                 "status": "cancelled",
                                 "conversation_id": conversation,
@@ -1075,22 +1096,38 @@ class AntiSessions:
                                         if self._usage_rank(usage_copy) > self._usage_rank(last_snapshot_usage):
                                             last_snapshot_usage = dict(usage_copy)
 
-                            try:
-                                params = inspect.signature(worker.run_turn).parameters
-                                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                                if fallback_handoff_context is not None and ("fallback_handoff_context" in params or accepts_var_kw):
-                                    turn_kwargs["fallback_handoff_context"] = fallback_handoff_context
-                                if eff_planner is not None and ("orchestrator_planner" in params or accepts_var_kw):
-                                    turn_kwargs["orchestrator_planner"] = eff_planner
-                                if eff_executor is not None and ("orchestrator_executor" in params or accepts_var_kw):
-                                    turn_kwargs["orchestrator_executor"] = eff_executor
-                                if "on_turn_prepared" in params:
-                                    turn_kwargs["on_turn_prepared"] = _on_turn_prepared
-                                if "on_usage_snapshot" in params:
-                                    turn_kwargs["on_usage_snapshot"] = _on_usage_snapshot
-                            except (ValueError, TypeError):
-                                pass
-                            result = worker.run_turn(**turn_kwargs)
+                            if continuation_worker is not None:
+                                result = worker.run_continuation_turn(
+                                    run_id=rid,
+                                    model=model,
+                                    effort=effort,
+                                    mode=mode,
+                                    permission_mode=permission_mode,
+                                    allowed_roots=allowed_roots,
+                                    on_event=on_event,
+                                    handoff_cursor=continuation_cursor,
+                                    orchestrator_planner=eff_planner,
+                                    orchestrator_executor=eff_executor,
+                                    on_turn_prepared=_on_turn_prepared,
+                                    on_usage_snapshot=_on_usage_snapshot,
+                                )
+                            else:
+                                try:
+                                    params = inspect.signature(worker.run_turn).parameters
+                                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                                    if fallback_handoff_context is not None and ("fallback_handoff_context" in params or accepts_var_kw):
+                                        turn_kwargs["fallback_handoff_context"] = fallback_handoff_context
+                                    if eff_planner is not None and ("orchestrator_planner" in params or accepts_var_kw):
+                                        turn_kwargs["orchestrator_planner"] = eff_planner
+                                    if eff_executor is not None and ("orchestrator_executor" in params or accepts_var_kw):
+                                        turn_kwargs["orchestrator_executor"] = eff_executor
+                                    if "on_turn_prepared" in params:
+                                        turn_kwargs["on_turn_prepared"] = _on_turn_prepared
+                                    if "on_usage_snapshot" in params:
+                                        turn_kwargs["on_usage_snapshot"] = _on_usage_snapshot
+                                except (ValueError, TypeError):
+                                    pass
+                                result = worker.run_turn(**turn_kwargs)
         except AntiError as exc:
             result = {"status": "cli_error", "error": str(exc), "usage": {}}
         except Exception as exc:
@@ -1247,6 +1284,7 @@ class AntiSessions:
                 self._live_events.pop(key, None)
             _EVENT_BUS.notify(key, finished=True)
 
+        handoff_to_background = bool(result.get("handoff_to_background"))
         if updated:
             self._publish_anti_runtime({
                 "session_id": sid,
@@ -1257,6 +1295,8 @@ class AntiSessions:
                 "outcome": outcome,
                 "error": terminal_error,
                 "updated_at": finished_at,
+                "background_watching": handoff_to_background,
+                "subagent_state": "working" if handoff_to_background else None,
             })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
@@ -1280,7 +1320,107 @@ class AntiSessions:
                 status=status,
                 error=error,
                 fallback_profile_id=profile_id,
+                handoff_to_background=handoff_to_background,
             )
+
+    def _handle_worker_async_wakeup(self, worker: Any, ctx: dict[str, Any]) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid:
+            worker.abort_watch_waking()
+            return
+        with self._local_lock:
+            try:
+                with self.connect() as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    srow = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                    if srow is None:
+                        worker.abort_watch_waking()
+                        return
+                    if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
+                        worker.abort_watch_waking()
+                        return
+                    rid = f"run_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex}"
+                    operation = f"subagent_wakeup:{uuid4().hex[:12]}"
+                    model = str(ctx.get("model") or srow["model"] or DEFAULT_MODEL)
+                    effort = str(ctx.get("effort") or srow["effort"] or DEFAULT_EFFORT)
+                    mode = str(ctx.get("mode") or srow["mode"] or "accept-edits")
+                    permission_mode = str(
+                        ctx.get("permission_mode")
+                        or srow["permission_mode"]
+                        or default_permission_mode(mode, None)
+                    )
+                    profile_id = str(ctx.get("profile_id") or getattr(worker, "profile_id", None) or "default")
+                    conversation = str(ctx.get("acp_session_id") or srow["conversation"] or "") or None
+                    workspace_dir = Path(str(srow["workspace"]))
+                    session_title = str(srow["title"] or "")
+                    now = _now()
+                    db.execute(
+                        """
+                        INSERT INTO runs
+                        (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (rid, sid, operation, "", "running", model, effort, "[]", profile_id, "[]", mode, permission_mode, now),
+                    )
+                    db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, sid))
+            except Exception:
+                log.exception("Failed opening async continuation run for Anti session %s", sid)
+                worker.abort_watch_waking()
+                return
+
+            self._local_runs.add((self._db_key, rid))
+            self._terminal_states.pop((self._db_key, sid), None)
+            threading.Thread(
+                target=self._run_background,
+                kwargs={
+                    "sid": sid,
+                    "rid": rid,
+                    "workspace": workspace_dir,
+                    "profile_id": profile_id,
+                    "conversation": conversation,
+                    "prompt_text": "",
+                    "model": model,
+                    "effort": effort,
+                    "mode": mode,
+                    "permission_mode": permission_mode,
+                    "staged": [],
+                    "staging_dirs": [],
+                    "attachments": [],
+                    "orchestrator_planner": ctx.get("orchestrator_planner"),
+                    "orchestrator_executor": ctx.get("orchestrator_executor"),
+                    "continuation_worker": worker,
+                    "continuation_cursor": ctx.get("handoff_cursor"),
+                },
+                name=f"anti-cont-{rid[:12]}",
+                daemon=True,
+            ).start()
+            self._publish_anti_runtime({
+                "session_id": sid,
+                "title": session_title,
+                "status": "running",
+                "run_id": rid,
+                "completed_run_id": None,
+                "outcome": None,
+                "error": None,
+                "updated_at": now,
+                "background_watching": False,
+            })
+
+    def _handle_worker_async_disconnect(self, worker: Any, _ctx: dict[str, Any]) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid:
+            return
+        self._publish_anti_runtime({
+            "session_id": sid,
+            "status": "idle",
+            "run_id": None,
+            "completed_run_id": None,
+            "outcome": None,
+            "error": "Agy 后台进程在等待子代理期间已断开连接",
+            "updated_at": _now(),
+            "background_watching": False,
+            "subagent_state": "none",
+        })
 
     def submit(
         self,
@@ -2311,6 +2451,7 @@ class AntiSessions:
         status: str,
         error: str | None,  # noqa: ARG002
         fallback_profile_id: str,
+        handoff_to_background: bool = False,
     ) -> None:
         with self.connect() as db:
             has_queued = db.execute(
@@ -2318,6 +2459,9 @@ class AntiSessions:
                 (sid,),
             ).fetchone() is not None
         if not has_queued:
+            return
+        if handoff_to_background and status == "success":
+            self._set_queue_pause_reason_if_nonempty(sid, "正在等待后台子代理汇总结果，已暂缓自动发送排队消息")
             return
         if status != "success":
             if status == "cancelled":

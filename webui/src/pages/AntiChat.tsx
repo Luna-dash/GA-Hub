@@ -1714,24 +1714,28 @@ function Conversation({ session, headerActions, profileId, profilesData, support
               runModelLabel,
               policyLabel,
             ].filter(Boolean)
-            return <article className="space-y-2" key={run.id} data-anti-turn={runIndex}>
-              <div className="flex justify-start">
-                <div className="max-w-[80%] flex items-end gap-1.5">
-                  <div className="min-w-0 flex flex-col items-start gap-2">
-                    {userAttachments.length > 0 && <UserAttachments atts={userAttachments} />}
-                    {displayRun.prompt && (
-                      <div data-chat-box className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`} style={messageFontStyle}>
-                        <UserPromptContent content={displayRun.prompt} fontScalePercent={chatFontPercent(fontScale)} />
-                      </div>
+            const isSubagentWakeup = Boolean(displayRun.operation?.startsWith('subagent_wakeup'))
+            const showUserRow = !isSubagentWakeup || Boolean(displayRun.prompt) || userAttachments.length > 0
+            return <article className="space-y-2" key={run.id} data-anti-turn={runIndex} data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}>
+              {showUserRow && (
+                <div className="flex justify-start">
+                  <div className="max-w-[80%] flex items-end gap-1.5">
+                    <div className="min-w-0 flex flex-col items-start gap-2">
+                      {userAttachments.length > 0 && <UserAttachments atts={userAttachments} />}
+                      {displayRun.prompt && (
+                        <div data-chat-box className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`} style={messageFontStyle}>
+                          <UserPromptContent content={displayRun.prompt} fontScalePercent={chatFontPercent(fontScale)} />
+                        </div>
+                      )}
+                    </div>
+                    {userTimeLabel && (
+                      <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
+                        {userTimeLabel}
+                      </span>
                     )}
                   </div>
-                  {userTimeLabel && (
-                    <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
-                      {userTimeLabel}
-                    </span>
-                  )}
                 </div>
-              </div>
+              )}
               <div className="flex justify-start">
                 <div className={clsx('max-w-full min-w-0 flex flex-col items-start gap-1.5', isRunActive && 'w-full')}>
                   <FileLinkContext.Provider value={antiFileLinkContext}>
@@ -1747,6 +1751,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                         <span className="inline-flex shrink-0 items-center gap-2">
                           <span className="h-1.5 w-1.5 rounded-full bg-accent" />
                           Agy Agent
+                          {isSubagentWakeup && (
+                            <span
+                              data-anti-subagent-wakeup-badge
+                              className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                            >
+                              子代理自动汇总
+                            </span>
+                          )}
                         </span>
                         {displayRun.status === 'success' && displayRun.answer?.trim() && (
                           <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
@@ -1982,6 +1994,41 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         }}
         onCancelPendingEdit={() => setPendingEditItem(null)}
       />
+    )}
+    {!current && session.background_watching && (
+      <div
+        data-anti-bg-watch-bar={session.subagent_state ?? 'working'}
+        role={session.subagent_state === 'blocked' ? 'alert' : 'status'}
+        className={clsx(
+          'mx-auto mb-1.5 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs',
+          session.subagent_state === 'blocked'
+            ? 'border-status-warning-line bg-status-warning-soft/75 text-status-warning'
+            : 'border-accent/30 bg-accent-soft/20 text-ink',
+        )}
+      >
+        <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+          <span
+            aria-hidden="true"
+            className={clsx(
+              'h-2 w-2 shrink-0 animate-pulse rounded-full',
+              session.subagent_state === 'blocked' ? 'bg-status-warning' : 'bg-accent',
+            )}
+          />
+          {session.subagent_state === 'blocked'
+            ? <AlertTriangle size={13} className="shrink-0 text-status-warning" aria-hidden="true" />
+            : <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />}
+          <span className="font-medium">
+            {session.subagent_state === 'blocked'
+              ? `后台子代理疑似阻塞${(session.subagent_count ?? 0) > 0 ? ` (${session.subagent_count})` : ''}`
+              : `后台子代理运行中${(session.subagent_count ?? 0) > 0 ? ` (${session.subagent_count})` : ''}`}
+          </span>
+          <span className="min-w-0 truncate text-ink-muted">
+            {session.subagent_state === 'blocked'
+              ? '· 疑似等待权限或输入，请检查或直接发消息处理'
+              : '· 完成后将自动汇总回复；你也可以直接发送新消息'}
+          </span>
+        </span>
+      </div>
     )}
     <div ref={composerWrapRef}>
       <ChatComposerFrame>

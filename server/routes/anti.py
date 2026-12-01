@@ -68,6 +68,7 @@ class AntiWorkerItem(BaseModel):
     subagent_count: int = 0
     active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
     pinned_reason: str | None = None
+    background_watching: bool = False
 
 
 class AntiWorkerList(BaseModel):
@@ -263,6 +264,7 @@ class AntiSessionResp(BaseModel):
     subagent_state: Literal["none", "working", "standby", "blocked"] | None = None
     subagent_count: int | None = None
     active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
+    background_watching: bool | None = None
     engine: Literal["anti"] = "anti"
 
 

@@ -488,12 +488,14 @@ export function AntiDaemonControl({
                         const subCount = worker.subagent_count ?? 0
                         const subState = worker.subagent_state ?? 'none'
                         const hasBusySubagent = subState === 'working' || subState === 'blocked'
-                        const forceReset = worker.busy || worker.exit_pending || worker.dirty || hasBusySubagent
+                        const isBgWatching = Boolean(worker.background_watching)
+                        const forceReset = worker.busy || worker.exit_pending || worker.dirty || hasBusySubagent || isBgWatching
                         const stateLabel = worker.state === 'running' ? '运行中'
                           : worker.state === 'retiring' ? '退出中'
+                          : isBgWatching ? '后台监听中'
                           : worker.state === 'idle' ? `空闲 ${formatIdleSeconds(worker.idle_seconds)}`
                           : '已停止'
-                        const stateTone = worker.state === 'running' ? 'text-accent font-medium'
+                        const stateTone = (worker.state === 'running' || isBgWatching) ? 'text-accent font-medium'
                           : worker.state === 'retiring' ? 'text-status-warning font-medium'
                           : 'text-ink-muted'
                         const subBadge = subCount > 0

@@ -4526,6 +4526,8 @@ export interface components {
             subagent_count?: number | null;
             /** Active Subagents */
             active_subagents?: components["schemas"]["AntiSubagentItem"][];
+            /** Background Watching */
+            background_watching?: boolean | null;
             /**
              * Engine
              * @default anti
@@ -4789,6 +4791,11 @@ export interface components {
             active_subagents?: components["schemas"]["AntiSubagentItem"][];
             /** Pinned Reason */
             pinned_reason?: string | null;
+            /**
+             * Background Watching
+             * @default false
+             */
+            background_watching: boolean;
         };
         /** AntiWorkerList */
         AntiWorkerList: {

@@ -5410,3 +5410,174 @@ def test_worker_snapshot_session_summary_and_blocked_subagent_heartbeat(tmp_path
         mgr.shutdown()
 
 
+def test_async_background_watch_handoff_wakeup_continuation_and_queue_pause(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.14")
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_INLINE_SUBAGENT_GRACE", 0.08)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 5.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 10.0)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+    monkeypatch.setattr(agy_profile, "sync_workspace_credentials_to_vault", lambda *a, **kw: False)
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    art = tmp_path / "art"
+    art.mkdir()
+    monkeypatch.setattr(anti_engine, "project", lambda name: (ws, art))
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "13131313-1313-1313-1313-131313131313"
+    child_cid = "14141414-1414-1414-1414-141414141414"
+    t_root = app_dir / "brain" / acp_sid / ".system_generated" / "logs" / "transcript.jsonl"
+    sub_meta = app_dir / "brain" / acp_sid / ".system_generated" / "subagents" / f"{child_cid}.json"
+    p_msg = app_dir / "brain" / acp_sid / ".system_generated" / "messages"
+    c_msg = app_dir / "brain" / child_cid / ".system_generated" / "messages"
+    for d in (t_root.parent, sub_meta.parent, p_msg, c_msg):
+        d.mkdir(parents=True, exist_ok=True)
+    t_root.write_text("", encoding="utf-8")
+    sub_meta.write_text(
+        json.dumps({
+            "conversationId": child_cid,
+            "subagentDescriptor": {"typeName": "research", "role": "Deep Scout"},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 1,
+        }),
+        encoding="utf-8",
+    )
+    (c_msg / "launch.json").write_text(
+        json.dumps({
+            "sender": acp_sid,
+            "sourceMetadata": {"tool": {"conversationId": acp_sid, "toolCall": {"id": "tc-sub-async", "name": "invoke_subagent"}}},
+        }),
+        encoding="utf-8",
+    )
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0.05, max_idle_workers=1, reaper_interval=3600)
+    db = tmp_path / "anti_async.db"
+    engine = anti_engine.AntiSessions(db=db, runtime=mgr)
+    sess = engine.create("demo", "Async Subagent")
+    sid = sess["id"]
+
+    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=8201, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    prompt_reqs: list[int] = []
+    prompt_sent = threading.Event()
+    second_prompt_sent = threading.Event()
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_reqs.append(frame["id"])
+            if len(prompt_reqs) == 1:
+                prompt_sent.set()
+            else:
+                second_prompt_sent.set()
+                with worker._rpc_lock:
+                    entry = worker._pending_rpcs.pop(frame["id"], None)
+                if entry is not None:
+                    worker._handle_session_update({
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "排队消息已完成"}}
+                    })
+                    entry[1]["result"] = {"stopReason": "end_turn"}
+                    entry[0].set()
+                    if len(entry) > 2 and entry[2] is not None:
+                        entry[2].set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    try:
+        run1 = engine.submit(sid, "op-async-1", "启动长子代理", model="gemini-4-hydrogen-high", effort="high")
+        assert prompt_sent.wait(2.0)
+
+        # Enqueue a follow-up prompt while run1 is active.
+        engine.enqueue(sid, "紧接着处理下一项", model="gemini-4-hydrogen-high", effort="high")
+
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sub-async",
+                "kind": "other",
+                "title": "invoke_subagent",
+                "status": "completed",
+                "rawInput": {"TypeName": "research"},
+            }
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "已派发子代理，稍后自动汇总"}}
+        })
+        with t_root.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "已派发子代理，稍后自动汇总"}) + "\n")
+        with worker._rpc_lock:
+            e1 = worker._pending_rpcs.pop(prompt_reqs[0], None)
+        assert e1 is not None
+        e1[1]["result"] = {"stopReason": "end_turn"}
+        e1[0].set()
+        if len(e1) > 2 and e1[2] is not None:
+            e1[2].set()
+
+        # Run 1 hands off to background watch mode after POST_SETTLE_INLINE_SUBAGENT_GRACE.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            r1 = engine.run(sid, run1["id"])
+            if r1["status"] == "success":
+                break
+            time.sleep(0.03)
+        assert engine.run(sid, run1["id"])["status"] == "success"
+        assert worker._dirty is False
+        assert worker.is_background_watching() is True
+        listed = {row["id"]: row for row in engine.list()}
+        assert listed[sid]["background_watching"] is True
+        assert listed[sid]["subagent_state"] == "working"
+
+        # Watching worker must not be reaped, and queued follow-up must stay paused until wakeup completes.
+        worker.last_used = time.monotonic() - 10.0
+        assert mgr.reap_idle_workers() == 0
+        q_state = engine.queue_state(sid)
+        assert len(q_state["items"]) == 1
+        assert q_state["paused"] is True
+        assert "子代理" in (q_state["pause_reason"] or "")
+
+        # Subagent finishes & agy pushes async wakeup update while worker.active_turn is None.
+        (p_msg / "reply.json").write_text(json.dumps({"sender": child_cid, "content": "done"}), encoding="utf-8")
+        with t_root.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "子代理完整汇总结果"}) + "\n")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "子代理完整汇总结果"}}
+        })
+
+        # Continuation run should be created, receive buffered text without loss, finish cleanly, and then auto-dispatch queued prompt!
+        deadline2 = time.monotonic() + 4.0
+        cont_run = None
+        while time.monotonic() < deadline2:
+            runs = engine.history(sid)
+            cont_candidates = [r for r in runs if str(r.get("operation") or "").startswith("subagent_wakeup:")]
+            if cont_candidates and cont_candidates[0]["status"] == "success":
+                cont_run = cont_candidates[0]
+                break
+            time.sleep(0.03)
+        assert cont_run is not None
+        assert cont_run["prompt"] == ""
+        assert cont_run["answer"] == "子代理完整汇总结果"
+        assert worker._dirty is False
+        assert second_prompt_sent.wait(2.0)
+    finally:
+        mgr.shutdown()
+
+

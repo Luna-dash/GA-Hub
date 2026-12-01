@@ -138,6 +138,40 @@ describe('useSessionUnreadEffects', () => {
     expect(antiCached?.[0].completed_run_id).toBe('ra1')
     expect(antiCached?.[0].last_outcome).toBe('failed')
 
+    // Background watch + async wakeup updates cache and invalidates anti-runs for auto-stream attach.
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries')
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a1',
+          status: 'idle',
+          run_id: null,
+          completed_run_id: 'ra1',
+          outcome: 'completed',
+          background_watching: true,
+          subagent_state: 'working',
+        },
+      })
+    })
+    expect(qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0].background_watching).toBe(true)
+    expect(qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0].subagent_state).toBe('working')
+
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a1',
+          status: 'running',
+          run_id: 'ra-wakeup-2',
+          background_watching: false,
+        },
+      })
+    })
+    expect(qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0].active_run_id).toBe('ra-wakeup-2')
+    expect(qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0].background_watching).toBe(false)
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-runs', 'a1'] })
+
     // Deleting a session in the cache prunes its unread badge.
     await act(async () => {
       qc.setQueryData(queryKeys.antiSessions, [])

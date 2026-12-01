@@ -73,6 +73,9 @@ LOOP1_DISK_SETTLE_GRACE = 15.0
 POST_SETTLE_DEBOUNCE = 3.0
 POST_SETTLE_REPLY_QUIET_LIMIT = 120.0
 POST_SETTLE_COMMAND_HOLD_TIMEOUT = 1800.0
+POST_SETTLE_INLINE_SUBAGENT_GRACE = 15.0
+_MAX_WATCH_BUFFER_FRAMES = 512
+_WATCH_PERMISSION_ATTACH_TIMEOUT = 5.0
 SCHEDULE_WAIT_GRACE = 120.0
 MAX_BACKGROUND_WAIT_TIMEOUT = 14400.0
 DISK_PROGRESS_POLL_INTERVAL = 1.0
@@ -680,6 +683,8 @@ class AgySessionWorker:
         on_models: Callable[[list[dict[str, str]]], None] | None = None,
         on_commands: Callable[[list[dict[str, Any]]], None] | None = None,
         on_retire: Callable[["AgySessionWorker"], None] | None = None,
+        on_async_wakeup: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
+        on_async_disconnect: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
     ):
         self.profile_id = profile_id
         self.session_id = session_id
@@ -689,11 +694,14 @@ class AgySessionWorker:
         self._on_models = on_models
         self._on_commands = on_commands
         self._on_retire = on_retire
+        self._on_async_wakeup = on_async_wakeup
+        self._on_async_disconnect = on_async_disconnect
 
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._rpc_lock = threading.Lock()
+        self._watch_lock = threading.Lock()
         self._next_id = 1
         self._pending_rpcs: dict[int, tuple[threading.Event, dict[str, Any], threading.Event | None]] = {}
 
@@ -719,9 +727,42 @@ class AgySessionWorker:
         self._disconnected_event = threading.Event()
         self._exit_pending: threading.Event | None = None
         self._reader_thread: threading.Thread | None = None
+        self._watch_state: Literal["none", "watching", "waking"] = "none"
+        self._watch_buffer: list[dict[str, Any]] = []
+        self._watch_context: dict[str, Any] | None = None
+        self._watch_entered_at: float = 0.0
+        self._watch_attach_event = threading.Event()
 
     def is_alive(self) -> bool:
         return not self._closed and self.proc is not None and self.proc.poll() is None and bool(self.acp_session_id)
+
+    def is_background_watching(self) -> bool:
+        with self._watch_lock:
+            return self._watch_state in ("watching", "waking")
+
+    def cancel_watch_mode(self) -> None:
+        with self._watch_lock:
+            self._watch_state = "none"
+            self._watch_buffer.clear()
+            self._watch_context = None
+            self._watch_attach_event.set()
+
+    def abort_watch_waking(self) -> None:
+        with self._watch_lock:
+            if self._watch_state == "waking":
+                self._watch_state = "none"
+                self._watch_buffer.clear()
+                self._watch_context = None
+                self._watch_attach_event.set()
+
+    def _trigger_watch_wakeup_locked(
+        self,
+    ) -> tuple[Callable[["AgySessionWorker", dict[str, Any]], None] | None, dict[str, Any] | None]:
+        if self._watch_state == "watching" and self._on_async_wakeup is not None:
+            self._watch_state = "waking"
+            self._watch_attach_event.clear()
+            return self._on_async_wakeup, dict(self._watch_context or {})
+        return None, None
 
     def _send_frame(self, frame: dict[str, Any]) -> None:
         proc = self.proc
@@ -864,6 +905,14 @@ class AgySessionWorker:
                 f"rc={rc} active_turn={turn is not None} abort={self._abort_event.is_set()} closed={self._closed}"
             )
             self._disconnected_event.set()
+            with self._watch_lock:
+                was_watching = self._watch_state in ("watching", "waking")
+                disc_ctx = dict(self._watch_context or {}) if was_watching else None
+                disc_cb = self._on_async_disconnect if was_watching else None
+                self._watch_state = "none"
+                self._watch_buffer.clear()
+                self._watch_context = None
+                self._watch_attach_event.set()
             # Wake any pending RPC callers on unexpected exit.
             self._wake_pending_rpcs("Agy ACP 连接已关闭")
             if turn is not None:
@@ -871,20 +920,19 @@ class AgySessionWorker:
                     turn.cancel_pending(force=True)
                 else:
                     turn.wake_on_disconnect()
+            elif was_watching and not self._closed:
+                self._dirty = True
+                if disc_cb is not None and disc_ctx is not None:
+                    threading.Thread(
+                        target=disc_cb,
+                        args=(self, disc_ctx),
+                        name="agy-async-disconnect",
+                        daemon=True,
+                    ).start()
 
-    def _handle_session_update(self, params: dict[str, Any]) -> None:
-        update = params.get("update")
-        if not isinstance(update, dict):
-            return
-        # Command snapshots may arrive before, during, or between active turns.
+    @staticmethod
+    def _deliver_update_to_turn(turn: _ActiveTurn, update: dict[str, Any]) -> None:
         update_kind = update.get("sessionUpdate")
-        if update_kind == "available_commands_update":
-            cmds = update.get("availableCommands")
-            if isinstance(cmds, list) and self._on_commands:
-                self._on_commands(cmds)
-        turn = self.active_turn
-        if turn is None:
-            return
         if update_kind in PROMPT_ACTIVITY_UPDATES:
             turn.touch()
         lock = getattr(turn, "event_lock", None)
@@ -907,6 +955,38 @@ class AgySessionWorker:
             wake_ev = getattr(turn, "wake_event", None)
             if wake_ev is not None:
                 wake_ev.set()
+
+    def _handle_session_update(self, params: dict[str, Any]) -> None:
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        # Command snapshots may arrive before, during, or between active turns.
+        update_kind = update.get("sessionUpdate")
+        if update_kind == "available_commands_update":
+            cmds = update.get("availableCommands")
+            if isinstance(cmds, list) and self._on_commands:
+                self._on_commands(cmds)
+        wake_cb: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None
+        wake_ctx: dict[str, Any] | None = None
+        with self._watch_lock:
+            turn = self.active_turn
+            if turn is None:
+                if self._watch_state in ("watching", "waking") and update_kind in PROMPT_ACTIVITY_UPDATES:
+                    if len(self._watch_buffer) >= _MAX_WATCH_BUFFER_FRAMES:
+                        self._watch_buffer.pop(0)
+                    self._watch_buffer.append(dict(update))
+                    wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
+                else:
+                    return
+        if turn is not None:
+            self._deliver_update_to_turn(turn, update)
+        elif wake_cb is not None and wake_ctx is not None:
+            threading.Thread(
+                target=wake_cb,
+                args=(self, wake_ctx),
+                name="agy-async-wakeup",
+                daemon=True,
+            ).start()
 
     def _handle_incoming_request(self, req_id: Any, method: Any, params: dict[str, Any]) -> None:
         turn = self.active_turn
@@ -945,6 +1025,25 @@ class AgySessionWorker:
             return
 
         if method == "session/request_permission":
+            if turn is None and not self._closed:
+                wake_cb = None
+                wake_ctx = None
+                wait_ev = None
+                with self._watch_lock:
+                    turn = self.active_turn
+                    if turn is None and self._watch_state in ("watching", "waking"):
+                        wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
+                        wait_ev = self._watch_attach_event
+                if wake_cb is not None and wake_ctx is not None:
+                    threading.Thread(
+                        target=wake_cb,
+                        args=(self, wake_ctx),
+                        name="agy-async-wakeup",
+                        daemon=True,
+                    ).start()
+                if turn is None and wait_ev is not None:
+                    wait_ev.wait(_WATCH_PERMISSION_ATTACH_TIMEOUT)
+                    turn = self.active_turn
             if turn is None or turn.cancelled or self._closed:
                 if not self._closed:
                     self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
@@ -1594,7 +1693,13 @@ class AgySessionWorker:
             allowed_roots=allowed_roots,
             on_event=on_event,
         )
-        self.active_turn = turn
+        with self._watch_lock:
+            self._watch_state = "none"
+            self._watch_context = None
+            self._watch_buffer.clear()
+            self._watch_attach_event.set()
+            self.active_turn = turn
+        pending_watch_ctx: dict[str, Any] | None = None
         notices: list[str] = []
         effective_model = model
         try:
@@ -1857,6 +1962,7 @@ class AgySessionWorker:
 
             timed_out = False
             disk_settled_in_loop1 = False
+            handoff_to_background = False
             disk_child_working = False
             subagent_summary: SubagentDiskSummary | None = None
             wall_mono_gap = time.time() - time.monotonic()
@@ -2042,6 +2148,8 @@ class AgySessionWorker:
                 last_disk_check = time.monotonic()
                 steered_during_hold = False
                 disconnected_during_hold = False
+                handoff_to_background = False
+                bg_handoff_since: float | None = None
                 in_bg_hold = False
                 while (
                     not turn.cancelled
@@ -2102,6 +2210,7 @@ class AgySessionWorker:
 
                     if has_open_req:
                         else_entered_at = None
+                        bg_handoff_since = None
                         turn.touch_progress()
                         wait_for = 0.25
                     elif in_bg_hold:
@@ -2115,6 +2224,23 @@ class AgySessionWorker:
                         )
                         if silent >= hold_budget:
                             break
+                        can_handoff_bg = (
+                            self._on_async_wakeup is not None
+                            and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
+                            and disk_child_working
+                            and not turn.normalizer.has_active_tools()
+                            and not disk_pending_reply
+                            and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
+                        )
+                        if can_handoff_bg:
+                            if bg_handoff_since is None:
+                                bg_handoff_since = now_mono
+                            if (now_mono - bg_handoff_since) >= POST_SETTLE_INLINE_SUBAGENT_GRACE:
+                                handoff_to_background = True
+                                _close_wait_heartbeat_if_active(turn)
+                                break
+                        else:
+                            bg_handoff_since = None
                         last_heartbeat = _emit_wait_heartbeat_if_due(
                             turn,
                             disk_state,
@@ -2124,7 +2250,11 @@ class AgySessionWorker:
                         )
                         wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                         wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
+                        if can_handoff_bg and bg_handoff_since is not None:
+                            handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
+                            wait_for = min(wait_for, max(0.02, handoff_rem))
                     else:
+                        bg_handoff_since = None
                         _close_wait_heartbeat_if_active(turn)
                         if disk_state.terminal_reply_observed and not disk_pending_reply:
                             with turn.event_lock:
@@ -2359,6 +2489,19 @@ class AgySessionWorker:
                     "fallback_notice": notice_text,
                     "usage": usage,
                 }
+            if handoff_to_background and not self._dirty and not self._disconnected_event.is_set():
+                pending_watch_ctx = {
+                    "model": effective_model,
+                    "effort": effort,
+                    "mode": mode,
+                    "permission_mode": permission_mode,
+                    "allowed_roots": list(allowed_roots),
+                    "profile_id": self.profile_id,
+                    "orchestrator_planner": eff_planner,
+                    "orchestrator_executor": eff_executor,
+                    "acp_session_id": acp_sid,
+                    "handoff_cursor": outcome_watcher.export_cursor(),
+                }
             return {
                 "status": "success",
                 "conversation_id": acp_sid,
@@ -2367,9 +2510,25 @@ class AgySessionWorker:
                 "effective_model": effective_model,
                 "fallback_notice": notice_text,
                 "usage": usage,
+                "handoff_to_background": bool(pending_watch_ctx is not None),
             }
         finally:
-            self.active_turn = None
+            with self._watch_lock:
+                self.active_turn = None
+                if (
+                    pending_watch_ctx is not None
+                    and not turn.cancelled
+                    and not self._abort_event.is_set()
+                    and not self._dirty
+                    and not self._closed
+                    and not self._disconnected_event.is_set()
+                ):
+                    self._watch_state = "watching"
+                    self._watch_context = pending_watch_ctx
+                    self._watch_buffer.clear()
+                    self._watch_entered_at = time.monotonic()
+                    self._watch_attach_event.clear()
+                    _append_log(f"enter background watch session={self.session_id} acp_sid={acp_sid}")
             turn.done_event.set()
             self.last_used = time.monotonic()
             cancelled_or_aborted = turn.cancelled or self._abort_event.is_set()
@@ -2391,12 +2550,436 @@ class AgySessionWorker:
             if self._dirty or self._abort_event.is_set():
                 self._retire(force=True)
 
+    def run_continuation_turn(
+        self,
+        *,
+        run_id: str,
+        model: str,
+        effort: str,
+        mode: str,
+        permission_mode: str,
+        allowed_roots: list[Path],
+        on_event: Callable[[dict[str, Any]], None],
+        handoff_cursor: dict[str, Any] | None = None,
+        orchestrator_planner: str | None = None,
+        orchestrator_executor: str | None = None,
+        on_turn_prepared: Callable[[dict[str, Any]], None] | None = None,
+        on_usage_snapshot: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Attach to an async subagent wakeup stream on a live worker without sending `session/prompt`."""
+        acp_sid = self.acp_session_id or ""
+        turn = _ActiveTurn(
+            run_id=run_id,
+            mode=mode,
+            permission_mode=permission_mode,
+            workspace=self.workspace,
+            allowed_roots=allowed_roots,
+            on_event=on_event,
+        )
+        turn.normalizer.prompt_settled = True
+        turn.normalizer.reply_open = True
+        buffered: list[dict[str, Any]] = []
+        with self._watch_lock:
+            if not self.is_alive() or self.active_turn is not None or self._closed or self._abort_event.is_set():
+                self._watch_state = "none"
+                self._watch_buffer.clear()
+                self._watch_context = None
+                self._watch_attach_event.set()
+                return {
+                    "status": "cancelled",
+                    "conversation_id": acp_sid or None,
+                    "answer": None,
+                    "progress_messages": [],
+                    "effective_model": model,
+                    "fallback_notice": None,
+                    "usage": {},
+                    "handoff_to_background": False,
+                }
+            self.active_turn = turn
+            self._watch_state = "none"
+            buffered = list(self._watch_buffer)
+            self._watch_buffer.clear()
+            self._watch_context = None
+            self._watch_attach_event.set()
+
+        pending_watch_ctx: dict[str, Any] | None = None
+        notices: list[str] = []
+        eff_planner = orchestrator_planner
+        eff_executor = orchestrator_executor
+        try:
+            app_data_dir = agy_profile.workspace_app_data_dir()
+            outcome_watcher = (
+                PromptOutcomeWatcher.from_cursor(app_data_dir, handoff_cursor)
+                if isinstance(handoff_cursor, dict)
+                else None
+            )
+            if outcome_watcher is None:
+                outcome_watcher = PromptOutcomeWatcher(app_data_dir, acp_sid)
+                outcome_watcher.prepare()
+            if on_turn_prepared is not None:
+                try:
+                    on_turn_prepared(outcome_watcher.export_cursor())
+                except Exception:
+                    log.debug("Failed persisting continuation cursor for run %s", run_id, exc_info=True)
+
+            disk_tracker = DiskTaskActivityTracker(app_data_dir, acp_sid)
+            disk_tracker.prepare()
+            last_timer_clear_seq = 0
+
+            def _sync_disk_timer_clear(d_state: DiskActivitySnapshot) -> None:
+                nonlocal last_timer_clear_seq
+                if d_state.timer_clear_seq > last_timer_clear_seq:
+                    last_timer_clear_seq = d_state.timer_clear_seq
+                    with turn.event_lock:
+                        turn.normalizer.clear_scheduled_waits(kind="schedule")
+
+            def _has_working_detached_children(d_state: DiskActivitySnapshot) -> bool:
+                sub_ids = turn.normalizer.collect_subagent_tool_ids()
+                if sub_ids and read_detached_children_at_work(
+                    app_data_dir,
+                    acp_sid,
+                    sub_ids,
+                    extra_reported_senders=d_state.reported_subagents,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                ):
+                    return True
+                send_ids, send_recipients = turn.normalizer.collect_send_message_calls()
+                return bool(
+                    read_awakened_subagents_at_work(
+                        app_data_dir,
+                        acp_sid,
+                        send_tool_call_ids=send_ids,
+                        send_recipients=send_recipients,
+                        disk_awakened=d_state.awakened_subagents,
+                        turn_reported_senders=d_state.turn_reported_subagents,
+                        killed_subagents=d_state.killed_subagents,
+                    )
+                )
+
+            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
+                _, send_recipients = turn.normalizer.collect_send_message_calls()
+                extra_awake = set(d_state.awakened_subagents)
+                for cid in send_recipients:
+                    if cid not in d_state.turn_reported_subagents:
+                        extra_awake.add(cid)
+                summary = summarize_session_subagents_on_disk(
+                    app_data_dir,
+                    acp_sid,
+                    extra_reported_senders=d_state.reported_subagents,
+                    extra_awakened_subagents=extra_awake,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                )
+                return summary if summary.has_live else None
+
+            def _disk_state_snapshot() -> tuple[bool, bool, DiskActivitySnapshot]:
+                d_state = disk_tracker.poll()
+                _sync_disk_timer_clear(d_state)
+                return _has_working_detached_children(d_state), has_pending_reply_on_disk(app_data_dir, acp_sid), d_state
+
+            for upd in buffered:
+                self._deliver_update_to_turn(turn, upd)
+
+            last_usage_snapshot_at = time.monotonic()
+            last_usage_probe_at = last_usage_snapshot_at
+            usage_dirty = bool(buffered)
+            last_snapshot_sig: tuple[int, int, float, int] | None = None
+            best_snapshot_key: tuple[int, int] = (0, 0)
+
+            def _emit_usage_snapshot_if_due(now_mono: float) -> None:
+                nonlocal last_usage_snapshot_at, last_usage_probe_at, usage_dirty
+                nonlocal last_snapshot_sig, best_snapshot_key
+                if (
+                    on_usage_snapshot is None
+                    or turn.cancelled
+                    or self._abort_event.is_set()
+                    or self._closed
+                ):
+                    return
+                is_dirty = usage_dirty or (turn.last_acp_activity > last_usage_probe_at)
+                req_interval = (
+                    USAGE_SNAPSHOT_INTERVAL
+                    if is_dirty
+                    else max(USAGE_SNAPSHOT_INTERVAL, USAGE_SNAPSHOT_FALLBACK_INTERVAL)
+                )
+                if now_mono - last_usage_snapshot_at < req_interval:
+                    return
+                last_usage_probe_at = now_mono
+                last_usage_snapshot_at = now_mono
+                usage_dirty = False
+                with turn.event_lock:
+                    base_usage = dict(turn.normalizer.usage)
+                    norm_gen_ms = turn.normalizer.generation_ms
+                    norm_ttft_ms = turn.normalizer.avg_ttft_ms
+                    norm_ttft_samples = len(turn.normalizer.ttft_samples_ms)
+                try:
+                    snap = collect_usage_from_watcher(
+                        outcome_watcher,
+                        effective_model=model,
+                        base_usage=base_usage,
+                        has_prompt_result_usage=False,
+                        normalizer_generation_ms=norm_gen_ms,
+                        normalizer_avg_ttft_ms=norm_ttft_ms,
+                        normalizer_ttft_samples=norm_ttft_samples,
+                        orchestrator_planner=eff_planner,
+                        orchestrator_executor=eff_executor,
+                    )
+                except Exception:
+                    return
+                total_in, _, _, _ = agy_pricing.split_inclusive_input(
+                    int(snap.get("input_tokens") or 0),
+                    int(snap.get("cache_read_tokens") or 0),
+                    int(snap.get("cache_write_tokens") or 0),
+                )
+                total_out = max(int(snap.get("output_tokens") or 0), int(snap.get("thinking_tokens") or 0))
+                total_tokens = total_in + total_out
+                model_calls = max(0, int(snap.get("model_calls") or 0))
+                if total_tokens <= 0 and model_calls <= 0:
+                    return
+                if total_tokens < best_snapshot_key[0] or model_calls < best_snapshot_key[1]:
+                    return
+                cost = round(max(0.0, float(snap.get("estimated_cost_usd") or 0.0)), 6)
+                slice_count = len(snap.get("_usage_slices") or ())
+                sig = (total_tokens, model_calls, cost, slice_count)
+                if sig == last_snapshot_sig:
+                    return
+                best_snapshot_key = (total_tokens, model_calls)
+                last_snapshot_sig = sig
+                try:
+                    on_usage_snapshot(snap)
+                except Exception:
+                    pass
+
+            wall_mono_gap = time.time() - time.monotonic()
+            last_heartbeat = turn.last_progress_at
+            handoff_to_background = False
+            disconnected_during_hold = False
+            disk_child_working, disk_pending_reply, disk_state = _disk_state_snapshot()
+            subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+            else_entered_at: float | None = None
+            else_acp_activity = turn.last_acp_activity
+            bg_handoff_since: float | None = None
+            last_disk_check = time.monotonic()
+            in_bg_hold = False
+            steered_req_seq = 0
+
+            while (
+                not turn.cancelled
+                and not self._abort_event.is_set()
+                and not self._closed
+                and not self._disconnected_event.is_set()
+            ):
+                req_id, ev, _, seq_now = turn.current_prompt_state()
+                if seq_now > steered_req_seq and ev is not None:
+                    # User steered mid-continuation; wait for steered prompt RPC to settle.
+                    steered_req_seq = seq_now
+                    turn.normalizer.prompt_settled = False
+                    while not ev.is_set() and not turn.cancelled and not self._abort_event.is_set() and not self._disconnected_event.is_set():
+                        turn.wake_event.clear()
+                        if ev.is_set() or turn.cancelled or self._abort_event.is_set():
+                            break
+                        turn.wake_event.wait(0.25)
+                    turn.normalizer.prompt_settled = True
+                    disk_tracker.reset_terminal_reply()
+                    turn.touch_progress()
+                    else_entered_at = None
+                    bg_handoff_since = None
+                    continue
+
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                cur_gap = now_wall - now_mono
+                if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
+                    turn.touch()
+                wall_mono_gap = cur_gap
+
+                disk_progressed = False
+                if now_mono - last_disk_check >= 0.4:
+                    disk_child_working, disk_pending_reply, disk_state = _disk_state_snapshot()
+                    subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+                    if disk_pending_reply:
+                        turn.normalizer.reply_open = True
+                    disk_progressed = disk_state.progressed
+                    last_disk_check = now_mono
+                _emit_usage_snapshot_if_due(now_mono)
+
+                with turn._perm_lock:
+                    has_open_req = turn.pending_permission is not None or turn._open_incoming_requests > 0
+                in_bg_hold = (
+                    turn.normalizer.has_outliving_background_work(now_mono)
+                    or turn.normalizer.has_active_tools()
+                    or disk_child_working
+                    or disk_state.has_running_tasks
+                )
+                if disk_progressed:
+                    if in_bg_hold or disk_pending_reply or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed):
+                        turn.touch_progress()
+                    usage_dirty = True
+
+                if has_open_req:
+                    else_entered_at = None
+                    bg_handoff_since = None
+                    turn.touch_progress()
+                    wait_for = 0.25
+                elif in_bg_hold:
+                    else_entered_at = None
+                    silent = now_mono - turn.last_progress_at
+                    hold_budget = _compute_background_timeout(
+                        POST_SETTLE_COMMAND_HOLD_TIMEOUT,
+                        turn,
+                        disk_state,
+                        now_mono,
+                    )
+                    if silent >= hold_budget:
+                        break
+                    can_handoff_bg = (
+                        self._on_async_wakeup is not None
+                        and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
+                        and disk_child_working
+                        and not turn.normalizer.has_active_tools()
+                        and not disk_pending_reply
+                        and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
+                    )
+                    if can_handoff_bg:
+                        if bg_handoff_since is None:
+                            bg_handoff_since = now_mono
+                        if (now_mono - bg_handoff_since) >= POST_SETTLE_INLINE_SUBAGENT_GRACE:
+                            handoff_to_background = True
+                            _close_wait_heartbeat_if_active(turn)
+                            break
+                    else:
+                        bg_handoff_since = None
+                    last_heartbeat = _emit_wait_heartbeat_if_due(
+                        turn,
+                        disk_state,
+                        now_mono,
+                        last_heartbeat,
+                        subagent_summary=subagent_summary,
+                    )
+                    wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
+                    wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
+                    if can_handoff_bg and bg_handoff_since is not None:
+                        handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
+                        wait_for = min(wait_for, max(0.02, handoff_rem))
+                else:
+                    bg_handoff_since = None
+                    _close_wait_heartbeat_if_active(turn)
+                    if disk_state.terminal_reply_observed and not disk_pending_reply:
+                        with turn.event_lock:
+                            turn.normalizer.reply_open = False
+                    if else_entered_at is None or turn.last_acp_activity > else_acp_activity:
+                        else_entered_at = now_mono
+                        else_acp_activity = turn.last_acp_activity
+                    debounce = (
+                        POST_SETTLE_REPLY_QUIET_LIMIT
+                        if (turn.normalizer.reply_open and not turn.normalizer.final_answer.strip() and not turn.normalizer.answer_chunks)
+                        else POST_SETTLE_DEBOUNCE
+                    )
+                    quiet = now_mono - turn.last_progress_at
+                    else_elapsed = now_mono - else_entered_at
+                    if quiet >= debounce or else_elapsed >= POST_SETTLE_REPLY_QUIET_LIMIT:
+                        break
+                    wait_for = min(
+                        0.25,
+                        max(0.05, debounce - quiet),
+                        max(0.05, POST_SETTLE_REPLY_QUIET_LIMIT - else_elapsed),
+                    )
+
+                turn.wake_event.clear()
+                if turn.cancelled or self._abort_event.is_set() or self._closed:
+                    break
+                if self._disconnected_event.is_set():
+                    disconnected_during_hold = True
+                    break
+                turn.wake_event.wait(wait_for)
+
+            if self._disconnected_event.is_set() and not turn.cancelled:
+                disconnected_during_hold = True
+            if disconnected_during_hold:
+                self._dirty = True
+                notices.append("Agy 后台进程在子代理汇总续跑期间断开连接")
+
+            with turn.event_lock:
+                for evt in turn.normalizer.finish_turn():
+                    turn.on_event(evt)
+
+            answer = turn.normalizer.final_answer
+            progress_messages = list(turn.normalizer.progress_messages)
+            usage = collect_usage_from_watcher(
+                outcome_watcher,
+                effective_model=model,
+                base_usage=turn.normalizer.usage,
+                has_prompt_result_usage=False,
+                normalizer_generation_ms=turn.normalizer.generation_ms,
+                normalizer_avg_ttft_ms=turn.normalizer.avg_ttft_ms,
+                normalizer_ttft_samples=len(turn.normalizer.ttft_samples_ms),
+                orchestrator_planner=eff_planner,
+                orchestrator_executor=eff_executor,
+            )
+            notice_text = "；".join(notices) if notices else None
+            if turn.cancelled:
+                return {
+                    "status": "cancelled",
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "effective_model": model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
+                }
+            if handoff_to_background and not self._dirty and not self._disconnected_event.is_set():
+                pending_watch_ctx = {
+                    "model": model,
+                    "effort": effort,
+                    "mode": mode,
+                    "permission_mode": permission_mode,
+                    "allowed_roots": list(allowed_roots),
+                    "profile_id": self.profile_id,
+                    "orchestrator_planner": eff_planner,
+                    "orchestrator_executor": eff_executor,
+                    "acp_session_id": acp_sid,
+                    "handoff_cursor": outcome_watcher.export_cursor(),
+                }
+            return {
+                "status": "success",
+                "conversation_id": acp_sid,
+                "answer": answer,
+                "progress_messages": progress_messages,
+                "effective_model": model,
+                "fallback_notice": notice_text,
+                "usage": usage,
+                "handoff_to_background": bool(pending_watch_ctx is not None),
+            }
+        finally:
+            with self._watch_lock:
+                self.active_turn = None
+                if (
+                    pending_watch_ctx is not None
+                    and not turn.cancelled
+                    and not self._abort_event.is_set()
+                    and not self._dirty
+                    and not self._closed
+                    and not self._disconnected_event.is_set()
+                ):
+                    self._watch_state = "watching"
+                    self._watch_context = pending_watch_ctx
+                    self._watch_buffer.clear()
+                    self._watch_entered_at = time.monotonic()
+                    self._watch_attach_event.clear()
+            turn.done_event.set()
+            self.last_used = time.monotonic()
+            if self._dirty or self._abort_event.is_set():
+                self._retire(force=True)
+
     def force_abort(self, reason: str = "Agy 任务已强制终止") -> None:
         """Immediately abort active RPCs, approvals, and child processes without waiting on `_lock`."""
         self._closed = True
         self._retired = True
         self._dirty = True
         self._abort_event.set()
+        self.cancel_watch_mode()
         turn = self.active_turn
         if turn is not None:
             turn.cancel_pending(force=True)
@@ -2576,6 +3159,7 @@ class AgySessionWorker:
             "dirty": bool(self._dirty),
             "retired": bool(self._retired),
             "exit_pending": bool(exit_pending),
+            "background_watching": self.is_background_watching(),
             **sub_info,
         }
 
@@ -2598,6 +3182,8 @@ class AgyRuntimeManager:
         self._switching_profile = False
         self._session_grants: dict[tuple[str, str], RuntimeGrants] = {}
         self._active_turns: dict[tuple[Path, str], AgySessionWorker] = {}
+        self._async_wakeup_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
+        self._async_disconnect_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
         self._lifecycle_lock = threading.Lock()
@@ -2865,6 +3451,7 @@ class AgyRuntimeManager:
             and worker not in registered
             and worker.active_turn is None
             and not worker._closed
+            and not getattr(worker, "is_background_watching", lambda: False)()
             and not any(self._worker_subagent_state(worker))
         ]
         if len(idle) <= self._max_idle_workers:
@@ -2886,6 +3473,8 @@ class AgyRuntimeManager:
                     continue
                 if worker._closed:
                     stale_keys.append(key)
+                    continue
+                if getattr(worker, "is_background_watching", lambda: False)():
                     continue
                 has_live_sub, has_busy_sub = self._worker_subagent_state(worker)
                 if has_busy_sub:
@@ -3214,6 +3803,16 @@ class AgyRuntimeManager:
                         on_models=lambda models, pid=profile_id: self._record_models(pid, models),
                         on_commands=lambda cmds, pid=profile_id: self._record_commands(pid, cmds),
                         on_retire=lambda w, key_db=db_key: self.retire_worker(key_db, w),
+                        on_async_wakeup=(
+                            (lambda w, ctx, key_db=db_key: self._dispatch_async_wakeup(key_db, w, ctx))
+                            if db_key in self._async_wakeup_handlers
+                            else None
+                        ),
+                        on_async_disconnect=(
+                            (lambda w, ctx, key_db=db_key: self._dispatch_async_disconnect(key_db, w, ctx))
+                            if db_key in self._async_disconnect_handlers
+                            else None
+                        ),
                     )
                     self._workers[key] = worker
                     self._ensure_reaper_locked()
@@ -3296,19 +3895,76 @@ class AgyRuntimeManager:
                 for k, w in self._workers.items()
             )
 
+    def set_async_wakeup_handler(
+        self,
+        db_key: str,
+        handler: Callable[[AgySessionWorker, dict[str, Any]], None] | None,
+        *,
+        on_disconnect: Callable[[AgySessionWorker, dict[str, Any]], None] | None = None,
+    ) -> None:
+        with self._lock:
+            if handler is None:
+                self._async_wakeup_handlers.pop(db_key, None)
+            else:
+                self._async_wakeup_handlers[db_key] = handler
+            if on_disconnect is None:
+                self._async_disconnect_handlers.pop(db_key, None)
+            else:
+                self._async_disconnect_handlers[db_key] = on_disconnect
+            for (w_db, _, _), worker in self._workers.items():
+                if w_db != db_key:
+                    continue
+                worker._on_async_wakeup = (
+                    (lambda w, ctx, key_db=db_key: self._dispatch_async_wakeup(key_db, w, ctx))
+                    if handler is not None
+                    else None
+                )
+                worker._on_async_disconnect = (
+                    (lambda w, ctx, key_db=db_key: self._dispatch_async_disconnect(key_db, w, ctx))
+                    if on_disconnect is not None
+                    else None
+                )
+
+    def _dispatch_async_wakeup(self, db_key: str, worker: AgySessionWorker, ctx: dict[str, Any]) -> None:
+        with self._lock:
+            handler = self._async_wakeup_handlers.get(db_key)
+        if handler is None:
+            worker.abort_watch_waking()
+            return
+        try:
+            handler(worker, ctx)
+        except Exception:
+            log.exception("Async subagent wakeup handler failed for session %s", worker.session_id)
+            worker.abort_watch_waking()
+
+    def _dispatch_async_disconnect(self, db_key: str, worker: AgySessionWorker, ctx: dict[str, Any]) -> None:
+        with self._lock:
+            handler = self._async_disconnect_handlers.get(db_key)
+        if handler is not None:
+            try:
+                handler(worker, ctx)
+            except Exception:
+                log.debug("Async disconnect handler failed for session %s", worker.session_id, exc_info=True)
+
     def session_subagent_summary(self, db_key: str, session_id: str) -> dict[str, Any]:
         acp_sid: str | None = None
+        watching = False
         with self._lock:
             for (w_db, _, w_sid), worker in self._workers.items():
                 if w_db == db_key and w_sid == session_id and worker.is_alive() and not worker._dirty:
+                    watching = worker.is_background_watching()
                     if isinstance(worker.acp_session_id, str) and worker.acp_session_id:
                         acp_sid = worker.acp_session_id
                         break
         if not acp_sid:
-            return _serialize_subagent_summary(None)
-        return _serialize_subagent_summary(
+            out = _serialize_subagent_summary(None)
+            out["background_watching"] = watching
+            return out
+        out = _serialize_subagent_summary(
             summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
         )
+        out["background_watching"] = watching
+        return out
 
     def session_grants(self, db_key: str, session_id: str) -> list[str]:
         grants: set[str] = set()
