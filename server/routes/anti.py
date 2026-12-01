@@ -7,7 +7,8 @@ directly inside GA-Hub without an external AntiCLI daemon.
 import asyncio
 from dataclasses import asdict
 import json
-from typing import Annotated, Literal
+import threading
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -506,9 +507,27 @@ class AntiStepUpdate(BaseModel):
 AntiEvent = Annotated[AntiMessageDelta | AntiStepUpdate, Field(discriminator="type")]
 
 
+_SESSIONS_SINGLETON_LOCK = threading.Lock()
+_SESSIONS_SINGLETON: tuple[tuple[Any, Any], Any] | None = None
+
+
+def _get_sessions() -> Any:
+    """Reuse a process-wide AntiSessions instance in production while respecting test monkeypatches."""
+    global _SESSIONS_SINGLETON
+    if AntiSessions is not anti_engine.AntiSessions:
+        return AntiSessions()
+    cache_key = (anti_engine._paths.ADMIN_DATA, anti_engine.default_runtime)
+    with _SESSIONS_SINGLETON_LOCK:
+        if _SESSIONS_SINGLETON is not None and _SESSIONS_SINGLETON[0] == cache_key:
+            return _SESSIONS_SINGLETON[1]
+        inst = AntiSessions()
+        _SESSIONS_SINGLETON = (cache_key, inst)
+        return inst
+
+
 def _call(method, *args, **kwargs):
     try:
-        return getattr(AntiSessions(), method)(*args, **kwargs)
+        return getattr(_get_sessions(), method)(*args, **kwargs)
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
@@ -546,7 +565,7 @@ def stop_daemon(request: Request, force: bool = Query(default=False)):
     _require_action(request, "stop-anti", "Missing Anti stop action")
     try:
         if force:
-            AntiSessions().force_cancel_all_active()
+            _get_sessions().force_cancel_all_active()
             return asdict(daemon.stop(force=True))
         return asdict(daemon.stop())
     except AntiError as exc:
@@ -558,7 +577,7 @@ def restart_daemon(request: Request, force: bool = Query(default=False)):
     _require_action(request, "restart-anti", "Missing Anti restart action")
     try:
         if force:
-            AntiSessions().force_cancel_all_active()
+            _get_sessions().force_cancel_all_active()
             return asdict(daemon.restart(force=True))
         return asdict(daemon.restart())
     except AntiError as exc:
@@ -1126,7 +1145,7 @@ def events(sid: str, rid: str, after: int = Query(default=0, ge=0)) -> list[Anti
 
 @router.get("/sessions/{sid}/runs/{rid}/events/stream")
 async def events_stream(sid: str, rid: str, request: Request, after: int = Query(default=0, ge=0)):
-    sessions_svc = AntiSessions()
+    sessions_svc = _get_sessions()
     try:
         cursor, eph_cursor, initial_chunks, done = await asyncio.to_thread(
             sessions_svc.poll_stream_step, sid, rid, after, 0

@@ -25,6 +25,7 @@ from uuid import uuid4
 from .. import _paths
 from ..process_utils import hidden_process_kwargs
 from . import agy_models, agy_pricing, agy_profile, agy_usage, child_job
+from .agy_subagent_tracker import SubagentSessionTracker, summarize_descendant_subagents_on_disk
 from .agy_profile import AgyProfileError, CodeLoginFlow
 from .agy_protocol import (
     AgyModelSelectionError,
@@ -93,8 +94,19 @@ INIT_TIMEOUT = 120.0
 IDLE_SESSION_TTL = 600.0
 MAX_IDLE_WORKERS = 2
 CANCEL_GRACE_TIMEOUT = 2.0
+CANCEL_SUBAGENT_GRACE_TIMEOUT = 8.0
 INACTIVITY_SLICE = 60.0
 HOST_SLEEP_TOLERANCE = 30.0
+WATCH_PATROL_INTERVAL = 5.0
+WATCH_ORPHAN_EXIT_GRACE = 15.0
+
+
+def _supports_native_subagent_prompt_hold(init_result: dict[str, Any] | None, version: str | None) -> bool:
+    """`agy >= 1.5.15` keeps `session/prompt` open across non-daemon subagents & background tasks."""
+    info = init_result.get("agentInfo") if isinstance(init_result, dict) else None
+    raw_ver = info.get("version") if isinstance(info, dict) and isinstance(info.get("version"), str) else version
+    parsed = parse_version(raw_ver)
+    return parsed is not None and parsed >= (1, 5, 15)
 
 
 def _compute_background_timeout(
@@ -655,6 +667,7 @@ class AgySessionWorker:
         on_async_wakeup: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
         on_async_disconnect: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
         on_approval_changed: Callable[["AgySessionWorker"], None] | None = None,
+        on_watch_state_changed: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
     ):
         self.profile_id = profile_id
         self.session_id = session_id
@@ -668,6 +681,7 @@ class AgySessionWorker:
         self._on_async_wakeup = on_async_wakeup
         self._on_async_disconnect = on_async_disconnect
         self._on_approval_changed = on_approval_changed
+        self._on_watch_state_changed = on_watch_state_changed
 
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
@@ -687,6 +701,7 @@ class AgySessionWorker:
         self.setup_result: dict[str, Any] = {}
         self.grants = grants if grants is not None else RuntimeGrants()
         self.approvals = ApprovalBroker()
+        self.subagent_tracker = SubagentSessionTracker()
         self._policy_mode: str = "accept-edits"
         self._policy_permission_mode: str = "full-access" if self.skip_permissions else "auto-accept-edits"
         self._policy_allowed_roots: list[Path] = [workspace]
@@ -703,10 +718,11 @@ class AgySessionWorker:
         self._disconnected_event = threading.Event()
         self._exit_pending: threading.Event | None = None
         self._reader_thread: threading.Thread | None = None
-        self._watch_state: Literal["none", "watching", "waking"] = "none"
+        self._watch_state: Literal["none", "handoff_pending", "watching", "waking"] = "none"
         self._watch_buffer: list[dict[str, Any]] = []
         self._watch_context: dict[str, Any] | None = None
         self._watch_entered_at: float = 0.0
+        self._last_watch_reported_state: str | None = None
         self._watch_attach_event = threading.Event()
 
     def is_alive(self) -> bool:
@@ -714,13 +730,60 @@ class AgySessionWorker:
 
     def is_background_watching(self) -> bool:
         with self._watch_lock:
-            return self._watch_state in ("watching", "waking")
+            return self._watch_state in ("handoff_pending", "watching", "waking")
+
+    def protection_reason(self, *, refresh_disk: bool = False) -> str | None:
+        """Unified guard predicate used by reaper, stop/restart, profile switch, orchestrator, GC, and login."""
+        if self._closed or self._dirty:
+            return None
+        if self.active_turn is not None:
+            return "active_turn"
+        if self.approvals.has_pending():
+            return "pending_approval"
+        if self.is_background_watching():
+            return "background_watching"
+        summary = (
+            self.subagent_tracker.snapshot(agy_profile.workspace_app_data_dir(), self.acp_session_id)
+            if refresh_disk
+            else self.subagent_tracker.cached_summary()
+        )
+        if summary.state == "blocked":
+            return "subagent_blocked"
+        if summary.state == "working":
+            return "subagent_working"
+        return None
+
+    def arm_watch_wakeup(self) -> bool:
+        """Phase-2 handoff completion: open wakeup dispatch only after caller finalized SQLite run status."""
+        wake_cb: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None
+        wake_ctx: dict[str, Any] | None = None
+        with self._watch_lock:
+            if self._watch_state != "handoff_pending":
+                return self._watch_state in ("watching", "waking")
+            if self._closed or self._dirty or self._abort_event.is_set() or self._disconnected_event.is_set():
+                self._watch_state = "none"
+                self._watch_buffer.clear()
+                self._watch_context = None
+                self._watch_attach_event.set()
+                return False
+            self._watch_state = "watching"
+            if self._watch_buffer and self._on_async_wakeup is not None:
+                wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
+        if wake_cb is not None and wake_ctx is not None:
+            threading.Thread(
+                target=wake_cb,
+                args=(self, wake_ctx),
+                name="agy-async-wakeup",
+                daemon=True,
+            ).start()
+        return True
 
     def cancel_watch_mode(self) -> None:
         with self._watch_lock:
             self._watch_state = "none"
             self._watch_buffer.clear()
             self._watch_context = None
+            self._last_watch_reported_state = None
             self._watch_attach_event.set()
 
     def abort_watch_waking(self) -> None:
@@ -729,6 +792,7 @@ class AgySessionWorker:
                 self._watch_state = "none"
                 self._watch_buffer.clear()
                 self._watch_context = None
+                self._last_watch_reported_state = None
                 self._watch_attach_event.set()
 
     def _trigger_watch_wakeup_locked(
@@ -882,12 +946,13 @@ class AgySessionWorker:
             )
             self._disconnected_event.set()
             with self._watch_lock:
-                was_watching = self._watch_state in ("watching", "waking")
+                was_watching = self._watch_state in ("handoff_pending", "watching", "waking")
                 disc_ctx = dict(self._watch_context or {}) if was_watching else None
                 disc_cb = self._on_async_disconnect if was_watching else None
                 self._watch_state = "none"
                 self._watch_buffer.clear()
                 self._watch_context = None
+                self._last_watch_reported_state = None
                 self._watch_attach_event.set()
             # Wake any pending RPC callers and approvals on unexpected exit.
             self._wake_pending_rpcs("Agy ACP 连接已关闭")
@@ -948,11 +1013,12 @@ class AgySessionWorker:
         with self._watch_lock:
             turn = self.active_turn
             if turn is None:
-                if self._watch_state in ("watching", "waking") and update_kind in PROMPT_ACTIVITY_UPDATES:
+                if self._watch_state in ("handoff_pending", "watching", "waking") and update_kind in PROMPT_ACTIVITY_UPDATES:
                     if len(self._watch_buffer) >= _MAX_WATCH_BUFFER_FRAMES:
                         self._watch_buffer.pop(0)
                     self._watch_buffer.append(dict(update))
-                    wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
+                    if self._watch_state == "watching":
+                        wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
                 else:
                     return
         if turn is not None:
@@ -1655,6 +1721,7 @@ class AgySessionWorker:
         orchestrator_executor: str | None = None,
         on_turn_prepared: Callable[[dict[str, Any]], None] | None = None,
         on_usage_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        defer_watch_arm: bool = False,
     ) -> dict[str, Any]:
         """Execute a complete conversational/editing turn inside the persistent ACP session."""
         if self._abort_event.is_set() or self._closed:
@@ -1704,13 +1771,20 @@ class AgySessionWorker:
             on_event=on_event,
             approvals=self.approvals,
         )
+        preempted_watch_frames: list[dict[str, Any]] = []
         with self._watch_lock:
+            if self._watch_buffer:
+                preempted_watch_frames = list(self._watch_buffer)
             self._watch_state = "none"
             self._watch_context = None
             self._watch_buffer.clear()
+            self._last_watch_reported_state = None
             self._watch_attach_event.set()
             self.active_turn = turn
+        for buffered_upd in preempted_watch_frames:
+            self._deliver_update_to_turn(turn, buffered_upd)
         pending_watch_ctx: dict[str, Any] | None = None
+        final_subagent_state: str | None = None
         notices: list[str] = []
         effective_model = model
         try:
@@ -1839,7 +1913,29 @@ class AgySessionWorker:
                     with turn.event_lock:
                         turn.normalizer.clear_scheduled_waits(kind="schedule")
 
-            def _has_working_detached_children(d_state: DiskActivitySnapshot) -> bool:
+            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
+                _, send_recipients = turn.normalizer.collect_send_message_calls()
+                extra_awake = set(d_state.awakened_subagents)
+                for cid in send_recipients:
+                    if cid not in d_state.turn_reported_subagents:
+                        extra_awake.add(cid)
+                summary = self.subagent_tracker.snapshot(
+                    app_data_dir,
+                    acp_sid,
+                    extra_reported_senders=d_state.reported_subagents,
+                    extra_awakened_subagents=extra_awake,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                    force=True,
+                )
+                return summary if summary.has_live else None
+
+            def _has_working_detached_children(
+                d_state: DiskActivitySnapshot,
+                summary: SubagentDiskSummary | None = None,
+            ) -> bool:
+                if summary is not None and summary.has_busy:
+                    return True
                 sub_ids = turn.normalizer.collect_subagent_tool_ids()
                 if sub_ids and read_detached_children_at_work(
                     app_data_dir,
@@ -1863,27 +1959,11 @@ class AgySessionWorker:
                     )
                 )
 
-            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
-                _, send_recipients = turn.normalizer.collect_send_message_calls()
-                extra_awake = set(d_state.awakened_subagents)
-                for cid in send_recipients:
-                    if cid not in d_state.turn_reported_subagents:
-                        extra_awake.add(cid)
-                summary = summarize_session_subagents_on_disk(
-                    app_data_dir,
-                    acp_sid,
-                    extra_reported_senders=d_state.reported_subagents,
-                    extra_awakened_subagents=extra_awake,
-                    killed_subagents=d_state.killed_subagents,
-                    stop_before_step=d_state.subagent_stop_step,
-                )
-                return summary if summary.has_live else None
-
             def _disk_post_settle_state(
                 *,
                 propagate_loop1_progress: bool = False,
                 now_mono: float | None = None,
-            ) -> tuple[bool, bool, DiskActivitySnapshot]:
+            ) -> tuple[bool, bool, DiskActivitySnapshot, SubagentDiskSummary | None]:
                 nonlocal last_disk_poll, usage_dirty
                 d_state = disk_tracker.poll()
                 _sync_disk_timer_clear(d_state)
@@ -1894,9 +1974,10 @@ class AgySessionWorker:
                         turn.touch_progress()
                         turn.last_activity = prog_now
                         usage_dirty = True
-                child_working = _has_working_detached_children(d_state)
+                summary = _current_subagent_summary(d_state)
+                child_working = _has_working_detached_children(d_state, summary)
                 pending_reply = has_pending_reply_on_disk(app_data_dir, acp_sid)
-                return child_working, pending_reply, d_state
+                return child_working, pending_reply, d_state, summary
 
             self._dispatch_prompt(turn, acp_sid, blocks)
 
@@ -2019,8 +2100,8 @@ class AgySessionWorker:
                             turn.touch_progress()
                             turn.last_activity = now_mono
                             usage_dirty = True
-                        disk_child_working = _has_working_detached_children(disk_state)
-                        subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+                        subagent_summary = _current_subagent_summary(disk_state)
+                        disk_child_working = _has_working_detached_children(disk_state, subagent_summary)
                     has_bg_wait = (
                         turn.inactivity_paused()
                         or disk_state.has_running_tasks
@@ -2055,7 +2136,8 @@ class AgySessionWorker:
                         )
                         continue
                     _close_wait_heartbeat_if_active(turn)
-                    if disk_state.terminal_reply_observed and turn.current_approval() is None:
+                    allow_loop1_disk_settle = not _supports_native_subagent_prompt_hold(self.init_result, self.version)
+                    if allow_loop1_disk_settle and disk_state.terminal_reply_observed and turn.current_approval() is None:
                         quiet_since_last = now_mono - max(turn.last_acp_activity, turn.last_progress_at)
                         if (
                             quiet_since_last >= LOOP1_DISK_SETTLE_GRACE
@@ -2071,7 +2153,7 @@ class AgySessionWorker:
                                 and not turn.normalizer.has_active_scheduled_wait(now_mono)
                             ):
                                 last_post_settle_probe = now_mono
-                                disk_child_working, disk_pending_reply, fresh_disk = _disk_post_settle_state(
+                                disk_child_working, disk_pending_reply, fresh_disk, subagent_summary = _disk_post_settle_state(
                                     propagate_loop1_progress=True,
                                     now_mono=now_mono,
                                 )
@@ -2140,8 +2222,7 @@ class AgySessionWorker:
                         continue
                     break
 
-                disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
-                subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+                disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                 has_disk_bg = disk_child_working or disk_state.has_running_tasks
                 if not turn.has_post_settle_work() and not has_disk_bg and not disk_pending_reply:
                     break
@@ -2184,8 +2265,7 @@ class AgySessionWorker:
 
                     disk_progressed = False
                     if now_mono - last_disk_check >= 0.4:
-                        disk_child_working, disk_pending_reply, disk_state = _disk_post_settle_state()
-                        subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+                        disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                         if disk_pending_reply:
                             turn.normalizer.reply_open = True
                         disk_progressed = disk_state.progressed
@@ -2358,7 +2438,12 @@ class AgySessionWorker:
 
             if turn.cancelled and not ev.is_set():
                 if not turn.force_cancelled and not self._abort_event.is_set():
-                    grace_deadline = time.monotonic() + CANCEL_GRACE_TIMEOUT
+                    cancel_grace = (
+                        CANCEL_SUBAGENT_GRACE_TIMEOUT
+                        if ((subagent_summary is not None and subagent_summary.has_live) or disk_child_working)
+                        else CANCEL_GRACE_TIMEOUT
+                    )
+                    grace_deadline = time.monotonic() + cancel_grace
                     while not ev.is_set() and not turn.force_cancelled and not self._abort_event.is_set():
                         rem = grace_deadline - time.monotonic()
                         if rem <= 0:
@@ -2542,12 +2627,15 @@ class AgySessionWorker:
                     and not self._closed
                     and not self._disconnected_event.is_set()
                 ):
-                    self._watch_state = "watching"
+                    self._watch_state = "handoff_pending" if defer_watch_arm else "watching"
                     self._watch_context = pending_watch_ctx
                     self._watch_buffer.clear()
                     self._watch_entered_at = time.monotonic()
+                    self._last_watch_reported_state = final_subagent_state
                     self._watch_attach_event.clear()
-                    _append_log(f"enter background watch session={self.session_id} acp_sid={acp_sid}")
+                    _append_log(
+                        f"enter background watch ({self._watch_state}) session={self.session_id} acp_sid={acp_sid}"
+                    )
             turn.done_event.set()
             self.last_used = time.monotonic()
             cancelled_or_aborted = turn.cancelled or self._abort_event.is_set()
@@ -2584,6 +2672,7 @@ class AgySessionWorker:
         orchestrator_executor: str | None = None,
         on_turn_prepared: Callable[[dict[str, Any]], None] | None = None,
         on_usage_snapshot: Callable[[dict[str, Any]], None] | None = None,
+        defer_watch_arm: bool = False,
     ) -> dict[str, Any]:
         """Attach to an async subagent wakeup stream on a live worker without sending `session/prompt`."""
         acp_sid = self.acp_session_id or ""
@@ -2627,6 +2716,7 @@ class AgySessionWorker:
             self._watch_attach_event.set()
 
         pending_watch_ctx: dict[str, Any] | None = None
+        final_subagent_state: str | None = None
         notices: list[str] = []
         eff_planner = orchestrator_planner
         eff_executor = orchestrator_executor
@@ -2657,7 +2747,29 @@ class AgySessionWorker:
                     with turn.event_lock:
                         turn.normalizer.clear_scheduled_waits(kind="schedule")
 
-            def _has_working_detached_children(d_state: DiskActivitySnapshot) -> bool:
+            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
+                _, send_recipients = turn.normalizer.collect_send_message_calls()
+                extra_awake = set(d_state.awakened_subagents)
+                for cid in send_recipients:
+                    if cid not in d_state.turn_reported_subagents:
+                        extra_awake.add(cid)
+                summary = self.subagent_tracker.snapshot(
+                    app_data_dir,
+                    acp_sid,
+                    force=True,
+                    extra_reported_senders=d_state.reported_subagents,
+                    extra_awakened_subagents=extra_awake,
+                    killed_subagents=d_state.killed_subagents,
+                    stop_before_step=d_state.subagent_stop_step,
+                )
+                return summary if summary.has_live else None
+
+            def _has_working_detached_children(
+                d_state: DiskActivitySnapshot,
+                summary: SubagentDiskSummary | None = None,
+            ) -> bool:
+                if summary is not None and summary.has_busy:
+                    return True
                 sub_ids = turn.normalizer.collect_subagent_tool_ids()
                 if sub_ids and read_detached_children_at_work(
                     app_data_dir,
@@ -2681,26 +2793,16 @@ class AgySessionWorker:
                     )
                 )
 
-            def _current_subagent_summary(d_state: DiskActivitySnapshot) -> SubagentDiskSummary | None:
-                _, send_recipients = turn.normalizer.collect_send_message_calls()
-                extra_awake = set(d_state.awakened_subagents)
-                for cid in send_recipients:
-                    if cid not in d_state.turn_reported_subagents:
-                        extra_awake.add(cid)
-                summary = summarize_session_subagents_on_disk(
-                    app_data_dir,
-                    acp_sid,
-                    extra_reported_senders=d_state.reported_subagents,
-                    extra_awakened_subagents=extra_awake,
-                    killed_subagents=d_state.killed_subagents,
-                    stop_before_step=d_state.subagent_stop_step,
-                )
-                return summary if summary.has_live else None
-
-            def _disk_state_snapshot() -> tuple[bool, bool, DiskActivitySnapshot]:
+            def _disk_state_snapshot() -> tuple[bool, bool, DiskActivitySnapshot, SubagentDiskSummary | None]:
                 d_state = disk_tracker.poll()
                 _sync_disk_timer_clear(d_state)
-                return _has_working_detached_children(d_state), has_pending_reply_on_disk(app_data_dir, acp_sid), d_state
+                summary = _current_subagent_summary(d_state)
+                return (
+                    _has_working_detached_children(d_state, summary),
+                    has_pending_reply_on_disk(app_data_dir, acp_sid),
+                    d_state,
+                    summary,
+                )
 
             for upd in buffered:
                 self._deliver_update_to_turn(turn, upd)
@@ -2779,8 +2881,7 @@ class AgySessionWorker:
             last_heartbeat = turn.last_progress_at
             handoff_to_background = False
             disconnected_during_hold = False
-            disk_child_working, disk_pending_reply, disk_state = _disk_state_snapshot()
-            subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+            disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
             else_entered_at: float | None = None
             else_acp_activity = turn.last_acp_activity
             bg_handoff_since: float | None = None
@@ -2796,15 +2897,37 @@ class AgySessionWorker:
             ):
                 req_id, ev, _, seq_now = turn.current_prompt_state()
                 if seq_now > steered_req_seq and ev is not None:
-                    # User steered mid-continuation; wait for steered prompt RPC to settle.
+                    # User steered mid-continuation; wait for steered prompt RPC to settle with bounded inactivity guard.
                     steered_req_seq = seq_now
                     turn.normalizer.prompt_settled = False
-                    while not ev.is_set() and not turn.cancelled and not self._abort_event.is_set() and not self._disconnected_event.is_set():
+                    turn.touch()
+                    steer_wall_gap = time.time() - time.monotonic()
+                    steer_timed_out = False
+                    while (
+                        not ev.is_set()
+                        and not turn.cancelled
+                        and not self._abort_event.is_set()
+                        and not self._disconnected_event.is_set()
+                    ):
+                        now_m = time.monotonic()
+                        cur_g = time.time() - now_m
+                        if abs(cur_g - steer_wall_gap) > HOST_SLEEP_TOLERANCE:
+                            turn.touch()
+                        steer_wall_gap = cur_g
+                        if turn.approvals.has_pending() or turn.inactivity_paused():
+                            turn.touch()
+                        elif (now_m - turn.last_activity) >= INACTIVITY_TIMEOUT:
+                            steer_timed_out = True
+                            self._dirty = True
+                            notices.append("插话等待响应超时，已结束本轮续跑")
+                            break
                         turn.wake_event.clear()
                         if ev.is_set() or turn.cancelled or self._abort_event.is_set():
                             break
                         turn.wake_event.wait(0.25)
                     turn.normalizer.prompt_settled = True
+                    if steer_timed_out:
+                        break
                     disk_tracker.reset_terminal_reply()
                     turn.touch_progress()
                     else_entered_at = None
@@ -2820,8 +2943,7 @@ class AgySessionWorker:
 
                 disk_progressed = False
                 if now_mono - last_disk_check >= 0.4:
-                    disk_child_working, disk_pending_reply, disk_state = _disk_state_snapshot()
-                    subagent_summary = _current_subagent_summary(disk_state) if disk_child_working else None
+                    disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
                     if disk_pending_reply:
                         turn.normalizer.reply_open = True
                     disk_progressed = disk_state.progressed
@@ -2995,13 +3117,33 @@ class AgySessionWorker:
                     and not self._closed
                     and not self._disconnected_event.is_set()
                 ):
-                    self._watch_state = "watching"
+                    self._watch_state = "handoff_pending" if defer_watch_arm else "watching"
                     self._watch_context = pending_watch_ctx
                     self._watch_buffer.clear()
                     self._watch_entered_at = time.monotonic()
+                    self._last_watch_reported_state = final_subagent_state
                     self._watch_attach_event.clear()
+                    _append_log(
+                        f"re-enter background watch ({self._watch_state}) session={self.session_id} acp_sid={acp_sid}"
+                    )
             turn.done_event.set()
             self.last_used = time.monotonic()
+            cancelled_or_aborted = turn.cancelled or self._abort_event.is_set()
+            if cancelled_or_aborted:
+                profile_id = self.profile_id
+
+                def _sync_creds_bg() -> None:
+                    try:
+                        agy_profile.sync_workspace_credentials_to_vault(profile_id)
+                    except Exception:
+                        log.debug("Failed syncing workspace credentials after cancelled continuation", exc_info=True)
+
+                threading.Thread(target=_sync_creds_bg, name="agy-cred-sync", daemon=True).start()
+            else:
+                try:
+                    agy_profile.sync_workspace_credentials_to_vault(self.profile_id)
+                except Exception:
+                    log.debug("Failed syncing workspace credentials after continuation", exc_info=True)
             if self._dirty or self._abort_event.is_set():
                 self._retire(force=True)
 
@@ -3175,7 +3317,7 @@ class AgySessionWorker:
         else:
             state = "stopped"
         sub_info = _serialize_subagent_summary(
-            summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), self.acp_session_id)
+            self.subagent_tracker.snapshot(agy_profile.workspace_app_data_dir(), self.acp_session_id)
             if (proc_alive and not self._closed and not self._dirty and isinstance(self.acp_session_id, str) and self.acp_session_id)
             else None
         )
@@ -3218,6 +3360,7 @@ class AgyRuntimeManager:
         self._async_wakeup_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._async_disconnect_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._approval_changed_handlers: dict[str, Callable[[AgySessionWorker], None]] = {}
+        self._watch_state_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
         self._lifecycle_lock = threading.Lock()
@@ -3379,9 +3522,12 @@ class AgyRuntimeManager:
     def _stop_or_restart(self, *, restart: bool, force: bool = False) -> AntiDaemonStatus:
         with self._lifecycle_lock:
             with self._lock:
-                # Include registered runs that have not entered worker.run yet.
-                if self._active_turns and not force:
-                    raise AgyProfileError(409, "当前有正在运行的 Anti 任务，请先停止或等待任务结束")
+                # Include registered runs, background watchers, pending approvals, and busy subagents.
+                if not force and self._has_protected_workers_locked() is not None:
+                    raise AgyProfileError(
+                        409,
+                        "当前有正在运行的 Anti 任务、后台子代理或待审批项，请先停止或等待任务结束",
+                    )
                 active_workers = list(dict.fromkeys(self._active_turns.values())) if force else []
                 self._draining_workers = True
                 workers = self._detach_workers_locked(list(self._workers))
@@ -3460,6 +3606,41 @@ class AgyRuntimeManager:
         if first_error is not None:
             raise first_error
 
+    def _worker_protection_reason(self, worker: Any, *, refresh_disk: bool = False) -> str | None:
+        if worker in self._active_turns.values() or getattr(worker, "active_turn", None) is not None:
+            return "active_turn"
+        fn = getattr(worker, "protection_reason", None)
+        if callable(fn):
+            try:
+                reason = fn(refresh_disk=refresh_disk)
+            except TypeError:
+                reason = fn()
+            return str(reason) if reason else None
+        if getattr(worker, "_closed", False) or getattr(worker, "_dirty", False):
+            return None
+        if getattr(worker, "is_background_watching", lambda: False)():
+            return "background_watching"
+        approvals = getattr(worker, "approvals", None)
+        if approvals is not None and getattr(approvals, "has_pending", lambda: False)():
+            return "pending_approval"
+        if refresh_disk:
+            _, has_busy = self._worker_subagent_state(worker)
+            if has_busy:
+                return "subagent_working"
+        return None
+
+    def _has_protected_workers_locked(self, *, profile_id: str | None = None) -> str | None:
+        for worker in self._active_turns.values():
+            if profile_id is None or getattr(worker, "profile_id", None) == profile_id:
+                return "active_turn"
+        for key, worker in self._workers.items():
+            if profile_id is not None and key[1] != profile_id:
+                continue
+            reason = self._worker_protection_reason(worker, refresh_disk=False)
+            if reason is not None:
+                return reason
+        return None
+
     def _worker_subagent_state(self, worker: Any) -> tuple[bool, bool]:
         acp_sid = getattr(worker, "acp_session_id", None)
         if (
@@ -3469,51 +3650,98 @@ class AgyRuntimeManager:
             or getattr(worker, "_dirty", False)
         ):
             return (False, False)
+        tracker = getattr(worker, "subagent_tracker", None)
+        if tracker is not None:
+            summary = tracker.snapshot(agy_profile.workspace_app_data_dir(), acp_sid)
+            return (summary.has_live, summary.has_busy)
         return inspect_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
 
-    def _evict_excess_idle_keys_locked(
+    def _evict_excess_idle_workers(
         self,
         *,
         exclude: set[tuple[str, str, str]] | None = None,
-    ) -> list[tuple[str, str, str]]:
+    ) -> int:
+        """Evict excess idle workers above _max_idle_workers while doing disk subagent checks outside self._lock."""
         protected = exclude or set()
-        registered = set(self._active_turns.values())
-        idle = [
-            (worker.last_used, key)
-            for key, worker in self._workers.items()
-            if key not in protected
-            and worker not in registered
-            and worker.active_turn is None
-            and not worker._closed
-            and not getattr(worker, "is_background_watching", lambda: False)()
-            and not getattr(worker.approvals, "has_pending", lambda: False)()
-            and not any(self._worker_subagent_state(worker))
-        ]
-        if len(idle) <= self._max_idle_workers:
-            return []
-        idle.sort(key=lambda item: item[0])
-        overflow = len(idle) - self._max_idle_workers
-        return [key for _, key in idle[:overflow]]
+        with self._lock:
+            candidates: list[tuple[tuple[str, str, str], Any]] = []
+            for key, worker in self._workers.items():
+                if key in protected or getattr(worker, "_closed", False):
+                    continue
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
+                    continue
+                candidates.append((key, worker))
+        if len(candidates) <= self._max_idle_workers:
+            return 0
+        # Perform disk subagent inspection OUTSIDE self._lock.
+        disk_has_live: dict[tuple[str, str, str], bool] = {}
+        for key, worker in candidates:
+            try:
+                has_live, has_busy = self._worker_subagent_state(worker)
+                disk_has_live[key] = bool(has_live or has_busy)
+            except Exception:
+                disk_has_live[key] = False
+        with self._lock:
+            idle: list[tuple[float, tuple[str, str, str]]] = []
+            for key, worker in candidates:
+                if self._workers.get(key) is not worker or getattr(worker, "_closed", False):
+                    continue
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
+                    continue
+                if disk_has_live.get(key, False):
+                    continue
+                idle.append((worker.last_used, key))
+            if len(idle) <= self._max_idle_workers:
+                return 0
+            idle.sort(key=lambda item: item[0])
+            overflow = len(idle) - self._max_idle_workers
+            evicted = self._detach_workers_locked([key for _, key in idle[:overflow]])
+        if evicted:
+            self._close_detached(evicted)
+        return len(evicted)
 
     def reap_idle_workers(self, *, now: float | None = None) -> int:
-        """Close idle ACP child workers exceeding IDLE_SESSION_TTL or MAX_IDLE_WORKERS."""
+        """Close idle ACP child workers exceeding IDLE_SESSION_TTL or MAX_IDLE_WORKERS without disk I/O under lock."""
         current = time.monotonic() if now is None else now
         with self._lock:
             self._prune_retiring_locked()
-            registered = set(self._active_turns.values())
-            stale_keys: list[tuple[str, str, str]] = []
-            remaining_idle: list[tuple[float, tuple[str, str, str]]] = []
+            candidates: list[tuple[tuple[str, str, str], Any]] = []
+            closed_keys: list[tuple[str, str, str]] = []
             for key, worker in self._workers.items():
-                if worker in registered or worker.active_turn is not None:
+                if worker in self._active_turns.values() or getattr(worker, "active_turn", None) is not None:
                     continue
-                if worker._closed:
+                if getattr(worker, "_closed", False):
+                    closed_keys.append(key)
+                    continue
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
+                    continue
+                candidates.append((key, worker))
+
+        # Inspect disk subagent state OUTSIDE self._lock so slow filesystems never stall API requests.
+        disk_states: dict[tuple[str, str, str], tuple[bool, bool]] = {}
+        for key, worker in candidates:
+            try:
+                disk_states[key] = self._worker_subagent_state(worker)
+            except Exception:
+                disk_states[key] = (False, False)
+
+        with self._lock:
+            self._prune_retiring_locked()
+            stale_keys: list[tuple[str, str, str]] = []
+            seen_stale: set[tuple[str, str, str]] = set()
+            for key in closed_keys:
+                w = self._workers.get(key)
+                if w is not None and getattr(w, "_closed", False) and w not in self._active_turns.values() and getattr(w, "active_turn", None) is None:
                     stale_keys.append(key)
+                    seen_stale.add(key)
+
+            remaining_idle: list[tuple[float, tuple[str, str, str]]] = []
+            for key, worker in candidates:
+                if key in seen_stale or self._workers.get(key) is not worker:
                     continue
-                if getattr(worker, "is_background_watching", lambda: False)():
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
                     continue
-                if getattr(worker.approvals, "has_pending", lambda: False)():
-                    continue
-                has_live_sub, has_busy_sub = self._worker_subagent_state(worker)
+                has_live_sub, has_busy_sub = disk_states.get(key, (False, False))
                 if has_busy_sub:
                     continue
                 effective_ttl = (
@@ -3523,20 +3751,114 @@ class AgyRuntimeManager:
                 )
                 if effective_ttl > 0 and (current - worker.last_used) >= effective_ttl:
                     stale_keys.append(key)
+                    seen_stale.add(key)
                 elif not has_live_sub:
                     remaining_idle.append((worker.last_used, key))
             if len(remaining_idle) > self._max_idle_workers:
                 remaining_idle.sort(key=lambda item: item[0])
                 overflow = len(remaining_idle) - self._max_idle_workers
-                stale_keys.extend(key for _, key in remaining_idle[:overflow])
+                stale_keys.extend(key for _, key in remaining_idle[:overflow] if key not in seen_stale)
             stale = self._detach_workers_locked(stale_keys)
         self._close_detached(stale)
         if stale:
             _append_log(f"Reaped {len(stale)} idle Agy ACP worker(s)")
         return len(stale)
 
+    def patrol_background_watchers(self, *, now: float | None = None) -> int:
+        """Patrol background-watching workers outside self._lock to surface state changes and exit orphaned watches."""
+        current = time.monotonic() if now is None else now
+        watchers: list[tuple[str, Any]] = []
+        with self._lock:
+            for (w_db, _, _), worker in list(self._workers.items()):
+                if (
+                    getattr(worker, "_closed", False)
+                    or getattr(worker, "_dirty", False)
+                    or getattr(worker, "active_turn", None) is not None
+                ):
+                    continue
+                watch_lock = getattr(worker, "_watch_lock", None)
+                if watch_lock is None:
+                    continue
+                with watch_lock:
+                    if getattr(worker, "_watch_state", "none") == "watching":
+                        watchers.append((w_db, worker))
+        if not watchers:
+            return 0
+
+        app_data_dir = agy_profile.workspace_app_data_dir()
+        transitions = 0
+        for db_key, worker in watchers:
+            acp_sid = getattr(worker, "acp_session_id", None)
+            if not isinstance(acp_sid, str) or not acp_sid:
+                continue
+            tracker = getattr(worker, "subagent_tracker", None)
+            if tracker is not None:
+                summary = tracker.snapshot(app_data_dir, acp_sid, force=True)
+            else:
+                summary = summarize_session_subagents_on_disk(app_data_dir, acp_sid)
+            sub_info = _serialize_subagent_summary(summary if summary.has_live else None)
+            approvals = getattr(worker, "approvals", None)
+            has_pending_approval = bool(approvals is not None and approvals.has_pending())
+            entered_at = float(getattr(worker, "_watch_entered_at", current) or current)
+            elapsed = max(0.0, current - entered_at)
+
+            if (
+                not summary.has_busy
+                and not has_pending_approval
+                and elapsed >= WATCH_ORPHAN_EXIT_GRACE
+                and not has_pending_reply_on_disk(app_data_dir, acp_sid)
+            ):
+                exited = False
+                with worker._watch_lock:
+                    if (
+                        worker._watch_state == "watching"
+                        and not worker._watch_buffer
+                        and worker.active_turn is None
+                    ):
+                        worker._watch_state = "none"
+                        worker._watch_context = None
+                        worker._last_watch_reported_state = None
+                        worker._watch_attach_event.set()
+                        exited = True
+                if exited:
+                    _append_log(
+                        f"background watch orphan exit session={worker.session_id} acp_sid={acp_sid} "
+                        f"elapsed={elapsed:.1f}s"
+                    )
+                    self._dispatch_watch_state_changed(
+                        db_key,
+                        worker,
+                        {**sub_info, "background_watching": False, "orphan_exited": True},
+                    )
+                    transitions += 1
+                continue
+
+            new_state = summary.state if summary.has_live else "none"
+            prev_state = getattr(worker, "_last_watch_reported_state", None)
+            if new_state != prev_state:
+                worker._last_watch_reported_state = new_state
+                self._dispatch_watch_state_changed(
+                    db_key,
+                    worker,
+                    {**sub_info, "background_watching": True, "orphan_exited": False},
+                )
+                transitions += 1
+        return transitions
+
     def _reaper_loop(self) -> None:
-        while not self._shutdown_event.wait(self._reaper_interval):
+        while True:
+            with self._lock:
+                has_watching = any(
+                    getattr(w, "is_background_watching", lambda: False)()
+                    for w in self._workers.values()
+                )
+            wait_sec = min(WATCH_PATROL_INTERVAL, self._reaper_interval) if has_watching else self._reaper_interval
+            if self._shutdown_event.wait(wait_sec):
+                return
+            try:
+                self.patrol_background_watchers()
+            except Exception:
+                log.debug("Agy background watch patrol failed", exc_info=True)
             try:
                 self.reap_idle_workers()
             except Exception:
@@ -3606,7 +3928,7 @@ class AgyRuntimeManager:
                 if agy_storage_gc.is_scheduled_gc_due():
                     with self._lock:
                         busy = (
-                            self._active_turn_count() > 0
+                            self._has_protected_workers_locked() is not None
                             or self._switching_profile
                             or self._draining_workers
                         )
@@ -3866,11 +4188,14 @@ class AgyRuntimeManager:
                             if db_key in self._approval_changed_handlers
                             else None
                         ),
+                        on_watch_state_changed=(
+                            (lambda w, info, key_db=db_key: self._dispatch_watch_state_changed(key_db, w, info))
+                            if db_key in self._watch_state_handlers
+                            else None
+                        ),
                     )
                     self._workers[key] = worker
                     self._ensure_reaper_locked()
-                    evict_keys = self._evict_excess_idle_keys_locked(exclude={key})
-                    evicted = self._detach_workers_locked(evict_keys) if evict_keys else []
                     break
                 if (
                     worker.workspace == workspace
@@ -3882,24 +4207,19 @@ class AgyRuntimeManager:
                 ):
                     worker.last_used = time.monotonic()
                     return worker
-                if (
-                    worker in self._active_turns.values()
-                    or worker.active_turn is not None
-                    or getattr(worker, "is_background_watching", lambda: False)()
-                    or getattr(worker.approvals, "has_pending", lambda: False)()
-                ):
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
                     raise AgyProfileError(
                         409,
                         "当前会话仍有活跃任务、后台子代理或待审批项，无法切换进程权限边界，请等待完成或先停止。",
                     )
                 detached = self._detach_workers_locked([key])
             self._close_detached(detached)
-        if evicted:
-            try:
-                self._close_detached(evicted)
-                _append_log(f"Evicted {len(evicted)} excess idle Agy ACP worker(s)")
-            except Exception:
-                log.debug("Failed closing evicted idle Agy ACP worker(s)", exc_info=True)
+        try:
+            evicted_count = self._evict_excess_idle_workers(exclude={key})
+            if evicted_count:
+                _append_log(f"Evicted {evicted_count} excess idle Agy ACP worker(s)")
+        except Exception:
+            log.debug("Failed closing evicted idle Agy ACP worker(s)", exc_info=True)
         return worker
 
     def _record_models(self, profile_id: str, items: list[dict[str, Any]]) -> None:
@@ -4027,6 +4347,39 @@ class AgyRuntimeManager:
             except Exception:
                 log.debug("Approval changed handler failed for session %s", worker.session_id, exc_info=True)
 
+    def set_watch_state_handler(
+        self,
+        db_key: str,
+        handler: Callable[[AgySessionWorker, dict[str, Any]], None] | None,
+    ) -> None:
+        with self._lock:
+            if handler is None:
+                self._watch_state_handlers.pop(db_key, None)
+            else:
+                self._watch_state_handlers[db_key] = handler
+            for (w_db, _, _), worker in self._workers.items():
+                if w_db != db_key:
+                    continue
+                worker._on_watch_state_changed = (
+                    (lambda w, info, key_db=db_key: self._dispatch_watch_state_changed(key_db, w, info))
+                    if handler is not None
+                    else None
+                )
+
+    def _dispatch_watch_state_changed(
+        self,
+        db_key: str,
+        worker: AgySessionWorker,
+        info: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            handler = self._watch_state_handlers.get(db_key)
+        if handler is not None:
+            try:
+                handler(worker, info)
+            except Exception:
+                log.debug("Watch state handler failed for session %s", worker.session_id, exc_info=True)
+
     def _dispatch_async_disconnect(self, db_key: str, worker: AgySessionWorker, ctx: dict[str, Any]) -> None:
         with self._lock:
             handler = self._async_disconnect_handlers.get(db_key)
@@ -4037,12 +4390,14 @@ class AgyRuntimeManager:
                 log.debug("Async disconnect handler failed for session %s", worker.session_id, exc_info=True)
 
     def session_subagent_summary(self, db_key: str, session_id: str) -> dict[str, Any]:
+        target_worker: AgySessionWorker | None = None
         acp_sid: str | None = None
         watching = False
         with self._lock:
             for (w_db, _, w_sid), worker in self._workers.items():
                 if w_db == db_key and w_sid == session_id and worker.is_alive() and not worker._dirty:
                     watching = worker.is_background_watching()
+                    target_worker = worker
                     if isinstance(worker.acp_session_id, str) and worker.acp_session_id:
                         acp_sid = worker.acp_session_id
                         break
@@ -4050,9 +4405,13 @@ class AgyRuntimeManager:
             out = _serialize_subagent_summary(None)
             out["background_watching"] = watching
             return out
-        out = _serialize_subagent_summary(
-            summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
+        tracker = getattr(target_worker, "subagent_tracker", None) if target_worker is not None else None
+        summary = (
+            tracker.snapshot(agy_profile.workspace_app_data_dir(), acp_sid)
+            if tracker is not None
+            else summarize_session_subagents_on_disk(agy_profile.workspace_app_data_dir(), acp_sid)
         )
+        out = _serialize_subagent_summary(summary if summary.has_live else None)
         out["background_watching"] = watching
         return out
 
@@ -4224,17 +4583,17 @@ class AgyRuntimeManager:
     def close_session(self, db_key: str, session_id: str, *, force: bool = False) -> None:
         with self._lock:
             keys = [k for k in self._workers if k[0] == db_key and k[2] == session_id]
-            active_workers = [
+            protected_workers = [
                 self._workers[k]
                 for k in keys
-                if self._workers[k] in self._active_turns.values()
+                if self._worker_protection_reason(self._workers[k], refresh_disk=False) is not None
             ]
-            if active_workers and not force:
-                raise AgyProfileError(409, "当前有正在运行的任务，请先停止后再重连会话。")
+            if protected_workers and not force:
+                raise AgyProfileError(409, "当前有正在运行的任务、后台子代理或待审批项，请先停止后再重连会话。")
             workers = self._detach_workers_locked(keys)
         if force:
-            for active_worker in active_workers:
-                active_worker.force_abort("Agy 会话已强制重连")
+            for protected_worker in protected_workers:
+                protected_worker.force_abort("Agy 会话已强制重连")
         self._close_detached(workers, force=force)
 
     def steer_turn(
@@ -4649,9 +5008,8 @@ class AgyRuntimeManager:
     def _profile_change(self, profile_id: str):
         with self._lock:
             self._require_login_closed(profile_id)
-            if any(key[1] == profile_id and worker in self._active_turns.values()
-                   for key, worker in self._workers.items()):
-                raise AgyProfileError(409, "请先等待该 Agy 账号的任务结束")
+            if self._has_protected_workers_locked(profile_id=profile_id) is not None:
+                raise AgyProfileError(409, "请先等待该 Agy 账号的任务或后台子代理结束")
             self._changing_profiles.add(profile_id)
             workers = self._detach_workers_locked([k for k in self._workers if k[1] == profile_id])
         try:
@@ -4688,10 +5046,9 @@ class AgyRuntimeManager:
     ) -> dict[str, str | None]:
         saved = agy_profile.set_orchestrator_settings(profile_id, planner=planner, executor=executor)
         with self._lock:
-            registered = set(self._active_turns.values())
             idle_keys = [
                 k for k, w in self._workers.items()
-                if w not in registered and w.active_turn is None
+                if self._worker_protection_reason(w, refresh_disk=False) is None
             ]
             workers = self._detach_workers_locked(idle_keys)
         self._close_detached(workers)
@@ -4711,19 +5068,21 @@ class AgyRuntimeManager:
         target = (clean_planner, clean_executor)
         current = agy_profile.get_orchestrator_settings(profile_id)
         current_roles = (current.get("planner"), current.get("executor"))
-        changed = current_roles != target
-        if changed:
+        if current_roles != target:
             agy_profile.set_orchestrator_settings(profile_id, planner=clean_planner, executor=clean_executor)
+        target_key = (db_key, profile_id, session_id)
         with self._lock:
-            registered = set(self._active_turns.values())
-            stale_keys = [
-                k for k, w in self._workers.items()
-                if w not in registered
-                and w.active_turn is None
-                and getattr(w, "proc", None) is not None
-                and getattr(w, "loaded_orchestrator", None) != target
-                and (changed or (k[0] == db_key and k[1] == profile_id and k[2] == session_id))
-            ]
+            worker = self._workers.get(target_key)
+            stale_keys = (
+                [target_key]
+                if (
+                    worker is not None
+                    and self._worker_protection_reason(worker, refresh_disk=False) is None
+                    and getattr(worker, "proc", None) is not None
+                    and getattr(worker, "loaded_orchestrator", None) != target
+                )
+                else []
+            )
             workers = self._detach_workers_locked(stale_keys)
         self._close_detached(workers)
 
@@ -4739,8 +5098,8 @@ class AgyRuntimeManager:
             if active == profile_id:
                 return
             self._require_login_closed(active, profile_id)
-            if self._active_turns or any(w.active_turn is not None for w in self._workers.values()):
-                raise AgyProfileError(409, "当前有正在运行的任务，请等待结束或先停止后再切换账号")
+            if self._has_protected_workers_locked() is not None:
+                raise AgyProfileError(409, "当前有正在运行的任务、后台子代理或待审批项，请等待结束或先停止后再切换账号")
             self._switching_profile = True
             workers = self._detach_workers_locked(list(self._workers))
         try:
@@ -4807,7 +5166,7 @@ class AgyRuntimeManager:
         agy_profile.record_auth_state(profile_id, "authenticated")
         with self._lock:
             active, _ = agy_profile.snapshot()
-            can_activate = active == profile_id and self._active_turn_count() == 0
+            can_activate = active == profile_id and self._has_protected_workers_locked() is None
         if can_activate:
             agy_profile.activate_profile_in_workspace(profile_id, force_reload=True)
 
@@ -4821,8 +5180,8 @@ class AgyRuntimeManager:
             self._require_login_closed()
             self._require_login_closed(profile_id)
             self._require_profile_exited_locked(profile_id)
-            if self._active_turn_count() > 0:
-                raise AgyProfileError(409, "请等当前任务结束后再打开官方登录窗口")
+            if self._has_protected_workers_locked() is not None:
+                raise AgyProfileError(409, "请等当前任务或后台子代理结束后再打开官方登录窗口")
             executable = agy_profile.agy_executable()
             agy_profile.require_agy_proxy()
             agy_profile.clear_host_import_disabled(profile_id)
@@ -4858,8 +5217,8 @@ class AgyRuntimeManager:
             active, profiles = agy_profile.snapshot()
             if not any(p.id == profile_id for p in profiles):
                 raise AgyProfileError(404, "找不到 Agy 账号")
-            if active == profile_id and self._active_turn_count() > 0:
-                raise AgyProfileError(409, "请先等待当前任务结束后再重新登录当前账号")
+            if active == profile_id and self._has_protected_workers_locked(profile_id=profile_id) is not None:
+                raise AgyProfileError(409, "请先等待当前任务或后台子代理结束后再重新登录当前账号")
             self._require_login_closed()
             self._require_login_closed(profile_id)
             self._require_profile_exited_locked(profile_id)

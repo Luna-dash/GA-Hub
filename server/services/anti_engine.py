@@ -148,6 +148,9 @@ class AntiSessions:
         set_approval = getattr(self.runtime, "set_approval_changed_handler", None)
         if callable(set_approval):
             set_approval(str(self._db_key), self._handle_worker_approval_changed)
+        set_watch_state = getattr(self.runtime, "set_watch_state_handler", None)
+        if callable(set_watch_state):
+            set_watch_state(str(self._db_key), self._handle_worker_watch_state_changed)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -944,6 +947,7 @@ class AntiSessions:
                     })
 
         result: dict[str, Any] = {}
+        worker: Any | None = None
         registered = False
         eff_planner = orchestrator_planner
         eff_executor = orchestrator_executor
@@ -1135,20 +1139,27 @@ class AntiSessions:
                                             last_snapshot_usage = dict(usage_copy)
 
                             if continuation_worker is not None:
-                                result = worker.run_continuation_turn(
-                                    run_id=rid,
-                                    model=model,
-                                    effort=effort,
-                                    mode=mode,
-                                    permission_mode=permission_mode,
-                                    allowed_roots=allowed_roots,
-                                    on_event=on_event,
-                                    handoff_cursor=continuation_cursor,
-                                    orchestrator_planner=eff_planner,
-                                    orchestrator_executor=eff_executor,
-                                    on_turn_prepared=_on_turn_prepared,
-                                    on_usage_snapshot=_on_usage_snapshot,
-                                )
+                                cont_kwargs: dict[str, Any] = {
+                                    "run_id": rid,
+                                    "model": model,
+                                    "effort": effort,
+                                    "mode": mode,
+                                    "permission_mode": permission_mode,
+                                    "allowed_roots": allowed_roots,
+                                    "on_event": on_event,
+                                    "handoff_cursor": continuation_cursor,
+                                    "orchestrator_planner": eff_planner,
+                                    "orchestrator_executor": eff_executor,
+                                    "on_turn_prepared": _on_turn_prepared,
+                                    "on_usage_snapshot": _on_usage_snapshot,
+                                }
+                                try:
+                                    c_params = inspect.signature(worker.run_continuation_turn).parameters
+                                    if "defer_watch_arm" in c_params:
+                                        cont_kwargs["defer_watch_arm"] = True
+                                except (ValueError, TypeError):
+                                    pass
+                                result = worker.run_continuation_turn(**cont_kwargs)
                             else:
                                 try:
                                     params = inspect.signature(worker.run_turn).parameters
@@ -1163,6 +1174,8 @@ class AntiSessions:
                                         turn_kwargs["on_turn_prepared"] = _on_turn_prepared
                                     if "on_usage_snapshot" in params:
                                         turn_kwargs["on_usage_snapshot"] = _on_usage_snapshot
+                                    if "defer_watch_arm" in params:
+                                        turn_kwargs["defer_watch_arm"] = True
                                 except (ValueError, TypeError):
                                     pass
                                 result = worker.run_turn(**turn_kwargs)
@@ -1251,10 +1264,12 @@ class AntiSessions:
 
         finished_at = _now()
         updated = False
+        had_queued_at_finish = False
         session_title = ""
         outcome = _outcome_for_status(status)
         terminal_error = error if outcome == "failed" else None
         final_ledger_status = status
+        handoff_to_background = bool(result.get("handoff_to_background"))
         try:
             with self.connect() as db, db:
                 if thread_broken:
@@ -1305,7 +1320,30 @@ class AntiSessions:
                             (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
                         )
                 if updated:
-                    db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
+                    had_queued_at_finish = db.execute(
+                        "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
+                        (sid,),
+                    ).fetchone() is not None
+                    atomic_pause_reason: str | None = None
+                    if had_queued_at_finish:
+                        if handoff_to_background and status == "success":
+                            atomic_pause_reason = "正在等待后台子代理汇总结果，已暂缓自动发送排队消息"
+                        elif status != "success":
+                            if status == "cancelled":
+                                atomic_pause_reason = "上一轮任务已中止，已暂停自动发送排队消息"
+                            elif status == "rate_limited":
+                                atomic_pause_reason = "当前账号触发限流保护，已暂停自动发送排队消息"
+                            elif status == "timeout":
+                                atomic_pause_reason = "上一轮任务超时，已暂停自动发送排队消息"
+                            else:
+                                atomic_pause_reason = "上一轮任务未成功，已暂停自动发送排队消息"
+                    if atomic_pause_reason is not None:
+                        db.execute(
+                            "UPDATE sessions SET updated_at=?, queue_pause_reason=? WHERE id=?",
+                            (finished_at, atomic_pause_reason, sid),
+                        )
+                    else:
+                        db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                     session_title = str(title_row[0] or "") if title_row else ""
             if updated:
@@ -1322,7 +1360,18 @@ class AntiSessions:
                 self._live_events.pop(key, None)
             _EVENT_BUS.notify(key, finished=True)
 
-        handoff_to_background = bool(result.get("handoff_to_background"))
+        # Phase-2 two-phase handoff: arm watch wakeup ONLY after SQLite run status is committed.
+        if worker is not None:
+            if updated and handoff_to_background and status == "success":
+                arm_fn = getattr(worker, "arm_watch_wakeup", None)
+                if callable(arm_fn):
+                    handoff_to_background = bool(arm_fn())
+            else:
+                cancel_watch = getattr(worker, "cancel_watch_mode", None)
+                if callable(cancel_watch):
+                    cancel_watch()
+                handoff_to_background = False
+
         final_subagent_state = result.get("subagent_state") or ("working" if handoff_to_background else None)
         if updated:
             self._publish_anti_runtime({
@@ -1353,7 +1402,7 @@ class AntiSessions:
             eff_executor=eff_executor,
             cooldown_seconds=cooldown,
         )
-        if updated:
+        if updated and had_queued_at_finish:
             self._handle_queue_after_run(
                 sid,
                 status=status,
@@ -1462,6 +1511,31 @@ class AntiSessions:
             "pending_approval_count": len(pending),
             "pending_approvals": pending,
         })
+
+    def _handle_worker_watch_state_changed(self, worker: Any, info: dict[str, Any]) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid:
+            return
+        watching = bool(info.get("background_watching"))
+        orphan_exited = bool(info.get("orphan_exited"))
+        self._publish_anti_runtime({
+            "session_id": sid,
+            "status": "idle",
+            "run_id": None,
+            "updated_at": _now(),
+            "background_watching": watching,
+            "subagent_state": info.get("subagent_state") or "none",
+            "subagent_active_count": int(info.get("subagent_active_count") or 0),
+            "subagent_blocked_count": int(info.get("subagent_blocked_count") or 0),
+        })
+        if orphan_exited and not watching:
+            self._handle_queue_after_run(
+                sid,
+                status="success",
+                error=None,
+                fallback_profile_id=str(getattr(worker, "profile_id", None) or "default"),
+                handoff_to_background=False,
+            )
 
     def _handle_worker_async_disconnect(self, worker: Any, _ctx: dict[str, Any]) -> None:
         sid = str(getattr(worker, "session_id", "") or "")

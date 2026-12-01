@@ -5731,3 +5731,212 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
         w_perm.approvals.cancel_all()
         t1.join(timeout=1.0)
         t2.join(timeout=1.0)
+
+
+def test_phase2_native_1_5_20_subagent_hold_version_check():
+    assert agy_runtime._supports_native_subagent_prompt_hold({}, "1.5.20") is True
+    assert agy_runtime._supports_native_subagent_prompt_hold({}, "1.5.15") is True
+    assert agy_runtime._supports_native_subagent_prompt_hold({}, "1.5.14") is False
+    assert agy_runtime._supports_native_subagent_prompt_hold({"agentInfo": {"version": "1.5.20"}}, None) is True
+    assert agy_runtime._supports_native_subagent_prompt_hold({}, None) is False
+
+
+def test_phase2_multi_subagent_continuation_and_two_phase_handoff(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.20")
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_INLINE_SUBAGENT_GRACE", 0.05)
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    root_sid = "aaaa1111-1111-1111-1111-111111111111"
+    child_b = "bbbb2222-2222-2222-2222-222222222222"
+
+    # Subagent B is still actively working on disk while subagent A wakes up continuation turn.
+    sub_dir = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    (sub_dir / f"{child_b}.json").write_text(
+        json.dumps({"conversationId": child_b, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "WorkerB"}}),
+        encoding="utf-8",
+    )
+
+    wakeups: list[tuple[str, dict]] = []
+    wakeup_ev = threading.Event()
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-multi",
+        workspace=ws,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+        on_async_wakeup=lambda w, ctx: (wakeups.append((w.session_id, ctx)), wakeup_ev.set()),
+    )
+    worker.acp_session_id = root_sid
+    worker.proc = type("AliveProc", (), {"poll": lambda self: None})()
+
+    # Seed watch state with a frame from Subagent A waking up parent.
+    with worker._watch_lock:
+        worker._watch_state = "waking"
+        worker._watch_buffer = [
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Subagent A completed."},
+            }
+        ]
+
+    events: list[dict] = []
+    res = worker.run_continuation_turn(
+        run_id="r-cont-a",
+        model="gemini-3-flash",
+        effort="medium",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        allowed_roots=[ws],
+        on_event=events.append,
+        defer_watch_arm=True,
+    )
+    assert res["status"] == "success"
+    assert res["handoff_to_background"] is True
+    assert "Subagent A completed." in (res.get("answer") or "")
+    # Two-phase handoff: worker must be in handoff_pending (buffering, not waking prematurely).
+    assert worker._watch_state == "handoff_pending"
+    assert wakeups == []
+
+    # Subagent B frame arrives during SQLite commit gap -> buffered, NOT dropped or aborted!
+    worker._handle_session_update({
+        "sessionId": root_sid,
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Subagent B completed."},
+        },
+    })
+    assert wakeups == []
+    assert len(worker._watch_buffer) == 1
+
+    # Once SQLite commits and caller invokes arm_watch_wakeup(), wakeup fires immediately with buffered frame intact!
+    assert worker.arm_watch_wakeup() is True
+    assert wakeup_ev.wait(2.0)
+    assert len(wakeups) == 1
+    assert wakeups[0][0] == "s-multi"
+    assert len(worker._watch_buffer) == 1
+
+
+def test_phase2_protection_guards_and_patrol_background_watchers(tmp_path, monkeypatch):
+    import json
+    import time
+    from server.services import agy_storage_gc
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.20")
+    agy_profile.ensure_workspace_ready()
+    alt = agy_profile.add("Second Account")
+    app_dir = agy_profile.workspace_app_data_dir()
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    class StubProc:
+        def __init__(self, *, alive: bool = True):
+            self.pid = 0
+            self.stdin = None
+            self.stdout = None
+            self._alive = alive
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+    monkeypatch.setattr(agy_runtime.child_job, "terminate_tree", lambda pid: None)
+    monkeypatch.setattr(agy_runtime.child_job, "forget", lambda pid: None)
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    try:
+        w_watch = mgr.get_worker("db1", "default", "s-watch", ws)
+        w_watch.acp_session_id = "cccc3333-3333-3333-3333-333333333333"
+        w_watch.proc = StubProc(alive=True)
+        w_watch.loaded_orchestrator = ("old-p", "old-e")
+        with w_watch._watch_lock:
+            w_watch._watch_state = "watching"
+            w_watch._watch_entered_at = time.monotonic()
+            w_watch._last_watch_reported_state = "working"
+
+        w_other = mgr.get_worker("db1", "default", "s-other", ws)
+        w_other.proc = StubProc(alive=False)
+        w_other.loaded_orchestrator = ("old-p", "old-e")
+
+        # 1. All protected management operations must reject with 409 while w_watch is watching
+        with pytest.raises(agy_profile.AgyProfileError) as e_stop:
+            mgr.stop(force=False)
+        assert e_stop.value.status == 409
+
+        with pytest.raises(agy_profile.AgyProfileError) as e_close:
+            mgr.close_session("db1", "s-watch", force=False)
+        assert e_close.value.status == 409
+
+        with pytest.raises(agy_profile.AgyProfileError) as e_switch:
+            mgr.switch_profile(alt.id)
+        assert e_switch.value.status == 409
+
+        with pytest.raises(agy_profile.AgyProfileError) as e_clear:
+            mgr.clear_profile_credentials("default")
+        assert e_clear.value.status == 409
+
+        with pytest.raises(agy_profile.AgyProfileError) as e_code:
+            mgr.start_code_login("default")
+        assert e_code.value.status == 409
+
+        # 2. Storage GC must see protected watching worker as active_turns > 0
+        _, _, active_turns = agy_storage_gc._runtime_active_info(mgr)
+        assert active_turns >= 1
+
+        # 3. ensure_orchestrator_roles for s-other MUST NOT kill s-watch or unrelated workers
+        mgr.ensure_orchestrator_roles("db1", "default", "s-other", planner="new-p", executor="new-e")
+        assert ("db1", "default", "s-watch") in mgr._workers
+        assert ("db1", "default", "s-other") not in mgr._workers
+
+        # 4. patrol_background_watchers surfaces working -> blocked transition
+        watch_events: list[tuple[str, dict]] = []
+        mgr.set_watch_state_handler("db1", lambda w, info: watch_events.append((w.session_id, info)))
+
+        sub_dir = app_dir / "brain" / w_watch.acp_session_id / ".system_generated" / "subagents"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        child_cid = "dddd4444-4444-4444-4444-444444444444"
+        (sub_dir / f"{child_cid}.json").write_text(
+            json.dumps({"conversationId": child_cid, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "Approver"}}),
+            encoding="utf-8",
+        )
+        c_logs = app_dir / "brain" / child_cid / ".system_generated" / "logs"
+        c_logs.mkdir(parents=True, exist_ok=True)
+        (c_logs / "transcript.jsonl").write_text(
+            json.dumps({"step_index": 1, "type": "RUN_COMMAND", "status": "WAITING_FOR_USER"}) + "\n",
+            encoding="utf-8",
+        )
+
+        assert mgr.patrol_background_watchers() == 1
+        assert watch_events[-1][0] == "s-watch"
+        assert watch_events[-1][1]["subagent_state"] == "blocked"
+        assert watch_events[-1][1]["background_watching"] is True
+
+        # 5. Once child exits and grace elapses, patrol exits orphaned watch mode cleanly
+        (sub_dir / f"{child_cid}.json").write_text(
+            json.dumps({"conversationId": child_cid, "state": "SUBAGENT_STATE_COMPLETED", "spawnStepIndex": 1}),
+            encoding="utf-8",
+        )
+        w_watch._watch_entered_at = time.monotonic() - (agy_runtime.WATCH_ORPHAN_EXIT_GRACE + 5.0)
+        assert mgr.patrol_background_watchers() == 1
+        assert w_watch.is_background_watching() is False
+        assert watch_events[-1][1]["background_watching"] is False
+        assert watch_events[-1][1]["orphan_exited"] is True
+    finally:
+        mgr.shutdown()

@@ -1163,11 +1163,11 @@ class SessionUpdateNormalizer:
         return self.has_outliving_non_schedule_work() or self.has_active_scheduled_wait(now)
 
     def collect_subagent_tool_ids(self) -> list[str]:
-        """Return toolCallIds of non-MCP subagent launches observed during this turn."""
+        """Return toolCallIds of non-MCP subagent/workflow/swarm launches observed during this turn."""
         return [
             tid
             for tid, snap in self._tool_snapshots.items()
-            if _matches_builtin_tool(snap, ("invoke_subagent", "start_subagent"))
+            if _matches_builtin_tool(snap, ("invoke_subagent", "start_subagent", "run_workflow", "swarm"))
         ]
 
     def collect_send_message_calls(self) -> tuple[list[str], set[str]]:
@@ -3403,7 +3403,7 @@ def read_detached_children_at_work(
             if meta_cid is not None and meta_cid != root_session_id:
                 continue
             call = tool_meta.get("toolCall")
-            if isinstance(call, dict) and call.get("name") == "invoke_subagent":
+            if isinstance(call, dict) and call.get("name") in ("invoke_subagent", "start_subagent", "run_workflow", "swarm"):
                 call_id = call.get("id")
                 if isinstance(call_id, str) and call_id in target_ids:
                     at_work.append(call_id)

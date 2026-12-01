@@ -343,6 +343,24 @@ def _runtime_active_info(runtime: Any | None) -> tuple[set[str], set[str], int]:
             all_workers = list(workers_map.values()) + [
                 entry[0] for entry in retiring_map.values() if isinstance(entry, tuple) and entry
             ]
+            seen_turn_workers = {id(w) for w in turns_map.values() if getattr(w, "active_turn", None) is not None}
+            for worker in workers_map.values():
+                if id(worker) in seen_turn_workers:
+                    continue
+                prot_fn = getattr(worker, "protection_reason", None)
+                is_protected = False
+                if callable(prot_fn):
+                    try:
+                        is_protected = prot_fn(refresh_disk=False) is not None
+                    except TypeError:
+                        is_protected = prot_fn() is not None
+                else:
+                    is_protected = bool(
+                        getattr(worker, "is_background_watching", lambda: False)()
+                        or getattr(getattr(worker, "approvals", None), "has_pending", lambda: False)()
+                    )
+                if is_protected:
+                    active_turns += 1
             for worker in all_workers:
                 sid = getattr(worker, "session_id", None)
                 acp_sid = getattr(worker, "acp_session_id", None)

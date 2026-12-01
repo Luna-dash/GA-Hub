@@ -2172,3 +2172,63 @@ def test_approval_broker_concurrent_fifo_queue_no_overwrite():
     assert broker.decide(p1.id, "allow") is True
     assert p1.event.is_set() and p1.decision == "allow"
     assert broker.has_pending() is False
+
+
+def test_phase2_recursive_grandchild_blocked_and_active_progress_transcript(tmp_path):
+    import json
+    from server.services import agy_subagent_tracker as tracker_mod
+
+    app_dir = tmp_path / "app"
+    root_sid = "11111111-1111-1111-1111-111111111111"
+    child_a = "22222222-2222-2222-2222-222222222222"
+    grandchild_g = "33333333-3333-3333-3333-333333333333"
+    child_b = "44444444-4444-4444-4444-444444444444"
+
+    # Root spawned child_a and child_b; both sent an early progress message to root.
+    root_sub = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    root_sub.mkdir(parents=True, exist_ok=True)
+    (root_sub / f"{child_a}.json").write_text(
+        json.dumps({"conversationId": child_a, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "Lead"}}),
+        encoding="utf-8",
+    )
+    (root_sub / f"{child_b}.json").write_text(
+        json.dumps({"conversationId": child_b, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 2, "subagentDescriptor": {"role": "Runner"}}),
+        encoding="utf-8",
+    )
+    root_logs = app_dir / "brain" / root_sid / ".system_generated" / "logs"
+    root_logs.mkdir(parents=True, exist_ok=True)
+    (root_logs / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 5, "type": "USER_INPUT", "user_input": f"<MESSAGE sender=\"{child_a}\">started</MESSAGE>"}) + "\n"
+        + json.dumps({"step_index": 6, "type": "USER_INPUT", "user_input": f"<MESSAGE sender=\"{child_b}\">progress</MESSAGE>"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # child_a spawned grandchild_g which is WAITING_FOR_USER.
+    a_sub = app_dir / "brain" / child_a / ".system_generated" / "subagents"
+    a_sub.mkdir(parents=True, exist_ok=True)
+    (a_sub / f"{grandchild_g}.json").write_text(
+        json.dumps({"conversationId": grandchild_g, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "DeepWorker"}}),
+        encoding="utf-8",
+    )
+    g_logs = app_dir / "brain" / grandchild_g / ".system_generated" / "logs"
+    g_logs.mkdir(parents=True, exist_ok=True)
+    (g_logs / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 1, "type": "RUN_COMMAND", "status": "WAITING_FOR_USER"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # child_b sent progress to root earlier, but its own transcript tail is still RUNNING.
+    b_logs = app_dir / "brain" / child_b / ".system_generated" / "logs"
+    b_logs.mkdir(parents=True, exist_ok=True)
+    (b_logs / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command"}]}) + "\n",
+        encoding="utf-8",
+    )
+
+    summary = tracker_mod.summarize_descendant_subagents_on_disk(app_dir, root_sid)
+    assert summary.state == "blocked"
+    assert summary.blocked_count == 1
+    assert summary.working_count >= 1
+    assert summary.has_busy is True
+    assert "DeepWorker" in [it.role for it in summary.items if it.state == "blocked"]
+    assert "Runner" in [it.role for it in summary.items if it.state == "working"]
