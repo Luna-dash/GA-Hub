@@ -153,6 +153,9 @@ class AntiSessions:
         set_watch_state = getattr(self.runtime, "set_watch_state_handler", None)
         if callable(set_watch_state):
             set_watch_state(str(self._db_key), self._handle_worker_watch_state_changed)
+        set_session_title = getattr(self.runtime, "set_session_title_handler", None)
+        if callable(set_session_title):
+            set_session_title(str(self._db_key), self._handle_worker_session_title)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -162,7 +165,8 @@ class AntiSessions:
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, workspace TEXT NOT NULL,
                 title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
                 queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT,
-                task_steps_json TEXT, task_focus TEXT, context_used INTEGER, context_size INTEGER
+                task_steps_json TEXT, task_focus TEXT, context_used INTEGER, context_size INTEGER,
+                title_manual INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS profile_conversations (
                 session_id TEXT NOT NULL, profile_id TEXT NOT NULL, conversation TEXT NOT NULL,
@@ -226,6 +230,11 @@ class AntiSessions:
             "effort",
             "mode",
             "permission_mode",
+            "task_steps_json",
+            "task_focus",
+            "context_used",
+            "context_size",
+            "title_manual",
         )
         added_pref_cols = False
         if not set(expected_session_cols).issubset(session_columns):
@@ -246,6 +255,8 @@ class AntiSessions:
                     conn.execute("ALTER TABLE sessions ADD COLUMN context_used INTEGER")
                 if "context_size" not in session_columns:
                     conn.execute("ALTER TABLE sessions ADD COLUMN context_size INTEGER")
+                if "title_manual" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0")
                 for pref_col in ("model", "effort", "mode", "permission_mode"):
                     if pref_col not in session_columns:
                         conn.execute(f"ALTER TABLE sessions ADD COLUMN {pref_col} TEXT")
@@ -598,18 +609,20 @@ class AntiSessions:
             raise AntiError(422, "不支持的权限策略")
         root, _ = project(name)
         sid = uuid4().hex
+        initial_title = (title or "").strip()
+        title_manual = 1 if initial_title else 0
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute(
-                    "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (sid, name, str(root), title or "", _now(), resolved_model, resolved_effort, mode, resolved_permission),
+                    "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode,title_manual) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (sid, name, str(root), initial_title, _now(), resolved_model, resolved_effort, mode, resolved_permission, title_manual),
                 )
                 return self._enrich_session(self._public_sessions(db, sid)[0])
 
     def rename(self, sid: str, title: str) -> dict:
         with self.connect() as db, db:
-            if not db.execute("UPDATE sessions SET title=? WHERE id=?", (title, sid)).rowcount:
+            if not db.execute("UPDATE sessions SET title=?, title_manual=1 WHERE id=?", (title, sid)).rowcount:
                 raise AntiError(404, "Anti session not found")
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
@@ -1087,6 +1100,10 @@ class AntiSessions:
                         "context_used": latest_context[0],
                         "context_size": latest_context[1],
                     })
+                elif etype == "session.title":
+                    raw_t = evt.get("title")
+                    if isinstance(raw_t, str) and raw_t.strip():
+                        self._apply_auto_title(sid, raw_t, status="running", run_id=rid)
                 elif etype == "approval.requested":
                     approval_obj = evt.get("approval") if isinstance(evt.get("approval"), dict) else {}
                     prompt_type = (
@@ -1659,6 +1676,46 @@ class AntiSessions:
                 "updated_at": now,
                 "background_watching": False,
             })
+
+    def _apply_auto_title(
+        self,
+        sid: str,
+        raw_title: str,
+        *,
+        status: str,
+        run_id: str | None,
+    ) -> bool:
+        cleaned = " ".join(str(raw_title or "").split()).strip()
+        if not cleaned:
+            return False
+        bounded = cleaned[:120]
+        try:
+            with self.connect() as db, db:
+                cur = db.execute(
+                    "UPDATE sessions SET title=? WHERE id=? AND COALESCE(title_manual, 0)=0 AND title != ?",
+                    (bounded, sid, bounded),
+                )
+                updated = cur.rowcount > 0
+        except sqlite3.Error:
+            log.debug("Failed updating auto session title for %s", sid, exc_info=True)
+            return False
+        if updated:
+            self._publish_anti_runtime({
+                "session_id": sid,
+                "title": bounded,
+                "status": status,
+                "run_id": run_id,
+            })
+        return updated
+
+    def _handle_worker_session_title(self, worker: Any, title: str) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid or not title:
+            return
+        active_turn = getattr(worker, "active_turn", None)
+        status = "running" if active_turn is not None else "idle"
+        run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
+        self._apply_auto_title(sid, title, status=status, run_id=run_id)
 
     def _handle_worker_approval_changed(self, worker: Any) -> None:
         sid = str(getattr(worker, "session_id", "") or "")

@@ -952,7 +952,7 @@ export const antiApi = {
   decideSessionApproval: (
     sessionId: string,
     approvalId: string,
-    body: { decision: 'allow' | 'allow_always' | 'reject'; option_id?: string; persist?: boolean },
+    body: { decision: 'allow' | 'allow_always' | 'reject' | 'cancel'; option_id?: string; persist?: boolean },
   ) =>
     antiHttp<AntiApprovalPrompt[]>(
       'POST',
@@ -963,7 +963,7 @@ export const antiApi = {
   approveRun: (
     sessionId: string,
     runId: string,
-    body: { approval_id: string; decision: 'allow' | 'allow_always' | 'reject'; option_id?: string; persist?: boolean },
+    body: { approval_id: string; decision: 'allow' | 'allow_always' | 'reject' | 'cancel'; option_id?: string; persist?: boolean },
   ) =>
     antiHttp<AntiRun>('POST', `/api/anti/sessions/${sessionId}/runs/${runId}/approval`, body, {
       headers: { 'X-GA-Hub-Action': 'approve-agy' },

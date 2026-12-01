@@ -1247,14 +1247,14 @@ def steer_run(sid: str, rid: str, body: AntiRunSteer):
 class AntiApprovalDecision(BaseModel):
     model_config = {"extra": "forbid"}
     approval_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
-    decision: Literal["allow", "allow_always", "reject"]
+    decision: Literal["allow", "allow_always", "reject", "cancel"]
     option_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     persist: bool = False
 
 
 class AntiSessionApprovalDecision(BaseModel):
     model_config = {"extra": "forbid"}
-    decision: Literal["allow", "allow_always", "reject"]
+    decision: Literal["allow", "allow_always", "reject", "cancel"]
     option_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     persist: bool = False
 

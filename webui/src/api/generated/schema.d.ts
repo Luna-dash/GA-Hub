@@ -3904,7 +3904,7 @@ export interface components {
              * Decision
              * @enum {string}
              */
-            decision: "allow" | "allow_always" | "reject";
+            decision: "allow" | "allow_always" | "reject" | "cancel";
             /** Option Id */
             option_id?: string | null;
             /**
@@ -4564,7 +4564,7 @@ export interface components {
              * Decision
              * @enum {string}
              */
-            decision: "allow" | "allow_always" | "reject";
+            decision: "allow" | "allow_always" | "reject" | "cancel";
             /** Option Id */
             option_id?: string | null;
             /**

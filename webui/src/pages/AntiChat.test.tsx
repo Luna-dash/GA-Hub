@@ -5188,3 +5188,119 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     cache.clear()
   }
 })
+
+it('shows question skip button and routes main composer custom reply through cancel + steer', async () => {
+  localStorage.clear()
+  const qApprovalId = 'abcdefabcdefabcdefabcdefabcdefab'
+  const session = {
+    id: 's-p1-q',
+    project: 'demo',
+    title: 'Question Flow',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    active_run_id: 'run-q-live',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    engine: 'anti',
+  }
+  let liveRun: Record<string, unknown> = {
+    id: 'run-q-live',
+    session_id: 's-p1-q',
+    operation: 'op-q',
+    prompt: '帮我选型',
+    status: 'running',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    approval: {
+      id: qApprovalId,
+      title: 'Agy 提问',
+      details: '需要哪种方案？',
+      prompt_type: 'question',
+      tool_kind: 'other',
+      allow_always: false,
+      question: {
+        question: '需要哪种方案？',
+        options: [
+          { id: 'opt_a', label: '方案 A' },
+          { id: 'opt_b', label: '方案 B' },
+        ],
+      },
+    },
+  }
+  const approvalBodies: Array<Record<string, unknown>> = []
+  const steerBodies: Array<Record<string, unknown>> = []
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated', supports_steering: true })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-p1-q/runs') return reply([liveRun])
+    if (path === '/api/anti/sessions/s-p1-q/runs/run-q-live') return reply(liveRun)
+    if (path.endsWith('/events')) return reply([])
+    if (path === '/api/anti/sessions/s-p1-q/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path === '/api/anti/sessions/s-p1-q/runs/run-q-live/approval') {
+      const body = JSON.parse(String(init?.body))
+      approvalBodies.push(body)
+      liveRun = { ...liveRun, approval: null }
+      return reply(liveRun)
+    }
+    if (path === '/api/anti/sessions/s-p1-q/runs/run-q-live/steer') {
+      const body = JSON.parse(String(init?.body))
+      steerBodies.push(body)
+      return reply(liveRun)
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const dock = host.querySelector('[data-anti-approval-dock]')
+      expect(dock).not.toBeNull()
+      expect(dock?.textContent).toContain('跳过提问')
+      expect(dock?.textContent).toContain('或直接在下方输入框输入自定义回答')
+      expect(host.querySelector('button[aria-label="自定义回复"]')).not.toBeNull()
+    })
+
+    const textarea = host.querySelector('textarea')!
+    expect(textarea.placeholder).toContain('自定义回答')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '都不选，改用方案 C')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await flush()
+
+    const customReplyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="自定义回复"]')!
+    await act(async () => { customReplyBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(approvalBodies).toEqual([{ approval_id: qApprovalId, decision: 'cancel' }])
+      expect(steerBodies).toHaveLength(1)
+      expect(steerBodies[0].prompt).toBe('都不选，改用方案 C')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

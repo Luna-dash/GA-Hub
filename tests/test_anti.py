@@ -2111,3 +2111,84 @@ def test_p0_context_window_artifacts_file_line_fragment_and_mcp_bridge(tmp_path,
 
         # Reject path traversal / non-markdown artifact names
         assert client.get(f"/api/anti/sessions/{sid}/artifacts/secret.txt").status_code == 400
+
+
+def test_p1_semantic_auto_title_and_question_cancel_decision(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti_p1.sqlite"
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "admin")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    turn_num = {"n": 0}
+    recorded_approvals: list[tuple[str, str, str | None]] = []
+    release_turn = threading.Event()
+    turn_waiting = threading.Event()
+    approval_id = "11223344556677889900aabbccddeeff"
+
+    class TitleAndCancelRuntime(FakeRuntime):
+        def approve_turn(self, db_key, rid, aid, decision, option_id=None, persist=False):
+            recorded_approvals.append((aid, decision, option_id))
+            release_turn.set()
+            return True
+
+        def approve_session(self, db_key, sid, aid, decision, option_id=None, persist=False):
+            recorded_approvals.append((aid, decision, option_id))
+            return True
+
+    runtime = TitleAndCancelRuntime()
+
+    def p1_run_turn(self, *, on_event, **kwargs):
+        turn_num["n"] += 1
+        if turn_num["n"] == 1:
+            on_event({"seq": 0, "type": "session.title", "title": "Semantic Auth Review"})
+            return {"status": "success", "conversation_id": "conv-p1", "answer": "ok1", "usage": {}}
+        if turn_num["n"] == 2:
+            on_event({"seq": 0, "type": "session.title", "title": "Should Not Overwrite Manual"})
+            return {"status": "success", "conversation_id": "conv-p1", "answer": "ok2", "usage": {}}
+        turn_waiting.set()
+        release_turn.wait(timeout=3.0)
+        return {"status": "success", "conversation_id": "conv-p1", "answer": "ok3", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", p1_run_turn)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        # 1. Auto-titled session (empty initial title) upgrades to semantic title from session_info_update
+        sid = client.post("/api/anti/sessions", json={"project": "project"}).json()["id"]
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-t1", "prompt": "帮我查一下登录问题"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+        sess1 = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess1["title"] == "Semantic Auth Review"
+
+        # 2. Manual rename locks title_manual=1 so subsequent session.title events do NOT overwrite it
+        renamed = client.patch(f"/api/anti/sessions/{sid}", json={"title": "我的固定标题"})
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "我的固定标题"
+        r2 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-t2", "prompt": "继续"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r2['id']}")["status"] == "success"
+        sess2 = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess2["title"] == "我的固定标题"
+
+        # 3. Run-level and session-level approval endpoints both accept decision="cancel"
+        r3 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-t3", "prompt": "ask"}).json()
+        assert turn_waiting.wait(timeout=2.0)
+        headers = {"Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000", "X-GA-Hub-Action": "approve-agy"}
+        resp_run = client.post(
+            f"/api/anti/sessions/{sid}/runs/{r3['id']}/approval",
+            json={"approval_id": approval_id, "decision": "cancel"},
+            headers=headers,
+        )
+        assert resp_run.status_code == 200
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r3['id']}")["status"] == "success"
+
+        resp_sess = client.post(
+            f"/api/anti/sessions/{sid}/approvals/{approval_id}",
+            json={"decision": "cancel"},
+            headers=headers,
+        )
+        assert resp_sess.status_code == 200
+        assert recorded_approvals == [(approval_id, "cancel", None), (approval_id, "cancel", None)]

@@ -2325,3 +2325,17 @@ def test_usage_update_emits_deduped_context_update():
     # Updated value emits a new context.update
     e2 = norm.normalize({"sessionUpdate": "usage_update", "used": 250000, "size": 1048576})
     assert e2 == [{"seq": 2, "type": "context.update", "used": 250000, "size": 1048576}]
+
+
+def test_session_info_update_emits_deduped_session_title():
+    norm = proto.SessionUpdateNormalizer()
+    e1 = norm.normalize({"sessionUpdate": "session_info_update", "title": "  Analyze   Auth Refresh Flow \n"})
+    assert e1 == [{"seq": 0, "type": "session.title", "title": "Analyze Auth Refresh Flow"}]
+    assert norm.session_title == "Analyze Auth Refresh Flow"
+    # Duplicate title is deduplicated
+    assert norm.normalize({"sessionUpdate": "session_info_update", "title": "Analyze Auth Refresh Flow"}) == []
+    # Blank title is ignored
+    assert norm.normalize({"sessionUpdate": "session_info_update", "title": "   "}) == []
+    # Updated title emits a fresh session.title event
+    e2 = norm.normalize({"sessionUpdate": "session_info_update", "title": "Fix Token Refresh Race"})
+    assert e2 == [{"seq": 0, "type": "session.title", "title": "Fix Token Refresh Race"}]

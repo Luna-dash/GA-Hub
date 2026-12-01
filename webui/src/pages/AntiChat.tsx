@@ -1149,7 +1149,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     mutationFn: async ({ rid, approval_id, decision, option_id, persist }: {
       rid?: string | null
       approval_id: string
-      decision: 'allow' | 'allow_always' | 'reject'
+      decision: 'allow' | 'allow_always' | 'reject' | 'cancel'
       option_id?: string
       persist?: boolean
     }) => {
@@ -1322,6 +1322,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     : 0
   const activeApproval: AntiApprovalPrompt | null = pendingApprovals[clampedApprovalIndex] ?? null
   const activeApprovalId = activeApproval?.id ?? null
+  const isActiveQuestion = Boolean(activeApproval && activeApproval.prompt_type === 'question')
+  const [replyingQuestion, setReplyingQuestion] = useState(false)
   const [approvalCollapsed, setApprovalCollapsed] = useState(false)
   const approvalDockRef = useRef<HTMLElement>(null)
   useEffect(() => {
@@ -1440,7 +1442,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const grants = session.grants ?? []
   const submit = () => {
     const trimmedPrompt = prompt.trim()
-    if (current || send.isPending || !history.isSuccess || (!trimmedPrompt && !attachments.length)) return
+    if (current || send.isPending || replyingQuestion || !history.isSuccess || (!trimmedPrompt && !attachments.length)) return
+    if (isActiveQuestion) {
+      void replyToQuestionFromComposer()
+      return
+    }
     const body = pending ?? createSubmission(prompt, attachments)
     pendingCancelRequestedRef.current = false
     setPendingCancelling(false)
@@ -1619,6 +1625,71 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       rawPrompt: prompt,
       rawAttachments: attachments,
     })
+  }
+  const replyToQuestionFromComposer = async () => {
+    if (
+      !activeApproval
+      || activeApproval.prompt_type !== 'question'
+      || replyingQuestion
+      || approve.isPending
+      || steer.isPending
+      || enqueue.isPending
+      || send.isPending
+      || !history.isSuccess
+    ) return
+    const trimmed = prompt.trim()
+    if (!trimmed && !attachments.length) return
+    const rawPrompt = prompt
+    const rawAttachments = attachments
+    const targetApprovalId = activeApproval.id
+    const targetRunId = current?.id ?? null
+    setReplyingQuestion(true)
+    try {
+      let runStillActive = Boolean(targetRunId)
+      try {
+        const res = await approve.mutateAsync({
+          rid: targetRunId,
+          approval_id: targetApprovalId,
+          decision: 'cancel',
+        })
+        if (res.kind === 'run' && !active(res.run)) {
+          runStillActive = false
+        }
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 409)) {
+          return
+        }
+      }
+      if (runStillActive && targetRunId) {
+        if (supportsSteering !== false && !canForceStop) {
+          steer.mutate({
+            rid: targetRunId,
+            body: buildRunInputs(rawPrompt, rawAttachments),
+            rawPrompt,
+            rawAttachments,
+          })
+        } else {
+          enqueue.mutate({
+            payload: buildQueuePayload(rawPrompt, rawAttachments),
+            rawPrompt,
+            rawAttachments,
+          })
+        }
+      } else {
+        const body = createSubmission(rawPrompt, rawAttachments)
+        pendingCancelRequestedRef.current = false
+        setPendingCancelling(false)
+        setRateLimitDismissed(false)
+        send.reset()
+        cancel.reset()
+        resetAcp.reset()
+        followTail()
+        setPending(body)
+        send.mutate(body)
+      }
+    } finally {
+      setReplyingQuestion(false)
+    }
   }
   const applyEditQueuedItem = async (item: AntiQueuedPromptItem, stashCurrentDraft: boolean) => {
     if (enqueue.isPending || removeQueued.isPending) return
@@ -2378,32 +2449,46 @@ function Conversation({ session, headerActions, profileId, profilesData, support
           attachments={attachments}
           onAttachments={setAttachments}
           inputLabel="发给 Agy"
-          placeholder={current
-            ? (activeApprovalId
-              ? '当前任务正在等待上方审批确认；可提前输入下一条消息加入排队…'
-              : canNativeSteer
-                ? '任务运行中：Enter 加入排队，Ctrl+Enter 插话纠偏…'
-                : '任务运行中，输入内容后按 Enter 加入排队，本轮结束后自动发送…')
-            : '发给 Agy，输入 / 查看原生命令，可粘贴/拖放图片或文件…'}
+          placeholder={isActiveQuestion
+            ? (current
+              ? '可点击上方选项，或直接在此输入自定义回答（Enter 跳过选项并发送给 Agy）…'
+              : '可点击上方选项，或直接在此输入自定义回答发送给 Agy…')
+            : (current
+              ? (activeApprovalId
+                ? '当前任务正在等待上方审批确认；可提前输入下一条消息加入排队…'
+                : canNativeSteer
+                  ? '任务运行中：Enter 加入排队，Ctrl+Enter 插话纠偏…'
+                  : '任务运行中，输入内容后按 Enter 加入排队，本轮结束后自动发送…')
+              : '发给 Agy，输入 / 查看原生命令，可粘贴/拖放图片或文件…')}
           readOnly={Boolean(pending)}
           maxLength={24000}
           onSubmit={submit}
-          submitDisabled={Boolean(current) || send.isPending || !history.isSuccess}
-          activeSubmit={current && !pending ? {
-            label: '加入排队',
-            title: canNativeSteer
-              ? '加入待发队列（Enter 加入排队 · Ctrl+Enter 插话纠偏）'
-              : '加入排队，本轮结束后自动发送',
-            icon: 'queue',
-            disabled: enqueue.isPending || send.isPending || !history.isSuccess,
-            onSubmit: queueCurrentInput,
-            ...(canNativeSteer ? {
-              secondary: {
-                disabled: steer.isPending || send.isPending || !history.isSuccess,
-                onSubmit: steerCurrentInput,
-              },
-            } : {}),
-          } : undefined}
+          submitDisabled={Boolean(current) || send.isPending || replyingQuestion || !history.isSuccess}
+          activeSubmit={current && !pending ? (
+            isActiveQuestion
+              ? {
+                label: '自定义回复',
+                title: '跳过上方选项，将当前输入作为自定义回答发送给 Agy',
+                icon: 'send',
+                disabled: replyingQuestion || approve.isPending || steer.isPending || enqueue.isPending || send.isPending || !history.isSuccess,
+                onSubmit: () => { void replyToQuestionFromComposer() },
+              }
+              : {
+                label: '加入排队',
+                title: canNativeSteer
+                  ? '加入待发队列（Enter 加入排队 · Ctrl+Enter 插话纠偏）'
+                  : '加入排队，本轮结束后自动发送',
+                icon: 'queue',
+                disabled: enqueue.isPending || send.isPending || !history.isSuccess,
+                onSubmit: queueCurrentInput,
+                ...(canNativeSteer ? {
+                  secondary: {
+                    disabled: steer.isPending || send.isPending || !history.isSuccess,
+                    onSubmit: steerCurrentInput,
+                  },
+                } : {}),
+              }
+          ) : undefined}
           slashAutocomplete={{
             open: showSlashMenu,
             ariaLabel: 'Agy 原生命令',

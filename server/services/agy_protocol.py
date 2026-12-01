@@ -988,6 +988,8 @@ class SessionUpdateNormalizer:
         self.context_used: int | None = None
         self.context_size: int | None = None
         self._last_context_sig: tuple[int, int] | None = None
+        self.session_title: str | None = None
+        self._last_session_title: str | None = None
         self.prompt_settled = False
         self.reply_open = False
         self._gen_burst_start: float | None = None
@@ -1868,6 +1870,18 @@ class SessionUpdateNormalizer:
             mid = update.get("currentModeId")
             if isinstance(mid, str) and mid:
                 self.current_mode_id = mid
+            return events
+
+        if kind == "session_info_update":
+            raw_title = update.get("title")
+            if isinstance(raw_title, str):
+                cleaned = " ".join(raw_title.split()).strip()
+                if cleaned:
+                    bounded = _bound_text(cleaned, 120)
+                    self.session_title = bounded
+                    if bounded != self._last_session_title:
+                        self._last_session_title = bounded
+                        events.append({"seq": 0, "type": "session.title", "title": bounded})
             return events
 
         return events

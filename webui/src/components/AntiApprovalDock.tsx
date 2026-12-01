@@ -11,7 +11,7 @@ export interface AntiApprovalDockProps {
   pending: boolean
   collapsed: boolean
   onToggleCollapsed: () => void
-  onDecide: (decision: 'allow' | 'allow_always' | 'reject', optionId?: string, persist?: boolean) => void
+  onDecide: (decision: 'allow' | 'allow_always' | 'reject' | 'cancel', optionId?: string, persist?: boolean) => void
   dockRef?: RefObject<HTMLElement>
 }
 
@@ -143,21 +143,37 @@ export function AntiApprovalDock({
         </div>
       )}
 
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 rounded-b-xl border-t border-line/45 bg-bg-soft/55 px-3.5 py-2">
-        {isQuestion && questionOptions.length > 0 ? (
-          questionOptions.map(opt => (
-            <button
-              key={opt.id}
-              type="button"
-              className="ga-btn-sm-primary"
-              disabled={pending}
-              onClick={() => onDecide('allow', opt.id)}
-            >
-              {opt.label}
-            </button>
-          ))
-        ) : (
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-b-xl border-t border-line/45 bg-bg-soft/55 px-3.5 py-2">
+        {isQuestion ? (
           <>
+            <span className="text-[11px] text-ink-muted">
+              或直接在下方输入框输入自定义回答
+            </span>
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <button
+                type="button"
+                className="ga-btn-sm"
+                disabled={pending}
+                title="跳过本次提问，不选择任何预设项"
+                onClick={() => onDecide('cancel')}
+              >
+                跳过提问
+              </button>
+              {questionOptions.map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="ga-btn-sm-primary"
+                  disabled={pending}
+                  onClick={() => onDecide('allow', opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
             <button
               type="button"
               className="ga-btn-sm-danger"
@@ -195,7 +211,7 @@ export function AntiApprovalDock({
             >
               允许一次
             </button>
-          </>
+          </div>
         )}
       </div>
     </section>
