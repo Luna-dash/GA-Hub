@@ -76,9 +76,11 @@ class _RunEventBus:
         self._cond = threading.Condition()
         self._ephemeral: dict[tuple[Path, str], list[tuple[int, dict[str, Any]]]] = {}
         self._next_seq: dict[tuple[Path, str], int] = {}
+        self._versions: dict[tuple[Path, str], int] = {}
 
     def notify(self, key: tuple[Path, str], *, finished: bool = False, ephemeral: dict[str, Any] | None = None) -> None:
         with self._cond:
+            self._versions[key] = self._versions.get(key, 0) + 1
             if ephemeral is not None:
                 seq = self._next_seq.get(key, 0) + 1
                 self._next_seq[key] = seq
@@ -86,7 +88,14 @@ class _RunEventBus:
             if finished:
                 self._ephemeral.pop(key, None)
                 self._next_seq.pop(key, None)
+                # Keep version bumped briefly or pop on next prune; cap table size safely.
+                if len(self._versions) > 1024:
+                    self._versions.clear()
             self._cond.notify_all()
+
+    def version(self, key: tuple[Path, str]) -> int:
+        with self._cond:
+            return self._versions.get(key, 0)
 
     def ephemeral_after(self, key: tuple[Path, str], after_seq: int = 0) -> tuple[int, list[dict[str, Any]]]:
         with self._cond:
@@ -100,14 +109,22 @@ class _RunEventBus:
             entries = self._ephemeral.get(key, [])
             return bool(entries and entries[-1][0] > after_seq)
 
-    def wait(self, key: tuple[Path, str], timeout: float = 0.8, *, after_eph_seq: int | None = None) -> None:
+    def wait(
+        self,
+        key: tuple[Path, str],
+        timeout: float = 0.8,
+        *,
+        after_eph_seq: int | None = None,
+        after_version: int | None = None,
+    ) -> None:
         with self._cond:
-            has_unseen = (
+            has_unseen_eph = (
                 bool(self._ephemeral.get(key))
                 if after_eph_seq is None
                 else bool(self._ephemeral.get(key) and self._ephemeral[key][-1][0] > after_eph_seq)
             )
-            if not has_unseen:
+            version_advanced = after_version is not None and self._versions.get(key, 0) > after_version
+            if not has_unseen_eph and not version_advanced:
                 # SQLite holds the terminal state. The timeout covers missed notifications.
                 self._cond.wait(timeout)
 
@@ -118,6 +135,7 @@ _PERF_COUNTER = time.perf_counter
 
 class AntiSessions:
     _local_runs: set[tuple[Path, str]] = set()
+    _live_run_sids: dict[tuple[Path, str], str] = {}
     _cancel_requested: set[tuple[Path, str]] = set()
     _live_events: dict[tuple[Path, str], list[dict[str, Any]]] = {}
     _extra_staging_dirs: dict[tuple[Path, str], list[Path]] = {}
@@ -567,6 +585,8 @@ class AntiSessions:
         ):
             raise AntiError(400, "无效的产物文件名")
         brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conv_id
+        if not brain_dir.is_dir():
+            agy_profile.rescue_conversation_files(conv_id)
         target = brain_dir / clean
         if not brain_dir.is_dir() or brain_dir.is_symlink() or target.is_symlink() or not target.is_file():
             raise AntiError(404, "产物文件不存在")
@@ -621,7 +641,9 @@ class AntiSessions:
                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (sid, name, str(root), initial_title, _now(), resolved_model, resolved_effort, mode, resolved_permission, title_manual),
                 )
-                return self._enrich_session(self._public_sessions(db, sid)[0])
+                created_row = self._public_sessions(db, sid)[0]
+        # Enrich outside _local_lock so lock ordering stays strictly runtime._lock -> _local_lock.
+        return self._enrich_session(created_row)
 
     def rename(self, sid: str, title: str) -> dict:
         with self.connect() as db, db:
@@ -674,6 +696,16 @@ class AntiSessions:
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
     def delete(self, sid: str) -> None:
+        # Phase 1: validate existence & active SQLite runs, then close worker BEFORE deleting DB rows
+        # so protected workers (background subagents / pending approvals) fail cleanly with 409 without
+        # stranding live ACP child processes.
+        with self.connect() as db:
+            if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
+                raise AntiError(409, "请先结束这条 Anti 会话中尚未完成的运行，再删除会话。")
+            if db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is None:
+                raise AntiError(404, "Anti session not found")
+        self.runtime.close_session(str(self._db_key), sid)
+
         conv_ids: set[str] = set()
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -695,12 +727,10 @@ class AntiSessions:
         with self._local_lock:
             self._session_checklists.pop((self._db_key, sid), None)
             self._session_contexts.pop((self._db_key, sid), None)
-        with self._local_lock:
             self._terminal_states.pop((self._db_key, sid), None)
         forget_fn = getattr(self.runtime, "forget_session_grants", None)
         if callable(forget_fn):
             forget_fn(str(self._db_key), sid)
-        self.runtime.close_session(str(self._db_key), sid)
         if conv_ids and self._db_key.parent == _paths.ADMIN_DATA.resolve():
             try:
                 from . import agy_storage_gc
@@ -740,6 +770,24 @@ class AntiSessions:
             for rid in active_ids:
                 self.cancel(sid, rid, force=True)
         self._close_session_runtime(sid, force=force)
+        with self._local_lock:
+            self._session_contexts.pop((self._db_key, sid), None)
+        self._publish_anti_runtime({
+            "session_id": sid,
+            "event_kind": "transition",
+            "status": "idle",
+            "run_id": None,
+            "updated_at": _now(),
+            "acp_connected": False,
+            "background_watching": False,
+            "subagent_state": "none",
+            "subagent_count": 0,
+            "active_subagents": [],
+            "pending_approval_count": 0,
+            "pending_approvals": [],
+            "context_used": None,
+            "context_size": None,
+        })
         with self.connect() as db:
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
@@ -1026,6 +1074,7 @@ class AntiSessions:
         last_flush_at = _PERF_COUNTER()
         with self._local_lock:
             self._live_events[key] = []
+            self._live_run_sids[key] = sid
 
         def _flush_pending_locked() -> None:
             nonlocal events_db, write_failure_logged, last_flush_at
@@ -1044,7 +1093,10 @@ class AntiSessions:
                 pending_rows.clear()
                 last_flush_at = _PERF_COUNTER()
             except (OSError, sqlite3.Error):
-                pending_rows.clear()
+                # Keep pending rows for the next flush retry so transient SQLite lock errors do not
+                # silently drop stream events; bound growth only as an OOM safeguard.
+                if len(pending_rows) > 1024:
+                    del pending_rows[:-512]
                 if not write_failure_logged:
                     log.warning("Could not persist an Agy stream event batch for run %s", rid, exc_info=True)
                     write_failure_logged = True
@@ -1084,12 +1136,16 @@ class AntiSessions:
                         or etype in ("steps.update", "context.update")
                     ):
                         _flush_pending_locked()
-                elif etype == "approval.requested":
+                elif etype in ("approval.requested", "approval.queue_updated"):
                     _flush_pending_locked()
-                _EVENT_BUS.notify(key, ephemeral=evt if etype == "approval.requested" else None)
+                _EVENT_BUS.notify(
+                    key,
+                    ephemeral=evt if etype in ("approval.requested", "approval.queue_updated") else None,
+                )
                 if etype == "steps.update" and latest_checklist is not None:
                     self._publish_anti_runtime({
                         "session_id": sid,
+                        "event_kind": "patch",
                         "status": "running",
                         "run_id": rid,
                         "task_steps": [dict(s) for s in latest_checklist[0]],
@@ -1098,6 +1154,7 @@ class AntiSessions:
                 elif etype == "context.update" and latest_context is not None:
                     self._publish_anti_runtime({
                         "session_id": sid,
+                        "event_kind": "patch",
                         "status": "running",
                         "run_id": rid,
                         "context_used": latest_context[0],
@@ -1110,7 +1167,8 @@ class AntiSessions:
                 elif etype == "session.mode":
                     raw_m = evt.get("mode")
                     if isinstance(raw_m, str) and raw_m in ("plan", "accept-edits"):
-                        self._apply_upstream_mode(sid, raw_m, status="running", run_id=rid)
+                        w_perm = getattr(worker, "_policy_permission_mode", None) if worker is not None else None
+                        self._apply_upstream_mode(sid, raw_m, permission_mode=w_perm, status="running", run_id=rid)
                 elif etype == "approval.requested":
                     approval_obj = evt.get("approval") if isinstance(evt.get("approval"), dict) else {}
                     prompt_type = (
@@ -1120,6 +1178,7 @@ class AntiSessions:
                     )
                     self._publish_anti_runtime({
                         "session_id": sid,
+                        "event_kind": "transition",
                         "status": "waiting_input",
                         "run_id": rid,
                         "prompt_type": prompt_type,
@@ -1374,9 +1433,7 @@ class AntiSessions:
                         log.warning("Could not close the Agy event writer for run %s", rid, exc_info=True)
             if registered:
                 self.runtime.unregister_turn(self._db_key, rid)
-            with self._local_lock:
-                extra_dirs = self._extra_staging_dirs.pop(key, [])
-            for directory in [*staging_dirs, *extra_dirs]:
+            for directory in staging_dirs:
                 shutil.rmtree(directory, ignore_errors=True)
 
         status = result.get("status", "cli_error")
@@ -1438,7 +1495,7 @@ class AntiSessions:
         progress_messages_json = json.dumps(progress_messages, ensure_ascii=False) if progress_messages else None
         fallback_notice = result.get("fallback_notice")
         error_detail = None
-        if not result.get("auth_transient") and isinstance(error, str) and ("login" in error.lower() or "auth" in error.lower()):
+        if not result.get("auth_transient") and isinstance(error, str) and agy_protocol.is_auth_error_text(error):
             error_detail = "请先在顶部账号管理完成官方 Agy 登录后再试。"
 
         finished_at = _now()
@@ -1449,14 +1506,19 @@ class AntiSessions:
         terminal_error = error if outcome == "failed" else None
         final_ledger_status = status
         handoff_to_background = bool(result.get("handoff_to_background"))
+        live_checklist_to_persist = latest_checklist
+        live_context_to_persist = latest_context
+        if live_checklist_to_persist is None or live_context_to_persist is None:
+            with self._local_lock:
+                if live_checklist_to_persist is None:
+                    live_checklist_to_persist = self._session_checklists.get((self._db_key, sid))
+                if live_context_to_persist is None:
+                    live_context_to_persist = self._session_contexts.get((self._db_key, sid))
         try:
             with self.connect() as db, db:
                 if thread_broken:
                     db.execute("UPDATE sessions SET conversation=NULL WHERE id=?", (sid,))
-                    db.execute(
-                        "DELETE FROM profile_conversations WHERE session_id=? AND profile_id=?",
-                        (sid, profile_id),
-                    )
+                    db.execute("DELETE FROM profile_conversations WHERE session_id=?", (sid,))
                 elif isinstance(conv_id, str) and conv_id:
                     db.execute("UPDATE sessions SET conversation=? WHERE id=?", (conv_id, sid))
                     db.execute(
@@ -1498,6 +1560,14 @@ class AntiSessions:
                             "WHERE id=? AND status='cancelled'",
                             (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
                         )
+                # Always persist live checklist & context metadata (even if force-cancelled before
+                # _run_background returned) so restarts never revert progress.
+                self._persist_session_live_meta(
+                    db,
+                    sid,
+                    checklist=live_checklist_to_persist,
+                    context=live_context_to_persist,
+                )
                 if updated:
                     had_queued_at_finish = db.execute(
                         "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
@@ -1523,17 +1593,6 @@ class AntiSessions:
                         )
                     else:
                         db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
-                    if latest_checklist is not None:
-                        steps_json = json.dumps(latest_checklist[0], ensure_ascii=False)
-                        db.execute(
-                            "UPDATE sessions SET task_steps_json=?, task_focus=? WHERE id=?",
-                            (steps_json, latest_checklist[1], sid),
-                        )
-                    if latest_context is not None:
-                        db.execute(
-                            "UPDATE sessions SET context_used=?, context_size=? WHERE id=?",
-                            (latest_context[0], latest_context[1], sid),
-                        )
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                     session_title = str(title_row[0] or "") if title_row else ""
             if updated:
@@ -1546,8 +1605,12 @@ class AntiSessions:
         finally:
             with self._local_lock:
                 self._local_runs.discard(key)
+                self._live_run_sids.pop(key, None)
                 self._cancel_requested.discard(key)
                 self._live_events.pop(key, None)
+                extra_dirs = self._extra_staging_dirs.pop(key, [])
+            for directory in extra_dirs:
+                shutil.rmtree(directory, ignore_errors=True)
             _EVENT_BUS.notify(key, finished=True)
 
         # Phase-2 two-phase handoff: arm watch wakeup ONLY after SQLite run status is committed.
@@ -1562,10 +1625,31 @@ class AntiSessions:
                     cancel_watch()
                 handoff_to_background = False
 
-        final_subagent_state = result.get("subagent_state") or ("working" if handoff_to_background else None)
+        sub_summary_fn = getattr(self.runtime, "session_subagent_summary", None)
+        if handoff_to_background and callable(sub_summary_fn):
+            sub_info = sub_summary_fn(str(self._db_key), sid) or {}
+            final_subagent_state = sub_info.get("subagent_state") or result.get("subagent_state") or "working"
+            final_subagent_count = int(sub_info.get("subagent_count") or 0)
+            final_active_subagents = list(sub_info.get("active_subagents") or [])
+        else:
+            final_subagent_state = "none"
+            final_subagent_count = 0
+            final_active_subagents = []
+        pending_approvals_fn = getattr(self.runtime, "session_pending_approvals", None)
+        final_pending_approvals = (
+            list(pending_approvals_fn(str(self._db_key), sid) or [])
+            if callable(pending_approvals_fn)
+            else []
+        )
+        final_artifacts = (
+            self._list_artifacts_for_conversation(conv_id)
+            if isinstance(conv_id, str) and conv_id
+            else []
+        )
         if updated:
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "transition",
                 "title": session_title,
                 "status": "idle",
                 "run_id": None,
@@ -1575,6 +1659,11 @@ class AntiSessions:
                 "updated_at": finished_at,
                 "background_watching": handoff_to_background,
                 "subagent_state": final_subagent_state,
+                "subagent_count": final_subagent_count,
+                "active_subagents": final_active_subagents,
+                "pending_approval_count": len(final_pending_approvals),
+                "pending_approvals": final_pending_approvals,
+                "artifacts": final_artifacts,
             })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
@@ -1647,6 +1736,7 @@ class AntiSessions:
                 return
 
             self._local_runs.add((self._db_key, rid))
+            self._live_run_sids[(self._db_key, rid)] = sid
             self._terminal_states.pop((self._db_key, sid), None)
             threading.Thread(
                 target=self._run_background,
@@ -1674,6 +1764,7 @@ class AntiSessions:
             ).start()
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "transition",
                 "title": session_title,
                 "status": "running",
                 "run_id": rid,
@@ -1683,6 +1774,26 @@ class AntiSessions:
                 "updated_at": now,
                 "background_watching": False,
             })
+
+    @staticmethod
+    def _persist_session_live_meta(
+        db: sqlite3.Connection,
+        sid: str,
+        *,
+        checklist: tuple[list[dict[str, str]], str | None] | None = None,
+        context: tuple[int, int] | None = None,
+    ) -> None:
+        if checklist is not None:
+            steps_json = json.dumps(checklist[0], ensure_ascii=False)
+            db.execute(
+                "UPDATE sessions SET task_steps_json=?, task_focus=? WHERE id=?",
+                (steps_json, checklist[1], sid),
+            )
+        if context is not None:
+            db.execute(
+                "UPDATE sessions SET context_used=?, context_size=? WHERE id=?",
+                (context[0], context[1], sid),
+            )
 
     def _apply_auto_title(
         self,
@@ -1709,6 +1820,7 @@ class AntiSessions:
         if updated:
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "patch",
                 "title": bounded,
                 "status": status,
                 "run_id": run_id,
@@ -1729,11 +1841,15 @@ class AntiSessions:
         sid: str,
         mode: str,
         *,
+        permission_mode: str | None = None,  # noqa: ARG002
         status: str,
         run_id: str | None,
     ) -> bool:
         if mode not in ("plan", "accept-edits"):
             return False
+        # Preserve the user's persisted `permission_mode` in SQLite (runtime enforces
+        # `default_permission_mode("plan", perm) == "approval-required"` automatically while in
+        # plan mode, and restores the user's original permission_mode when returning to accept-edits).
         try:
             with self.connect() as db, db:
                 cur = db.execute(
@@ -1747,6 +1863,7 @@ class AntiSessions:
         if updated:
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "patch",
                 "mode": mode,
                 "status": status,
                 "run_id": run_id,
@@ -1760,7 +1877,8 @@ class AntiSessions:
         active_turn = getattr(worker, "active_turn", None)
         status = "running" if active_turn is not None else "idle"
         run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
-        self._apply_upstream_mode(sid, mode, status=status, run_id=run_id)
+        w_perm = getattr(worker, "_policy_permission_mode", None)
+        self._apply_upstream_mode(sid, mode, permission_mode=w_perm, status=status, run_id=run_id)
 
     def _handle_worker_approval_changed(self, worker: Any) -> None:
         sid = str(getattr(worker, "session_id", "") or "")
@@ -1770,10 +1888,32 @@ class AntiSessions:
         pending = approvals.list_views() if approvals is not None else []
         is_watching = bool(getattr(worker, "is_background_watching", lambda: False)())
         active_turn = getattr(worker, "active_turn", None)
+        worker_closed = bool(getattr(worker, "_closed", False))
+        abort_ev = getattr(worker, "_abort_event", None)
+        worker_aborted = bool(abort_ev is not None and abort_ev.is_set())
+        turn_alive = (
+            active_turn is not None
+            and not getattr(active_turn, "cancelled", False)
+            and not worker_closed
+            and not worker_aborted
+        )
+        if turn_alive:
+            rid = getattr(active_turn, "run_id", None)
+            if rid:
+                with self._local_lock:
+                    if (self._db_key, rid) not in self._local_runs:
+                        turn_alive = False
+        if turn_alive:
+            eff_status = "waiting_input" if pending else "running"
+            eff_rid = getattr(active_turn, "run_id", None)
+        else:
+            eff_status = "waiting_input" if pending else "idle"
+            eff_rid = None
         self._publish_anti_runtime({
             "session_id": sid,
-            "status": "running" if active_turn is not None else ("waiting_input" if pending else "idle"),
-            "run_id": getattr(active_turn, "run_id", None) if active_turn is not None else None,
+            "event_kind": "patch",
+            "status": eff_status,
+            "run_id": eff_rid,
             "updated_at": _now(),
             "background_watching": is_watching,
             "pending_approval_count": len(pending),
@@ -1786,15 +1926,18 @@ class AntiSessions:
             return
         watching = bool(info.get("background_watching"))
         orphan_exited = bool(info.get("orphan_exited"))
+        active_subs = list(info.get("active_subagents") or [])
+        sub_count = int(info.get("subagent_count") if info.get("subagent_count") is not None else len(active_subs))
         self._publish_anti_runtime({
             "session_id": sid,
+            "event_kind": "transition" if (orphan_exited and not watching) else "patch",
             "status": "idle",
             "run_id": None,
             "updated_at": _now(),
             "background_watching": watching,
             "subagent_state": info.get("subagent_state") or "none",
-            "subagent_active_count": int(info.get("subagent_active_count") or 0),
-            "subagent_blocked_count": int(info.get("subagent_blocked_count") or 0),
+            "subagent_count": sub_count,
+            "active_subagents": active_subs,
         })
         if orphan_exited and not watching:
             self._handle_queue_after_run(
@@ -1809,8 +1952,21 @@ class AntiSessions:
         sid = str(getattr(worker, "session_id", "") or "")
         if not sid:
             return
+        try:
+            with self.connect() as db, db:
+                has_q = db.execute("SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1", (sid,)).fetchone() is not None
+                if has_q:
+                    db.execute(
+                        "UPDATE sessions SET queue_pause_reason=? WHERE id=?",
+                        ("Agy 后台进程在等待子代理期间已断开连接，已暂停自动发送排队消息", sid),
+                    )
+                else:
+                    db.execute("UPDATE sessions SET queue_pause_reason=NULL WHERE id=?", (sid,))
+        except sqlite3.Error:
+            log.debug("Failed updating queue_pause_reason on async disconnect for %s", sid, exc_info=True)
         self._publish_anti_runtime({
             "session_id": sid,
+            "event_kind": "transition",
             "status": "idle",
             "run_id": None,
             "completed_run_id": None,
@@ -1819,6 +1975,10 @@ class AntiSessions:
             "updated_at": _now(),
             "background_watching": False,
             "subagent_state": "none",
+            "subagent_count": 0,
+            "active_subagents": [],
+            "pending_approval_count": 0,
+            "pending_approvals": [],
         })
 
     def submit(
@@ -1988,6 +2148,7 @@ class AntiSessions:
                     self._session_checklists.pop((self._db_key, sid), None)
 
             self._local_runs.add((self._db_key, rid))
+            self._live_run_sids[(self._db_key, rid)] = sid
             self._terminal_states.pop((self._db_key, sid), None)
             threading.Thread(
                 target=self._run_background,
@@ -2011,8 +2172,9 @@ class AntiSessions:
                 },
                 daemon=True,
             ).start()
-            self._publish_anti_runtime({
+            start_payload: dict[str, Any] = {
                 "session_id": sid,
+                "event_kind": "transition",
                 "title": effective_title,
                 "status": "running",
                 "run_id": rid,
@@ -2020,7 +2182,11 @@ class AntiSessions:
                 "outcome": None,
                 "error": None,
                 "updated_at": now,
-            })
+            }
+            if clear_finished_checklist:
+                start_payload["task_steps"] = []
+                start_payload["task_focus"] = None
+            self._publish_anti_runtime(start_payload)
             return self._decode_run(self._raw_run(sid, rid))
 
     def _raw_run(self, sid: str, rid: str) -> sqlite3.Row:
@@ -2310,6 +2476,7 @@ class AntiSessions:
                 }
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "transition",
                 "title": session_title,
                 "status": "idle",
                 "run_id": None,
@@ -2317,6 +2484,12 @@ class AntiSessions:
                 "outcome": "failed",
                 "error": dead_error,
                 "updated_at": finished_at,
+                "background_watching": False,
+                "subagent_state": "none",
+                "subagent_count": 0,
+                "active_subagents": [],
+                "pending_approval_count": 0,
+                "pending_approvals": [],
             })
         return updated
 
@@ -2343,8 +2516,12 @@ class AntiSessions:
         key = (self._db_key, rid)
         with self._local_lock:
             live_buf = self._live_events.get(key)
+            owner_sid = self._live_run_sids.get(key)
             if live_buf is not None:
-                return [evt for evt in live_buf if int(evt.get("seq", 0)) > after]
+                if owner_sid is not None and owner_sid != sid:
+                    raise AntiError(404, "Anti run not found")
+                if owner_sid == sid:
+                    return [evt for evt in live_buf if int(evt.get("seq", 0)) > after]
         self.run(sid, rid)
         with self.connect() as db:
             rows = db.execute(
@@ -2381,7 +2558,7 @@ class AntiSessions:
             is_local_running = key in self._local_runs
         if is_local_running:
             return cursor, eph_cursor, chunks, False
-        current = self.run(sid, rid)
+        current = self.refresh(sid, rid)
         done = current["status"] in TERMINAL
         if done:
             tail = self.events(sid, rid, after=cursor)
@@ -2392,13 +2569,15 @@ class AntiSessions:
 
     def stream_events(self, sid: str, rid: str):
         key = (self._db_key, rid)
+        ver = _EVENT_BUS.version(key)
         cursor, eph_cursor, chunks, done = self.poll_stream_step(sid, rid, 0, 0)
         for chunk in chunks:
             yield chunk
         if done:
             return
         while True:
-            _EVENT_BUS.wait(key, timeout=0.6, after_eph_seq=eph_cursor)
+            _EVENT_BUS.wait(key, timeout=0.6, after_eph_seq=eph_cursor, after_version=ver)
+            ver = _EVENT_BUS.version(key)
             cursor, eph_cursor, chunks, done = self.poll_stream_step(sid, rid, cursor, eph_cursor)
             for chunk in chunks:
                 yield chunk
@@ -2479,9 +2658,14 @@ class AntiSessions:
             raise
         if staging_dirs:
             key = (self._db_key, rid)
+            orphan_dirs: list[Path] = []
             with self._local_lock:
                 if key in self._local_runs:
                     self._extra_staging_dirs.setdefault(key, []).extend(staging_dirs)
+                else:
+                    orphan_dirs = list(staging_dirs)
+            for directory in orphan_dirs:
+                shutil.rmtree(directory, ignore_errors=True)
         return self.refresh(sid, rid)
 
     def _force_finalize_cancelled(self, rid: str, reason: str = "已强制终止任务") -> None:
@@ -2517,6 +2701,12 @@ class AntiSessions:
         eff_model = rec_model or fallback_model
         has_usage = self._has_recorded_usage_metrics(public_usage)
         usage_json = json.dumps(public_usage, ensure_ascii=False) if has_usage else None
+        cancel_checklist: tuple[list[dict[str, str]], str | None] | None = None
+        cancel_context: tuple[int, int] | None = None
+        if sid:
+            with self._local_lock:
+                cancel_checklist = self._session_checklists.get((self._db_key, sid))
+                cancel_context = self._session_contexts.get((self._db_key, sid))
         placeholders = ",".join("?" * len(ACTIVE))
         with self.connect() as db, db:
             cur = db.execute(
@@ -2543,10 +2733,17 @@ class AntiSessions:
                     self.ledger.update_run_status(rid, "cancelled", conn=db)
                 if sid:
                     db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
+                    self._persist_session_live_meta(
+                        db,
+                        sid,
+                        checklist=cancel_checklist,
+                        context=cancel_context,
+                    )
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                     session_title = str(title_row[0] or "") if title_row else ""
         with self._local_lock:
             self._local_runs.discard(key)
+            self._live_run_sids.pop(key, None)
             self._cancel_requested.discard(key)
             if updated and sid:
                 self._terminal_states[(self._db_key, sid)] = {
@@ -2559,6 +2756,7 @@ class AntiSessions:
             self._set_queue_pause_reason_if_nonempty(sid, "上一轮任务已强制终止，已暂停自动发送排队消息")
             self._publish_anti_runtime({
                 "session_id": sid,
+                "event_kind": "transition",
                 "title": session_title,
                 "status": "idle",
                 "run_id": None,
@@ -2566,6 +2764,12 @@ class AntiSessions:
                 "outcome": "cancelled",
                 "error": None,
                 "updated_at": finished_at,
+                "background_watching": False,
+                "subagent_state": "none",
+                "subagent_count": 0,
+                "active_subagents": [],
+                "pending_approval_count": 0,
+                "pending_approvals": [],
             })
 
     def force_cancel_all_active(self) -> int:

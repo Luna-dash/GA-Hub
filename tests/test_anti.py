@@ -2275,3 +2275,94 @@ def test_p1_workspace_permission_allowlist_list_remove_and_clear(tmp_path, monke
         assert cleared.status_code == 200
         assert cleared.json()["rules"] == []
         assert client.get("/api/anti/permissions/allowlist").json()["rules"] == []
+
+
+def test_audit_p0_delete_protects_db_when_worker_protected_and_thread_broken_clears_all_profiles(tmp_path, monkeypatch):
+    import pytest
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti_audit_p0.sqlite"
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    class ProtectedDeleteRuntime(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.block_close = True
+
+        def close_session(self, db_key, sid, force=False):
+            if self.block_close and not force:
+                raise engine.AntiError(409, "后台子代理仍在运行")
+            super().close_session(db_key, sid)
+
+    runtime = ProtectedDeleteRuntime()
+    svc = engine.AntiSessions(db, runtime)
+    s = svc.create("project", "受保护会话")
+    sid = s["id"]
+
+    # P0-5: When worker refuses close with 409, DB row MUST remain intact.
+    with pytest.raises(engine.AntiError) as exc_info:
+        svc.delete(sid)
+    assert exc_info.value.status == 409
+    assert svc.session(sid)["id"] == sid
+
+    # P0-6: thread_broken clears ALL profile_conversations mappings for the session, not just current profile.
+    with svc.connect() as conn, conn:
+        conn.execute("UPDATE sessions SET conversation=? WHERE id=?", ("bad-conv-1", sid))
+        conn.execute(
+            "INSERT OR REPLACE INTO profile_conversations (session_id, profile_id, conversation) VALUES (?,?,?)",
+            (sid, "profile-a", "bad-conv-1"),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO profile_conversations (session_id, profile_id, conversation) VALUES (?,?,?)",
+            (sid, "profile-b", "bad-conv-1"),
+        )
+
+    def broken_turn(self, **kwargs):
+        return {
+            "status": "cli_error",
+            "conversation_id": "bad-conv-1",
+            "error": "thinking signature invalid",
+            "thread_broken": True,
+            "usage": {},
+        }
+
+    monkeypatch.setattr(FakeWorker, "run_turn", broken_turn)
+    run = svc.submit(sid, "op-broken", "trigger broken", profile_id="profile-b")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        cur = svc.run(sid, run["id"])
+        if cur["status"] in engine.TERMINAL:
+            break
+        time.sleep(0.02)
+
+    with svc.connect() as conn:
+        assert conn.execute("SELECT conversation FROM sessions WHERE id=?", (sid,)).fetchone()[0] is None
+        remaining_maps = conn.execute(
+            "SELECT profile_id, conversation FROM profile_conversations WHERE session_id=?",
+            (sid,),
+        ).fetchall()
+        assert remaining_maps == []
+
+    # P1-4: events() enforces sid ownership even on live buffer.
+    other = svc.create("project", "另一会话")
+    key = (svc._db_key, "live-run-x")
+    with svc._local_lock:
+        svc._live_events[key] = [{"seq": 1, "type": "message.delta", "text": "secret"}]
+        svc._live_run_sids[key] = sid
+    try:
+        assert svc.events(sid, "live-run-x")[0]["text"] == "secret"
+        with pytest.raises(engine.AntiError) as owner_err:
+            svc.events(other["id"], "live-run-x")
+        assert owner_err.value.status == 404
+    finally:
+        with svc._local_lock:
+            svc._live_events.pop(key, None)
+            svc._live_run_sids.pop(key, None)
+
+    # Once protection clears, delete succeeds cleanly.
+    runtime.block_close = False
+    svc.delete(sid)
+    with pytest.raises(engine.AntiError) as gone_err:
+        svc.session(sid)
+    assert gone_err.value.status == 404

@@ -10959,6 +10959,17 @@
           "label": {
             "type": "string",
             "title": "Label"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
           }
         },
         "type": "object",
@@ -11042,13 +11053,19 @@
             "title": "Attachments"
           },
           "mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "accept-edits"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "plan",
+                  "accept-edits"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Mode",
-            "default": "accept-edits"
+            "title": "Mode"
           },
           "permission_mode": {
             "anyOf": [
@@ -11470,13 +11487,19 @@
             "title": "Attachments"
           },
           "mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "accept-edits"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "plan",
+                  "accept-edits"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Mode",
-            "default": "accept-edits"
+            "title": "Mode"
           },
           "permission_mode": {
             "anyOf": [
@@ -11971,13 +11994,19 @@
             "title": "Effort"
           },
           "mode": {
-            "type": "string",
-            "enum": [
-              "plan",
-              "accept-edits"
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "plan",
+                  "accept-edits"
+                ]
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Mode",
-            "default": "accept-edits"
+            "title": "Mode"
           },
           "permission_mode": {
             "anyOf": [
@@ -12593,6 +12622,28 @@
               }
             ],
             "title": "Diff"
+          },
+          "diff_omitted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diff Omitted"
+          },
+          "image_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Path"
           },
           "wait_kind": {
             "anyOf": [

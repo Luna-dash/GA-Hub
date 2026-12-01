@@ -78,15 +78,52 @@ _MAX_AUDIO_ATTACHMENT_BYTES = 20 * 1024 * 1024
 _MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024
 
 _IMAGE_MIME_TYPES = frozenset({"image/bmp", "image/jpeg", "image/png", "image/webp"})
+_IMAGE_EXT_MIMES: dict[str, str] = {
+    ".bmp": "image/bmp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
 _AUDIO_MIME_TYPES = frozenset({
     "audio/aac", "audio/flac", "audio/mp3", "audio/mpeg", "audio/mp4",
     "audio/m4a", "audio/x-m4a", "audio/ogg", "audio/wav", "audio/x-wav", "audio/webm",
 })
+_AUDIO_EXT_MIMES: dict[str, str] = {
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".weba": "audio/webm",
+}
 _TEXT_MIME_TYPES = frozenset({
     "application/json", "application/ld+json", "application/javascript",
     "application/typescript", "application/xml", "application/yaml",
     "application/x-yaml", "application/x-sh",
 })
+_TEXT_EXT_MIMES: dict[str, str] = {
+    ".ts": "text/typescript",
+    ".tsx": "text/typescript",
+    ".js": "text/javascript",
+    ".jsx": "text/javascript",
+    ".mjs": "text/javascript",
+    ".cjs": "text/javascript",
+    ".md": "text/markdown",
+    ".mdx": "text/markdown",
+    ".json": "application/json",
+    ".jsonl": "application/json",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "text/plain",
+    ".py": "text/x-python",
+    ".rs": "text/plain",
+    ".go": "text/plain",
+    ".sh": "application/x-sh",
+    ".bash": "application/x-sh",
+    ".zsh": "application/x-sh",
+}
 _TEXT_EXTENSIONS = frozenset({
     ".txt", ".md", ".mdx", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml",
     ".csv", ".tsv", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html",
@@ -194,14 +231,25 @@ def extract_permission_prompt(
     )
 
     if is_user_input_request(params):
-        question_text = str(tool_call.get("title") or "请选择一个选项").strip()
-        q_options = [
-            {
+        raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+        question_text = ""
+        for q_key in ("question", "prompt", "message", "title"):
+            q_val = raw_input.get(q_key)
+            if isinstance(q_val, str) and q_val.strip():
+                question_text = q_val.strip()
+                break
+        if not question_text:
+            question_text = str(tool_call.get("title") or "请选择一个选项").strip()
+        q_options: list[dict[str, str]] = []
+        for opt in options:
+            item: dict[str, str] = {
                 "id": str(opt["optionId"]),
                 "label": _bound_text(str(opt.get("name") or opt["optionId"]).strip(), 512),
             }
-            for opt in options
-        ]
+            desc = opt.get("description")
+            if isinstance(desc, str) and desc.strip():
+                item["description"] = _bound_text(desc.strip(), 512)
+            q_options.append(item)
         prompt_out: dict[str, Any] = {
             "prompt_type": "question",
             "tool_kind": kind,
@@ -212,7 +260,7 @@ def extract_permission_prompt(
                 "options": q_options,
             },
             "option_map": {opt["id"]: opt["id"] for opt in q_options},
-            "default_option": q_options[-1]["id"] if q_options else None,
+            "default_option": None,
         }
         if source_subagent_id:
             prompt_out["source_subagent_id"] = source_subagent_id
@@ -253,9 +301,10 @@ def extract_permission_prompt(
 
     diff_preview: str | None = None
     if kind == "edit":
-        target_path = detail_parts[0] if detail_parts else ""
+        target_path = _extract_target_path(raw_input, locations) or (detail_parts[0] if detail_parts else "")
         if target_path:
-            diff_preview = build_edit_patch(target_path, raw_input, locations, pre_edit_reader)
+            effective_reader = pre_edit_reader or (make_pre_edit_reader(workspace) if workspace is not None else None)
+            diff_preview = build_edit_patch(target_path, raw_input, locations, effective_reader)
 
     # Subagent forwarded requests only include `allow_once` + `reject_once`; GA-Hub's
     # session grants & workspace settings.json still support "always allow" for them.
@@ -318,15 +367,49 @@ def handle_read_text_file(params: dict[str, Any], allowed_roots: list[Path]) -> 
     return {"content": "\n".join(lines[start:end])}, None
 
 
-def read_pre_edit_file(path: str) -> str | None:
+_TARGET_PATH_KEYS: tuple[str, ...] = (
+    "path",
+    "Path",
+    "TargetFile",
+    "target_file",
+    "file_path",
+    "filePath",
+    "AbsolutePath",
+    "absolute_path",
+)
+
+
+def _extract_target_path(raw_input: dict[str, Any] | None, locations: list[Any] | None = None) -> str | None:
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
+                return loc["path"].strip()
+    if isinstance(raw_input, dict):
+        for key in _TARGET_PATH_KEYS:
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def read_pre_edit_file(path: str, workspace: Path | None = None) -> str | None:
     try:
         p = Path(path)
+        if not p.is_absolute() and workspace is not None:
+            p = workspace / p
         st = p.stat()
         if p.is_file() and st.st_size <= _PRE_EDIT_FILE_LIMIT:
             return p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         pass
     return None
+
+
+def make_pre_edit_reader(workspace: Path | None):
+    """Return a pre-edit reader that resolves relative paths against `workspace`."""
+    if workspace is None:
+        return read_pre_edit_file
+    return lambda path: read_pre_edit_file(path, workspace)
 
 
 def _unique_start_line(text: str | None, snippet: str, start_hint: int | None, end_hint: int | None) -> int | None:
@@ -349,36 +432,80 @@ def _unique_start_line(text: str | None, snippet: str, start_hint: int | None, e
     return matches[0] if len(matches) == 1 else None
 
 
-def build_edit_patch(
+def _extract_edit_operations(raw_input: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]]]:
+    """Extract normalized edit operations from ACP / Antigravity / Claude-style edit & write payloads."""
+    chunks = raw_input.get("ReplacementChunks") or raw_input.get("replacement_chunks")
+    if isinstance(chunks, list) and chunks:
+        return "chunks", [c for c in chunks if isinstance(c, dict)]
+    if any(k in raw_input for k in ("TargetContent", "target_content", "ReplacementContent", "replacement_content")):
+        return "chunks", [raw_input]
+    edits = raw_input.get("edits")
+    if isinstance(edits, list) and edits:
+        return "edits", [e for e in edits if isinstance(e, dict)]
+    if any(
+        k in raw_input
+        for k in ("old_string", "new_string", "oldString", "newString", "old_text", "new_text", "Target", "Replacement")
+    ):
+        return "edits", [raw_input]
+    for content_key in ("CodeContent", "code_content", "Content", "content"):
+        if isinstance(raw_input.get(content_key), str):
+            return "write", [{"content": raw_input[content_key]}]
+    return None, []
+
+
+def _get_edit_pair(item: dict[str, Any]) -> tuple[str, str]:
+    old_val: Any = None
+    for k in ("TargetContent", "target_content", "old_string", "oldString", "old_text", "Target"):
+        if item.get(k) is not None:
+            old_val = item.get(k)
+            break
+    new_val: Any = None
+    for k in ("ReplacementContent", "replacement_content", "new_string", "newString", "new_text", "Replacement"):
+        if item.get(k) is not None:
+            new_val = item.get(k)
+            break
+    return ("" if old_val is None else str(old_val)), ("" if new_val is None else str(new_val))
+
+
+def build_edit_patch_with_status(
     path: str,
     raw_input: dict[str, Any] | None,
     locations: list[dict[str, Any]] | None = None,
     pre_edit_reader: Any = None,
-) -> str | None:
-    """Build a unified diff preview for Antigravity replace_file_content / multi_replace_file_content."""
+) -> tuple[str | None, bool]:
+    """Build a unified diff preview for edit/write tools and report whether diff had to be omitted."""
     if not isinstance(raw_input, dict):
-        return None
-    chunks = raw_input.get("ReplacementChunks") or raw_input.get("replacement_chunks")
-    if isinstance(chunks, list) and chunks:
-        chunk_list = [c for c in chunks if isinstance(c, dict)]
-    elif any(k in raw_input for k in ("TargetContent", "target_content", "ReplacementContent", "replacement_content")):
-        chunk_list = [raw_input]
-    else:
-        return None
-    if not chunk_list:
-        return None
+        return None, False
+    op_kind, items = _extract_edit_operations(raw_input)
+    if op_kind is None or not items:
+        return None, False
     file_text = pre_edit_reader(path) if callable(pre_edit_reader) else None
+
+    if op_kind == "write":
+        new_content = str(items[0].get("content") or "")
+        if _has_truncated_text(new_content) or len(new_content) > 64_000:
+            return None, True
+        old_content = file_text or ""
+        if len(old_content) + len(new_content) > 128_000:
+            return None, True
+        old_lines = old_content.replace("\r\n", "\n").splitlines(keepends=True)
+        new_lines = new_content.replace("\r\n", "\n").splitlines(keepends=True)
+        patch_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=path, tofile=path, n=2))
+        result = "".join(patch_lines).strip()
+        return (_bound_text(result, _TOOL_TEXT_LIMIT), False) if result else (None, False)
+
     diff_blocks: list[str] = []
     total_chars = 0
-    for chunk in chunk_list:
-        old = str(chunk.get("TargetContent") if chunk.get("TargetContent") is not None else chunk.get("target_content") or "")
-        new = str(chunk.get("ReplacementContent") if chunk.get("ReplacementContent") is not None else chunk.get("replacement_content") or "")
+    for chunk in items:
+        old, new = _get_edit_pair(chunk)
+        if _has_truncated_text(old) or _has_truncated_text(new):
+            return None, True
         total_chars += len(old) + len(new)
         if total_chars > 64_000:
-            return None
+            return None, True
         start_hint = chunk.get("StartLine") or chunk.get("start_line")
         end_hint = chunk.get("EndLine") or chunk.get("end_line")
-        if start_hint is None and len(chunk_list) == 1 and locations:
+        if start_hint is None and len(items) == 1 and locations:
             loc_line = locations[0].get("line") if isinstance(locations[0], dict) else None
             if isinstance(loc_line, int) and loc_line > 0:
                 start_hint = loc_line
@@ -405,7 +532,18 @@ def build_edit_patch(
                 header_shifted.append(ln)
             diff_blocks.append("".join(header_shifted))
     result = "\n".join(diff_blocks).strip()
-    return _bound_text(result, _TOOL_TEXT_LIMIT) if result else None
+    return (_bound_text(result, _TOOL_TEXT_LIMIT), False) if result else (None, False)
+
+
+def build_edit_patch(
+    path: str,
+    raw_input: dict[str, Any] | None,
+    locations: list[dict[str, Any]] | None = None,
+    pre_edit_reader: Any = None,
+) -> str | None:
+    """Build a unified diff preview for Antigravity / ACP edit & write tools."""
+    diff_text, _ = build_edit_patch_with_status(path, raw_input, locations, pre_edit_reader)
+    return diff_text
 
 
 def map_acp_mode_to_hub_mode(raw: Any) -> str | None:
@@ -725,10 +863,21 @@ def is_background_outliving_tool(
     return False
 
 
+def _norm_path_key(raw: str, workspace: Path | None = None) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    p = Path(text)
+    if not p.is_absolute() and workspace is not None:
+        p = workspace / p
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
 class ReadRepair:
     """Ports T3 Code's `makeAntigravityReadRepair` for `client_view_file`."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path | None = None) -> None:
+        self._workspace = workspace
         self._open_reads: dict[str, tuple[str, str | None]] = {}
         self._early_outcomes: list[tuple[str, bool]] = []
 
@@ -737,11 +886,12 @@ class ReadRepair:
         self._early_outcomes.clear()
 
     def attempted(self, path: str, served: bool) -> str | None:
+        key = _norm_path_key(path, self._workspace)
         for tid, (rpath, outcome) in list(self._open_reads.items()):
-            if rpath == path and outcome is None:
+            if rpath == key and outcome is None:
                 self._open_reads[tid] = (rpath, "served" if served else "refused")
                 return tid if served else None
-        self._early_outcomes.append((path, served))
+        self._early_outcomes.append((key, served))
         return None
 
     def track_update(self, update: dict[str, Any]) -> dict[str, Any]:
@@ -750,17 +900,18 @@ class ReadRepair:
         if not isinstance(tid, str) or not tid:
             return update
         if isinstance(title, str) and title in _CLIENT_READ_TITLES and tid not in self._open_reads:
-            locs = update.get("locations") or []
+            locs = update.get("locations") if isinstance(update.get("locations"), list) else []
             raw_in = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else {}
-            target = (locs[0].get("path") if locs and isinstance(locs[0], dict) else None) or raw_in.get("absolute_path")
+            target = _extract_target_path(raw_in, locs)
             if isinstance(target, str) and target:
+                target_key = _norm_path_key(target, self._workspace)
                 outcome = None
                 for idx, (epath, eserved) in enumerate(self._early_outcomes):
-                    if epath == target:
+                    if epath == target_key:
                         self._early_outcomes.pop(idx)
                         outcome = "served" if eserved else "refused"
                         break
-                self._open_reads[tid] = (target, outcome)
+                self._open_reads[tid] = (target_key, outcome)
         entry = self._open_reads.get(tid)
         status = update.get("status")
         if entry and status in ("pending", "in_progress") and entry[1] == "served":
@@ -955,30 +1106,169 @@ def normalize_task_steps(raw_steps: Any) -> list[dict[str, str]]:
     return out
 
 
+_UNSET: Any = object()
+
+
+def _normalize_tool_label(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    norm = raw.strip().lower().rstrip("?").strip()
+    if norm.startswith("running "):
+        norm = norm[8:].strip()
+    elif norm.startswith("run "):
+        norm = norm[4:].strip()
+    return norm
+
+
 def _extract_checklist_tool_update(
     update: dict[str, Any],
-) -> tuple[str | None, list[dict[str, str]] | None, str | None]:
-    """Identify `update_steps` / `update_focus` ACP tool calls and extract structured payload."""
-    raw_name = str(update.get("name") or "").strip().lower()
-    raw_title = str(update.get("title") or "").strip().lower()
-    is_steps = raw_name == "update_steps" or raw_title in ("update_steps", "run update_steps")
-    is_focus = raw_name == "update_focus" or raw_title in ("update_focus", "run update_focus")
-    if not (is_steps or is_focus):
-        return None, None, None
+    *,
+    known_kind: str | None = None,
+) -> tuple[str | None, Any, Any]:
+    """Identify `update_steps` / `update_focus` ACP tool calls and extract structured payload.
+
+    Returns `(kind, steps_or_unset, focus_or_unset)` where `_UNSET` means the field was absent
+    (as opposed to explicit empty `[]` / `None` clearing).
+    """
     payloads = [
         p for p in (update.get("rawInput"), update.get("args"))
         if isinstance(p, dict)
     ]
-    if is_steps:
+    raw_name = _normalize_tool_label(update.get("name"))
+    raw_title = _normalize_tool_label(update.get("title"))
+    raw_tool = ""
+    for payload in payloads:
+        candidate = _normalize_tool_label(payload.get("ToolName") or payload.get("tool"))
+        if candidate:
+            raw_tool = candidate
+            break
+    labels = {raw_name, raw_title, raw_tool}
+    if "update_steps" in labels:
+        kind: str | None = "steps"
+    elif "update_focus" in labels:
+        kind = "focus"
+    else:
+        kind = known_kind
+    if kind is None:
+        return None, _UNSET, _UNSET
+    if kind == "steps":
         for payload in payloads:
             if "steps" in payload:
-                return "steps", normalize_task_steps(payload.get("steps")), None
-        return "steps", None, None
+                raw_steps = payload.get("steps")
+                if raw_steps is None:
+                    return "steps", [], _UNSET
+                if isinstance(raw_steps, list):
+                    return "steps", normalize_task_steps(raw_steps), _UNSET
+        return "steps", _UNSET, _UNSET
     for payload in payloads:
-        if isinstance(payload.get("focus"), str):
-            text = payload["focus"].strip()
-            return "focus", None, (_bound_text(text, 200) if text else None)
-    return "focus", None, None
+        if "focus" in payload:
+            raw_focus = payload.get("focus")
+            if raw_focus is None:
+                return "focus", _UNSET, None
+            if isinstance(raw_focus, str):
+                text = raw_focus.strip()
+                return "focus", _UNSET, (_bound_text(text, 200) if text else None)
+    return "focus", _UNSET, _UNSET
+
+
+def _extract_update_text(update: dict[str, Any]) -> str | None:
+    content = update.get("content")
+    if isinstance(content, dict) and content.get("type") == "text":
+        val = content.get("text")
+        return val if isinstance(val, str) and val else None
+    if isinstance(content, list):
+        parts = [
+            item.get("text")
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str) and item.get("text")
+        ]
+        if parts:
+            return "".join(parts)
+    for key in ("text", "summary", "message"):
+        val = update.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _extract_tool_output_text(merged: dict[str, Any], raw_output: dict[str, Any]) -> str | None:
+    combined = raw_output.get("combinedOutput") or raw_output.get("combined_output")
+    if isinstance(combined, str) and combined:
+        return combined
+    stdout = raw_output.get("stdout") if isinstance(raw_output.get("stdout"), str) else ""
+    stderr = raw_output.get("stderr") if isinstance(raw_output.get("stderr"), str) else ""
+    if stdout or stderr:
+        if stdout and stderr:
+            return f"{stdout.rstrip()}\n{stderr}"
+        return stdout or stderr
+    if isinstance(merged.get("rawOutput"), str) and merged["rawOutput"]:
+        return merged["rawOutput"]
+    content = merged.get("content")
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype in ("diff", "terminal", "image"):
+                continue
+            if itype == "text" and isinstance(item.get("text"), str) and item["text"]:
+                text_parts.append(item["text"])
+            elif itype == "content" and isinstance(item.get("content"), dict):
+                inner = item["content"]
+                if inner.get("type") == "text" and isinstance(inner.get("text"), str) and inner["text"]:
+                    text_parts.append(inner["text"])
+        if text_parts:
+            return "\n".join(text_parts)
+    return None
+
+
+_DETAIL_INPUT_KEYS: tuple[str, ...] = (
+    "AbsolutePath",
+    "absolute_path",
+    "file_path",
+    "filePath",
+    "TargetFile",
+    "target_file",
+    "path",
+    "Path",
+    "DirectoryPath",
+    "directory_path",
+    "SearchPath",
+    "search_path",
+    "Query",
+    "query",
+    "Pattern",
+    "pattern",
+    "Role",
+    "role",
+    "Description",
+    "description",
+    "Task",
+    "task",
+    "url",
+    "Url",
+)
+
+
+def _extract_step_detail(
+    command: str | None,
+    raw_input: dict[str, Any],
+    locations: Any,
+    image_path: str | None,
+) -> str | None:
+    if command:
+        return command
+    target_path = _extract_target_path(raw_input, locations if isinstance(locations, list) else None)
+    if target_path:
+        return target_path
+    if image_path:
+        return image_path
+    for key in _DETAIL_INPUT_KEYS:
+        val = raw_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 class SessionUpdateNormalizer:
@@ -996,6 +1286,8 @@ class SessionUpdateNormalizer:
         self._thought_idx: int | None = None
         self._reply_idx: int | None = None
         self._plan_idx: int | None = None
+        self._compaction_idx: int | None = None
+        self._compaction_summary_chunks: list[str] = []
         self._pre_edit_reader = pre_edit_reader or read_pre_edit_file
         self.answer_chunks: list[str] = []
         self._current_reply_chunks: list[str] = []
@@ -1007,7 +1299,7 @@ class SessionUpdateNormalizer:
         self.task_steps: list[dict[str, str]] = []
         self.task_focus: str | None = None
         self._last_checklist_sig: tuple[tuple[tuple[str, str], ...], str | None] | None = None
-        self._checklist_tool_ids: set[str] = set()
+        self._checklist_tool_kinds: dict[str, str] = {}
         self.context_used: int | None = None
         self.context_size: int | None = None
         self._last_context_sig: tuple[int, int] | None = None
@@ -1281,9 +1573,7 @@ class SessionUpdateNormalizer:
         self.clear_scheduled_waits(kind="schedule")
         events: list[dict[str, Any]] = []
         self._close_wait_heartbeat(events)
-        if self._thought_idx is not None:
-            events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
-            self._thought_idx = None
+        self._close_thought(events)
         self._flush_reply_as_progress(events)
         idx = self._alloc_idx()
         cleaned = (prompt_text or "").strip()
@@ -1362,6 +1652,7 @@ class SessionUpdateNormalizer:
 
         synth_tid = f"acp-agent-terminal:{terminal_id}"
         if synth_tid not in self._tool_indices:
+            self._close_thought(events)
             self._flush_reply_as_progress(events)
             self._tool_indices[synth_tid] = self._alloc_idx()
             self._tool_snapshots[synth_tid] = {
@@ -1465,15 +1756,49 @@ class SessionUpdateNormalizer:
             self._wait_heartbeat_idx = None
             self._wait_heartbeat_kind = None
 
+    def _close_thought(self, events: list[dict[str, Any]]) -> None:
+        if self._thought_idx is not None:
+            events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
+            self._thought_idx = None
+
+    def _apply_checklist_change(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        steps: Any = _UNSET,
+        focus: Any = _UNSET,
+    ) -> None:
+        if steps is not _UNSET:
+            self.task_steps = steps
+        if focus is not _UNSET:
+            self.task_focus = focus
+        sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
+        if sig != self._last_checklist_sig and (bool(self.task_steps or self.task_focus) or self._last_checklist_sig is not None):
+            self._last_checklist_sig = sig
+            events.append(
+                self._emit(
+                    "steps.update",
+                    steps=[dict(s) for s in self.task_steps],
+                    focus=self.task_focus,
+                )
+            )
+
     def finish_turn(self) -> list[dict[str, Any]]:
         self._flush_generation_burst()
         self.clear_llm_wait()
         events: list[dict[str, Any]] = []
         self._close_wait_heartbeat(events)
         self.flush_pending_terminals(events)
-        if self._thought_idx is not None:
-            events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
-            self._thought_idx = None
+        self._close_thought(events)
+        if self._compaction_idx is not None:
+            events.append(
+                self._emit(
+                    "step.update",
+                    step={"index": self._compaction_idx, "kind": "tool_call", "state": "DONE", "tool": "compact"},
+                )
+            )
+            self._compaction_idx = None
+            self._compaction_summary_chunks.clear()
         if self._reply_idx is not None:
             events.append(self._emit("step.update", step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"}))
             self._reply_idx = None
@@ -1483,9 +1808,8 @@ class SessionUpdateNormalizer:
         kind = update.get("sessionUpdate")
         events: list[dict[str, Any]] = []
 
-        if kind == "agent_message_chunk":
-            content = update.get("content")
-            text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+        if kind in ("agent_message_chunk", "agent_message"):
+            text = _extract_update_text(update)
             if isinstance(text, str) and text:
                 self._close_wait_heartbeat(events)
                 self._record_ttft_if_waiting()
@@ -1494,9 +1818,7 @@ class SessionUpdateNormalizer:
                     self.reply_open = True
                 self.answer_chunks.append(text)
                 self._current_reply_chunks.append(text)
-                if self._thought_idx is not None:
-                    events.append(self._emit("step.update", step={"index": self._thought_idx, "kind": "thought", "state": "DONE"}))
-                    self._thought_idx = None
+                self._close_thought(events)
                 if self._reply_idx is None:
                     self._reply_idx = self._alloc_idx()
                 events.append(
@@ -1506,11 +1828,18 @@ class SessionUpdateNormalizer:
                         step={"index": self._reply_idx, "kind": "agent_response", "state": "ACTIVE"},
                     )
                 )
+                if kind == "agent_message":
+                    events.append(
+                        self._emit(
+                            "step.update",
+                            step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"},
+                        )
+                    )
+                    self._reply_idx = None
             return events
 
-        if kind == "agent_thought_chunk":
-            content = update.get("content")
-            text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+        if kind in ("agent_thought_chunk", "agent_thought"):
+            text = _extract_update_text(update)
             if isinstance(text, str) and text:
                 self._close_wait_heartbeat(events)
                 self._record_ttft_if_waiting()
@@ -1526,11 +1855,47 @@ class SessionUpdateNormalizer:
                         step={
                             "index": self._thought_idx,
                             "kind": "thought",
-                            "state": "ACTIVE",
+                            "state": "DONE" if kind == "agent_thought" else "ACTIVE",
                             "text_delta": text,
                         },
                     )
                 )
+                if kind == "agent_thought":
+                    self._thought_idx = None
+            return events
+
+        if kind in ("compaction_update", "compaction_summary_chunk"):
+            self._close_wait_heartbeat(events)
+            self._close_thought(events)
+            self._flush_reply_as_progress(events)
+            if self._compaction_idx is None:
+                self._compaction_idx = self._alloc_idx()
+                self._compaction_summary_chunks.clear()
+            text = _extract_update_text(update)
+            if isinstance(text, str) and text:
+                self._compaction_summary_chunks.append(text)
+            raw_status = update.get("status") or update.get("state")
+            mapped_state = _map_tool_status(raw_status) if raw_status is not None else "ACTIVE"
+            if kind == "compaction_summary_chunk" and raw_status is None:
+                mapped_state = "ACTIVE"
+            summary_text = "".join(self._compaction_summary_chunks).strip()
+            detail_val = (
+                str(update.get("detail") or update.get("message") or "").strip()
+                or ("上下文压缩完成" if mapped_state == "DONE" else "正在压缩上下文")
+            )
+            step: dict[str, Any] = {
+                "index": self._compaction_idx,
+                "kind": "tool_call",
+                "state": mapped_state,
+                "tool": "compact",
+                "detail": _bound_text(detail_val, 512),
+            }
+            if summary_text:
+                step["output"] = _bound_text(summary_text, _TOOL_TEXT_LIMIT, tail=True)
+            events.append(self._emit("step.update", step=step))
+            if mapped_state != "ACTIVE":
+                self._compaction_idx = None
+                self._compaction_summary_chunks.clear()
             return events
 
         if kind == "tool_call_content_chunk":
@@ -1548,6 +1913,7 @@ class SessionUpdateNormalizer:
             if self.prompt_settled:
                 self.reply_open = True
             if tid not in self._tool_indices:
+                self._close_thought(events)
                 self._flush_reply_as_progress(events)
                 self._tool_indices[tid] = self._alloc_idx()
                 self._tool_snapshots[tid] = {"toolCallId": tid, "kind": "other", "status": "in_progress"}
@@ -1665,23 +2031,11 @@ class SessionUpdateNormalizer:
             tid = str(update.get("toolCallId") or "")
             if not tid:
                 return events
-            cl_kind, cl_steps, cl_focus = _extract_checklist_tool_update(update)
-            if cl_kind is not None or tid in self._checklist_tool_ids:
-                self._checklist_tool_ids.add(tid)
-                if cl_kind == "steps" and cl_steps is not None:
-                    self.task_steps = cl_steps
-                elif cl_kind == "focus" and cl_focus is not None:
-                    self.task_focus = cl_focus
-                sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
-                if sig != self._last_checklist_sig and (self.task_steps or self.task_focus):
-                    self._last_checklist_sig = sig
-                    events.append(
-                        self._emit(
-                            "steps.update",
-                            steps=[dict(s) for s in self.task_steps],
-                            focus=self.task_focus,
-                        )
-                    )
+            known_cl_kind = self._checklist_tool_kinds.get(tid)
+            cl_kind, cl_steps, cl_focus = _extract_checklist_tool_update(update, known_kind=known_cl_kind)
+            if cl_kind is not None:
+                self._checklist_tool_kinds[tid] = cl_kind
+                self._apply_checklist_change(events, steps=cl_steps, focus=cl_focus)
                 return events
             prev_was_active = (
                 tid in self._tool_indices
@@ -1693,6 +2047,7 @@ class SessionUpdateNormalizer:
             if self.prompt_settled and kind == "tool_call":
                 self.reply_open = True
             if kind == "tool_call" or tid not in self._tool_indices:
+                self._close_thought(events)
                 self._flush_generation_burst()
                 self._flush_reply_as_progress(events)
             if tid not in self._tool_indices:
@@ -1729,9 +2084,7 @@ class SessionUpdateNormalizer:
             command = _extract_command(raw_input, raw_output)
             cwd = _extract_cwd(raw_input, raw_output)
             image_path = extract_local_image_path(raw_output.get("imagePath"))
-            output_text = raw_output.get("combinedOutput") or raw_output.get("combined_output")
-            if output_text is None and isinstance(merged.get("rawOutput"), str):
-                output_text = merged.get("rawOutput")
+            output_text = _extract_tool_output_text(merged, raw_output)
             exit_code = raw_output.get("exitCode") if raw_output.get("exitCode") is not None else raw_output.get("exit_code")
             for term_id in term_ids:
                 term = self._terminals.get(term_id)
@@ -1766,20 +2119,14 @@ class SessionUpdateNormalizer:
             diff_omitted = False
             if diff_text is None and tool_kind == "edit":
                 locs = merged.get("locations") if isinstance(merged.get("locations"), list) else []
-                target_path = (locs[0].get("path") if locs and isinstance(locs[0], dict) else None) or raw_input.get("path") or raw_input.get("TargetFile")
-                if _has_truncated_text(raw_input):
-                    diff_omitted = True
-                elif isinstance(target_path, str) and target_path:
-                    diff_text = build_edit_patch(
+                target_path = _extract_target_path(raw_input, locs)
+                if isinstance(target_path, str) and target_path:
+                    diff_text, diff_omitted = build_edit_patch_with_status(
                         target_path,
                         raw_input,
                         locs,
                         self._pre_edit_reader if merged.get("status") in (None, "pending", "in_progress") else None,
                     )
-                    if diff_text is None and any(
-                        k in raw_input for k in ("ReplacementChunks", "replacement_chunks", "TargetContent", "target_content")
-                    ):
-                        diff_omitted = True
                 elif not any(
                     isinstance(entry, dict) and entry.get("type") == "diff"
                     for entry in (merged.get("content") if isinstance(merged.get("content"), list) else ())
@@ -1806,13 +2153,7 @@ class SessionUpdateNormalizer:
                 step["diff"] = diff_text
             elif diff_omitted:
                 step["diff_omitted"] = True
-            detail = command or (
-                merged["locations"][0].get("path")
-                if isinstance(merged.get("locations"), list)
-                and merged["locations"]
-                and isinstance(merged["locations"][0], dict)
-                else None
-            ) or image_path
+            detail = _extract_step_detail(command, raw_input, merged.get("locations"), image_path)
             if isinstance(detail, str) and detail:
                 step["detail"] = _bound_text(detail, 512)
             events.append(self._emit("step.update", step=step))
@@ -1836,22 +2177,16 @@ class SessionUpdateNormalizer:
                     self.mark_llm_wait_start()
             return events
 
-        if kind == "plan":
+        if kind in ("plan", "plan_update"):
             entries = update.get("entries")
+            if entries is None and isinstance(update.get("steps"), list):
+                entries = update.get("steps")
             if isinstance(entries, list):
-                steps = normalize_task_steps(entries)
-                if steps:
-                    self.task_steps = steps
-                    sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
-                    if sig != self._last_checklist_sig:
-                        self._last_checklist_sig = sig
-                        events.append(
-                            self._emit(
-                                "steps.update",
-                                steps=[dict(s) for s in self.task_steps],
-                                focus=self.task_focus,
-                            )
-                        )
+                self._apply_checklist_change(events, steps=normalize_task_steps(entries))
+            return events
+
+        if kind == "plan_removed":
+            self._apply_checklist_change(events, steps=[], focus=None)
             return events
 
         if kind == "usage_update":
@@ -1953,9 +2288,19 @@ def build_prompt_blocks(
         nonlocal total_bytes
         if not p.is_file():
             return
-        mime, _ = mimetypes.guess_type(name)
-        mime = (mime or "").lower()
         ext = p.suffix.lower()
+        guessed_mime, _ = mimetypes.guess_type(name)
+        guessed_mime = (guessed_mime or "").lower()
+        if ext in _IMAGE_EXT_MIMES:
+            mime = _IMAGE_EXT_MIMES[ext]
+        elif ext in _AUDIO_EXT_MIMES:
+            mime = _AUDIO_EXT_MIMES[ext]
+        elif ext == ".pdf":
+            mime = "application/pdf"
+        elif ext in _TEXT_EXT_MIMES:
+            mime = _TEXT_EXT_MIMES[ext]
+        else:
+            mime = guessed_mime
         size = p.stat().st_size
 
         is_img = mime in _IMAGE_MIME_TYPES
@@ -1989,11 +2334,12 @@ def build_prompt_blocks(
                     decoded = raw_bytes.decode("utf-8")
                 if "\0" not in decoded:
                     total_bytes += size
+                    text_mime = mime if (mime.startswith("text/") or mime in _TEXT_MIME_TYPES) else "text/plain"
                     blocks.append({
                         "type": "resource",
                         "resource": {
                             "uri": p.resolve().as_uri(),
-                            "mimeType": mime or "text/plain",
+                            "mimeType": text_mime,
                             "text": decoded,
                         },
                     })
@@ -2502,6 +2848,34 @@ def classify_poisoned_thread_error(text: str | None) -> dict[str, Any] | None:
     return None
 
 
+_RATE_LIMIT_ERROR_RE = re.compile(
+    r"(?:\brate[\s_-]?limit(?:ed|ing|s)?\b|\btoo\s+many\s+requests\b|\bquota\b|\bresource_exhausted\b|\b429\b)",
+    re.I,
+)
+_AUTH_ERROR_RE = re.compile(
+    r"(?:\bauthentication\b|\bunauthenticated\b|\bunauthorized\b|\bnot\s+logged\s+in\b|\blogin\s+required\b"
+    r"|\bsign[\s_-]?in\b|\blog[\s_-]?in\b|\bauth[\s_-]?required\b|\bauth[\s_-]?error\b|\bauth[\s_-]?failed\b"
+    r"|\binvalid\s+credentials?\b|\btoken\s+expired\b|\bcredentials?\s+expired\b|未登录|需要登录|登录已过期)",
+    re.I,
+)
+
+
+def is_rate_limit_error_text(text: str | None) -> bool:
+    """Return True only for genuine rate-limit / quota / 429 error messages (word-boundary safe)."""
+    return bool(text and _RATE_LIMIT_ERROR_RE.search(text))
+
+
+def is_auth_error_text(text: str | None) -> bool:
+    """Return True only for genuine authentication/login error messages (avoids 'author'/'authority')."""
+    return bool(text and _AUTH_ERROR_RE.search(text))
+
+
+def parse_reset_seconds(text: str | None, now_ts: float | None = None) -> int | None:
+    if not text:
+        return None
+    return _parse_reset_seconds(text, now_ts=now_ts)
+
+
 def evaluate_turn_outcome(
     stop_reason: str | None,
     step_type: int | None,
@@ -2535,7 +2909,7 @@ def evaluate_turn_outcome(
     else:
         http_status, message, status_name = None, None, None
 
-    if stop_reason == "refusal" or _QUOTA_EXHAUSTED_RE.search(text):
+    if _QUOTA_EXHAUSTED_RE.search(text):
         reset_sec = _parse_reset_seconds(text, now_ts=now_ts)
         return {
             "status": "rate_limited",
@@ -2550,37 +2924,58 @@ def evaluate_turn_outcome(
     if poisoned is not None:
         return poisoned
 
-    if api_match is None or not http_status or not message:
+    if api_match is not None and http_status and message:
+        rate_limited = http_status == "429" or status_name == "RESOURCE_EXHAUSTED"
+        transient_not_found = http_status == "404" and reached_model
+        reset_sec = _parse_reset_seconds(text, now_ts=now_ts)
+        if rate_limited:
+            return {
+                "status": "rate_limited",
+                "code": status_name or "RESOURCE_EXHAUSTED",
+                "error": _bound_text(message.strip(), 512),
+                "retryable": True,
+                "thread_broken": False,
+                "reset_seconds": reset_sec,
+            }
         return {
             "status": "cli_error",
-            "code": "PROVIDER_ERROR",
-            "error": "Antigravity 因内部错误中止了本轮响应。",
+            "code": status_name,
+            "error": _bound_text(message.strip(), 512),
+            "retryable": transient_not_found or int(http_status) >= 500,
+            "thread_broken": False,
+            "transient_not_found": transient_not_found,
+            "resume_with": "continue" if transient_not_found else None,
+            "reset_seconds": reset_sec,
+        }
+
+    if stop_reason == "refusal":
+        if not reached_model:
+            # Antigravity emits `stopReason: "refusal"` without reaching the model when quota is exhausted.
+            reset_sec = _parse_reset_seconds(text, now_ts=now_ts)
+            return {
+                "status": "rate_limited",
+                "code": status_name or "QUOTA_EXHAUSTED",
+                "error": "当前账号本周期 Antigravity 配额已耗尽，请稍后重试或切换账号。",
+                "retryable": True,
+                "thread_broken": False,
+                "reset_seconds": reset_sec,
+            }
+        return {
+            "status": "cli_error",
+            "code": "REFUSAL",
+            "error": "模型拒绝了该请求（安全或策略限制），未消耗配额熔断。",
             "retryable": False,
             "thread_broken": False,
             "reset_seconds": None,
         }
 
-    rate_limited = http_status == "429" or status_name == "RESOURCE_EXHAUSTED"
-    transient_not_found = http_status == "404" and reached_model
-    reset_sec = _parse_reset_seconds(text, now_ts=now_ts)
-    if rate_limited:
-        return {
-            "status": "rate_limited",
-            "code": status_name or "RESOURCE_EXHAUSTED",
-            "error": _bound_text(message.strip(), 512),
-            "retryable": True,
-            "thread_broken": False,
-            "reset_seconds": reset_sec,
-        }
     return {
         "status": "cli_error",
-        "code": status_name,
-        "error": _bound_text(message.strip(), 512),
-        "retryable": transient_not_found or int(http_status) >= 500,
+        "code": "PROVIDER_ERROR",
+        "error": "Antigravity 因内部错误中止了本轮响应。",
+        "retryable": False,
         "thread_broken": False,
-        "transient_not_found": transient_not_found,
-        "resume_with": "continue" if transient_not_found else None,
-        "reset_seconds": reset_sec,
+        "reset_seconds": None,
     }
 
 
@@ -2872,16 +3267,20 @@ def _read_transcript_step_usages_incremental(
                 tail = raw_bytes
 
     tail_item = _parse_transcript_usage_line(tail) if tail.strip() else None
+    consumed_offset = int(entry["parsed_offset"])
     if tail_item is not None and tail_item["step_index"] is not None:
         merged_entries = dict(entry["entries"])
         merged_entries[tail_item["step_index"]] = tail_item
         ordered = [dict(merged_entries[idx]) for idx in sorted(merged_entries)]
         ordered.extend(dict(item) for item in entry["anonymous"])
+        consumed_offset += len(tail)
     else:
         ordered = [dict(entry["entries"][idx]) for idx in sorted(entry["entries"])]
         ordered.extend(dict(item) for item in entry["anonymous"])
         if tail_item is not None:
             ordered.append(dict(tail_item))
+            consumed_offset += len(tail)
+    entry["consumed_offset"] = consumed_offset
     return ordered, entry
 
 
@@ -3035,6 +3434,9 @@ class PromptOutcomeWatcher:
         self._turn_start_index: int = -1
         self._turn_transcript_offset: int = 0
         self._turn_descendant_offsets: dict[str, int] = {}
+        self._consumed_step_index: int = -1
+        self._consumed_transcript_offset: int = 0
+        self._consumed_descendant_offsets: dict[str, int] = {}
         self._transcript_cache: dict[str, dict[str, Any]] = {}
         self._known_descendants: set[str] = set()
         self._descendant_lookback_model: dict[str, str] = {}
@@ -3048,6 +3450,9 @@ class PromptOutcomeWatcher:
             self._turn_start_index = -1
             self._turn_transcript_offset = 0
             self._turn_descendant_offsets = {}
+            self._consumed_step_index = -1
+            self._consumed_transcript_offset = 0
+            self._consumed_descendant_offsets = {}
             self._transcript_cache.clear()
             self._known_descendants.clear()
             self._descendant_lookback_model.clear()
@@ -3063,13 +3468,16 @@ class PromptOutcomeWatcher:
             )
             if t_resolved is not None:
                 self._turn_transcript_offset = int(t_resolved[1].st_size)
+                self._consumed_transcript_offset = self._turn_transcript_offset
             for cid in discover_descendant_conversations(self.app_data_dir, self.session_id):
                 c_resolved = _resolve_managed_path(
                     self.app_data_dir,
                     ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
                     "file",
                 )
-                self._turn_descendant_offsets[cid] = int(c_resolved[1].st_size) if c_resolved is not None else 0
+                off = int(c_resolved[1].st_size) if c_resolved is not None else 0
+                self._turn_descendant_offsets[cid] = off
+                self._consumed_descendant_offsets[cid] = off
         if _resolve_managed_path(self.app_data_dir, ("conversations",), "directory") is None:
             return
         seg = ("conversations", f"{self.session_id}.db")
@@ -3089,14 +3497,66 @@ class PromptOutcomeWatcher:
             self._start_index = idx[0]
             if reset_turn:
                 self._turn_start_index = idx[0]
+                self._consumed_step_index = idx[0]
 
     def export_cursor(self) -> dict[str, Any]:
-        """Serialize incremental turn cursors so orphaned runs can recover usage after restart."""
+        """Serialize incremental turn start cursors so orphaned runs can recover usage after restart."""
         return {
             "conversation_id": self.session_id,
             "turn_start_index": self._turn_start_index,
             "transcript_offset": self._turn_transcript_offset,
             "descendant_offsets": dict(self._turn_descendant_offsets),
+        }
+
+    def export_handoff_cursor(self) -> dict[str, Any]:
+        """Serialize advanced high-water cursors for continuation turns so previous-turn usage is never double-billed."""
+        next_step_index = max(self._turn_start_index, self._start_index, self._consumed_step_index)
+        if not self._untrusted and _NATIVE_ID_RE.fullmatch(self.session_id):
+            db_res = _resolve_managed_path(self.app_data_dir, ("conversations", f"{self.session_id}.db"), "file")
+            if db_res is not None:
+                idx = _read_steps_readonly(db_res[0], lambda conn: conn.execute("SELECT max(idx) FROM steps").fetchone())
+                if isinstance(idx, tuple) and isinstance(idx[0], int) and idx[0] > next_step_index:
+                    next_step_index = idx[0]
+
+        next_transcript_offset = max(self._turn_transcript_offset, self._consumed_transcript_offset)
+        if self.session_id in self._transcript_cache:
+            cached_off = self._transcript_cache[self.session_id].get("consumed_offset")
+            if isinstance(cached_off, int) and cached_off > next_transcript_offset:
+                next_transcript_offset = cached_off
+        elif not self._untrusted and _NATIVE_ID_RE.fullmatch(self.session_id):
+            t_res = _resolve_managed_path(
+                self.app_data_dir,
+                ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
+                "file",
+            )
+            if t_res is not None and int(t_res[1].st_size) > next_transcript_offset:
+                next_transcript_offset = int(t_res[1].st_size)
+
+        descendant_offsets = dict(self._turn_descendant_offsets)
+        for cid, off in self._consumed_descendant_offsets.items():
+            if off > descendant_offsets.get(cid, 0):
+                descendant_offsets[cid] = off
+        all_descendants = set(descendant_offsets.keys()) | set(self._known_descendants)
+        if not self._untrusted and _NATIVE_ID_RE.fullmatch(self.session_id):
+            all_descendants.update(discover_descendant_conversations(self.app_data_dir, self.session_id))
+        for cid in sorted(all_descendants):
+            if cid in self._transcript_cache:
+                cached_off = self._transcript_cache[cid].get("consumed_offset")
+                if isinstance(cached_off, int) and cached_off >= descendant_offsets.get(cid, 0):
+                    descendant_offsets[cid] = cached_off
+            elif cid not in descendant_offsets:
+                c_res = _resolve_managed_path(
+                    self.app_data_dir,
+                    ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
+                    "file",
+                )
+                descendant_offsets[cid] = int(c_res[1].st_size) if c_res is not None else 0
+
+        return {
+            "conversation_id": self.session_id,
+            "turn_start_index": next_step_index,
+            "transcript_offset": next_transcript_offset,
+            "descendant_offsets": descendant_offsets,
         }
 
     @classmethod
@@ -3140,6 +3600,9 @@ class PromptOutcomeWatcher:
         watcher._turn_start_index = start_idx
         watcher._turn_transcript_offset = transcript_off
         watcher._turn_descendant_offsets = cleaned_descendants
+        watcher._consumed_step_index = start_idx
+        watcher._consumed_transcript_offset = transcript_off
+        watcher._consumed_descendant_offsets = dict(cleaned_descendants)
         return watcher
 
     def check(self, prompt_result: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -3266,6 +3729,9 @@ class PromptOutcomeWatcher:
             self._transcript_cache.get(self.session_id),
         )
         self._transcript_cache[self.session_id] = cache_entry
+        consumed = cache_entry.get("consumed_offset")
+        if isinstance(consumed, int) and consumed > self._consumed_transcript_offset:
+            self._consumed_transcript_offset = consumed
         return steps
 
     def turn_subagent_step_usages(self) -> list[dict[str, Any]]:
@@ -3295,6 +3761,9 @@ class PromptOutcomeWatcher:
                 self._transcript_cache.get(cid),
             )
             self._transcript_cache[cid] = cache_entry
+            consumed = cache_entry.get("consumed_offset")
+            if isinstance(consumed, int) and consumed >= self._consumed_descendant_offsets.get(cid, 0):
+                self._consumed_descendant_offsets[cid] = consumed
             if not steps:
                 continue
             prev_model = ""

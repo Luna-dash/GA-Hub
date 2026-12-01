@@ -51,8 +51,12 @@ from .agy_protocol import (
     handle_read_text_file,
     has_pending_reply_on_disk,
     inspect_session_subagents_on_disk,
+    is_auth_error_text,
+    is_rate_limit_error_text,
+    make_pre_edit_reader,
     map_acp_mode_to_hub_mode,
     normalize_usage_payload,
+    parse_reset_seconds,
     parse_version,
     PromptOutcomeWatcher,
     read_awakened_subagents_at_work,
@@ -558,8 +562,8 @@ class _ActiveTurn:
         self.allowed_roots = allowed_roots
         self.on_event = on_event
         self.approvals = approvals if approvals is not None else ApprovalBroker()
-        self.normalizer = SessionUpdateNormalizer(read_pre_edit_file)
-        self.read_repair = ReadRepair()
+        self.normalizer = SessionUpdateNormalizer(make_pre_edit_reader(workspace))
+        self.read_repair = ReadRepair(workspace)
         now = time.monotonic()
         self.last_activity = now
         self.last_acp_activity = now
@@ -712,6 +716,7 @@ class AgySessionWorker:
         self.subagent_tracker = SubagentSessionTracker()
         self._policy_mode: str = "accept-edits"
         self._policy_permission_mode: str = "full-access" if self.skip_permissions else "auto-accept-edits"
+        self._pre_plan_permission_mode: str | None = None
         self._policy_allowed_roots: list[Path] = [workspace]
         self.active_turn: _ActiveTurn | None = None
         self.add_dirs: tuple[str, ...] = ()
@@ -731,6 +736,7 @@ class AgySessionWorker:
         self._watch_context: dict[str, Any] | None = None
         self._watch_entered_at: float = 0.0
         self._last_watch_reported_state: str | None = None
+        self._last_watch_reported_sig: Any = None
         self._watch_attach_event = threading.Event()
 
     def is_alive(self) -> bool:
@@ -792,15 +798,18 @@ class AgySessionWorker:
             self._watch_buffer.clear()
             self._watch_context = None
             self._last_watch_reported_state = None
+            self._last_watch_reported_sig = None
             self._watch_attach_event.set()
 
     def abort_watch_waking(self) -> None:
         with self._watch_lock:
             if self._watch_state == "waking":
                 self._watch_state = "none"
-                self._watch_buffer.clear()
+                # Keep _watch_buffer intact when preempted by a concurrent submit() so
+                # run_turn() can still replay any buffered frames; clear only when no turn is imminent.
                 self._watch_context = None
                 self._last_watch_reported_state = None
+                self._last_watch_reported_sig = None
                 self._watch_attach_event.set()
 
     def _trigger_watch_wakeup_locked(
@@ -1028,9 +1037,28 @@ class AgySessionWorker:
         with self._watch_lock:
             turn = self.active_turn
             if mapped_mode is not None:
+                prev_mode = self._policy_mode
+                prev_perm = self._policy_permission_mode
                 self._policy_mode = mapped_mode
+                if mapped_mode == "plan":
+                    if prev_mode != "plan" and prev_perm != "approval-required":
+                        self._pre_plan_permission_mode = prev_perm
+                    new_perm = "approval-required"
+                    self._policy_permission_mode = new_perm
+                    if self.skip_permissions:
+                        # A --dangerously-skip-permissions worker cannot intercept tool approvals;
+                        # mark dirty so the next turn respawns with a standard supervised worker.
+                        self._dirty = True
+                elif prev_mode == "plan":
+                    restored = self._pre_plan_permission_mode
+                    if restored not in ("auto-accept-edits", "approval-required", "full-access"):
+                        restored = "full-access" if self.skip_permissions else "auto-accept-edits"
+                    elif restored == "full-access" and not self.skip_permissions:
+                        restored = "auto-accept-edits"
+                    self._policy_permission_mode = restored
                 if turn is not None:
                     turn.mode = mapped_mode
+                    turn.permission_mode = self._policy_permission_mode
             if turn is None:
                 if update_kind == "session_info_update":
                     raw_title = update.get("title")
@@ -1141,7 +1169,7 @@ class AgySessionWorker:
                 )
                 prompt_info = extract_permission_prompt(
                     params,
-                    read_pre_edit_file,
+                    make_pre_edit_reader(eff_workspace),
                     app_data_dir=agy_profile.workspace_app_data_dir(),
                     root_session_id=self.acp_session_id,
                     workspace=eff_workspace,
@@ -1154,6 +1182,9 @@ class AgySessionWorker:
                         self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": allow_oid}})
                         return
                 if disposition == "deny":
+                    if prompt_info.get("prompt_type") == "question":
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                        return
                     oid = prompt_info.get("default_option") or "reject"
                     self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": oid}})
                     return
@@ -1193,6 +1224,12 @@ class AgySessionWorker:
                 chosen_oid: str | None = None
                 if pending.option_id and pending.option_id in option_map:
                     chosen_oid = option_map[pending.option_id]
+                elif prompt_info.get("prompt_type") == "question":
+                    # Interactive questions without a valid chosen option must always cancel rather than
+                    # accidentally selecting the last option.
+                    if not self._closed:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                    return
                 elif pending.decision == "allow_always":
                     chosen_oid = option_map.get("allow_always") or option_map.get("allow")
                     if chosen_oid:
@@ -1200,7 +1237,15 @@ class AgySessionWorker:
                         if pending.persist:
                             rule = prompt_info.get("persistable_rule")
                             if isinstance(rule, str) and rule.strip():
-                                agy_profile.append_workspace_permission_allow(rule)
+                                try:
+                                    agy_profile.append_workspace_permission_allow(rule)
+                                except Exception:
+                                    log.warning(
+                                        "Failed persisting workspace permission rule %r for session %s",
+                                        rule,
+                                        self.session_id,
+                                        exc_info=True,
+                                    )
                 elif pending.decision == "allow":
                     chosen_oid = option_map.get("allow") or option_map.get("allow_always")
                 elif pending.decision is None and not pending.option_id:
@@ -1211,6 +1256,13 @@ class AgySessionWorker:
                     chosen_oid = prompt_info.get("default_option") or "reject"
 
                 self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": chosen_oid}})
+            except Exception:
+                log.exception("Unhandled error handling session/request_permission for session %s", self.session_id)
+                if not self._closed:
+                    try:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                    except Exception:
+                        pass
             finally:
                 if turn is not None:
                     turn.end_incoming_request()
@@ -1330,7 +1382,7 @@ class AgySessionWorker:
                     if exc.status == 499 or self._abort_event.is_set():
                         raise
                     msg = str(exc)
-                    if "-32000" in msg or "-32603" in msg or "login" in msg.lower() or "auth" in msg.lower():
+                    if "-32000" in msg or "-32603" in msg or is_auth_error_text(msg):
                         raise AgyProfileError(409, "Agy 账号未登录或凭据已失效，请先完成登录。") from exc
                     # Older builds or already-authenticated setups may return non-fatal auth notices.
                     _append_log(f"authenticate note: {msg}")
@@ -2539,30 +2591,20 @@ class AgySessionWorker:
             if "error" in box:
                 err = box["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)
-                lower = str(msg).lower()
-                if "rate" in lower or "429" in lower or "quota" in lower or "resource_exhausted" in lower:
+                msg_text = str(msg)
+                if is_rate_limit_error_text(msg_text):
                     return {
                         "status": "rate_limited",
                         "conversation_id": acp_sid,
                         "answer": answer or None,
                         "progress_messages": progress_messages,
-                        "error": str(msg),
+                        "error": msg_text,
+                        "reset_seconds": parse_reset_seconds(msg_text),
                         "effective_model": effective_model,
                         "fallback_notice": notice_text,
                         "usage": usage,
                     }
-                is_auth_err = any(
-                    tok in lower
-                    for tok in (
-                        "401",
-                        "unauthenticated",
-                        "invalid_grant",
-                        "token expired",
-                        "authentication required",
-                        "please sign in",
-                        "login required",
-                    )
-                )
+                is_auth_err = is_auth_error_text(msg_text) or "401" in msg_text or "invalid_grant" in msg_text.lower()
                 if is_auth_err:
                     self._dirty = True
                     try:
@@ -2587,7 +2629,7 @@ class AgySessionWorker:
                         }
                     if refresh_outcome == "login_required":
                         agy_profile.record_auth_state(self.profile_id, "login_required")
-                poisoned = classify_poisoned_thread_error(str(msg))
+                poisoned = classify_poisoned_thread_error(msg_text)
                 if poisoned is not None:
                     self._dirty = True
                     return {
@@ -2607,7 +2649,7 @@ class AgySessionWorker:
                     "conversation_id": acp_sid,
                     "answer": answer or None,
                     "progress_messages": progress_messages,
-                    "error": str(msg),
+                    "error": msg_text,
                     "effective_model": effective_model,
                     "fallback_notice": notice_text,
                     "usage": usage,
@@ -2639,7 +2681,7 @@ class AgySessionWorker:
                     "orchestrator_planner": eff_planner,
                     "orchestrator_executor": eff_executor,
                     "acp_session_id": acp_sid,
-                    "handoff_cursor": outcome_watcher.export_cursor(),
+                    "handoff_cursor": outcome_watcher.export_handoff_cursor(),
                 }
             final_subagent_state = (
                 subagent_summary.state
@@ -2732,6 +2774,9 @@ class AgySessionWorker:
         )
         turn.normalizer.prompt_settled = True
         turn.normalizer.reply_open = True
+        # Continuation turns attach directly to an already-active ACP session, so steer_turn()
+        # and soft cancel_turn() must be enabled immediately.
+        turn.prompt_queued.set()
         buffered: list[dict[str, Any]] = []
         with self._watch_lock:
             if not self.is_alive() or self.active_turn is not None or self._closed or self._abort_event.is_set():
@@ -2761,6 +2806,7 @@ class AgySessionWorker:
         notices: list[str] = []
         eff_planner = orchestrator_planner
         eff_executor = orchestrator_executor
+        pre_tok_fp = agy_usage.workspace_token_fingerprint()
         try:
             app_data_dir = agy_profile.workspace_app_data_dir()
             outcome_watcher = (
@@ -2773,7 +2819,13 @@ class AgySessionWorker:
                 outcome_watcher.prepare()
             if on_turn_prepared is not None:
                 try:
-                    on_turn_prepared(outcome_watcher.export_cursor())
+                    prepared_cursor = outcome_watcher.export_cursor()
+                    prepared_cursor["effective_model"] = model
+                    if eff_planner is not None:
+                        prepared_cursor["orchestrator_planner"] = eff_planner
+                    if eff_executor is not None:
+                        prepared_cursor["orchestrator_executor"] = eff_executor
+                    on_turn_prepared(prepared_cursor)
                 except Exception:
                     log.debug("Failed persisting continuation cursor for run %s", run_id, exc_info=True)
 
@@ -2929,6 +2981,10 @@ class AgySessionWorker:
             last_disk_check = time.monotonic()
             in_bg_hold = False
             steered_req_seq = 0
+            steer_timed_out = False
+            last_steer_req_id: int | None = None
+            last_steer_ev: threading.Event | None = None
+            last_steer_box: dict[str, Any] = {}
 
             while (
                 not turn.cancelled
@@ -2936,14 +2992,16 @@ class AgySessionWorker:
                 and not self._closed
                 and not self._disconnected_event.is_set()
             ):
-                req_id, ev, _, seq_now = turn.current_prompt_state()
+                req_id, ev, box, seq_now = turn.current_prompt_state()
                 if seq_now > steered_req_seq and ev is not None:
                     # User steered mid-continuation; wait for steered prompt RPC to settle with bounded inactivity guard.
                     steered_req_seq = seq_now
+                    last_steer_req_id = req_id
+                    last_steer_ev = ev
+                    last_steer_box = box
                     turn.normalizer.prompt_settled = False
                     turn.touch()
                     steer_wall_gap = time.time() - time.monotonic()
-                    steer_timed_out = False
                     while (
                         not ev.is_set()
                         and not turn.cancelled
@@ -2967,7 +3025,7 @@ class AgySessionWorker:
                             break
                         turn.wake_event.wait(0.25)
                     turn.normalizer.prompt_settled = True
-                    if steer_timed_out:
+                    if steer_timed_out or "error" in last_steer_box:
                         break
                     disk_tracker.reset_terminal_reply()
                     turn.touch_progress()
@@ -3089,9 +3147,51 @@ class AgySessionWorker:
                 self._dirty = True
                 notices.append("Agy 后台进程在子代理汇总续跑期间断开连接")
 
+            if turn.cancelled and last_steer_ev is not None and not last_steer_ev.is_set():
+                if not turn.force_cancelled and not self._abort_event.is_set():
+                    cancel_grace = (
+                        CANCEL_SUBAGENT_GRACE_TIMEOUT
+                        if ((subagent_summary is not None and subagent_summary.has_live) or disk_child_working)
+                        else CANCEL_GRACE_TIMEOUT
+                    )
+                    grace_deadline = time.monotonic() + cancel_grace
+                    while not last_steer_ev.is_set() and not turn.force_cancelled and not self._abort_event.is_set():
+                        rem = grace_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        turn.wake_event.clear()
+                        if last_steer_ev.is_set() or turn.force_cancelled or self._abort_event.is_set():
+                            break
+                        turn.wake_event.wait(min(0.25, rem))
+                if not last_steer_ev.is_set():
+                    with self._rpc_lock:
+                        if last_steer_req_id is not None:
+                            self._pending_rpcs.pop(last_steer_req_id, None)
+                        for sup_id, _, _ in turn.superseded_prompts:
+                            self._pending_rpcs.pop(sup_id, None)
+                    self._dirty = True
+
             with turn.event_lock:
                 for evt in turn.normalizer.finish_turn():
                     turn.on_event(evt)
+
+            with turn.prompt_lock:
+                superseded_boxes = [b for _, e, b in turn.superseded_prompts if e.is_set()]
+            has_prompt_result_usage = False
+            if superseded_boxes:
+                prompt_usage: dict[str, int] = {}
+                for sb in superseded_boxes:
+                    _merge_prompt_usage(prompt_usage, sb.get("result"))
+                if last_steer_ev is not None and last_steer_ev.is_set() and "result" in last_steer_box:
+                    _merge_prompt_usage(prompt_usage, last_steer_box.get("result"))
+                if prompt_usage:
+                    turn.normalizer.usage = prompt_usage
+                    has_prompt_result_usage = True
+            elif last_steer_ev is not None and last_steer_ev.is_set() and "result" in last_steer_box:
+                prompt_usage = normalize_usage_payload(last_steer_box.get("result"))
+                if prompt_usage:
+                    turn.normalizer.usage = prompt_usage
+                    has_prompt_result_usage = True
 
             answer = turn.normalizer.final_answer
             progress_messages = list(turn.normalizer.progress_messages)
@@ -3099,7 +3199,7 @@ class AgySessionWorker:
                 outcome_watcher,
                 effective_model=model,
                 base_usage=turn.normalizer.usage,
-                has_prompt_result_usage=False,
+                has_prompt_result_usage=has_prompt_result_usage,
                 normalizer_generation_ms=turn.normalizer.generation_ms,
                 normalizer_avg_ttft_ms=turn.normalizer.avg_ttft_ms,
                 normalizer_ttft_samples=len(turn.normalizer.ttft_samples_ms),
@@ -3107,12 +3207,117 @@ class AgySessionWorker:
                 orchestrator_executor=eff_executor,
             )
             notice_text = "；".join(notices) if notices else None
+            if steer_timed_out:
+                return {
+                    "status": "timeout",
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "error": "Agy 续跑插话响应超时，已重置后台进程，可继续发送消息续接上下文",
+                    "effective_model": model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
+                }
             if turn.cancelled:
                 return {
                     "status": "cancelled",
                     "conversation_id": acp_sid,
                     "answer": answer or None,
                     "progress_messages": progress_messages,
+                    "effective_model": model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
+                }
+            if "error" in last_steer_box:
+                err = last_steer_box["error"]
+                msg_text = str(err.get("message") if isinstance(err, dict) else err)
+                if is_rate_limit_error_text(msg_text):
+                    self._dirty = True
+                    return {
+                        "status": "rate_limited",
+                        "conversation_id": acp_sid,
+                        "answer": answer or None,
+                        "progress_messages": progress_messages,
+                        "error": msg_text,
+                        "reset_seconds": parse_reset_seconds(msg_text),
+                        "effective_model": model,
+                        "fallback_notice": notice_text,
+                        "usage": usage,
+                        "handoff_to_background": False,
+                    }
+                is_auth_err = is_auth_error_text(msg_text) or "401" in msg_text or "invalid_grant" in msg_text.lower()
+                if is_auth_err:
+                    self._dirty = True
+                    try:
+                        agy_profile.sync_workspace_credentials_to_vault(self.profile_id)
+                    except Exception:
+                        pass
+                    post_tok_fp = agy_usage.workspace_token_fingerprint()
+                    transient_refreshed = bool(pre_tok_fp and post_tok_fp and post_tok_fp != pre_tok_fp)
+                    refresh_outcome = "ok" if transient_refreshed else agy_usage.refresh_profile_token(self.profile_id)
+                    if refresh_outcome == "ok":
+                        agy_profile.record_auth_state(self.profile_id, "authenticated")
+                        return {
+                            "status": "cli_error",
+                            "conversation_id": acp_sid,
+                            "answer": answer or None,
+                            "progress_messages": progress_messages,
+                            "error": "登录凭据跨 1 小时自动续期时遇到瞬态 401，已自动刷新凭据并重置进程，请直接重试（上下文已保留）。",
+                            "auth_transient": True,
+                            "effective_model": model,
+                            "fallback_notice": notice_text,
+                            "usage": usage,
+                            "handoff_to_background": False,
+                        }
+                    if refresh_outcome == "login_required":
+                        agy_profile.record_auth_state(self.profile_id, "login_required")
+                poisoned = classify_poisoned_thread_error(msg_text)
+                if poisoned is not None:
+                    self._dirty = True
+                    return {
+                        "status": poisoned["status"],
+                        "conversation_id": acp_sid,
+                        "answer": answer or None,
+                        "progress_messages": progress_messages,
+                        "error": poisoned["error"],
+                        "error_code": poisoned["code"],
+                        "thread_broken": True,
+                        "effective_model": model,
+                        "fallback_notice": notice_text,
+                        "usage": usage,
+                        "handoff_to_background": False,
+                    }
+                return {
+                    "status": "cli_error",
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "error": msg_text,
+                    "effective_model": model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
+                }
+            prompt_res = (
+                last_steer_box.get("result")
+                if last_steer_ev is not None and last_steer_ev.is_set() and isinstance(last_steer_box.get("result"), dict)
+                else None
+            )
+            hidden_outcome = outcome_watcher.check(prompt_res)
+            if hidden_outcome is not None:
+                if hidden_outcome.get("thread_broken") or hidden_outcome.get("status") == "rate_limited":
+                    self._dirty = True
+                return {
+                    "status": hidden_outcome["status"],
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "error": hidden_outcome.get("error"),
+                    "error_code": hidden_outcome.get("code"),
+                    "thread_broken": bool(hidden_outcome.get("thread_broken")),
+                    "reset_seconds": hidden_outcome.get("reset_seconds"),
                     "effective_model": model,
                     "fallback_notice": notice_text,
                     "usage": usage,
@@ -3129,7 +3334,7 @@ class AgySessionWorker:
                     "orchestrator_planner": eff_planner,
                     "orchestrator_executor": eff_executor,
                     "acp_session_id": acp_sid,
-                    "handoff_cursor": outcome_watcher.export_cursor(),
+                    "handoff_cursor": outcome_watcher.export_handoff_cursor(),
                 }
             final_subagent_state = (
                 subagent_summary.state
@@ -3406,6 +3611,7 @@ class AgyRuntimeManager:
         self._session_mode_handlers: dict[str, Callable[[AgySessionWorker, str], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
+        self._active_submissions = 0
         self._lifecycle_lock = threading.Lock()
         self._cached_version: str | None = None
         self._version_checked = False
@@ -3674,6 +3880,8 @@ class AgyRuntimeManager:
         return None
 
     def _has_protected_workers_locked(self, *, profile_id: str | None = None) -> str | None:
+        if self._active_submissions > 0:
+            return "submitting"
         for worker in self._active_turns.values():
             if profile_id is None or getattr(worker, "profile_id", None) == profile_id:
                 return "active_turn"
@@ -3862,6 +4070,7 @@ class AgyRuntimeManager:
                         worker._watch_state = "none"
                         worker._watch_context = None
                         worker._last_watch_reported_state = None
+                        worker._last_watch_reported_sig = None
                         worker._watch_attach_event.set()
                         exited = True
                 if exited:
@@ -3878,9 +4087,24 @@ class AgyRuntimeManager:
                 continue
 
             new_state = summary.state if summary.has_live else "none"
+            new_sig = (
+                new_state,
+                sub_info.get("subagent_count", 0),
+                tuple(
+                    (
+                        item.get("id"),
+                        item.get("state"),
+                        item.get("latest_activity"),
+                        item.get("blocked_reason"),
+                    )
+                    for item in (sub_info.get("active_subagents") or ())
+                ),
+            )
+            prev_sig = getattr(worker, "_last_watch_reported_sig", None)
             prev_state = getattr(worker, "_last_watch_reported_state", None)
-            if new_state != prev_state:
+            if new_sig != prev_sig or new_state != prev_state:
                 worker._last_watch_reported_state = new_state
+                worker._last_watch_reported_sig = new_sig
                 self._dispatch_watch_state_changed(
                     db_key,
                     worker,
@@ -4126,7 +4350,12 @@ class AgyRuntimeManager:
             if self._stopped_manually:
                 raise AgyProfileError(409, "Agy 运行时已停止，请先在顶部状态栏重新启用")
             agy_profile.agy_executable()
+            self._active_submissions += 1
+        try:
             yield target
+        finally:
+            with self._lock:
+                self._active_submissions = max(0, self._active_submissions - 1)
 
     _retire_wait_timeout: float = 1.2
 
@@ -4907,7 +5136,7 @@ class AgyRuntimeManager:
                     if isinstance(err, dict):
                         err_msg = str(err.get("message") or err)
                         err_code = err.get("code")
-                        if err_code in (-32000, -32603) or re.search(r"login|auth|sign in", err_msg, re.I):
+                        if err_code in (-32000, -32603) or is_auth_error_text(err_msg):
                             raise AgyProfileError(409, "Agy 账号尚未登录，请先完成官方登录后重试")
                         raise AgyProfileError(503, f"Agy ACP {method} 返回错误: {err_msg}")
                     res = msg.get("result")

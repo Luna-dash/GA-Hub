@@ -1387,29 +1387,33 @@ def rescue_conversation_files(conv_id: str, extra_roots: list[Path] | None = Non
     ws_app = workspace_app_data_dir()
     dst_db = ws_app / "conversations" / f"{clean_id}.db"
     dst_brain = ws_app / "brain" / clean_id
-    if dst_db.is_file():
+    has_db = dst_db.is_file()
+    has_brain = dst_brain.is_dir()
+    if has_db and has_brain:
         return True
     roots = list(extra_roots) if extra_roots is not None else _legacy_conversation_roots()
-    found = False
     for root in roots:
         if root == ws_app:
             continue
-        src_db = root / "conversations" / f"{clean_id}.db"
-        if src_db.is_file() and not src_db.is_symlink():
-            try:
-                _copy_sqlite_safe(src_db, dst_db)
-                found = True
-            except OSError:
-                log.debug("Failed to rescue conversation DB %s", src_db, exc_info=True)
-        src_brain = root / "brain" / clean_id
-        if src_brain.is_dir() and not src_brain.is_symlink() and not dst_brain.exists():
-            try:
-                shutil.copytree(src_brain, dst_brain, dirs_exist_ok=True)
-            except OSError:
-                log.debug("Failed to rescue brain dir %s", src_brain, exc_info=True)
-        if found:
+        if not has_db:
+            src_db = root / "conversations" / f"{clean_id}.db"
+            if src_db.is_file() and not src_db.is_symlink():
+                try:
+                    _copy_sqlite_safe(src_db, dst_db)
+                    has_db = True
+                except OSError:
+                    log.debug("Failed to rescue conversation DB %s", src_db, exc_info=True)
+        if not has_brain:
+            src_brain = root / "brain" / clean_id
+            if src_brain.is_dir() and not src_brain.is_symlink() and not dst_brain.exists():
+                try:
+                    shutil.copytree(src_brain, dst_brain, dirs_exist_ok=True)
+                    has_brain = True
+                except OSError:
+                    log.debug("Failed to rescue brain dir %s", src_brain, exc_info=True)
+        if has_db and has_brain:
             break
-    return found
+    return has_db or has_brain
 
 
 def _read_settings_dict(path: Path) -> dict[str, Any]:

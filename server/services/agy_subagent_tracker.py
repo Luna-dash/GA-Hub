@@ -307,9 +307,56 @@ def summarize_descendant_subagents_on_disk(
 
         # Recurse into grandchildren only when depth < max_depth and parent isn't killed.
         if depth < max_depth:
-            for grand_id, grand_rec in _iter_live_subagent_records(app_data_dir, cid, killed_cids):
-                if grand_id in seen_cids or grand_id in killed_cids:
+            grand_killed: set[str] = set(killed_cids)
+            grand_revived: set[str] = set()
+            grand_stop_step: int | None = None
+            pt_res = _resolve_managed_path(
+                app_data_dir,
+                ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
+                "file",
+            )
+            if pt_res is not None and pt_res[1].st_size > 0:
+                pt_path, pt_st = pt_res
+                p_read_start = max(0, int(pt_st.st_size) - _TRANSCRIPT_BYTE_CAP)
+                try:
+                    with pt_path.open("rb") as fh:
+                        if p_read_start > 0:
+                            fh.seek(p_read_start)
+                        p_chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
+                    p_lines = p_chunk.splitlines()
+                    if p_read_start > 0 and p_lines:
+                        p_lines = p_lines[1:]
+                    p_dummy_reported: set[str] = set()
+                    p_dummy_awakened: set[str] = set()
+                    for raw_line in p_lines:
+                        text = raw_line.decode("utf-8", errors="replace").strip()
+                        if not text:
+                            continue
+                        try:
+                            obj = json.loads(text)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        grand_stop_step, _ = _apply_subagent_transcript_step(
+                            obj,
+                            cid,
+                            reported=p_dummy_reported,
+                            turn_reported=None,
+                            awakened=p_dummy_awakened,
+                            revived=grand_revived,
+                            killed=grand_killed,
+                            stop_step=grand_stop_step,
+                        )
+                except OSError:
+                    pass
+            for grand_id, grand_rec in _iter_live_subagent_records(app_data_dir, cid, grand_killed):
+                if grand_id in seen_cids or grand_id in grand_killed:
                     continue
+                if grand_stop_step is not None and grand_id not in grand_revived:
+                    g_spawn = grand_rec.get("spawnStepIndex")
+                    if not (isinstance(g_spawn, int) and not isinstance(g_spawn, bool) and g_spawn > grand_stop_step):
+                        continue
                 seen_cids.add(grand_id)
                 queue.append((cid, grand_id, grand_rec, depth + 1))
 

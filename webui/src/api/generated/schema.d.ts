@@ -4260,6 +4260,8 @@ export interface components {
             id: string;
             /** Label */
             label: string;
+            /** Description */
+            description?: string | null;
         };
         /** AntiQueueDispatchReq */
         AntiQueueDispatchReq: {
@@ -4281,12 +4283,8 @@ export interface components {
             references?: components["schemas"]["AntiFileReference"][];
             /** Attachments */
             attachments?: components["schemas"]["AttachmentRef"][];
-            /**
-             * Mode
-             * @default accept-edits
-             * @enum {string}
-             */
-            mode: "plan" | "accept-edits";
+            /** Mode */
+            mode?: ("plan" | "accept-edits") | null;
             /** Permission Mode */
             permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
             /** Orchestrator Planner */
@@ -4415,12 +4413,8 @@ export interface components {
             references?: components["schemas"]["AntiFileReference"][];
             /** Attachments */
             attachments?: components["schemas"]["AttachmentRef"][];
-            /**
-             * Mode
-             * @default accept-edits
-             * @enum {string}
-             */
-            mode: "plan" | "accept-edits";
+            /** Mode */
+            mode?: ("plan" | "accept-edits") | null;
             /** Permission Mode */
             permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
             /** Orchestrator Planner */
@@ -4604,12 +4598,8 @@ export interface components {
             model?: string | null;
             /** Effort */
             effort?: ("low" | "medium" | "high" | "xhigh" | "max") | null;
-            /**
-             * Mode
-             * @default accept-edits
-             * @enum {string}
-             */
-            mode: "plan" | "accept-edits";
+            /** Mode */
+            mode?: ("plan" | "accept-edits") | null;
             /** Permission Mode */
             permission_mode?: ("approval-required" | "auto-accept-edits" | "full-access") | null;
         };
@@ -4741,6 +4731,10 @@ export interface components {
             exit_code?: number | null;
             /** Diff */
             diff?: string | null;
+            /** Diff Omitted */
+            diff_omitted?: boolean | null;
+            /** Image Path */
+            image_path?: string | null;
             /** Wait Kind */
             wait_kind?: string | null;
             /** Wait Until */

@@ -143,7 +143,9 @@ def test_session_update_normalizer_and_model_calls():
     end = norm.finish_turn()
 
     assert ev1[0]["step"]["kind"] == "thought"
-    assert ev2[0]["step"]["command"] == "git status"
+    assert ev2[0]["step"]["kind"] == "thought" and ev2[0]["step"]["state"] == "DONE"
+    tool_ev = next(e for e in ev2 if e["step"]["kind"] == "tool_call")
+    assert tool_ev["step"]["command"] == "git status"
     assert ev3[0]["step"]["state"] == "DONE" and ev3[0]["step"]["exit_code"] == 0
     msg_ev = next(e for e in ev4 if e["type"] == "message.delta")
     assert msg_ev["text"] == "All done"
@@ -596,8 +598,14 @@ def test_prompt_outcome_watcher_and_evaluation(tmp_path):
     ev_404_before = proto.evaluate_turn_outcome("end_turn", 17, b"Error 404, Message: unknown model, Status: NOT_FOUND", False)
     assert ev_404_before is not None and ev_404_before["transient_not_found"] is False
 
-    # 4. Typed refusal without DB error step still triggers rate_limited.
+    # 4. Typed refusal without DB error step (and without reaching model) still triggers rate_limited,
+    # whereas a safety refusal after reaching the model is classified as non-rate-limited cli_error.
+    watcher.prepare()
     assert watcher.check({"stopReason": "refusal"})["status"] == "rate_limited"
+    ev_safety_refusal = proto.evaluate_turn_outcome("refusal", None, None, True)
+    assert ev_safety_refusal is not None
+    assert ev_safety_refusal["status"] == "cli_error"
+    assert ev_safety_refusal["code"] == "REFUSAL"
 
     # 5. Unsupported MIME returned in tool inline_data poisons the thread and triggers thread_broken reset.
     mime_msg = (
@@ -2359,3 +2367,163 @@ def test_current_mode_update_maps_and_dedupes_session_mode():
     # Unrecognized mode id is recorded on current_mode_id but emits no spurious hub event
     assert norm.normalize({"sessionUpdate": "current_mode_update", "currentModeId": "custom_x"}) == []
     assert norm.current_mode_id == "custom_x"
+
+
+def test_audit_p0_error_classifiers_avoid_substring_false_positives():
+    # Word-boundary rate-limit classifier must ignore ordinary words containing "rate".
+    assert proto.is_rate_limit_error_text("Failed to generate response") is False
+    assert proto.is_rate_limit_error_text("Unable to operate on separate files") is False
+    assert proto.is_rate_limit_error_text("Please iterate and moderate output") is False
+    assert proto.is_rate_limit_error_text("HTTP 429 Too Many Requests: rate limit exceeded") is True
+    assert proto.is_rate_limit_error_text("RESOURCE_EXHAUSTED: quota exceeded") is True
+
+    # Auth classifier must ignore "author" / "authority".
+    assert proto.is_auth_error_text("Unknown git author email") is False
+    assert proto.is_auth_error_text("Certificate authority mismatch") is False
+    assert proto.is_auth_error_text("UNAUTHENTICATED: please sign in again") is True
+    assert proto.is_auth_error_text("login required for this account") is True
+
+
+def test_audit_p0_subagent_question_recognition_and_no_default_option_fallback():
+    child_cid = "11111111-2222-3333-4444-555555555555"
+    params = {
+        "toolCall": {
+            "toolCallId": f"{child_cid}:interaction_q1",
+            "kind": "other",
+            "title": "Fallback title",
+            "rawInput": {"question": "请选择部署环境"},
+        },
+        "options": [
+            {"optionId": "opt_stage", "name": "Staging", "description": "测试预发环境"},
+            {"optionId": "opt_prod", "name": "Production", "description": "正式生产环境"},
+        ],
+    }
+    assert proto.is_user_input_request(params) is True
+    assert proto.parse_subagent_source_id(params["toolCall"]["toolCallId"]) == child_cid
+    # Questions must ALWAYS ask even under full-access mode.
+    assert proto.evaluate_permission("accept-edits", "full-access", params, proto.RuntimeGrants(), None) == "ask"
+    prompt = proto.extract_permission_prompt(params)
+    assert prompt["prompt_type"] == "question"
+    assert prompt["default_option"] is None
+    assert prompt["question"]["question"] == "请选择部署环境"
+    assert prompt["question"]["options"] == [
+        {"id": "opt_stage", "label": "Staging", "description": "测试预发环境"},
+        {"id": "opt_prod", "label": "Production", "description": "正式生产环境"},
+    ]
+
+
+def test_audit_p0_prompt_outcome_watcher_handoff_cursor_prevents_double_billing(tmp_path):
+    import json
+
+    app_dir = tmp_path / "antigravity-cli"
+    conv_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    log_path = app_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("", encoding="utf-8")
+
+    watcher1 = proto.PromptOutcomeWatcher(app_dir, conv_id)
+    watcher1.prepare()
+
+    # Turn 1 writes one usage entry.
+    turn1_line = json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "model": "gemini-4-neon-high",
+        "input_tokens": 1000,
+        "output_tokens": 200,
+    }) + "\n"
+    log_path.write_text(turn1_line, encoding="utf-8")
+    t1_steps = watcher1.turn_step_usages()
+    assert len(t1_steps) == 1
+    assert t1_steps[0]["input_tokens"] == 1000
+
+    # Export handoff cursor for continuation turn; turn 2 must NOT re-bill turn 1.
+    handoff = watcher1.export_handoff_cursor()
+    assert handoff["transcript_offset"] == log_path.stat().st_size
+    watcher2 = proto.PromptOutcomeWatcher.from_cursor(app_dir, handoff)
+    assert watcher2 is not None
+    assert watcher2.turn_step_usages() == []
+
+    # Turn 2 appends a new usage line; only turn 2's incremental step is billed.
+    turn2_line = json.dumps({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 2,
+        "model": "gemini-4-neon-high",
+        "input_tokens": 500,
+        "output_tokens": 100,
+    }) + "\n"
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(turn2_line)
+    t2_steps = watcher2.turn_step_usages()
+    assert len(t2_steps) == 1
+    assert t2_steps[0]["input_tokens"] == 500
+
+
+def test_audit_p1_protocol_normalizer_edit_diff_compaction_checklist_clear_and_mimes(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "demo.py"
+    target.write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    # 1. edit_file (old_string/new_string) & write_file diff generation with workspace-relative path
+    norm = proto.SessionUpdateNormalizer(proto.make_pre_edit_reader(ws))
+    ev_edit = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "e1",
+        "kind": "edit",
+        "title": "edit_file",
+        "status": "in_progress",
+        "rawInput": {"file_path": "demo.py", "old_string": "y = 2", "new_string": "y = 42"},
+    })
+    assert "+y = 42" in (ev_edit[0]["step"].get("diff") or "")
+
+    # 2. Compaction updates produce visible compact step events
+    ev_cmp1 = norm.normalize({"sessionUpdate": "compaction_update", "status": "in_progress", "detail": "压缩历史对话"})
+    ev_cmp2 = norm.normalize({"sessionUpdate": "compaction_summary_chunk", "content": {"type": "text", "text": "已保留关键结论"}})
+    ev_cmp3 = norm.normalize({"sessionUpdate": "compaction_update", "status": "completed"})
+    assert ev_cmp1[0]["step"]["tool"] == "compact" and ev_cmp1[0]["step"]["state"] == "ACTIVE"
+    assert "已保留关键结论" in (ev_cmp2[0]["step"].get("output") or "")
+    assert ev_cmp3[0]["step"]["state"] == "DONE"
+
+    # 3. Checklist supports "running update_steps", follow-up untitled tool_call_update, and explicit empty clear
+    ev_cl1 = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "cl-1",
+        "title": "Running update_steps",
+        "status": "in_progress",
+        "rawInput": {},
+    })
+    assert ev_cl1 == []
+    ev_cl2 = norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "cl-1",
+        "status": "completed",
+        "rawInput": {"steps": [{"title": "Step A", "status": "in_progress"}]},
+    })
+    assert ev_cl2 and ev_cl2[0]["type"] == "steps.update" and len(ev_cl2[0]["steps"]) == 1
+    ev_cl3 = norm.normalize({"sessionUpdate": "plan_removed"})
+    assert ev_cl3 and ev_cl3[0]["type"] == "steps.update" and ev_cl3[0]["steps"] == []
+
+    # 4. MIME extension table prevents Windows .ts -> video/mp2t and handles .webp/.m4a
+    ts_file = ws / "app.ts"
+    ts_file.write_text("export const a = 1\n", encoding="utf-8")
+    webp_file = ws / "pic.webp"
+    webp_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    m4a_file = ws / "clip.m4a"
+    m4a_file.write_bytes(b"\x00\x00\x00\x18ftypM4A ")
+    blocks = proto.build_prompt_blocks(
+        "check files",
+        [],
+        [
+            {"path": str(ts_file), "name": "app.ts"},
+            {"path": str(webp_file), "name": "pic.webp"},
+            {"path": str(m4a_file), "name": "clip.m4a"},
+        ],
+        {"image": True, "audio": True, "embeddedContext": True},
+    )
+    res_block = next(b for b in blocks if b["type"] == "resource")
+    img_block = next(b for b in blocks if b["type"] == "image")
+    aud_block = next(b for b in blocks if b["type"] == "audio")
+    assert res_block["resource"]["mimeType"] == "text/typescript"
+    assert img_block["mimeType"] == "image/webp"
+    assert aud_block["mimeType"] == "audio/mp4"

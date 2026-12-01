@@ -247,6 +247,7 @@ class AntiCommandList(BaseModel):
 class AntiQuestionOption(BaseModel):
     id: str
     label: str
+    description: str | None = None
 
 
 class AntiApprovalQuestion(BaseModel):
@@ -418,7 +419,7 @@ class AntiRunCreate(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     references: list[AntiFileReference] = Field(default_factory=list, max_length=8)
     attachments: list[AttachmentRef] = Field(default_factory=list, max_length=256)
-    mode: Literal["plan", "accept-edits"] = "accept-edits"
+    mode: Literal["plan", "accept-edits"] | None = None
     permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
     orchestrator_planner: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
     orchestrator_executor: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
@@ -433,7 +434,7 @@ class AntiRunCreate(BaseModel):
 class AntiSessionCompactReq(BaseModel):
     model: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")] | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
-    mode: Literal["plan", "accept-edits"] = "accept-edits"
+    mode: Literal["plan", "accept-edits"] | None = None
     permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
 
 
@@ -477,7 +478,7 @@ class AntiQueueEnqueueReq(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     references: list[AntiFileReference] = Field(default_factory=list, max_length=8)
     attachments: list[AttachmentRef] = Field(default_factory=list, max_length=256)
-    mode: Literal["plan", "accept-edits"] = "accept-edits"
+    mode: Literal["plan", "accept-edits"] | None = None
     permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] | None = None
     orchestrator_planner: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
     orchestrator_executor: Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)] | None = None
@@ -515,6 +516,8 @@ class AntiStep(BaseModel):
     output: str | None = None
     exit_code: int | None = None
     diff: str | None = None
+    diff_omitted: bool | None = None
+    image_path: str | None = None
     wait_kind: str | None = None
     wait_until: float | None = None
 
@@ -801,7 +804,7 @@ def _profile_action(request: Request) -> None:
 def agy_profiles():
     try:
         active, profiles = anti_profiles.snapshot_details()
-        cooldowns = AntiSessions().ledger.active_cooldown_by_profile()
+        cooldowns = _get_sessions().ledger.active_cooldown_by_profile()
         for item in profiles:
             rem = cooldowns.get(item["id"])
             if rem:
@@ -867,7 +870,7 @@ def delete_agy_profile(profile_id: str, request: Request):
     _profile_action(request)
     try:
         daemon.delete_profile(profile_id)
-        sessions_svc = AntiSessions()
+        sessions_svc = _get_sessions()
         sessions_svc.delete_profile_conversations(profile_id)
         sessions_svc.ledger.delete_profile(profile_id)
     except AntiError as exc:
@@ -940,7 +943,7 @@ def logout_agy_profile(profile_id: str, request: Request):
     _profile_action(request)
     try:
         res = daemon.clear_profile_credentials(profile_id)
-        AntiSessions().ledger.clear_quota_state(profile_id)
+        _get_sessions().ledger.clear_quota_state(profile_id)
         return res
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -974,7 +977,7 @@ def check_account_usage(request: Request, profile_id: str | None = Query(default
 def gateway_quota(profile_id: str | None = Query(default=None)):
     try:
         target_id = _resolve_target_profile(profile_id)
-        data = AntiSessions().ledger.quota_pools(profile_id=target_id)
+        data = _get_sessions().ledger.quota_pools(profile_id=target_id)
         return [AntiQuotaPool.model_validate(item) for item in data]
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -991,7 +994,7 @@ def reset_gateway_breaker(
     _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
     try:
         target_id = _resolve_target_profile(profile_id or body.profile_id)
-        AntiSessions().ledger.reset_breaker(body.model_group, profile_id=target_id)
+        _get_sessions().ledger.reset_breaker(body.model_group, profile_id=target_id)
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
@@ -1005,7 +1008,7 @@ def calibrate_gateway_quota(
     _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
     try:
         target_id = _resolve_target_profile(profile_id or body.profile_id)
-        data = AntiSessions().ledger.calibrate_quota(body.model_group, body.remaining_pct, body.note, profile_id=target_id)
+        data = _get_sessions().ledger.calibrate_quota(body.model_group, body.remaining_pct, body.note, profile_id=target_id)
         return AntiQuotaPool.model_validate(data)
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -1021,7 +1024,7 @@ def gateway_stats(
 ):
     try:
         target_id = _resolve_target_profile(profile_id)
-        data = AntiSessions().ledger.stats(window_hours, profile_id=target_id, today=today)
+        data = _get_sessions().ledger.stats(window_hours, profile_id=target_id, today=today)
         return AntiUsageStats.model_validate(data)
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

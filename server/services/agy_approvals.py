@@ -123,26 +123,37 @@ class RuntimeGrants:
             self.allow_all_kinds.discard(kind)
 
 
+def parse_subagent_tool_call_id(tool_call_id: Any) -> tuple[str | None, str]:
+    """Split forwarded child subagent `toolCallId` (`<child_id>:<inner_id>`) into `(child_id, inner_id)`.
+
+    Returns `(None, raw)` when `tool_call_id` is not a forwarded child subagent call.
+    """
+    if not isinstance(tool_call_id, str):
+        return None, ""
+    if ":" not in tool_call_id or tool_call_id.startswith("interaction_"):
+        return None, tool_call_id
+    prefix, suffix = tool_call_id.split(":", 1)
+    prefix_clean = prefix.strip()
+    suffix_clean = suffix.strip()
+    if not prefix_clean or not suffix_clean:
+        return None, tool_call_id
+    if not _NATIVE_SUBAGENT_ID_RE.fullmatch(prefix_clean):
+        return None, tool_call_id
+    return prefix_clean, suffix_clean
+
+
 def is_user_input_request(params: dict[str, Any]) -> bool:
-    """Native agy questions share `session/request_permission` with id `interaction_*`."""
+    """Native agy questions share `session/request_permission` with id `interaction_*` (or `<child_id>:interaction_*`)."""
     tool_call = params.get("toolCall")
     tid = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
-    return isinstance(tid, str) and tid.startswith("interaction_")
+    _, inner = parse_subagent_tool_call_id(tid)
+    return bool(inner) and inner.startswith("interaction_")
 
 
 def parse_subagent_source_id(tool_call_id: Any) -> str | None:
     """Extract forwarded child subagent conversation ID from `agy >= 1.5.16` `toolCallId` (`<child_id>:<call_id>`)."""
-    if not isinstance(tool_call_id, str) or ":" not in tool_call_id:
-        return None
-    if tool_call_id.startswith("interaction_"):
-        return None
-    prefix, suffix = tool_call_id.split(":", 1)
-    prefix = prefix.strip()
-    if not prefix or not suffix.strip():
-        return None
-    if not _NATIVE_SUBAGENT_ID_RE.fullmatch(prefix):
-        return None
-    return prefix
+    child_id, _ = parse_subagent_tool_call_id(tool_call_id)
+    return child_id
 
 
 def resolve_subagent_label(
