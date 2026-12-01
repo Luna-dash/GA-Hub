@@ -1259,6 +1259,28 @@ class AntiSessionApprovalDecision(BaseModel):
     persist: bool = False
 
 
+class AntiPermissionAllowlistResp(BaseModel):
+    rules: list[str] = Field(default_factory=list)
+    settings_path: str | None = None
+
+
+@router.get("/permissions/allowlist", response_model=AntiPermissionAllowlistResp)
+def get_permission_allowlist():
+    try:
+        return agy_profile.list_workspace_permission_allows()
+    except AntiError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.delete("/permissions/allowlist", response_model=AntiPermissionAllowlistResp)
+def delete_permission_allowlist(request: Request, rule: str | None = Query(default=None)):
+    _require_action(request, "approve-agy", "Approval action header required")
+    try:
+        return agy_profile.remove_workspace_permission_allow(rule)
+    except AntiError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
 @router.get("/sessions/{sid}/approvals", response_model=list[AntiApprovalPrompt])
 def list_session_approvals(sid: str):
     return _call("pending_approvals", sid)

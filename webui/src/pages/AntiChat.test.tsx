@@ -925,6 +925,7 @@ it('supports Edit mode switching, permission policy selection, and interactive A
       runs[0] = { ...runs[0], status: 'success', answer: '测试已全部通过', approval: null }
       return reply(runs[0])
     }
+    if (path === '/api/anti/permissions/allowlist') return reply({ rules: [] })
     throw new Error(`Unexpected request: ${path}`)
   }))
 
@@ -5372,6 +5373,106 @@ it('syncs execution mode button when upstream updates session mode', async () =>
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
       expect(trigger?.textContent).toContain('Edit · 全放行')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})
+
+it('lists and removes persisted workspace permission allowlist rules inside policy popover', async () => {
+  localStorage.clear()
+  let rules = ['run(git status)', 'run(npm test)']
+  const deleteCalls: string[] = []
+  const session = {
+    id: 's-p1-allowlist',
+    project: 'demo',
+    title: 'Allowlist UI',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    active_run_id: null,
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits' as const,
+    permission_mode: 'auto-accept-edits' as const,
+    engine: 'anti' as const,
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-p1-allowlist/runs') return reply([])
+    if (path === '/api/anti/sessions/s-p1-allowlist/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path === '/api/anti/permissions/allowlist' && method === 'GET') return reply({ rules })
+    if (path.startsWith('/api/anti/permissions/allowlist') && method === 'DELETE') {
+      expect(new Headers(init?.headers).get('X-GA-Hub-Action')).toBe('approve-agy')
+      deleteCalls.push(path)
+      const qIdx = path.indexOf('?rule=')
+      if (qIdx >= 0) {
+        const target = decodeURIComponent(path.slice(qIdx + 6))
+        rules = rules.filter(r => r !== target)
+      } else {
+        rules = []
+      }
+      return reply({ rules })
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="执行与审批模式"]')).not.toBeNull()
+    })
+
+    const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
+    await act(async () => { policyBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const sec = host.querySelector('[data-anti-allowlist-section]')
+      expect(sec?.textContent).toContain('永久白名单 (2)')
+      expect(sec?.textContent).toContain('run(git status)')
+      expect(sec?.textContent).toContain('run(npm test)')
+    })
+
+    const removeGitBtn = host.querySelector<HTMLButtonElement>('button[aria-label="移除白名单规则 run(git status)"]')!
+    await act(async () => { removeGitBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const sec = host.querySelector('[data-anti-allowlist-section]')
+      expect(sec?.textContent).toContain('永久白名单 (1)')
+      expect(sec?.textContent).not.toContain('run(git status)')
+      expect(sec?.textContent).toContain('run(npm test)')
+    })
+
+    const clearBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-allowlist-section] button')]
+      .find(b => b.textContent === '清空')!
+    await act(async () => { clearBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const sec = host.querySelector('[data-anti-allowlist-section]')
+      expect(sec?.textContent).toContain('暂无永久放行规则')
+      expect(deleteCalls).toHaveLength(2)
     })
   } finally {
     await act(async () => root.unmount())

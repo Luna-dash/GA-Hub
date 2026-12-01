@@ -7676,6 +7676,74 @@
         }
       }
     },
+    "/api/anti/permissions/allowlist": {
+      "get": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Get Permission Allowlist",
+        "operationId": "get_permission_allowlist_api_anti_permissions_allowlist_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiPermissionAllowlistResp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Delete Permission Allowlist",
+        "operationId": "delete_permission_allowlist_api_anti_permissions_allowlist_delete",
+        "parameters": [
+          {
+            "name": "rule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rule"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiPermissionAllowlistResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/sessions/{sid}/approvals": {
       "get": {
         "tags": [
@@ -10857,6 +10925,30 @@
           "name"
         ],
         "title": "AntiOrchestratorPreset"
+      },
+      "AntiPermissionAllowlistResp": {
+        "properties": {
+          "rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Rules"
+          },
+          "settings_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settings Path"
+          }
+        },
+        "type": "object",
+        "title": "AntiPermissionAllowlistResp"
       },
       "AntiQuestionOption": {
         "properties": {

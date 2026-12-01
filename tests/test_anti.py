@@ -2240,3 +2240,38 @@ def test_p1_current_mode_update_syncs_session_mode_and_preserves_permission(tmp_
         assert sess2["mode"] == "accept-edits"
         assert sess2["permission_mode"] == "full-access"
         assert any(p.get("session_id") == sid and p.get("mode") == "accept-edits" for p in published)
+
+
+def test_p1_workspace_permission_allowlist_list_remove_and_clear(tmp_path, monkeypatch):
+    from server.services import agy_profile
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    assert agy_profile.append_workspace_permission_allow("run(git status)") is True
+    assert agy_profile.append_workspace_permission_allow("run(npm test)") is True
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    headers = {"Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000", "X-GA-Hub-Action": "approve-agy"}
+    with TestClient(app) as client:
+        listed = client.get("/api/anti/permissions/allowlist")
+        assert listed.status_code == 200
+        assert listed.json()["rules"] == ["run(git status)", "run(npm test)"]
+
+        # Missing action header must be rejected (CSRF/action guard)
+        assert client.delete("/api/anti/permissions/allowlist?rule=run(git status)").status_code == 403
+
+        # Remove single rule
+        removed_one = client.delete(
+            "/api/anti/permissions/allowlist",
+            params={"rule": "run(git status)"},
+            headers=headers,
+        )
+        assert removed_one.status_code == 200
+        assert removed_one.json()["rules"] == ["run(npm test)"]
+
+        # Clear remaining rules
+        cleared = client.delete("/api/anti/permissions/allowlist", headers=headers)
+        assert cleared.status_code == 200
+        assert cleared.json()["rules"] == []
+        assert client.get("/api/anti/permissions/allowlist").json()["rules"] == []

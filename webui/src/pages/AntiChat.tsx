@@ -1180,13 +1180,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       })
       return { kind: 'session' as const, remaining }
     },
-    onSuccess: res => {
+    onSuccess: (res, vars) => {
       if (res.kind === 'run') {
         cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === res.run.id ? res.run : row))
         void cache.invalidateQueries({ queryKey: ['anti-live', sid, res.run.id] })
       } else {
         cache.setQueryData<Session[]>(sessionsKey, old =>
           old?.map(row => row.id === sid ? { ...row, pending_approvals: res.remaining } : row))
+      }
+      if (vars.persist) {
+        void cache.invalidateQueries({ queryKey: ['anti-permission-allowlist'] })
       }
       void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
     },
@@ -1440,6 +1443,25 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     onError: error => {
       toast.error(extractErrorMessage(error, '收回授权失败'))
       clearGrants.reset()
+    },
+  })
+  const allowlistQuery = useQuery({
+    queryKey: ['anti-permission-allowlist'],
+    enabled: policyOpen,
+    queryFn: ({ signal }) => antiApi.permissionAllowlist(signal),
+    staleTime: 10_000,
+    retry: false,
+  })
+  const allowlistRules = allowlistQuery.data?.rules ?? []
+  const removeAllowRule = useMutation({
+    mutationFn: (rule?: string) => antiApi.removePermissionAllowlist(rule),
+    onSuccess: (updated, rule) => {
+      cache.setQueryData(['anti-permission-allowlist'], updated)
+      toast.success(rule ? `已移除永久白名单：${rule}` : '已清空永久白名单')
+    },
+    onError: error => {
+      toast.error(extractErrorMessage(error, '更新永久白名单失败，请稍后重试'))
+      removeAllowRule.reset()
     },
   })
   const lastRun = runs.at(-1)
@@ -2552,7 +2574,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                     role="listbox"
                     aria-label="执行与审批模式选项"
                     style={{ zIndex: Z_LAYERS.contextMenu }}
-                    className="ga-paper-popover absolute right-0 bottom-full mb-2 w-72 rounded-xl p-1.5"
+                    className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 rounded-xl p-1.5"
                   >
                     {EXECUTION_POLICIES.map(option => {
                       const selected = option.id === activePolicy.id
@@ -2588,6 +2610,56 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                         </button>
                       )
                     })}
+                    <div
+                      data-anti-allowlist-section
+                      className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-medium text-ink-muted">
+                          永久白名单{allowlistRules.length > 0 ? ` (${allowlistRules.length})` : ''}
+                        </span>
+                        {allowlistRules.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={removeAllowRule.isPending}
+                            onClick={() => removeAllowRule.mutate(undefined)}
+                            className="ga-btn-link px-1 py-0 text-[11px] text-status-danger disabled:opacity-45"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      {allowlistQuery.isLoading ? (
+                        <p className="mt-1 text-[11px] text-ink-faint">正在读取永久白名单…</p>
+                      ) : allowlistRules.length === 0 ? (
+                        <p className="mt-1 text-[11px] leading-snug text-ink-faint">
+                          暂无永久放行规则；审批时点「永久写入白名单」即可沉淀常用命令
+                        </p>
+                      ) : (
+                        <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                          {allowlistRules.map(rule => (
+                            <li
+                              key={rule}
+                              className="flex items-center justify-between gap-1.5 rounded-md border border-line/65 bg-bg-soft/80 px-2 py-1 text-[11px] text-ink"
+                            >
+                              <code className="min-w-0 flex-1 truncate font-mono text-[11px]" title={rule}>
+                                {rule}
+                              </code>
+                              <button
+                                type="button"
+                                disabled={removeAllowRule.isPending}
+                                aria-label={`移除白名单规则 ${rule}`}
+                                title="移除此条永久白名单规则"
+                                onClick={() => removeAllowRule.mutate(rule)}
+                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:opacity-45"
+                              >
+                                <X size={10} aria-hidden="true" />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

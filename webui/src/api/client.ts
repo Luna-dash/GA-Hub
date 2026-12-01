@@ -692,6 +692,7 @@ export type AntiSubagentItem = ApiComponents['schemas']['AntiSubagentItem']
 export type AntiTaskStep = ApiComponents['schemas']['AntiTaskStep']
 export type AntiArtifactItem = ApiComponents['schemas']['AntiArtifactItem']
 export type AntiArtifactContent = ApiComponents['schemas']['AntiArtifactContentResp']
+export type AntiPermissionAllowlist = ApiComponents['schemas']['AntiPermissionAllowlistResp']
 export type AntiWorkerItem = ApiComponents['schemas']['AntiWorkerItem']
 export type AntiWorkerList = ApiComponents['schemas']['AntiWorkerList']
 export type AgyProfile = ApiComponents['schemas']['AgyProfile']
@@ -984,6 +985,15 @@ export const antiApi = {
     }),
   readArtifact: (sid: string, filename: string, signal?: AbortSignal) =>
     antiHttp<AntiArtifactContent>('GET', `/api/anti/sessions/${encodeURIComponent(sid)}/artifacts/${encodeURIComponent(filename)}`, undefined, { signal }),
+  permissionAllowlist: (signal?: AbortSignal) =>
+    antiHttp<AntiPermissionAllowlist>('GET', '/api/anti/permissions/allowlist', undefined, { signal }),
+  removePermissionAllowlist: (rule?: string) =>
+    antiHttp<AntiPermissionAllowlist>(
+      'DELETE',
+      rule ? `/api/anti/permissions/allowlist?rule=${encodeURIComponent(rule)}` : '/api/anti/permissions/allowlist',
+      undefined,
+      { headers: { 'X-GA-Hub-Action': 'approve-agy' } },
+    ),
 }
 
 export interface StorageCategory {

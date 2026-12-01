@@ -2013,6 +2013,52 @@ def append_workspace_permission_allow(rule: str) -> bool:
             return False
 
 
+def list_workspace_permission_allows() -> dict[str, Any]:
+    """Read persisted `permissions.allow` rules from ACP workspace `settings.json`."""
+    with _profile_metadata_lock:
+        settings_file = _workspace_settings_file()
+        data = _read_settings_dict(settings_file)
+        raw_perms = data.get("permissions")
+        perms = raw_perms if isinstance(raw_perms, dict) else {}
+        raw_allow = perms.get("allow")
+        seen: set[str] = set()
+        rules: list[str] = []
+        if isinstance(raw_allow, list):
+            for entry in raw_allow:
+                if not isinstance(entry, str):
+                    continue
+                cleaned = entry.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    rules.append(cleaned)
+        return {"rules": rules, "settings_path": str(settings_file)}
+
+
+def remove_workspace_permission_allow(rule: str | None = None) -> dict[str, Any]:
+    """Remove a single rule (or clear all when `rule is None`) from workspace `settings.json` `permissions.allow`."""
+    target = str(rule).strip() if rule is not None else None
+    with _profile_metadata_lock:
+        settings_file = _workspace_settings_file()
+        data = _read_settings_dict(settings_file)
+        raw_perms = data.get("permissions")
+        perms = dict(raw_perms) if isinstance(raw_perms, dict) else {}
+        raw_allow = perms.get("allow")
+        existing = [
+            str(x).strip()
+            for x in raw_allow
+            if isinstance(x, str) and x.strip()
+        ] if isinstance(raw_allow, list) else []
+        if target is None:
+            next_rules: list[str] = []
+        else:
+            next_rules = [item for item in existing if item != target]
+        if next_rules != existing:
+            perms["allow"] = next_rules
+            data["permissions"] = perms
+            _atomic_write_json(settings_file, data, mode=0o600, indent=2)
+        return {"rules": next_rules, "settings_path": str(settings_file)}
+
+
 def get_orchestrator_settings(profile_id: str) -> dict[str, str | None]:
     """Read shared workspace Antigravity CLI `"orchestrator": {"planner", "executor"}`."""
     _, profiles = snapshot()

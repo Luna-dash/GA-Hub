@@ -3143,6 +3143,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/permissions/allowlist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Permission Allowlist */
+        get: operations["get_permission_allowlist_api_anti_permissions_allowlist_get"];
+        put?: never;
+        post?: never;
+        /** Delete Permission Allowlist */
+        delete: operations["delete_permission_allowlist_api_anti_permissions_allowlist_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/sessions/{sid}/approvals": {
         parameters: {
             query?: never;
@@ -4228,6 +4246,13 @@ export interface components {
             planner?: string | null;
             /** Executor */
             executor?: string | null;
+        };
+        /** AntiPermissionAllowlistResp */
+        AntiPermissionAllowlistResp: {
+            /** Rules */
+            rules?: string[];
+            /** Settings Path */
+            settings_path?: string | null;
         };
         /** AntiQuestionOption */
         AntiQuestionOption: {
@@ -13933,6 +13958,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiRunResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_permission_allowlist_api_anti_permissions_allowlist_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiPermissionAllowlistResp"];
+                };
+            };
+        };
+    };
+    delete_permission_allowlist_api_anti_permissions_allowlist_delete: {
+        parameters: {
+            query?: {
+                rule?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiPermissionAllowlistResp"];
                 };
             };
             /** @description Validation Error */
