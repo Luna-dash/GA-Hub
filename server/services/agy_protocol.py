@@ -985,6 +985,9 @@ class SessionUpdateNormalizer:
         self.task_focus: str | None = None
         self._last_checklist_sig: tuple[tuple[tuple[str, str], ...], str | None] | None = None
         self._checklist_tool_ids: set[str] = set()
+        self.context_used: int | None = None
+        self.context_size: int | None = None
+        self._last_context_sig: tuple[int, int] | None = None
         self.prompt_settled = False
         self.reply_open = False
         self._gen_burst_start: float | None = None
@@ -1829,6 +1832,22 @@ class SessionUpdateNormalizer:
             parsed_usage = normalize_usage_payload(update)
             if parsed_usage:
                 self.usage = parsed_usage
+            raw_used = update.get("used")
+            raw_size = update.get("size")
+            if (
+                isinstance(raw_used, int)
+                and not isinstance(raw_used, bool)
+                and isinstance(raw_size, int)
+                and not isinstance(raw_size, bool)
+                and raw_used >= 0
+                and raw_size > 0
+            ):
+                self.context_used = raw_used
+                self.context_size = raw_size
+                ctx_sig = (raw_used, raw_size)
+                if ctx_sig != self._last_context_sig:
+                    self._last_context_sig = ctx_sig
+                    events.append(self._emit("context.update", used=raw_used, size=raw_size))
             if self.prompt_settled:
                 self.reply_open = False
             return events
@@ -3628,6 +3647,9 @@ class SubagentDiskItem:
     state: Literal["working", "standby", "blocked"] = "standby"
     blocked_reason: str | None = None
     last_activity_at: float | None = None
+    depth: int = 1
+    parent_conversation_id: str | None = None
+    latest_activity: str | None = None
 
     def label(self) -> str:
         return self.role or self.type_name or self.conversation_id[:8]

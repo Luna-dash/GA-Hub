@@ -163,6 +163,12 @@ export function useSessionUnreadEffects() {
             ...(payload.task_focus !== undefined
               ? { task_focus: payload.task_focus }
               : {}),
+            ...(typeof payload.context_used === 'number'
+              ? { context_used: payload.context_used }
+              : {}),
+            ...(typeof payload.context_size === 'number'
+              ? { context_size: payload.context_size }
+              : {}),
             active_run_id: payload.status === 'running' ? payload.run_id : null,
             completed_run_id: payload.status === 'idle'
               ? (payload.completed_run_id ?? row.completed_run_id ?? null)

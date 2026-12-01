@@ -690,6 +690,8 @@ export type AntiModelPricingOverride = ApiComponents['schemas']['AntiModelPricin
 export type AntiDaemonLogs = ApiComponents['schemas']['AntiDaemonLogsResp']
 export type AntiSubagentItem = ApiComponents['schemas']['AntiSubagentItem']
 export type AntiTaskStep = ApiComponents['schemas']['AntiTaskStep']
+export type AntiArtifactItem = ApiComponents['schemas']['AntiArtifactItem']
+export type AntiArtifactContent = ApiComponents['schemas']['AntiArtifactContentResp']
 export type AntiWorkerItem = ApiComponents['schemas']['AntiWorkerItem']
 export type AntiWorkerList = ApiComponents['schemas']['AntiWorkerList']
 export type AgyProfile = ApiComponents['schemas']['AgyProfile']
@@ -980,6 +982,8 @@ export const antiApi = {
     antiHttp<AgyCodeLoginState>('POST', `/api/anti/profiles/login/cancel/${encodeURIComponent(flowId)}`, undefined, {
       headers: { 'X-GA-Hub-Action': 'manage-agy-profiles' },
     }),
+  readArtifact: (sid: string, filename: string, signal?: AbortSignal) =>
+    antiHttp<AntiArtifactContent>('GET', `/api/anti/sessions/${encodeURIComponent(sid)}/artifacts/${encodeURIComponent(filename)}`, undefined, { signal }),
 }
 
 export interface StorageCategory {

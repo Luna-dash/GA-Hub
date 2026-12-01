@@ -7187,6 +7187,57 @@
         }
       }
     },
+    "/api/anti/sessions/{sid}/artifacts/{filename}": {
+      "get": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Read Session Artifact",
+        "operationId": "read_session_artifact_api_anti_sessions__sid__artifacts__filename__get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiArtifactContentResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/sessions/{sid}/grants": {
       "delete": {
         "tags": [
@@ -7410,6 +7461,9 @@
                       },
                       {
                         "$ref": "#/components/schemas/AntiStepsUpdate"
+                      },
+                      {
+                        "$ref": "#/components/schemas/AntiContextUpdate"
                       }
                     ],
                     "discriminator": {
@@ -7417,7 +7471,8 @@
                       "mapping": {
                         "message.delta": "#/components/schemas/AntiMessageDelta",
                         "step.update": "#/components/schemas/AntiStepUpdate",
-                        "steps.update": "#/components/schemas/AntiStepsUpdate"
+                        "steps.update": "#/components/schemas/AntiStepsUpdate",
+                        "context.update": "#/components/schemas/AntiContextUpdate"
                       }
                     }
                   },
@@ -9817,6 +9872,79 @@
         ],
         "title": "AntiApprovalQuestion"
       },
+      "AntiArtifactContentResp": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "path",
+          "content"
+        ],
+        "title": "AntiArtifactContentResp"
+      },
+      "AntiArtifactItem": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size",
+            "default": 0
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "AntiArtifactItem"
+      },
       "AntiBreakerResetReq": {
         "properties": {
           "model_group": {
@@ -9897,6 +10025,35 @@
           "items"
         ],
         "title": "AntiCommandList"
+      },
+      "AntiContextUpdate": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "type": {
+            "type": "string",
+            "const": "context.update",
+            "title": "Type"
+          },
+          "used": {
+            "type": "integer",
+            "title": "Used"
+          },
+          "size": {
+            "type": "integer",
+            "title": "Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "type",
+          "used",
+          "size"
+        ],
+        "title": "AntiContextUpdate"
       },
       "AntiDaemonLogsResp": {
         "properties": {
@@ -12177,6 +12334,35 @@
             ],
             "title": "Task Focus"
           },
+          "context_used": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Used"
+          },
+          "context_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Size"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/AntiArtifactItem"
+            },
+            "type": "array",
+            "title": "Artifacts"
+          },
           "engine": {
             "type": "string",
             "const": "anti",
@@ -12440,6 +12626,33 @@
               }
             ],
             "title": "Blocked Reason"
+          },
+          "depth": {
+            "type": "integer",
+            "title": "Depth",
+            "default": 1
+          },
+          "parent_conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Conversation Id"
+          },
+          "latest_activity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Activity"
           }
         },
         "type": "object",

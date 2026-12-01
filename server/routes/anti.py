@@ -46,6 +46,9 @@ class AntiSubagentItem(BaseModel):
     type_name: str = ""
     state: Literal["working", "standby", "blocked"] = "standby"
     blocked_reason: str | None = None
+    depth: int = 1
+    parent_conversation_id: str | None = None
+    latest_activity: str | None = None
 
 
 class AntiWorkerItem(BaseModel):
@@ -274,6 +277,21 @@ class AntiTaskStep(BaseModel):
     status: Literal["pending", "in_progress", "done", "skipped", "failed"] = "pending"
 
 
+class AntiArtifactItem(BaseModel):
+    name: str
+    path: str
+    size: int = 0
+    updated_at: str | None = None
+
+
+class AntiArtifactContentResp(BaseModel):
+    name: str
+    path: str
+    content: str
+    truncated: bool = False
+    updated_at: str | None = None
+
+
 class AntiSessionResp(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -302,6 +320,9 @@ class AntiSessionResp(BaseModel):
     pending_approvals: list[AntiApprovalPrompt] = Field(default_factory=list)
     task_steps: list[AntiTaskStep] = Field(default_factory=list)
     task_focus: str | None = None
+    context_used: int | None = None
+    context_size: int | None = None
+    artifacts: list[AntiArtifactItem] = Field(default_factory=list)
     engine: Literal["anti"] = "anti"
 
 
@@ -518,7 +539,14 @@ class AntiStepsUpdate(BaseModel):
     focus: str | None = None
 
 
-AntiEvent = Annotated[AntiMessageDelta | AntiStepUpdate | AntiStepsUpdate, Field(discriminator="type")]
+class AntiContextUpdate(BaseModel):
+    seq: int
+    type: Literal["context.update"]
+    used: int
+    size: int
+
+
+AntiEvent = Annotated[AntiMessageDelta | AntiStepUpdate | AntiStepsUpdate | AntiContextUpdate, Field(discriminator="type")]
 
 
 _SESSIONS_SINGLETON_LOCK = threading.Lock()
@@ -1092,6 +1120,11 @@ def delete_session(sid: str):
 @router.get("/sessions/{sid}/runs", response_model=list[AntiRunResp])
 def runs(sid: str):
     return _call("history", sid)
+
+
+@router.get("/sessions/{sid}/artifacts/{filename}", response_model=AntiArtifactContentResp)
+def read_session_artifact(sid: str, filename: str):
+    return _call("read_artifact", sid, filename)
 
 
 @router.delete("/sessions/{sid}/grants", response_model=AntiSessionResp)

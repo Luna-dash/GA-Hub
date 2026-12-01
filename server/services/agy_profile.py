@@ -93,11 +93,18 @@ _REMOVED_ENV_KEYS = frozenset({
 _USER_SKILL_DIRS = (
     ("skills",),
     ("..", ".agents", "skills"),
+    ("config", "plugins"),
+    ("rules",),
+    ("antigravity", "rules"),
+    ("antigravity", "global_workflows"),
 )
 _USER_CONFIG_FILES = (
     ("AGENTS.md",),
     ("GEMINI.md",),
     ("config", "skills.json"),
+    ("config", "mcp_config.json"),
+    ("config", "config.json"),
+    ("antigravity", "mcp_config.json"),
 )
 _RULE_COPIES_MANIFEST = ".ga-rule-copies.json"
 _RETIRED_TEMP_PREFIX = "agy-tmp.old-"
@@ -1294,14 +1301,19 @@ def sync_user_customizations_to(dest_gemini: Path) -> None:
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
-                subprocess.run(
-                    ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=10.0,
-                    check=False,
-                    **hidden_process_kwargs(),
-                )
+                try:
+                    import _winapi
+
+                    _winapi.CreateJunction(str(src), str(dst))
+                except (ImportError, AttributeError):
+                    subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10.0,
+                        check=False,
+                        **hidden_process_kwargs(),
+                    )
             else:
                 os.symlink(src, dst, target_is_directory=True)
         except (OSError, subprocess.SubprocessError):

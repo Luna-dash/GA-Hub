@@ -5069,3 +5069,122 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     cache.clear()
   }
 })
+
+it('renders P0 context window bar with compact trigger, grandchild subagent badges with activity, and artifact preview modal', async () => {
+  const session = {
+    id: 's-p0-ui',
+    project: 'demo',
+    title: 'P0 体验测试',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    background_watching: true,
+    subagent_state: 'working',
+    subagent_count: 2,
+    active_subagents: [
+      {
+        conversation_id: 'parent-sub-1',
+        role: 'LeadAgent',
+        type_name: 'self',
+        state: 'working',
+        depth: 1,
+        parent_conversation_id: null,
+        latest_activity: '派发子代理',
+      },
+      {
+        conversation_id: 'grand-sub-2',
+        role: 'LeafRunner',
+        type_name: 'research',
+        state: 'working',
+        depth: 2,
+        parent_conversation_id: 'parent-sub-1',
+        latest_activity: '执行命令',
+      },
+    ],
+    context_used: 800000,
+    context_size: 1000000,
+    artifacts: [
+      { name: 'plan.md', path: 'D:/brain/plan.md', size: 120, updated_at: '2026-12-01T10:00:00Z' },
+    ],
+    engine: 'anti',
+  }
+  const calls: Array<{ method: string; path: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    calls.push({ method, path })
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-p0-ui/runs') return reply([])
+    if (path === '/api/anti/sessions/s-p0-ui/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path === '/api/anti/sessions/s-p0-ui/artifacts/plan.md') {
+      return reply({ name: 'plan.md', path: 'D:/brain/plan.md', content: '# 实施方案\n\n步骤内容', truncated: false })
+    }
+    if (path === '/api/anti/sessions/s-p0-ui/compact' && method === 'POST') {
+      return reply({ id: 'run-compact-1', session_id: 's-p0-ui', operation: 'compact', prompt: '/compact', status: 'running' })
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const ctxBar = host.querySelector('[data-anti-context-bar="warning"]')
+      expect(ctxBar).not.toBeNull()
+      expect(ctxBar?.textContent).toContain('上下文 80%')
+      expect(ctxBar?.textContent).toContain('800k / 1.0M')
+      expect(host.querySelector('[data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
+      expect(host.querySelector('[data-anti-artifact-pill="plan.md"]')).not.toBeNull()
+    })
+
+    // Expand subagent strip -> verify grandchild badge + latest activity status
+    const expandBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-subagent-strip] button')]
+      .find(b => b.textContent?.includes('展开详情'))!
+    await act(async () => { expandBtn.click() })
+    await flush()
+    expect(host.querySelector('[data-anti-grandchild-badge]')?.textContent).toContain('孙代理')
+    expect(host.querySelector('[data-subagent-depth="2"] [data-anti-subagent-activity]')?.textContent).toContain('执行命令')
+
+    // Click artifact pill -> opens modal preview
+    const artBtn = host.querySelector<HTMLButtonElement>('[data-anti-artifact-pill="plan.md"]')!
+    await act(async () => { artBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      const modal = document.body.querySelector('[data-anti-artifact-modal]')
+      expect(modal).not.toBeNull()
+      expect(modal?.textContent).toContain('实施方案')
+    })
+
+    // Click compact button in context bar -> posts /compact
+    const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
+    await act(async () => { compactBtn.click() })
+    await flush()
+    expect(calls.some(c => c.method === 'POST' && c.path === '/api/anti/sessions/s-p0-ui/compact')).toBe(true)
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

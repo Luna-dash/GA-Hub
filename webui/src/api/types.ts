@@ -246,6 +246,8 @@ export interface KnownEventPayloadMap {
     pending_approvals?: ApiSchemas['AntiApprovalPrompt'][]
     task_steps?: ApiSchemas['AntiTaskStep'][]
     task_focus?: string | null
+    context_used?: number | null
+    context_size?: number | null
   }
   'chat:error': { session_id: string; run_id: string; stream_id: string; code: string; detail: string }
   'chat:rewound': { session_id: string; removed_sids: string[]; kept: number; history_lines: number }

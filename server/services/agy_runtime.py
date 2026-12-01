@@ -166,6 +166,9 @@ def _serialize_subagent_summary(summary: SubagentDiskSummary | None) -> dict[str
                 "type_name": it.type_name,
                 "state": it.state,
                 "blocked_reason": it.blocked_reason,
+                "depth": int(getattr(it, "depth", 1) or 1),
+                "parent_conversation_id": getattr(it, "parent_conversation_id", None),
+                "latest_activity": getattr(it, "latest_activity", None),
             }
             for it in summary.items[:_MAX_SERIALIZED_SUBAGENTS]
         ],

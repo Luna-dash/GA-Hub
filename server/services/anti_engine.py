@@ -124,6 +124,7 @@ class AntiSessions:
     _steering_queued_ids: set[tuple[Path, str]] = set()
     _terminal_states: dict[tuple[Path, str], dict[str, Any]] = {}
     _session_checklists: dict[tuple[Path, str], tuple[list[dict[str, str]], str | None]] = {}
+    _session_contexts: dict[tuple[Path, str], tuple[int, int]] = {}
     _local_lock = threading.RLock()
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
@@ -161,7 +162,7 @@ class AntiSessions:
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, workspace TEXT NOT NULL,
                 title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
                 queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT,
-                task_steps_json TEXT, task_focus TEXT
+                task_steps_json TEXT, task_focus TEXT, context_used INTEGER, context_size INTEGER
             );
             CREATE TABLE IF NOT EXISTS profile_conversations (
                 session_id TEXT NOT NULL, profile_id TEXT NOT NULL, conversation TEXT NOT NULL,
@@ -241,6 +242,10 @@ class AntiSessions:
                     conn.execute("ALTER TABLE sessions ADD COLUMN task_steps_json TEXT")
                 if "task_focus" not in session_columns:
                     conn.execute("ALTER TABLE sessions ADD COLUMN task_focus TEXT")
+                if "context_used" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN context_used INTEGER")
+                if "context_size" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN context_size INTEGER")
                 for pref_col in ("model", "effort", "mode", "permission_mode"):
                     if pref_col not in session_columns:
                         conn.execute(f"ALTER TABLE sessions ADD COLUMN {pref_col} TEXT")
@@ -426,9 +431,14 @@ class AntiSessions:
         )
         with self._local_lock:
             live_checklist = self._session_checklists.get((self._db_key, item["id"]))
+            live_context = self._session_contexts.get((self._db_key, item["id"]))
         if live_checklist is not None:
             item["task_steps"] = [dict(s) for s in live_checklist[0]]
             item["task_focus"] = live_checklist[1]
+        if live_context is not None:
+            item["context_used"], item["context_size"] = live_context
+        conv_id = item.pop("_conversation", None)
+        item["artifacts"] = self._list_artifacts_for_conversation(conv_id) if isinstance(conv_id, str) and conv_id else []
         if item.get("permission_mode") not in (None, *PERMISSION_MODES):
             item["permission_mode"] = default_permission_mode(str(item.get("mode") or "accept-edits"), item.get("permission_mode"))
         if item.get("active_run_id"):
@@ -456,7 +466,8 @@ class AntiSessions:
         rows = db.execute(f"""
             SELECT s.id, s.project, s.title, s.workspace, s.updated_at, NULL AS profile_id,
                 s.model, s.effort, s.mode, s.permission_mode,
-                s.task_steps_json, s.task_focus,
+                s.task_steps_json, s.task_focus, s.context_used, s.context_size,
+                s.conversation AS _conversation,
                 (s.conversation IS NOT NULL AND s.conversation != '') AS has_conversation,
                 (SELECT r.id FROM runs r WHERE r.session_id=s.id
                  AND r.status IN ({placeholders}) ORDER BY r.rowid DESC LIMIT 1) AS active_run_id,
@@ -477,10 +488,93 @@ class AntiSessions:
             item["task_steps"] = decoded_steps
             raw_focus = item.get("task_focus")
             item["task_focus"] = str(raw_focus).strip() if isinstance(raw_focus, str) and raw_focus.strip() else None
+            raw_used = item.get("context_used")
+            raw_size = item.get("context_size")
+            if isinstance(raw_used, int) and isinstance(raw_size, int) and raw_used >= 0 and raw_size > 0:
+                item["context_used"] = raw_used
+                item["context_size"] = raw_size
+            else:
+                item["context_used"] = None
+                item["context_size"] = None
             item["has_conversation"] = bool(item.get("has_conversation"))
             item["queued_count"] = int(item.get("queued_count") or 0)
             out.append(item)
         return out
+
+    @staticmethod
+    def _list_artifacts_for_conversation(conversation_id: str) -> list[dict[str, Any]]:
+        if not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
+            return []
+        try:
+            brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conversation_id
+            if not brain_dir.is_dir() or brain_dir.is_symlink():
+                return []
+            resolved_dir = brain_dir.resolve()
+            items: list[tuple[float, dict[str, Any]]] = []
+            for entry in brain_dir.iterdir():
+                if not entry.name.lower().endswith(".md") or entry.name.startswith("."):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    rp = entry.resolve()
+                    if rp.parent != resolved_dir:
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((
+                    st.st_mtime,
+                    {
+                        "name": entry.name,
+                        "path": str(rp),
+                        "size": int(st.st_size),
+                        "updated_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+                    },
+                ))
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            return [row for _, row in items[:20]]
+        except OSError:
+            return []
+
+    def read_artifact(self, sid: str, filename: str) -> dict[str, Any]:
+        session = self.session(sid)
+        conv_id = str(session.get("conversation") or "").strip()
+        if not conv_id or not agy_protocol._NATIVE_ID_RE.fullmatch(conv_id):
+            raise AntiError(404, "当前会话尚无产物文件")
+        clean = str(filename or "").strip()
+        if (
+            not clean
+            or not clean.lower().endswith(".md")
+            or clean.startswith(".")
+            or Path(clean).name != clean
+            or "/" in clean
+            or "\\" in clean
+        ):
+            raise AntiError(400, "无效的产物文件名")
+        brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conv_id
+        target = brain_dir / clean
+        if not brain_dir.is_dir() or brain_dir.is_symlink() or target.is_symlink() or not target.is_file():
+            raise AntiError(404, "产物文件不存在")
+        resolved_dir = brain_dir.resolve()
+        resolved_target = target.resolve()
+        if resolved_target.parent != resolved_dir:
+            raise AntiError(403, "禁止访问越界路径")
+        max_bytes = 256 * 1024
+        try:
+            st = resolved_target.stat()
+            raw = resolved_target.read_bytes()
+        except OSError as exc:
+            raise AntiError(404, f"无法读取产物文件: {exc}") from exc
+        truncated = len(raw) > max_bytes
+        text = raw[:max_bytes].decode("utf-8", errors="replace")
+        return {
+            "name": clean,
+            "path": str(resolved_target),
+            "content": text,
+            "truncated": truncated,
+            "updated_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
 
     def create(
         self,
@@ -584,6 +678,7 @@ class AntiSessions:
             db.execute("DELETE FROM runs WHERE session_id=?", (sid,))
         with self._local_lock:
             self._session_checklists.pop((self._db_key, sid), None)
+            self._session_contexts.pop((self._db_key, sid), None)
         with self._local_lock:
             self._terminal_states.pop((self._db_key, sid), None)
         forget_fn = getattr(self.runtime, "forget_session_grants", None)
@@ -939,14 +1034,15 @@ class AntiSessions:
                     write_failure_logged = True
 
         latest_checklist: tuple[list[dict[str, str]], str | None] | None = None
+        latest_context: tuple[int, int] | None = None
 
         def on_event(evt: dict[str, Any]) -> None:
-            nonlocal latest_checklist
+            nonlocal latest_checklist, latest_context
             with event_lock:
                 if events_closed:
                     return
                 etype = evt.get("type")
-                if etype in ("message.delta", "step.update", "steps.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
+                if etype in ("message.delta", "step.update", "steps.update", "context.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
                     with self._local_lock:
                         live_buf = self._live_events.get(key)
                         if live_buf is not None:
@@ -958,11 +1054,18 @@ class AntiSessions:
                         latest_checklist = (steps_list, focus_str)
                         with self._local_lock:
                             self._session_checklists[(self._db_key, sid)] = latest_checklist
+                    elif etype == "context.update":
+                        used_v = evt.get("used")
+                        size_v = evt.get("size")
+                        if isinstance(used_v, int) and isinstance(size_v, int) and used_v >= 0 and size_v > 0:
+                            latest_context = (used_v, size_v)
+                            with self._local_lock:
+                                self._session_contexts[(self._db_key, sid)] = latest_context
                     pending_rows.append((rid, evt["seq"], json.dumps(evt, ensure_ascii=False)))
                     if (
                         len(pending_rows) >= self._EVENT_FLUSH_BATCH_SIZE
                         or (_PERF_COUNTER() - last_flush_at) >= self._EVENT_FLUSH_INTERVAL
-                        or etype == "steps.update"
+                        or etype in ("steps.update", "context.update")
                     ):
                         _flush_pending_locked()
                 elif etype == "approval.requested":
@@ -975,6 +1078,14 @@ class AntiSessions:
                         "run_id": rid,
                         "task_steps": [dict(s) for s in latest_checklist[0]],
                         "task_focus": latest_checklist[1],
+                    })
+                elif etype == "context.update" and latest_context is not None:
+                    self._publish_anti_runtime({
+                        "session_id": sid,
+                        "status": "running",
+                        "run_id": rid,
+                        "context_used": latest_context[0],
+                        "context_size": latest_context[1],
                     })
                 elif etype == "approval.requested":
                     approval_obj = evt.get("approval") if isinstance(evt.get("approval"), dict) else {}
@@ -1393,6 +1504,11 @@ class AntiSessions:
                         db.execute(
                             "UPDATE sessions SET task_steps_json=?, task_focus=? WHERE id=?",
                             (steps_json, latest_checklist[1], sid),
+                        )
+                    if latest_context is not None:
+                        db.execute(
+                            "UPDATE sessions SET context_used=?, context_size=? WHERE id=?",
+                            (latest_context[0], latest_context[1], sid),
                         )
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                     session_title = str(title_row[0] or "") if title_row else ""

@@ -2232,6 +2232,14 @@ def test_phase2_recursive_grandchild_blocked_and_active_progress_transcript(tmp_
     assert summary.has_busy is True
     assert "DeepWorker" in [it.role for it in summary.items if it.state == "blocked"]
     assert "Runner" in [it.role for it in summary.items if it.state == "working"]
+    deep_item = next(it for it in summary.items if it.role == "DeepWorker")
+    assert deep_item.depth == 2
+    assert deep_item.parent_conversation_id == child_a
+    assert deep_item.latest_activity
+    runner_item = next(it for it in summary.items if it.role == "Runner")
+    assert runner_item.depth == 1
+    assert runner_item.parent_conversation_id is None
+    assert runner_item.latest_activity == "执行命令"
 
 
 def test_update_steps_and_focus_emits_deduped_steps_update_without_tool_noise():
@@ -2304,3 +2312,16 @@ def test_update_steps_and_focus_emits_deduped_steps_update_without_tool_noise():
         {"title": "Inspect protocol", "status": "done"},
         {"title": "Wire checklist UI", "status": "done"},
     ]
+
+
+def test_usage_update_emits_deduped_context_update():
+    norm = proto.SessionUpdateNormalizer()
+    e1 = norm.normalize({"sessionUpdate": "usage_update", "used": 180000, "size": 1048576})
+    assert e1 == [{"seq": 1, "type": "context.update", "used": 180000, "size": 1048576}]
+    assert norm.context_used == 180000
+    assert norm.context_size == 1048576
+    # Identical update is deduplicated
+    assert norm.normalize({"sessionUpdate": "usage_update", "used": 180000, "size": 1048576}) == []
+    # Updated value emits a new context.update
+    e2 = norm.normalize({"sessionUpdate": "usage_update", "used": 250000, "size": 1048576})
+    assert e2 == [{"seq": 2, "type": "context.update", "used": 250000, "size": 1048576}]

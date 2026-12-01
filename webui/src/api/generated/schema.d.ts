@@ -3007,6 +3007,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/sessions/{sid}/artifacts/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Session Artifact */
+        get: operations["read_session_artifact_api_anti_sessions__sid__artifacts__filename__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/sessions/{sid}/grants": {
         parameters: {
             query?: never;
@@ -3943,6 +3960,36 @@ export interface components {
             /** Options */
             options?: components["schemas"]["AntiQuestionOption"][];
         };
+        /** AntiArtifactContentResp */
+        AntiArtifactContentResp: {
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Content */
+            content: string;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /** AntiArtifactItem */
+        AntiArtifactItem: {
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /**
+             * Size
+             * @default 0
+             */
+            size: number;
+            /** Updated At */
+            updated_at?: string | null;
+        };
         /** AntiBreakerResetReq */
         AntiBreakerResetReq: {
             /** Model Group */
@@ -3963,6 +4010,20 @@ export interface components {
         AntiCommandList: {
             /** Items */
             items: components["schemas"]["AntiCommandItem"][];
+        };
+        /** AntiContextUpdate */
+        AntiContextUpdate: {
+            /** Seq */
+            seq: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "context.update";
+            /** Used */
+            used: number;
+            /** Size */
+            size: number;
         };
         /** AntiDaemonLogsResp */
         AntiDaemonLogsResp: {
@@ -4614,6 +4675,12 @@ export interface components {
             task_steps?: components["schemas"]["AntiTaskStep"][];
             /** Task Focus */
             task_focus?: string | null;
+            /** Context Used */
+            context_used?: number | null;
+            /** Context Size */
+            context_size?: number | null;
+            /** Artifacts */
+            artifacts?: components["schemas"]["AntiArtifactItem"][];
             /**
              * Engine
              * @default anti
@@ -4701,6 +4768,15 @@ export interface components {
             state: "working" | "standby" | "blocked";
             /** Blocked Reason */
             blocked_reason?: string | null;
+            /**
+             * Depth
+             * @default 1
+             */
+            depth: number;
+            /** Parent Conversation Id */
+            parent_conversation_id?: string | null;
+            /** Latest Activity */
+            latest_activity?: string | null;
         };
         /** AntiTaskStep */
         AntiTaskStep: {
@@ -13600,6 +13676,38 @@ export interface operations {
             };
         };
     };
+    read_session_artifact_api_anti_sessions__sid__artifacts__filename__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sid: string;
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiArtifactContentResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     clear_session_grants_api_anti_sessions__sid__grants_delete: {
         parameters: {
             query?: {
@@ -13720,7 +13828,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": (components["schemas"]["AntiMessageDelta"] | components["schemas"]["AntiStepUpdate"] | components["schemas"]["AntiStepsUpdate"])[];
+                    "application/json": (components["schemas"]["AntiMessageDelta"] | components["schemas"]["AntiStepUpdate"] | components["schemas"]["AntiStepsUpdate"] | components["schemas"]["AntiContextUpdate"])[];
                 };
             };
             /** @description Validation Error */

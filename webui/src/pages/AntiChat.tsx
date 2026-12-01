@@ -4,7 +4,7 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
+import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
 import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
@@ -20,6 +20,7 @@ import { AntiAgyProfiles, useAgyProfiles } from '@/components/AntiAgyProfiles'
 import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
+import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
 import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
 import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
@@ -1060,9 +1061,36 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   )
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveChecklist, setLiveChecklist] = useState<AntiTaskChecklistState | null>(null)
+  const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
   useEffect(() => {
     setLiveChecklist(null)
   }, [sid, activeRunId])
+  useEffect(() => {
+    setLiveContext(null)
+  }, [sid])
+  const contextWindow = useMemo<AntiContextWindowState | null>(() => {
+    if (liveContext && liveContext.size > 0) return liveContext
+    if (typeof session.context_used === 'number' && typeof session.context_size === 'number' && session.context_size > 0) {
+      return { used: session.context_used, size: session.context_size }
+    }
+    return null
+  }, [liveContext, session.context_used, session.context_size])
+  const compactContext = useMutation({
+    mutationFn: () => antiApi.compactSession(sid, {
+      model: model || undefined,
+      effort: effort || undefined,
+      mode,
+      permission_mode: sessionPermissionToPersist,
+    }),
+    onSuccess: (run) => {
+      cache.setQueryData<Run[]>(key, old => (old ? [...old, run] : [run]))
+      void cache.invalidateQueries({ queryKey: key })
+      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '压缩上下文失败，请稍后重试'))
+    },
+  })
   useEffect(() => {
     setCancelSubagentConfirmOpen(false)
   }, [activeRunId, hasLiveSubagents])
@@ -1839,6 +1867,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             onApprovalRequested={() => { void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] }) }}
                             onWaitStateChange={isRunActive ? setHealthyWaitState : undefined}
                             onChecklistChange={isRunActive ? setLiveChecklist : undefined}
+                            onContextChange={isRunActive ? setLiveContext : undefined}
                               onStreamEnded={() => {
                               void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
                               void cache.invalidateQueries({ queryKey: key })
@@ -2059,6 +2088,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         onCancelPendingEdit={() => setPendingEditItem(null)}
       />
     )}
+    <AntiArtifactBar
+      sessionId={sid}
+      artifacts={session.artifacts ?? []}
+    />
     <AntiTaskChecklistDock
       steps={(current && liveChecklist && liveChecklist.steps.length > 0 ? liveChecklist.steps : session.task_steps) ?? []}
       focus={(current && liveChecklist ? liveChecklist.focus : session.task_focus) ?? null}
@@ -2254,35 +2287,85 @@ function Conversation({ session, headerActions, profileId, profilesData, support
             </div>
           </div>
         )}
-        {grants.length > 0 && (
-          <div data-anti-session-grants className="flex flex-wrap items-center justify-end gap-1 px-3.5 pt-2 text-[11px] text-ink-muted">
-            <span>已常驻授权：</span>
-            {grants.map(kind => (
-              <span
-                key={kind}
-                className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[11px] text-ink"
-              >
-                <span>{grantLabels[kind] ?? kind}</span>
+        {(grants.length > 0 || contextWindow !== null) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-2 text-[11px] text-ink-muted">
+            {contextWindow !== null ? (() => {
+              const ratio = contextWindow.size > 0 ? Math.min(1, contextWindow.used / contextWindow.size) : 0
+              const pct = Math.min(100, Math.round(ratio * 100))
+              const isDanger = pct >= 90
+              const isWarn = pct >= 75
+              const fmtTok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}k` : String(n))
+              return (
+                <div
+                  data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
+                  className="inline-flex items-center gap-2"
+                  title={`当前上下文窗口已使用 ${contextWindow.used.toLocaleString()} / ${contextWindow.size.toLocaleString()} tokens (${pct}%)`}
+                >
+                  <span className={clsx('font-medium tabular-nums', isDanger ? 'text-status-danger' : isWarn ? 'text-status-warning' : 'text-ink-muted')}>
+                    上下文 {pct}%
+                  </span>
+                  <div aria-hidden="true" className="h-1.5 w-14 overflow-hidden rounded-full bg-bg-soft">
+                    <div
+                      className={clsx(
+                        'h-full rounded-full transition-all duration-300',
+                        isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <span className="tabular-nums text-ink-faint">
+                    {fmtTok(contextWindow.used)} / {fmtTok(contextWindow.size)}
+                  </span>
+                  {isWarn && (
+                    <button
+                      type="button"
+                      data-anti-context-compact-btn
+                      disabled={Boolean(current) || compactContext.isPending}
+                      onClick={() => compactContext.mutate()}
+                      className={clsx(
+                        'rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-45',
+                        isDanger
+                          ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
+                          : 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80',
+                      )}
+                    >
+                      {compactContext.isPending ? '压缩中…' : '压缩上下文'}
+                    </button>
+                  )}
+                </div>
+              )
+            })() : <span />}
+            {grants.length > 0 && (
+              <div data-anti-session-grants className="flex flex-wrap items-center justify-end gap-1">
+                <span>已常驻授权：</span>
+                {grants.map(kind => (
+                  <span
+                    key={kind}
+                    className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[11px] text-ink"
+                  >
+                    <span>{grantLabels[kind] ?? kind}</span>
+                    <button
+                      type="button"
+                      disabled={clearGrants.isPending}
+                      aria-label={`收回 ${grantLabels[kind] ?? kind} 授权`}
+                      title="收回此项授权"
+                      onClick={() => clearGrants.mutate(kind)}
+                      className="inline-flex h-4 w-4 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <X size={10} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
                 <button
                   type="button"
                   disabled={clearGrants.isPending}
-                  aria-label={`收回 ${grantLabels[kind] ?? kind} 授权`}
-                  title="收回此项授权"
-                  onClick={() => clearGrants.mutate(kind)}
-                  className="inline-flex h-4 w-4 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={() => clearGrants.mutate(undefined)}
+                  className="ga-btn-link px-1 py-0 text-[11px] text-status-danger"
                 >
-                  <X size={10} aria-hidden="true" />
+                  全部收回
                 </button>
-              </span>
-            ))}
-            <button
-              type="button"
-              disabled={clearGrants.isPending}
-              onClick={() => clearGrants.mutate(undefined)}
-              className="ga-btn-link px-1 py-0 text-[11px] text-status-danger"
-            >
-              全部收回
-            </button>
+              </div>
+            )}
           </div>
         )}
         <ImagePasteInput

@@ -44,17 +44,55 @@ export function AntiSubagentStrip({
   if (!shouldShow) return null
 
   const displayCount = Math.max(subagentCount, items.length)
+  const grandchildCount = items.filter(it => (it.depth ?? 1) > 1).length
   const headline = isBlocked
     ? `${backgroundWatching && !hasActiveRun ? '后台子代理疑似阻塞' : '子代理等待处理'}${displayCount > 0 ? ` (${displayCount})` : ''}`
     : backgroundWatching && !hasActiveRun
       ? `后台子代理运行中${displayCount > 0 ? ` (${displayCount})` : ''}`
       : `子代理并行运行中${displayCount > 0 ? ` (${displayCount})` : ''}`
 
-  const subtitle = isBlocked
-    ? '· 疑似等待权限或输入，可展开查看或引导处理'
-    : backgroundWatching && !hasActiveRun
-      ? '· 完成后将自动汇总回复；你也可以直接发送新消息'
-      : '· 停止本轮将同时中止运行中的子代理'
+  // Build concise inline status preview of top active subagents for collapsed bar.
+  const inlineSummary = items
+    .slice(0, 2)
+    .map((it) => {
+      const name = it.role || it.type_name || it.conversation_id.slice(0, 8)
+      const activity = it.blocked_reason || it.latest_activity || STATE_LABELS[it.state] || it.state
+      const prefix = (it.depth ?? 1) > 1 ? '孙:' : ''
+      return `${prefix}${name}·${activity}`
+    })
+    .join(' / ')
+
+  const subtitle = inlineSummary
+    ? `· ${inlineSummary}`
+    : isBlocked
+      ? '· 疑似等待权限或输入，可展开查看或引导处理'
+      : backgroundWatching && !hasActiveRun
+        ? '· 完成后将自动汇总回复；你也可以直接发送新消息'
+        : '· 停止本轮将同时中止运行中的子代理'
+
+  // Order items so grandchildren appear right below their parent when possible.
+  const orderedItems: AntiSubagentItem[] = []
+  const byParent = new Map<string, AntiSubagentItem[]>()
+  const roots: AntiSubagentItem[] = []
+  const itemIds = new Set(items.map(i => i.conversation_id))
+  for (const item of items) {
+    const pid = item.parent_conversation_id
+    if ((item.depth ?? 1) > 1 && pid && itemIds.has(pid)) {
+      const list = byParent.get(pid) ?? []
+      list.push(item)
+      byParent.set(pid, list)
+    } else {
+      roots.push(item)
+    }
+  }
+  const appendTree = (node: AntiSubagentItem) => {
+    orderedItems.push(node)
+    const children = byParent.get(node.conversation_id)
+    if (children) {
+      for (const child of children) appendTree(child)
+    }
+  }
+  for (const root of roots) appendTree(root)
 
   return (
     <div
@@ -83,6 +121,14 @@ export function AntiSubagentStrip({
               ? <Users size={13} className="shrink-0 text-accent" aria-hidden="true" />
               : <Clock size={13} className="shrink-0 text-accent" aria-hidden="true" />}
           <span className="shrink-0 font-medium">{headline}</span>
+          {grandchildCount > 0 && (
+            <span
+              data-anti-grandchild-summary
+              className="shrink-0 rounded-full border border-accent/30 bg-accent-soft/65 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent"
+            >
+              含 {grandchildCount} 个孙代理
+            </span>
+          )}
           <span className="min-w-0 truncate text-ink-muted" title={subtitle}>
             {subtitle}
           </span>
@@ -102,7 +148,7 @@ export function AntiSubagentStrip({
         )}
       </div>
 
-      {expanded && items.length > 0 && (
+      {expanded && orderedItems.length > 0 && (
         <div
           data-anti-subagent-details
           className={clsx(
@@ -110,17 +156,32 @@ export function AntiSubagentStrip({
             isBlocked ? 'divide-status-warning-line/40 border-status-warning-line/50' : 'divide-line/45 border-accent/20',
           )}
         >
-          {items.map((item) => {
+          {orderedItems.map((item) => {
             const label = item.role || item.type_name || item.conversation_id.slice(0, 8)
             const itemBlocked = item.state === 'blocked'
             const itemWorking = item.state === 'working'
+            const depth = item.depth ?? 1
+            const isGrandchild = depth > 1
+            const statusText = item.blocked_reason || item.latest_activity || null
             return (
               <div
                 key={item.conversation_id}
                 data-anti-subagent-item={item.conversation_id}
-                className="flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]"
+                data-subagent-depth={depth}
+                className={clsx(
+                  'flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]',
+                  isGrandchild && 'pl-4',
+                )}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {isGrandchild && (
+                    <span
+                      data-anti-grandchild-badge
+                      className="shrink-0 rounded border border-accent/30 bg-accent-soft/50 px-1 py-0.5 text-[10px] font-medium leading-none text-accent"
+                    >
+                      ↳ 孙代理{depth > 2 ? ` L${depth}` : ''}
+                    </span>
+                  )}
                   <span
                     className={clsx(
                       'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none',
@@ -137,9 +198,16 @@ export function AntiSubagentStrip({
                   {item.type_name && item.type_name !== label && (
                     <span className="shrink-0 text-[10px] text-ink-muted">({item.type_name})</span>
                   )}
-                  {item.blocked_reason && (
-                    <span className="min-w-0 truncate text-status-warning" title={item.blocked_reason}>
-                      {item.blocked_reason}
+                  {statusText && (
+                    <span
+                      data-anti-subagent-activity
+                      className={clsx(
+                        'min-w-0 truncate',
+                        itemBlocked ? 'text-status-warning' : 'text-ink-muted',
+                      )}
+                      title={statusText}
+                    >
+                      · {statusText}
                     </span>
                   )}
                 </div>

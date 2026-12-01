@@ -2051,3 +2051,63 @@ def test_task_steps_event_persists_on_session_and_clears_completed_on_next_submi
         sess_after = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
         assert sess_after["task_steps"] == []
         assert sess_after["task_focus"] is None
+
+
+def test_p0_context_window_artifacts_file_line_fragment_and_mcp_bridge(tmp_path, monkeypatch):
+    from server.services import agy_profile, file_resolution
+
+    # 1. file_resolution strips #L10-L20 on bare paths too
+    assert file_resolution.normalize("server/routes/anti.py#L10-L20") == "server/routes/anti.py"
+    assert file_resolution.normalize("file:///D:/study/GA-Hub/foo.py#L42") == "D:/study/GA-Hub/foo.py"
+
+    # 2. Host MCP config and plugins are bridged into isolated workspace
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    fake_home = tmp_path / "host_home"
+    (fake_home / ".gemini" / "config" / "plugins" / "demo-plugin").mkdir(parents=True)
+    (fake_home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers":{"demo":{}}}', encoding="utf-8")
+    monkeypatch.setattr(agy_profile.Path, "home", staticmethod(lambda: fake_home))
+    dest_gemini = tmp_path / "isolated_gemini"
+    agy_profile.sync_user_customizations_to(dest_gemini)
+    assert (dest_gemini / "config" / "mcp_config.json").read_text(encoding="utf-8") == '{"mcpServers":{"demo":{}}}'
+    assert (dest_gemini / "config" / "plugins" / "demo-plugin").is_dir()
+
+    # 3. Context window persistence + Artifacts listing & safe preview endpoint
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti_p0.sqlite"
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "admin")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    conv_uuid = "55555555-5555-5555-5555-555555555555"
+    brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conv_uuid
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    (brain_dir / "design_plan.md").write_text("# Plan\n\n- Step 1\n", encoding="utf-8")
+
+    runtime = FakeRuntime()
+
+    def ctx_run_turn(self, *, on_event, **kwargs):
+        on_event({"seq": 1, "type": "context.update", "used": 800000, "size": 1000000})
+        return {"status": "success", "conversation_id": conv_uuid, "answer": "done", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", ctx_run_turn)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sid = client.post("/api/anti/sessions", json={"project": "project", "title": "P0"}).json()["id"]
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-p0", "prompt": "check"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+
+        sess = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess["context_used"] == 800000
+        assert sess["context_size"] == 1000000
+        assert [a["name"] for a in sess["artifacts"]] == ["design_plan.md"]
+
+        art = client.get(f"/api/anti/sessions/{sid}/artifacts/design_plan.md")
+        assert art.status_code == 200
+        assert "# Plan" in art.json()["content"]
+
+        # Reject path traversal / non-markdown artifact names
+        assert client.get(f"/api/anti/sessions/{sid}/artifacts/secret.txt").status_code == 400

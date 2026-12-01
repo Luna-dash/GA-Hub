@@ -28,6 +28,8 @@ def normalize(raw: str) -> str:
         except ValueError:
             return ''
         value = ('//' + url.netloc if url.netloc and url.netloc.lower() != 'localhost' else '') + unquote(url.path)
+    else:
+        value = re.sub(r'(?<=\S)#L\d+(?:-L?\d+)?$', '', value, flags=re.IGNORECASE)
     # Raw filesystem paths are not URLs. Decoding can silently select a different
     # file when both "a%20b.txt" and "a b.txt" exist.
     if re.match(r'^/[a-zA-Z]:/', value):

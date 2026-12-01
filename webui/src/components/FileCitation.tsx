@@ -28,13 +28,17 @@ export function isLocalCitation(target: string): boolean {
   return /^(?:file:|[a-z]:[\\/]|\\\\|\/|\.\.?[\\/])/i.test(target) || /[\\/]/.test(target) || /\.[^/\\:?#]+(?:[?#].*)?$/.test(target)
 }
 
-// Preserve local citations only on anchor hrefs before react-markdown filters
-// drive letters; other elements/attributes still pass through defaultUrlTransform.
+export function isConversationCitation(target: string): boolean {
+  return /^conversation:\/\/[a-z0-9._-]+$/i.test((target || '').trim())
+}
+
+// Preserve local citations and conversation:// links only on anchor hrefs before
+// react-markdown filters custom schemes; other elements/attributes still pass through defaultUrlTransform.
 export const citationUrlTransform = (
   url: string,
   key?: string,
   node?: { tagName?: string },
-) => (node?.tagName === 'a' && key === 'href' && isLocalCitation(url)) ? url : defaultUrlTransform(url)
+) => (node?.tagName === 'a' && key === 'href' && (isLocalCitation(url) || isConversationCitation(url))) ? url : defaultUrlTransform(url)
 
 // Markdown hrefs are URLs, unlike raw [FILE:...] paths. Decode once here;
 // file: URLs keep their explicit decoding boundary in the backend resolver.
@@ -48,6 +52,19 @@ export function CitationLink({ href, children }: { href?: string; children: Reac
   const inRouter = useInRouterContext()
   const target = href?.trim() || ''
   if (!target) return <>{children}</>
+  if (isConversationCitation(target)) {
+    const cid = target.replace(/^conversation:\/\//i, '')
+    return (
+      <span
+        data-conversation-citation={cid}
+        title={`子代理会话 ${cid}`}
+        className="inline-flex items-center gap-1 rounded-md border border-accent/30 bg-accent-soft/45 px-1.5 py-0.5 align-baseline text-[11px] font-medium text-ink"
+      >
+        <span className="text-[10px] text-accent">子代理</span>
+        <span>{children}</span>
+      </span>
+    )
+  }
   if (isLocalCitation(target)) return <PathLink path={citationPathFromUrl(target)} display={children} />
   if (APP_ROUTE.test(target) && inRouter) return <GuardedLink to={target}>{children}</GuardedLink>
   return <a href={target} target={target.startsWith('/api/files') ? '_blank' : undefined} rel="noopener noreferrer" onClick={(event) => {

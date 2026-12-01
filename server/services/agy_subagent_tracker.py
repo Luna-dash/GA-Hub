@@ -33,6 +33,59 @@ from .agy_protocol import (
 _ACTIVE_CHILD_STEP_STATUSES = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "CORTEX_STEP_STATUS_RUNNING"})
 _MAX_DESCENDANT_DEPTH = 4
 
+_CHILD_TOOL_ACTIVITY_LABELS: dict[str, str] = {
+    "run_command": "执行命令",
+    "command_status": "等待命令输出",
+    "read_file": "读取文件",
+    "view_file": "读取文件",
+    "view_file_outline": "查看文件结构",
+    "view_code_item": "查看代码定义",
+    "edit_file": "修改文件",
+    "replace_file_content": "修改文件",
+    "multi_replace_file_content": "批量修改文件",
+    "write_file": "写入文件",
+    "write_to_file": "写入文件",
+    "grep_search": "搜索代码",
+    "find_by_name": "查找文件",
+    "list_dir": "查看目录",
+    "search_web": "检索网页",
+    "invoke_subagent": "派发子代理",
+    "start_subagent": "派发子代理",
+    "send_message": "子代理通信",
+    "run_workflow": "执行工作流",
+    "swarm": "协同调度",
+    "update_steps": "更新进度",
+    "update_focus": "更新焦点",
+}
+
+
+def _describe_child_latest_activity(
+    last_step: dict[str, Any] | None,
+    item_state: Literal["working", "standby", "blocked"],
+    blocked_reason: str | None,
+) -> str | None:
+    if item_state == "blocked":
+        return blocked_reason or "等待确认或输入"
+    if isinstance(last_step, dict):
+        step_type = str(last_step.get("type") or "").strip().upper()
+        if step_type == "PLANNER_RESPONSE":
+            tool_calls = last_step.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                last_tc = tool_calls[-1] if isinstance(tool_calls[-1], dict) else {}
+                tc_name = str(last_tc.get("name") or "").strip()
+                if tc_name:
+                    return _CHILD_TOOL_ACTIVITY_LABELS.get(tc_name, f"调用 {tc_name}")[:60]
+            return "思考与整理中" if item_state == "working" else "已汇报待命"
+        if step_type in ("RUN_COMMAND", "COMMAND_STATUS"):
+            return "执行命令"
+        if step_type == "USER_INPUT":
+            return "处理新指令"
+        if step_type in ("VIEW_FILE", "READ_FILE", "GREP_SEARCH", "FIND_BY_NAME", "LIST_DIR"):
+            return "检索与阅读代码"
+        if step_type in ("WRITE_TO_FILE", "REPLACE_FILE_CONTENT", "MULTI_REPLACE_FILE_CONTENT"):
+            return "编辑文件"
+    return "执行中" if item_state == "working" else "已汇报待命"
+
 
 def _child_is_actively_running(app_data_dir: Path, child_id: str, last_step: dict[str, Any] | None) -> bool:
     """Return True when a child's own transcript indicates it is mid-turn despite earlier progress messages."""
@@ -246,6 +299,9 @@ def summarize_descendant_subagents_on_disk(
                 state=item_state,
                 blocked_reason=blocked_reason,
                 last_activity_at=last_activity_at,
+                depth=depth,
+                parent_conversation_id=parent_id if depth > 1 else None,
+                latest_activity=_describe_child_latest_activity(last_step, item_state, blocked_reason),
             )
         )
 
