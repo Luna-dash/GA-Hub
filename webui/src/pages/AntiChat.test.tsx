@@ -4975,3 +4975,97 @@ it('renders all-phase subagent strip with blocked guidance, queue subagent badge
     cache.clear()
   }
 })
+
+it('renders AntiTaskChecklistDock above composer from live steps.update events and toggles collapse', async () => {
+  const session = {
+    id: 's-steps-ui',
+    project: 'demo',
+    title: '任务清单面板测试',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    task_steps: [],
+    task_focus: null,
+    engine: 'anti',
+  }
+  const activeRun = {
+    id: 'run-steps-1',
+    session_id: 's-steps-ui',
+    operation: 'op-steps',
+    prompt: '执行三步任务',
+    status: 'running',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-01T08:00:00Z',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-steps-ui/runs') return reply([activeRun])
+    if (path === '/api/anti/sessions/s-steps-ui/runs/run-steps-1') return reply(activeRun)
+    if (path === '/api/anti/sessions/s-steps-ui/runs/run-steps-1/events') {
+      return reply([
+        {
+          seq: 1,
+          type: 'steps.update',
+          steps: [
+            { title: '分析协议格式', status: 'done' },
+            { title: '实现清单小面板', status: 'in_progress' },
+            { title: '补齐自动化测试', status: 'pending' },
+          ],
+          focus: '构建底部任务进度条',
+        },
+      ])
+    }
+    if (path === '/api/anti/sessions/s-steps-ui/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const dock = host.querySelector('[data-anti-task-checklist="in_progress"]')
+      expect(dock).not.toBeNull()
+      expect(dock?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
+      expect(dock?.textContent).toContain('实现清单小面板')
+      expect(dock?.textContent).toContain('构建底部任务进度条')
+      expect(host.querySelectorAll('[data-anti-checklist-item]').length).toBe(3)
+    })
+
+    // Collapse hides checklist body while keeping compact 1-line bar visible
+    const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起任务进度清单"]')!
+    await act(async () => { toggleBtn.click() })
+    await flush()
+    expect(host.querySelector('[data-anti-checklist-body]')).toBeNull()
+    expect(host.querySelector('[data-anti-task-checklist="in_progress"]')).not.toBeNull()
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

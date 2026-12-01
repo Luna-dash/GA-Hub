@@ -2232,3 +2232,75 @@ def test_phase2_recursive_grandchild_blocked_and_active_progress_transcript(tmp_
     assert summary.has_busy is True
     assert "DeepWorker" in [it.role for it in summary.items if it.state == "blocked"]
     assert "Runner" in [it.role for it in summary.items if it.state == "working"]
+
+
+def test_update_steps_and_focus_emits_deduped_steps_update_without_tool_noise():
+    norm = proto.SessionUpdateNormalizer()
+
+    # Exact live wire format observed from agy 1.5.20 acp (paired tool_call + tool_call_update)
+    ev1 = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_steps_1",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "status": "in_progress",
+        "kind": "other",
+        "rawInput": {
+            "steps": [
+                {"title": "Inspect protocol", "status": "in_progress"},
+                {"title": "Wire checklist UI", "status": "pending"},
+            ]
+        },
+    })
+    assert len(ev1) == 1
+    assert ev1[0]["type"] == "steps.update"
+    assert ev1[0]["steps"] == [
+        {"title": "Inspect protocol", "status": "in_progress"},
+        {"title": "Wire checklist UI", "status": "pending"},
+    ]
+
+    # Duplicate completed frame must NOT re-emit or leak a tool_call bubble
+    ev2 = norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_steps_1",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "status": "completed",
+        "kind": "other",
+        "rawInput": {
+            "steps": [
+                {"title": "Inspect protocol", "status": "in_progress"},
+                {"title": "Wire checklist UI", "status": "pending"},
+            ]
+        },
+    })
+    assert ev2 == []
+
+    # update_focus emits steps.update carrying existing steps + updated focus
+    ev3 = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_focus_1",
+        "name": "update_focus",
+        "title": "Run update_focus",
+        "status": "in_progress",
+        "rawInput": {"focus": "Checking protocol frames"},
+    })
+    assert len(ev3) == 1
+    assert ev3[0]["type"] == "steps.update"
+    assert ev3[0]["focus"] == "Checking protocol frames"
+    assert len(ev3[0]["steps"]) == 2
+
+    # Standard ACP `plan` entries also map onto the same steps.update model
+    ev4 = norm.normalize({
+        "sessionUpdate": "plan",
+        "entries": [
+            {"content": "Inspect protocol", "status": "completed"},
+            {"content": "Wire checklist UI", "status": "completed"},
+        ],
+    })
+    assert len(ev4) == 1
+    assert ev4[0]["type"] == "steps.update"
+    assert ev4[0]["steps"] == [
+        {"title": "Inspect protocol", "status": "done"},
+        {"title": "Wire checklist UI", "status": "done"},
+    ]

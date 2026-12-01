@@ -7407,13 +7407,17 @@
                       },
                       {
                         "$ref": "#/components/schemas/AntiStepUpdate"
+                      },
+                      {
+                        "$ref": "#/components/schemas/AntiStepsUpdate"
                       }
                     ],
                     "discriminator": {
                       "propertyName": "type",
                       "mapping": {
                         "message.delta": "#/components/schemas/AntiMessageDelta",
-                        "step.update": "#/components/schemas/AntiStepUpdate"
+                        "step.update": "#/components/schemas/AntiStepUpdate",
+                        "steps.update": "#/components/schemas/AntiStepsUpdate"
                       }
                     }
                   },
@@ -12155,6 +12159,24 @@
             "type": "array",
             "title": "Pending Approvals"
           },
+          "task_steps": {
+            "items": {
+              "$ref": "#/components/schemas/AntiTaskStep"
+            },
+            "type": "array",
+            "title": "Task Steps"
+          },
+          "task_focus": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Focus"
+          },
           "engine": {
             "type": "string",
             "const": "anti",
@@ -12345,6 +12367,43 @@
         ],
         "title": "AntiStepUpdate"
       },
+      "AntiStepsUpdate": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "type": {
+            "type": "string",
+            "const": "steps.update",
+            "title": "Type"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/AntiTaskStep"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "focus": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Focus"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq",
+          "type"
+        ],
+        "title": "AntiStepsUpdate"
+      },
       "AntiSubagentItem": {
         "properties": {
           "conversation_id": {
@@ -12388,6 +12447,31 @@
           "conversation_id"
         ],
         "title": "AntiSubagentItem"
+      },
+      "AntiTaskStep": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "in_progress",
+              "done",
+              "skipped",
+              "failed"
+            ],
+            "title": "Status",
+            "default": "pending"
+          }
+        },
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "AntiTaskStep"
       },
       "AntiUsageModelBreakdown": {
         "properties": {

@@ -4,7 +4,7 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiEvent, type AntiLiveWaitState } from './AntiTaskProgress'
+import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
 import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
@@ -22,6 +22,7 @@ import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
 import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
+import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -1058,6 +1059,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     || activeSubagents.some(it => it.state === 'working' || it.state === 'blocked'),
   )
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
+  const [liveChecklist, setLiveChecklist] = useState<AntiTaskChecklistState | null>(null)
+  useEffect(() => {
+    setLiveChecklist(null)
+  }, [sid, activeRunId])
   useEffect(() => {
     setCancelSubagentConfirmOpen(false)
   }, [activeRunId, hasLiveSubagents])
@@ -1833,6 +1838,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                             onEventsChanged={handleEventsChanged}
                             onApprovalRequested={() => { void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] }) }}
                             onWaitStateChange={isRunActive ? setHealthyWaitState : undefined}
+                            onChecklistChange={isRunActive ? setLiveChecklist : undefined}
                               onStreamEnded={() => {
                               void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
                               void cache.invalidateQueries({ queryKey: key })
@@ -2053,6 +2059,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         onCancelPendingEdit={() => setPendingEditItem(null)}
       />
     )}
+    <AntiTaskChecklistDock
+      steps={(current && liveChecklist && liveChecklist.steps.length > 0 ? liveChecklist.steps : session.task_steps) ?? []}
+      focus={(current && liveChecklist ? liveChecklist.focus : session.task_focus) ?? null}
+      running={Boolean(current || session.background_watching)}
+    />
     <AntiSubagentStrip
       backgroundWatching={Boolean(session.background_watching)}
       hasActiveRun={Boolean(current)}

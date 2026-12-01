@@ -8,9 +8,12 @@ import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
 
 type Step = components['schemas']['AntiStep'] & { image_path?: string | null; wait_kind?: string | null; wait_until?: number | null }
+export type AntiTaskStep = components['schemas']['AntiTaskStep']
+export type AntiTaskChecklistState = { steps: AntiTaskStep[]; focus: string | null }
 export type AntiEvent =
   | (Omit<components['schemas']['AntiMessageDelta'], 'step'> & { step?: Step | null })
   | (Omit<components['schemas']['AntiStepUpdate'], 'step'> & { step: Step })
+  | components['schemas']['AntiStepsUpdate']
 
 export const WAIT_BANNER_TOOL_DELAY_MS = 60_000
 export const WAIT_BANNER_SLOW_START_DELAY_MS = 20_000
@@ -74,7 +77,15 @@ function collectEvents(events: AntiEvent[] = []) {
   const steps = new Map<number, TimelineStep>()
   const replySegments: ReplySegment[] = []
   const replyByIndex = new Map<number, ReplySegment>()
+  let checklist: AntiTaskChecklistState | null = null
   for (const event of events) {
+    if (event.type === 'steps.update') {
+      checklist = {
+        steps: Array.isArray(event.steps) ? event.steps : [],
+        focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,
+      }
+      continue
+    }
     if (event.type === 'message.delta') {
       const segIdx = event.step?.index ?? Number.MAX_SAFE_INTEGER
       let seg = replyByIndex.get(segIdx)
@@ -120,7 +131,7 @@ function collectEvents(events: AntiEvent[] = []) {
     .filter(seg => !seg.followedByActivity)
     .map(seg => seg.chunks.join(''))
     .join('')
-  return { steps: [...steps.values()], partial, progressMessages }
+  return { steps: [...steps.values()], partial, progressMessages, checklist }
 }
 
 function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
@@ -307,7 +318,7 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, renderBeforeProcess, children }: {
+export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -316,6 +327,7 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
+  onChecklistChange?: (checklist: AntiTaskChecklistState | null) => void
   renderBeforeProcess?: (
     partial: string,
     progressMessages: string[],
@@ -360,10 +372,12 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   const onApprovalRequestedRef = useRef(onApprovalRequested)
   const onStreamEndedRef = useRef(onStreamEnded)
   const onWaitStateChangeRef = useRef(onWaitStateChange)
+  const onChecklistChangeRef = useRef(onChecklistChange)
   onEventsChangedRef.current = onEventsChanged
   onApprovalRequestedRef.current = onApprovalRequested
   onStreamEndedRef.current = onStreamEnded
   onWaitStateChangeRef.current = onWaitStateChange
+  onChecklistChangeRef.current = onChecklistChange
 
   useEffect(() => {
     setStreamEvents([])
@@ -388,10 +402,10 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     const onPayload = (raw: string) => {
       try {
         const parsed = JSON.parse(raw) as AntiEvent | { type?: string }
-        if (parsed && (parsed.type === 'message.delta' || parsed.type === 'step.update')) {
+        if (parsed && (parsed.type === 'message.delta' || parsed.type === 'step.update' || parsed.type === 'steps.update')) {
           pending.push(parsed as AntiEvent)
           const elapsed = performance.now() - lastFlushAt
-          if (elapsed >= 80 && flushTimer === null) {
+          if (parsed.type === 'steps.update' || (elapsed >= 80 && flushTimer === null)) {
             flush()
           } else if (flushTimer === null) {
             flushTimer = window.setTimeout(flush, Math.max(16, 80 - elapsed))
@@ -406,6 +420,7 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     source.onmessage = handleEvent
     source.addEventListener('message.delta', handleEvent as EventListener)
     source.addEventListener('step.update', handleEvent as EventListener)
+    source.addEventListener('steps.update', handleEvent as EventListener)
     source.addEventListener('approval.requested', (() => {
       flush()
       onApprovalRequestedRef.current?.()
@@ -436,7 +451,12 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   useEffect(() => {
     if (active || startedLive) onEventsChangedRef.current()
   }, [events, active, startedLive])
-  const { steps, partial, progressMessages } = useMemo(() => collectEvents(events), [events])
+  const { steps, partial, progressMessages, checklist } = useMemo(() => collectEvents(events), [events])
+  useEffect(() => {
+    if (active && checklist) {
+      onChecklistChangeRef.current?.(checklist)
+    }
+  }, [active, checklist])
   const rawLiveWait = useMemo(() => (active ? deriveLiveWaitState(steps) : null), [active, steps])
   useEffect(() => {
     onWaitStateChangeRef.current?.(rawLiveWait)

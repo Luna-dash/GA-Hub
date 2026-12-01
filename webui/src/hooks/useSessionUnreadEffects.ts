@@ -157,6 +157,12 @@ export function useSessionUnreadEffects() {
             ...(Array.isArray(payload.pending_approvals)
               ? { pending_approvals: payload.pending_approvals }
               : {}),
+            ...(Array.isArray(payload.task_steps)
+              ? { task_steps: payload.task_steps }
+              : {}),
+            ...(payload.task_focus !== undefined
+              ? { task_focus: payload.task_focus }
+              : {}),
             active_run_id: payload.status === 'running' ? payload.run_id : null,
             completed_run_id: payload.status === 'idle'
               ? (payload.completed_run_id ?? row.completed_run_id ?? null)

@@ -4610,6 +4610,10 @@ export interface components {
             background_watching?: boolean | null;
             /** Pending Approvals */
             pending_approvals?: components["schemas"]["AntiApprovalPrompt"][];
+            /** Task Steps */
+            task_steps?: components["schemas"]["AntiTaskStep"][];
+            /** Task Focus */
+            task_focus?: string | null;
             /**
              * Engine
              * @default anti
@@ -4661,6 +4665,20 @@ export interface components {
             type: "step.update";
             step: components["schemas"]["AntiStep"];
         };
+        /** AntiStepsUpdate */
+        AntiStepsUpdate: {
+            /** Seq */
+            seq: number;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "steps.update";
+            /** Steps */
+            steps?: components["schemas"]["AntiTaskStep"][];
+            /** Focus */
+            focus?: string | null;
+        };
         /** AntiSubagentItem */
         AntiSubagentItem: {
             /** Conversation Id */
@@ -4683,6 +4701,17 @@ export interface components {
             state: "working" | "standby" | "blocked";
             /** Blocked Reason */
             blocked_reason?: string | null;
+        };
+        /** AntiTaskStep */
+        AntiTaskStep: {
+            /** Title */
+            title: string;
+            /**
+             * Status
+             * @default pending
+             * @enum {string}
+             */
+            status: "pending" | "in_progress" | "done" | "skipped" | "failed";
         };
         /** AntiUsageModelBreakdown */
         AntiUsageModelBreakdown: {
@@ -13691,7 +13720,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": (components["schemas"]["AntiMessageDelta"] | components["schemas"]["AntiStepUpdate"])[];
+                    "application/json": (components["schemas"]["AntiMessageDelta"] | components["schemas"]["AntiStepUpdate"] | components["schemas"]["AntiStepsUpdate"])[];
                 };
             };
             /** @description Validation Error */

@@ -902,6 +902,62 @@ def extract_usage_fields(payload: Any, target: dict[str, int]) -> None:
         target.update(normalized)
 
 
+_TASK_STEP_STATUS_MAP: dict[str, str] = {
+    "pending": "pending",
+    "in_progress": "in_progress",
+    "active": "in_progress",
+    "running": "in_progress",
+    "done": "done",
+    "completed": "done",
+    "skipped": "skipped",
+    "failed": "failed",
+    "error": "failed",
+}
+
+
+def normalize_task_steps(raw_steps: Any) -> list[dict[str, str]]:
+    """Normalize Antigravity `update_steps` or ACP `plan` entries into bounded checklist items."""
+    if not isinstance(raw_steps, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw_steps[:20]:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or entry.get("content") or "").strip()
+        if not title:
+            continue
+        raw_status = str(entry.get("status") or "pending").strip().lower()
+        status = _TASK_STEP_STATUS_MAP.get(raw_status, "pending")
+        out.append({"title": _bound_text(title, 160), "status": status})
+    return out
+
+
+def _extract_checklist_tool_update(
+    update: dict[str, Any],
+) -> tuple[str | None, list[dict[str, str]] | None, str | None]:
+    """Identify `update_steps` / `update_focus` ACP tool calls and extract structured payload."""
+    raw_name = str(update.get("name") or "").strip().lower()
+    raw_title = str(update.get("title") or "").strip().lower()
+    is_steps = raw_name == "update_steps" or raw_title in ("update_steps", "run update_steps")
+    is_focus = raw_name == "update_focus" or raw_title in ("update_focus", "run update_focus")
+    if not (is_steps or is_focus):
+        return None, None, None
+    payloads = [
+        p for p in (update.get("rawInput"), update.get("args"))
+        if isinstance(p, dict)
+    ]
+    if is_steps:
+        for payload in payloads:
+            if "steps" in payload:
+                return "steps", normalize_task_steps(payload.get("steps")), None
+        return "steps", None, None
+    for payload in payloads:
+        if isinstance(payload.get("focus"), str):
+            text = payload["focus"].strip()
+            return "focus", None, (_bound_text(text, 200) if text else None)
+    return "focus", None, None
+
+
 class SessionUpdateNormalizer:
     """Translates raw ACP `session/update` notifications into GA-Hub AntiEvent dicts."""
 
@@ -925,6 +981,10 @@ class SessionUpdateNormalizer:
         self.available_commands: list[dict[str, Any]] = []
         self.config_options: list[dict[str, Any]] = []
         self.current_mode_id: str | None = None
+        self.task_steps: list[dict[str, str]] = []
+        self.task_focus: str | None = None
+        self._last_checklist_sig: tuple[tuple[tuple[str, str], ...], str | None] | None = None
+        self._checklist_tool_ids: set[str] = set()
         self.prompt_settled = False
         self.reply_open = False
         self._gen_burst_start: float | None = None
@@ -1576,6 +1636,24 @@ class SessionUpdateNormalizer:
             tid = str(update.get("toolCallId") or "")
             if not tid:
                 return events
+            cl_kind, cl_steps, cl_focus = _extract_checklist_tool_update(update)
+            if cl_kind is not None or tid in self._checklist_tool_ids:
+                self._checklist_tool_ids.add(tid)
+                if cl_kind == "steps" and cl_steps is not None:
+                    self.task_steps = cl_steps
+                elif cl_kind == "focus" and cl_focus is not None:
+                    self.task_focus = cl_focus
+                sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
+                if sig != self._last_checklist_sig and (self.task_steps or self.task_focus):
+                    self._last_checklist_sig = sig
+                    events.append(
+                        self._emit(
+                            "steps.update",
+                            steps=[dict(s) for s in self.task_steps],
+                            focus=self.task_focus,
+                        )
+                    )
+                return events
             prev_was_active = (
                 tid in self._tool_indices
                 and _map_tool_status(self._tool_snapshots.get(tid, {}).get("status")) == "ACTIVE"
@@ -1732,26 +1810,19 @@ class SessionUpdateNormalizer:
         if kind == "plan":
             entries = update.get("entries")
             if isinstance(entries, list):
-                if self._plan_idx is None:
-                    self._plan_idx = self._alloc_idx()
-                lines = []
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    mark = "[x]" if entry.get("status") == "completed" else "[-]" if entry.get("status") == "in_progress" else "[ ]"
-                    lines.append(f"{mark} {entry.get('content', '')}".strip())
-                if lines:
-                    events.append(
-                        self._emit(
-                            "step.update",
-                            step={
-                                "index": self._plan_idx,
-                                "kind": "planner_response",
-                                "state": "DONE",
-                                "text_delta": "\n".join(lines),
-                            },
+                steps = normalize_task_steps(entries)
+                if steps:
+                    self.task_steps = steps
+                    sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
+                    if sig != self._last_checklist_sig:
+                        self._last_checklist_sig = sig
+                        events.append(
+                            self._emit(
+                                "steps.update",
+                                steps=[dict(s) for s in self.task_steps],
+                                focus=self.task_focus,
+                            )
                         )
-                    )
             return events
 
         if kind == "usage_update":

@@ -1993,3 +1993,61 @@ def test_legacy_auto_db_migration_and_session_level_approvals_api(tmp_path, monk
             json={"project": "project", "title": "Bad", "permission_mode": "auto"},
         )
         assert bad.status_code == 422
+
+
+def test_task_steps_event_persists_on_session_and_clears_completed_on_next_submit(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti_steps.sqlite"
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "data")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    runtime = FakeRuntime()
+    turn_counter = {"n": 0}
+
+    def steps_run_turn(self, *, on_event, **kwargs):
+        turn_counter["n"] += 1
+        if turn_counter["n"] == 1:
+            on_event({
+                "seq": 1,
+                "type": "steps.update",
+                "steps": [
+                    {"title": "Step A", "status": "done"},
+                    {"title": "Step B", "status": "done"},
+                ],
+                "focus": "Finishing phase",
+            })
+        return {
+            "status": "success",
+            "conversation_id": "conv-steps",
+            "answer": f"ok-{turn_counter['n']}",
+            "usage": {},
+        }
+
+    monkeypatch.setattr(FakeWorker, "run_turn", steps_run_turn)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sid = client.post("/api/anti/sessions", json={"project": "project", "title": "Steps"}).json()["id"]
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-s1", "prompt": "do steps"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+
+        # Event persisted in run_events and latest checklist persisted on session
+        evts = client.get(f"/api/anti/sessions/{sid}/runs/{r1['id']}/events").json()
+        assert any(e["type"] == "steps.update" and len(e["steps"]) == 2 for e in evts)
+        sess = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess["task_steps"] == [
+            {"title": "Step A", "status": "done"},
+            {"title": "Step B", "status": "done"},
+        ]
+        assert sess["task_focus"] == "Finishing phase"
+
+        # Submitting a fresh turn after a fully completed checklist clears the stale completed checklist
+        r2 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-s2", "prompt": "new task"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r2['id']}")["status"] == "success"
+        sess_after = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess_after["task_steps"] == []
+        assert sess_after["task_focus"] is None

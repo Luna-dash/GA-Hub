@@ -269,6 +269,11 @@ class AntiApprovalPrompt(BaseModel):
     persistable_rule: str | None = None
 
 
+class AntiTaskStep(BaseModel):
+    title: str
+    status: Literal["pending", "in_progress", "done", "skipped", "failed"] = "pending"
+
+
 class AntiSessionResp(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -295,6 +300,8 @@ class AntiSessionResp(BaseModel):
     active_subagents: list[AntiSubagentItem] = Field(default_factory=list)
     background_watching: bool | None = None
     pending_approvals: list[AntiApprovalPrompt] = Field(default_factory=list)
+    task_steps: list[AntiTaskStep] = Field(default_factory=list)
+    task_focus: str | None = None
     engine: Literal["anti"] = "anti"
 
 
@@ -504,7 +511,14 @@ class AntiStepUpdate(BaseModel):
     step: AntiStep
 
 
-AntiEvent = Annotated[AntiMessageDelta | AntiStepUpdate, Field(discriminator="type")]
+class AntiStepsUpdate(BaseModel):
+    seq: int
+    type: Literal["steps.update"]
+    steps: list[AntiTaskStep] = Field(default_factory=list)
+    focus: str | None = None
+
+
+AntiEvent = Annotated[AntiMessageDelta | AntiStepUpdate | AntiStepsUpdate, Field(discriminator="type")]
 
 
 _SESSIONS_SINGLETON_LOCK = threading.Lock()

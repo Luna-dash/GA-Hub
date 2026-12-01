@@ -123,6 +123,7 @@ class AntiSessions:
     _extra_staging_dirs: dict[tuple[Path, str], list[Path]] = {}
     _steering_queued_ids: set[tuple[Path, str]] = set()
     _terminal_states: dict[tuple[Path, str], dict[str, Any]] = {}
+    _session_checklists: dict[tuple[Path, str], tuple[list[dict[str, str]], str | None]] = {}
     _local_lock = threading.RLock()
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
@@ -159,7 +160,8 @@ class AntiSessions:
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, workspace TEXT NOT NULL,
                 title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
-                queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT
+                queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT,
+                task_steps_json TEXT, task_focus TEXT
             );
             CREATE TABLE IF NOT EXISTS profile_conversations (
                 session_id TEXT NOT NULL, profile_id TEXT NOT NULL, conversation TEXT NOT NULL,
@@ -235,6 +237,10 @@ class AntiSessions:
                     conn.execute("ALTER TABLE sessions ADD COLUMN profile_id TEXT")
                 if "queue_pause_reason" not in session_columns:
                     conn.execute("ALTER TABLE sessions ADD COLUMN queue_pause_reason TEXT")
+                if "task_steps_json" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN task_steps_json TEXT")
+                if "task_focus" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN task_focus TEXT")
                 for pref_col in ("model", "effort", "mode", "permission_mode"):
                     if pref_col not in session_columns:
                         conn.execute(f"ALTER TABLE sessions ADD COLUMN {pref_col} TEXT")
@@ -418,6 +424,11 @@ class AntiSessions:
         item["pending_approvals"] = (
             list(pending_fn(str(self._db_key), item["id"])) if callable(pending_fn) else []
         )
+        with self._local_lock:
+            live_checklist = self._session_checklists.get((self._db_key, item["id"]))
+        if live_checklist is not None:
+            item["task_steps"] = [dict(s) for s in live_checklist[0]]
+            item["task_focus"] = live_checklist[1]
         if item.get("permission_mode") not in (None, *PERMISSION_MODES):
             item["permission_mode"] = default_permission_mode(str(item.get("mode") or "accept-edits"), item.get("permission_mode"))
         if item.get("active_run_id"):
@@ -445,6 +456,7 @@ class AntiSessions:
         rows = db.execute(f"""
             SELECT s.id, s.project, s.title, s.workspace, s.updated_at, NULL AS profile_id,
                 s.model, s.effort, s.mode, s.permission_mode,
+                s.task_steps_json, s.task_focus,
                 (s.conversation IS NOT NULL AND s.conversation != '') AS has_conversation,
                 (SELECT r.id FROM runs r WHERE r.session_id=s.id
                  AND r.status IN ({placeholders}) ORDER BY r.rowid DESC LIMIT 1) AS active_run_id,
@@ -454,6 +466,17 @@ class AntiSessions:
         out = []
         for row in rows:
             item = dict(row) | {"engine": "anti"}
+            raw_steps = item.pop("task_steps_json", None)
+            decoded_steps: list[dict[str, str]] = []
+            if isinstance(raw_steps, str) and raw_steps.strip():
+                try:
+                    parsed = json.loads(raw_steps)
+                    decoded_steps = agy_protocol.normalize_task_steps(parsed)
+                except ValueError:
+                    decoded_steps = []
+            item["task_steps"] = decoded_steps
+            raw_focus = item.get("task_focus")
+            item["task_focus"] = str(raw_focus).strip() if isinstance(raw_focus, str) and raw_focus.strip() else None
             item["has_conversation"] = bool(item.get("has_conversation"))
             item["queued_count"] = int(item.get("queued_count") or 0)
             out.append(item)
@@ -559,6 +582,8 @@ class AntiSessions:
             db.execute("DELETE FROM profile_conversations WHERE session_id=?", (sid,))
             db.execute("DELETE FROM queued_prompts WHERE session_id=?", (sid,))
             db.execute("DELETE FROM runs WHERE session_id=?", (sid,))
+        with self._local_lock:
+            self._session_checklists.pop((self._db_key, sid), None)
         with self._local_lock:
             self._terminal_states.pop((self._db_key, sid), None)
         forget_fn = getattr(self.runtime, "forget_session_grants", None)
@@ -913,26 +938,45 @@ class AntiSessions:
                     log.warning("Could not persist an Agy stream event batch for run %s", rid, exc_info=True)
                     write_failure_logged = True
 
+        latest_checklist: tuple[list[dict[str, str]], str | None] | None = None
+
         def on_event(evt: dict[str, Any]) -> None:
+            nonlocal latest_checklist
             with event_lock:
                 if events_closed:
                     return
                 etype = evt.get("type")
-                if etype in ("message.delta", "step.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
+                if etype in ("message.delta", "step.update", "steps.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
                     with self._local_lock:
                         live_buf = self._live_events.get(key)
                         if live_buf is not None:
                             live_buf.append(evt)
+                    if etype == "steps.update":
+                        steps_list = agy_protocol.normalize_task_steps(evt.get("steps"))
+                        focus_val = evt.get("focus")
+                        focus_str = str(focus_val).strip() if isinstance(focus_val, str) and focus_val.strip() else None
+                        latest_checklist = (steps_list, focus_str)
+                        with self._local_lock:
+                            self._session_checklists[(self._db_key, sid)] = latest_checklist
                     pending_rows.append((rid, evt["seq"], json.dumps(evt, ensure_ascii=False)))
                     if (
                         len(pending_rows) >= self._EVENT_FLUSH_BATCH_SIZE
                         or (_PERF_COUNTER() - last_flush_at) >= self._EVENT_FLUSH_INTERVAL
+                        or etype == "steps.update"
                     ):
                         _flush_pending_locked()
                 elif etype == "approval.requested":
                     _flush_pending_locked()
                 _EVENT_BUS.notify(key, ephemeral=evt if etype == "approval.requested" else None)
-                if etype == "approval.requested":
+                if etype == "steps.update" and latest_checklist is not None:
+                    self._publish_anti_runtime({
+                        "session_id": sid,
+                        "status": "running",
+                        "run_id": rid,
+                        "task_steps": [dict(s) for s in latest_checklist[0]],
+                        "task_focus": latest_checklist[1],
+                    })
+                elif etype == "approval.requested":
                     approval_obj = evt.get("approval") if isinstance(evt.get("approval"), dict) else {}
                     prompt_type = (
                         "question"
@@ -1344,6 +1388,12 @@ class AntiSessions:
                         )
                     else:
                         db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (finished_at, sid))
+                    if latest_checklist is not None:
+                        steps_json = json.dumps(latest_checklist[0], ensure_ascii=False)
+                        db.execute(
+                            "UPDATE sessions SET task_steps_json=?, task_focus=? WHERE id=?",
+                            (steps_json, latest_checklist[1], sid),
+                        )
                     title_row = db.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
                     session_title = str(title_row[0] or "") if title_row else ""
             if updated:
@@ -1677,19 +1727,47 @@ class AntiSessions:
                     """,
                     (rid, sid, operation, prompt, "running", model, effort, refs_json, profile_id, attachments_json, mode, resolved_permission, now),
                 )
+                cached_cl = self._session_checklists.get((self._db_key, sid))
+                if cached_cl is not None:
+                    existing_steps = cached_cl[0]
+                else:
+                    raw_steps_json = session.get("task_steps_json")
+                    try:
+                        existing_steps = agy_protocol.normalize_task_steps(
+                            json.loads(raw_steps_json) if isinstance(raw_steps_json, str) and raw_steps_json.strip() else []
+                        )
+                    except ValueError:
+                        existing_steps = []
+                clear_finished_checklist = bool(
+                    existing_steps and all(s.get("status") in ("done", "skipped") for s in existing_steps)
+                )
                 if not session["title"]:
                     title_source = prompt or (attachments[0].get("name") if attachments else "") or "附件消息"
                     effective_title = _prompt_title(title_source)
-                    db.execute(
-                        "UPDATE sessions SET title=?, updated_at=?, queue_pause_reason=NULL WHERE id=?",
-                        (effective_title, now, sid),
-                    )
+                    if clear_finished_checklist:
+                        db.execute(
+                            "UPDATE sessions SET title=?, updated_at=?, queue_pause_reason=NULL, task_steps_json=NULL, task_focus=NULL WHERE id=?",
+                            (effective_title, now, sid),
+                        )
+                    else:
+                        db.execute(
+                            "UPDATE sessions SET title=?, updated_at=?, queue_pause_reason=NULL WHERE id=?",
+                            (effective_title, now, sid),
+                        )
                 else:
                     effective_title = str(session["title"])
-                    db.execute(
-                        "UPDATE sessions SET updated_at=?, queue_pause_reason=NULL WHERE id=?",
-                        (now, sid),
-                    )
+                    if clear_finished_checklist:
+                        db.execute(
+                            "UPDATE sessions SET updated_at=?, queue_pause_reason=NULL, task_steps_json=NULL, task_focus=NULL WHERE id=?",
+                            (now, sid),
+                        )
+                    else:
+                        db.execute(
+                            "UPDATE sessions SET updated_at=?, queue_pause_reason=NULL WHERE id=?",
+                            (now, sid),
+                        )
+                if clear_finished_checklist:
+                    self._session_checklists.pop((self._db_key, sid), None)
 
             self._local_runs.add((self._db_key, rid))
             self._terminal_states.pop((self._db_key, sid), None)

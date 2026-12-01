@@ -328,7 +328,7 @@ describe('AntiTaskProgress SSE stability', () => {
           state: 'DONE',
           detail: 'D:/work/preview.png',
           image_path: 'D:/work/preview.png',
-        } as AntiEvent['step'] & { image_path: string },
+        },
       },
     ]
 

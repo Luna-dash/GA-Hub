@@ -689,6 +689,7 @@ export type AntiUsageModelBreakdown = ApiComponents['schemas']['AntiUsageModelBr
 export type AntiModelPricingOverride = ApiComponents['schemas']['AntiModelPricingOverride']
 export type AntiDaemonLogs = ApiComponents['schemas']['AntiDaemonLogsResp']
 export type AntiSubagentItem = ApiComponents['schemas']['AntiSubagentItem']
+export type AntiTaskStep = ApiComponents['schemas']['AntiTaskStep']
 export type AntiWorkerItem = ApiComponents['schemas']['AntiWorkerItem']
 export type AntiWorkerList = ApiComponents['schemas']['AntiWorkerList']
 export type AgyProfile = ApiComponents['schemas']['AgyProfile']
