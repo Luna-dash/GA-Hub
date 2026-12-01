@@ -313,6 +313,7 @@ class GahubProcessManager:
         self.python_exe = python_exe or _resolve_python_exe(self.ga_root)
         self.spawn_enabled = spawn_enabled
         self._proc: Optional[subprocess.Popen] = None
+        self._process_group: Optional[child_job.ProcessGroupHandle] = None
         self._lock = threading.Lock()
 
     def base_url(self) -> str:
@@ -373,11 +374,22 @@ class GahubProcessManager:
         the Popen handle (which survives pid reuse) is the safe lever then.
         """
         pid = getattr(proc, "pid", None)
+        group = self._process_group if proc is self._proc else None
+        if proc is self._proc:
+            self._process_group = None
         try:
             live = proc.poll() is None
         except Exception:
             live = True
         try:
+            if group is not None:
+                if live and group.terminate(pid, timeout=timeout):
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    return True
+                group.close()
             if live and child_job.terminate_tree(pid, timeout):
                 try:
                     # Release the Popen handle; nothing is behind it now.
@@ -458,8 +470,8 @@ class GahubProcessManager:
                 stdin=subprocess.DEVNULL,
                 env=_engine_spawn_env(), **spawn_kwargs, **hidden_process_kwargs(),
             )
-            # The engine is cmd's child, and cmd may have started it before
-            # joining the cage (child_job §8.4 window): adopt it explicitly.
+            # Attach per-engine nested Job Object and adopt any cmd.exe descendants.
+            self._process_group = child_job.create_process_group(self._proc)
             child_job.cage_descendants(getattr(self._proc, "pid", None))
             deadline = time.monotonic() + startup_timeout
             while time.monotonic() < deadline:

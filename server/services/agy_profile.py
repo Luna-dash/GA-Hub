@@ -1106,30 +1106,9 @@ def make_runtime_temp_dir(profile_id: str) -> Path:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return code.value == 259  # STILL_ACTIVE
-            return True
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    from ..process_utils import pid_alive
+
+    return pid_alive(pid)
 
 
 def _profile_lock_file(profile_id: str) -> Path:
@@ -1317,13 +1296,15 @@ def sync_user_customizations_to(dest_gemini: Path) -> None:
             if os.name == "nt":
                 subprocess.run(
                     ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
+                    timeout=10.0,
                     check=False,
                     **hidden_process_kwargs(),
                 )
             else:
                 os.symlink(src, dst, target_is_directory=True)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             continue
 
 
@@ -1834,6 +1815,7 @@ class CodeLoginFlow:
     profile_id: str
     process: subprocess.Popen
     temp_dir: Path | None = None
+    process_group: child_job.ProcessGroupHandle | None = None
     phase: str = "starting"  # starting | waiting_code | completed | failed | cancelled
     authorization_url: str | None = None
     redirect_uri: str | None = None
@@ -1906,6 +1888,8 @@ class CodeLoginFlow:
             code = self.process.poll()
         finally:
             done.set()
+            if self.process_group is not None:
+                self.process_group.close()
             child_job.forget(self.process.pid)
             if self.temp_dir is not None:
                 shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -1943,7 +1927,10 @@ class CodeLoginFlow:
             self.phase = "cancelled"
             if reason:
                 self.error = reason
-        child_job.terminate_tree(self.process.pid)
+        if self.process_group is not None:
+            self.process_group.terminate(self.process.pid)
+        else:
+            child_job.terminate_tree(self.process.pid)
         child_job.forget(self.process.pid)
         if self.temp_dir is not None:
             shutil.rmtree(self.temp_dir, ignore_errors=True)

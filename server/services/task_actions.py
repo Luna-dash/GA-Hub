@@ -58,9 +58,18 @@ def execute(
     """Read merged output continuously, retaining only a bounded log prefix."""
     import threading
 
-    proc = child_job.spawn(command, kind="scheduled_action", cwd=entry.cwd,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, shell=False, **hidden_process_kwargs())
+    proc = child_job.spawn(
+        command,
+        kind="scheduled_action",
+        marker=str(entry.executable),
+        cwd=entry.cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        shell=False,
+        **hidden_process_kwargs(),
+    )
+    group = child_job.create_process_group(proc)
     captured = bytearray()
     truncated = False
 
@@ -86,13 +95,14 @@ def execute(
                 status = "timeout"
                 break
         if status != "done" and proc.poll() is None:
-            child_job.terminate_tree(proc.pid, timeout=1)
+            group.terminate(proc.pid, timeout=1)
             if proc.poll() is None:
                 proc.kill()
         code = proc.wait(timeout=2)
         if status == "done" and code != 0:
             status = "error"
     finally:
+        group.close()
         if proc.poll() is not None:
             child_job.forget(proc.pid)
         reader.join(timeout=0.5)

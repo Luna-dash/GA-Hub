@@ -90,3 +90,11 @@ async def core_contract_health(request: Request):
     if report is None:
         return {"ok": False, "status": "not_probed", "ga_root": None}
     return report.to_dict()
+
+
+@router.get("/api/system/processes")
+def managed_processes():
+    """Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry."""
+    from ..services import process_supervisor
+
+    return process_supervisor.snapshot_processes()

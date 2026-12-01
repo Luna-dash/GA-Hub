@@ -3370,6 +3370,7 @@ class AgyRuntimeManager:
         self._cached_models: dict[str, list[dict[str, str]]] = {}
         self._cached_commands: dict[str, list[dict[str, Any]]] = {}
         self._login: subprocess.Popen | None = None
+        self._login_group: child_job.ProcessGroupHandle | None = None
         self._login_profile: str | None = None
         self._code_login: CodeLoginFlow | None = None
         self._idle_ttl = max(0.0, float(idle_ttl))
@@ -3987,8 +3988,8 @@ class AgyRuntimeManager:
             self._draining_workers = True
             workers = self._detach_workers_locked(list(self._workers))
             self._active_turns.clear()
-            login, code_login = self._login, self._code_login
-            self._login = self._code_login = None
+            login, login_group, code_login = self._login, self._login_group, self._code_login
+            self._login = self._login_group = self._code_login = None
             self._login_profile = None
             reaper = self._reaper_thread
             self._reaper_thread = None
@@ -4007,8 +4008,13 @@ class AgyRuntimeManager:
                 if code_login is not None:
                     code_login.cancel()
                 if login is not None and login.poll() is None:
-                    child_job.terminate_tree(login.pid)
+                    if login_group is not None:
+                        login_group.terminate(login.pid)
+                    else:
+                        child_job.terminate_tree(login.pid)
                     child_job.forget(login.pid)
+                elif login_group is not None:
+                    login_group.close()
                 if reaper is not None and reaper.is_alive() and threading.current_thread() is not reaper:
                     reaper.join(timeout=1.0)
                 if sync_thread is not None and sync_thread.is_alive() and threading.current_thread() is not sync_thread:
@@ -5198,6 +5204,7 @@ class AgyRuntimeManager:
                     env=env,
                     creationflags=subprocess.CREATE_NEW_CONSOLE,
                 )
+                login_group = child_job.create_process_group(proc)
             except BaseException as exc:
                 agy_profile.release_profile_lock(profile_id)
                 if isinstance(exc, OSError):
@@ -5206,9 +5213,10 @@ class AgyRuntimeManager:
             self._watch_login_process(
                 profile_id,
                 proc,
-                on_exit=lambda pid=profile_id: self._on_profile_login_finished(pid),
+                on_exit=lambda pid=profile_id, grp=login_group: (grp.close(), self._on_profile_login_finished(pid)),
             )
             self._login = proc
+            self._login_group = login_group
             self._login_profile = profile_id
 
     def start_code_login(self, profile_id: str) -> dict[str, Any]:
@@ -5253,7 +5261,14 @@ class AgyRuntimeManager:
                 if isinstance(exc, OSError):
                     raise AgyProfileError(503, "无法启动 agy 登录流程") from exc
                 raise
-            flow = CodeLoginFlow(flow_id=uuid4().hex, profile_id=profile_id, process=proc, temp_dir=temp_dir)
+            code_group = child_job.create_process_group(proc)
+            flow = CodeLoginFlow(
+                flow_id=uuid4().hex,
+                profile_id=profile_id,
+                process=proc,
+                temp_dir=temp_dir,
+                process_group=code_group,
+            )
             self._watch_login_process(
                 profile_id,
                 proc,

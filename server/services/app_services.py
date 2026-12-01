@@ -118,11 +118,15 @@ class AppServices:
                 sys.modules["server.services.agy_runtime"].runtime.shutdown()
             except Exception:
                 log.exception("agy runtime shutdown failed")
+        if "server.services.ga_external_worker" in sys.modules:
+            try:
+                sys.modules["server.services.ga_external_worker"].shutdown_all()
+            except Exception:
+                log.exception("external GA worker shutdown failed")
         # Last: no service owns these children any more. Each service above
-        # already stops the one it started; this is the catch-all for a child
-        # the services never tracked (the external GA worker has no owner
-        # object), and it is the graceful half of the guarantee whose crash
-        # half is the kill-on-close job in services/child_job.
+        # already stops the one it started; this is the catch-all for any
+        # remaining managed children, and it is the graceful half of the
+        # guarantee whose crash half is the kill-on-close job in child_job.
         try:
             from . import child_job
 

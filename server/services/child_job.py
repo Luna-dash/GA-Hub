@@ -47,6 +47,7 @@ purpose (debugging an engine across restarts).
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -55,7 +56,8 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
+from uuid import uuid4
 
 from .. import _paths
 from ..constants import ENV_GAHUB_KEEP_CHILDREN_ON_EXIT
@@ -63,10 +65,18 @@ from ..process_utils import hidden_process_kwargs, pid_alive
 
 log = logging.getLogger(__name__)
 
+# Capture real subprocess.Popen at import time so CREATE_SUSPENDED zero-escape
+# caging activates on real OS spawns without altering mocked unit tests.
+_REAL_POPEN = subprocess.Popen
+
 # Job object: JOB_OBJECT_EXTENDED_LIMIT_INFORMATION (winnt.h) and the one limit
 # bit that turns "handle closed" into "members terminated".
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_CREATE_SUSPENDED = 0x00000004
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
 _ERROR_ACCESS_DENIED = 5
 # The two rights AssignProcessToJobObject documents for the target handle.
 _PROCESS_SET_QUOTA = 0x0100
@@ -125,8 +135,21 @@ class _WindowsJobApi:
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
+        class _ThreadEntry32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ThreadID", ctypes.c_uint32),
+                ("th32OwnerProcessID", ctypes.c_uint32),
+                ("tpBasePri", ctypes.c_long),
+                ("tpDeltaPri", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+            ]
+
         self.ctypes = ctypes
         self._extended_limit = _ExtendedLimit
+        self._thread_entry32 = _ThreadEntry32
+        self._invalid_handle_value = ctypes.c_void_p(-1).value
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         # Explicit signatures: the default restype (c_int) truncates 64-bit
         # HANDLEs, which would make every Assign/Close call unreliable.
@@ -145,6 +168,16 @@ class _WindowsJobApi:
         kernel32.OpenProcess.restype = ctypes.c_void_p
         kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
         kernel32.TerminateJobObject.restype = ctypes.c_int
+        kernel32.CreateToolhelp32Snapshot.argtypes = (ctypes.c_uint32, ctypes.c_uint32)
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Thread32First.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        kernel32.Thread32First.restype = ctypes.c_int
+        kernel32.Thread32Next.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        kernel32.Thread32Next.restype = ctypes.c_int
+        kernel32.OpenThread.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        kernel32.ResumeThread.argtypes = (ctypes.c_void_p,)
+        kernel32.ResumeThread.restype = ctypes.c_uint32
         kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
         kernel32.CloseHandle.restype = ctypes.c_int
         self.kernel32 = kernel32
@@ -207,6 +240,34 @@ class _WindowsJobApi:
             return False
         return bool(self.kernel32.TerminateJobObject(job, int(exit_code)))
 
+    def resume_process(self, pid: int) -> int:
+        """Resume all suspended threads belonging to ``pid`` (used after CREATE_SUSPENDED caging)."""
+        if not isinstance(pid, int) or pid <= 0:
+            return 0
+        snap = self.kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if not snap or snap == self._invalid_handle_value:
+            return 0
+        resumed = 0
+        try:
+            entry = self._thread_entry32()
+            entry.dwSize = self.ctypes.sizeof(entry)
+            ok = bool(self.kernel32.Thread32First(snap, self.ctypes.byref(entry)))
+            while ok:
+                if entry.th32OwnerProcessID == pid:
+                    t_handle = self.kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                    if t_handle:
+                        try:
+                            prev = self.kernel32.ResumeThread(t_handle)
+                            if prev != 0xFFFFFFFF:
+                                resumed += 1
+                        finally:
+                            self.kernel32.CloseHandle(t_handle)
+                entry.dwSize = self.ctypes.sizeof(entry)
+                ok = bool(self.kernel32.Thread32Next(snap, self.ctypes.byref(entry)))
+        finally:
+            self.kernel32.CloseHandle(snap)
+        return resumed
+
     def close_job(self, job: Any) -> None:
         if job:
             self.kernel32.CloseHandle(job)
@@ -234,6 +295,59 @@ def _windows_job_api() -> Optional[_WindowsJobApi]:
 
 
 # ── registry file ───────────────────────────────────────────────
+@contextmanager
+def _registry_file_lock() -> Iterator[None]:
+    """Cross-process exclusive lock around ``child_processes.json`` read-modify-write."""
+    lock_path = _paths.child_processes_file().with_suffix(".lock")
+    fh = None
+    locked = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 3.0
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+    except Exception:
+        log.debug("child process registry lock fallback", exc_info=True)
+    try:
+        yield
+    finally:
+        if fh is not None:
+            if locked:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def _read_registry() -> list[dict]:
     path = _paths.child_processes_file()
     try:
@@ -251,9 +365,10 @@ def _read_registry() -> list[dict]:
 
 def _write_registry(rows: list[dict]) -> None:
     path = _paths.child_processes_file()
+    tmp: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex[:8]}.tmp")
         tmp.write_text(
             json.dumps(
                 {"version": _REGISTRY_VERSION, "entries": rows},
@@ -262,10 +377,16 @@ def _write_registry(rows: list[dict]) -> None:
             ),
             "utf-8",
         )
-        tmp.replace(path)
+        os.replace(tmp, path)
+        tmp = None
     except Exception:
         # Bookkeeping only: losing a row degrades the self-heal, never the run.
         log.warning("child process registry write failed", exc_info=True)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _normalize(text: str) -> str:
@@ -375,6 +496,8 @@ class ChildJob:
         self._lock = threading.RLock()
         self._registry_lock = threading.RLock()
         self._pids: dict[int, str] = {}
+        self._meta: dict[int, dict[str, Any]] = {}
+        self._groups: dict[int, "ProcessGroupHandle"] = {}
         self._job: Any = None
         self._job_attempted = False
         self._atexit_registered = False
@@ -412,23 +535,65 @@ class ChildJob:
         marker: Optional[str] = None,
         **popen_kwargs: Any,
     ) -> subprocess.Popen:
-        """``subprocess.Popen`` plus cage assignment and registry bookkeeping.
+        """``subprocess.Popen`` plus zero-escape Job cage assignment and registry bookkeeping.
 
-        Drop-in for the call sites that used to call ``subprocess.Popen``
-        directly: ``popen_kwargs`` pass straight through, and a cage or
-        registry failure is logged rather than raised — the child is already
-        running and the caller's own supervision must stand.
+        On Windows with real ``subprocess.Popen``, children start with
+        ``CREATE_SUSPENDED``, are assigned to the kill-on-close Job Object
+        before their main thread executes a single instruction, and are then
+        resumed — closing the pre-caging race window for ``cmd.exe`` and
+        subagent trees.
         """
+        eff_marker = marker or _derive_marker(cmd)
+        use_suspended = False
+        api: _WindowsJobApi | None = None
+        if (
+            os.name == "nt"
+            and subprocess.Popen is _REAL_POPEN
+            and not self._keep_children
+        ):
+            raw_flags = int(popen_kwargs.get("creationflags") or 0)
+            if (raw_flags & (_CREATE_BREAKAWAY_FROM_JOB | _CREATE_SUSPENDED)) == 0:
+                api = _windows_job_api()
+                if api is not None and hasattr(api, "resume_process"):
+                    popen_kwargs = dict(popen_kwargs)
+                    popen_kwargs["creationflags"] = raw_flags | _CREATE_SUSPENDED
+                    use_suspended = True
+
         proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
-            self._adopt(proc, kind=kind, marker=marker or _derive_marker(cmd))
+            self._adopt(proc, kind=kind, marker=eff_marker, register=True)
         except Exception:
             log.exception(
                 "child adoption failed kind=%s pid=%r", kind, getattr(proc, "pid", None)
             )
+        finally:
+            if use_suspended and api is not None:
+                resumed = api.resume_process(getattr(proc, "pid", 0))
+                if resumed == 0 and pid_alive(getattr(proc, "pid", 0)):
+                    log.warning("CREATE_SUSPENDED resume_process found 0 threads for pid=%r", getattr(proc, "pid", None))
         return proc
 
-    def _adopt(self, proc: Any, *, kind: str, marker: str) -> None:
+    def adopt_existing(
+        self,
+        proc: Any,
+        *,
+        kind: str,
+        marker: str = "",
+        register: bool = False,
+    ) -> None:
+        """Cage an already-started ``Popen`` in the kill-on-close Job Object."""
+        try:
+            self._adopt(proc, kind=kind, marker=marker, register=register)
+        except Exception:
+            log.debug("adopt_existing failed kind=%s pid=%r", kind, getattr(proc, "pid", None), exc_info=True)
+
+    def register_group(self, pid: Any, group: "ProcessGroupHandle") -> None:
+        if not isinstance(pid, int) or pid <= 0 or group is None:
+            return
+        with self._lock:
+            self._groups[pid] = group
+
+    def _adopt(self, proc: Any, *, kind: str, marker: str, register: bool = True) -> None:
         if self._keep_children:
             return
         pid = getattr(proc, "pid", None)
@@ -441,17 +606,26 @@ class ChildJob:
             # Gone between CreateProcess and here: nothing left to heal, and
             # registering a dead pid would only invite a later pid-reuse probe.
             return
+        started_at = time.time()
         with self._lock:
-            self._pids[pid] = kind
-        self._write_row(
-            {
-                "kind": kind,
-                "pid": pid,
-                "parent": os.getpid(),
-                "marker": marker,
-                "started_at": time.time(),
-            }
-        )
+            if register:
+                self._pids[pid] = kind
+                self._meta[pid] = {
+                    "kind": kind,
+                    "pid": pid,
+                    "marker": marker,
+                    "started_at": started_at,
+                }
+        if register:
+            self._write_row(
+                {
+                    "kind": kind,
+                    "pid": pid,
+                    "parent": os.getpid(),
+                    "marker": marker,
+                    "started_at": started_at,
+                }
+            )
 
     def _cage(self, proc: Any, *, kind: str) -> None:
         api = _windows_job_api()
@@ -547,24 +721,32 @@ class ChildJob:
             return
         with self._lock:
             self._pids.pop(pid, None)
-        with self._registry_lock:
+            self._meta.pop(pid, None)
+            group = self._groups.pop(pid, None)
+        if group is not None:
+            group.close()
+        with self._registry_lock, _registry_file_lock():
             rows = _read_registry()
             kept = [row for row in rows if row.get("pid") != pid]
             if len(kept) != len(rows):
                 _write_registry(kept)
 
     def reap_all(self, timeout: float = _REAP_ALL_TIMEOUT) -> list[int]:
-        """Terminate every child this process spawned (best effort)."""
+        """Terminate every child this process spawned (atomic per-group Job terminate first)."""
         if self._keep_children:
             return []
         with self._lock:
             pids = sorted(self._pids)
+            groups = {pid: self._groups.pop(pid) for pid in list(self._groups) if pid in self._pids}
         if not pids:
             return []
         deadline = time.monotonic() + max(0.0, timeout)
         reaped: list[int] = []
         for pid in pids:
-            if _terminate_tree(pid, max(0.0, deadline - time.monotonic())):
+            rem = max(0.0, deadline - time.monotonic())
+            group = groups.get(pid)
+            ok = group.terminate(pid, timeout=rem) if group is not None else _terminate_tree(pid, rem)
+            if ok:
                 reaped.append(pid)
                 self.forget(pid)
             else:
@@ -581,50 +763,107 @@ class ChildJob:
         """
         if self._keep_children:
             return []
-        rows = _read_registry()
-        if not rows:
-            return []
-        survivors: list[dict] = []
-        reaped: list[int] = []
-        for row in rows:
-            pid = row.get("pid")
-            if not isinstance(pid, int) or pid <= 0:
-                continue
-            parent = row.get("parent")
-            if not isinstance(parent, int) or parent <= 0:
-                # Unreadable owner: keep the row rather than guess at a kill.
-                survivors.append(row)
-                continue
-            if pid_alive(parent):
-                survivors.append(row)
-                continue
-            if not pid_alive(pid):
-                continue
-            if not _matches_identity(pid, row.get("marker")):
-                log.warning(
-                    "sweep kept pid %s: recorded identity %r is not on the live "
-                    "process (recycled pid, or a foreign process)",
-                    pid,
-                    row.get("marker"),
-                )
-                continue
-            if _terminate_tree(pid, _SWEEP_TERMINATE_TIMEOUT):
-                log.info(
-                    "child_job swept orphan kind=%s pid=%s (parent %s is gone)",
-                    row.get("kind"),
-                    pid,
-                    parent,
-                )
-                reaped.append(pid)
-            else:
-                survivors.append(row)
-        with self._registry_lock:
+        with self._registry_lock, _registry_file_lock():
+            rows = _read_registry()
+            if not rows:
+                return []
+            survivors: list[dict] = []
+            reaped: list[int] = []
+            for row in rows:
+                pid = row.get("pid")
+                if not isinstance(pid, int) or pid <= 0:
+                    continue
+                parent = row.get("parent")
+                if not isinstance(parent, int) or parent <= 0:
+                    # Unreadable owner: keep the row rather than guess at a kill.
+                    survivors.append(row)
+                    continue
+                if pid_alive(parent):
+                    survivors.append(row)
+                    continue
+                if not pid_alive(pid):
+                    continue
+                if not _matches_identity(pid, row.get("marker")):
+                    log.warning(
+                        "sweep kept pid %s: recorded identity %r is not on the live "
+                        "process (recycled pid, or a foreign process)",
+                        pid,
+                        row.get("marker"),
+                    )
+                    continue
+                if _terminate_tree(pid, _SWEEP_TERMINATE_TIMEOUT):
+                    log.info(
+                        "child_job swept orphan kind=%s pid=%s (parent %s is gone)",
+                        row.get("kind"),
+                        pid,
+                        parent,
+                    )
+                    reaped.append(pid)
+                else:
+                    survivors.append(row)
             _write_registry(survivors)
         return reaped
 
+    def snapshot(self) -> dict[str, Any]:
+        """Diagnostic snapshot of live managed children and the cross-process spawn registry."""
+        now = time.time()
+        with self._lock:
+            tracked = [
+                (pid, self._pids[pid], dict(self._meta.get(pid) or {}), pid in self._groups)
+                for pid in sorted(self._pids)
+            ]
+            job_active = self._job is not None
+        managed: list[dict[str, Any]] = []
+        try:
+            import psutil
+        except Exception:
+            psutil = None
+        for pid, kind, meta, has_group in tracked:
+            alive = pid_alive(pid)
+            descendants: list[int] = []
+            if alive and psutil is not None:
+                try:
+                    descendants = [int(c.pid) for c in psutil.Process(pid).children(recursive=True)]
+                except Exception:
+                    descendants = []
+            started_at = float(meta.get("started_at") or 0.0)
+            managed.append({
+                "pid": pid,
+                "kind": kind,
+                "marker": str(meta.get("marker") or ""),
+                "alive": alive,
+                "started_at": started_at or None,
+                "uptime_seconds": max(0, int(now - started_at)) if (alive and started_at > 0) else 0,
+                "has_process_group": has_group,
+                "descendant_pids": descendants,
+            })
+        with self._registry_lock, _registry_file_lock():
+            raw_rows = _read_registry()
+        registry_rows: list[dict[str, Any]] = []
+        for row in raw_rows:
+            r_pid = row.get("pid")
+            r_parent = row.get("parent")
+            registry_rows.append({
+                "kind": str(row.get("kind") or ""),
+                "pid": int(r_pid) if isinstance(r_pid, int) else 0,
+                "parent": int(r_parent) if isinstance(r_parent, int) else 0,
+                "marker": str(row.get("marker") or ""),
+                "started_at": row.get("started_at"),
+                "alive": pid_alive(r_pid) if isinstance(r_pid, int) and r_pid > 0 else False,
+                "owner_alive": pid_alive(r_parent) if isinstance(r_parent, int) and r_parent > 0 else False,
+            })
+        return {
+            "owner_pid": os.getpid(),
+            "platform": os.name,
+            "keep_children": self._keep_children,
+            "job_cage_active": job_active,
+            "managed": managed,
+            "registry_entries": registry_rows,
+        }
+
     # -- registry rows ----------------------------------------------
     def _write_row(self, row: dict) -> None:
-        with self._registry_lock:
+        with self._registry_lock, _registry_file_lock():
             rows = [item for item in _read_registry() if item.get("pid") != row["pid"]]
             rows.append(row)
             _write_registry(rows)
@@ -739,6 +978,16 @@ class ProcessGroupHandle:
         return not pid_alive(pid)
 
 
+def adopt_existing(proc: Any, *, kind: str, marker: str = "", register: bool = False) -> None:
+    """See :meth:`ChildJob.adopt_existing`."""
+    ChildJob.instance().adopt_existing(proc, kind=kind, marker=marker, register=register)
+
+
+def snapshot_processes() -> dict[str, Any]:
+    """See :meth:`ChildJob.snapshot`."""
+    return ChildJob.instance().snapshot()
+
+
 def create_process_group(proc: Any) -> ProcessGroupHandle:
     """Create an isolated nested Job Object on Windows for ``proc`` and its subtree."""
     api = _windows_job_api()
@@ -766,7 +1015,10 @@ def create_process_group(proc: Any) -> ProcessGroupHandle:
                     api.assign_pid(job, descendant.pid)
             except Exception:
                 pass
-        return ProcessGroupHandle(api, job)
+        handle = ProcessGroupHandle(api, job)
+        if valid_pid:
+            ChildJob.instance().register_group(pid, handle)
+        return handle
     except Exception:
         log.debug("per-worker process group setup failed pid=%r", pid, exc_info=True)
         try:

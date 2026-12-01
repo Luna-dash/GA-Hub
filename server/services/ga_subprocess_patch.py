@@ -131,7 +131,14 @@ def _patch_ga_subprocess() -> None:
                     kwargs["args"] = new_cmd
 
         _with_windows_hidden(kwargs)
-        return _orig_popen(*args, **kwargs)
+        proc = _orig_popen(*args, **kwargs)
+        try:
+            from . import child_job
+
+            child_job.adopt_existing(proc, kind="ga_code_run", register=False)
+        except Exception:
+            log.debug("Failed caging GA code_run subprocess", exc_info=True)
+        return proc
 
     def _wrap_helper(orig_fn):
         def _wrapped(*args, **kwargs):

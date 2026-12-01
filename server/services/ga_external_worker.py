@@ -101,6 +101,25 @@ for line in sys.stdin:
 """
 
 
+_ACTIVE_WORKERS_LOCK = threading.Lock()
+_ACTIVE_WORKERS: list["_ExternalGaWebTools"] = []
+
+
+def shutdown_all() -> int:
+    """Deterministically terminate every active external GA web-tool worker and its browser children."""
+    with _ACTIVE_WORKERS_LOCK:
+        workers = list(_ACTIVE_WORKERS)
+        _ACTIVE_WORKERS.clear()
+    stopped = 0
+    for worker in workers:
+        try:
+            worker.shutdown()
+            stopped += 1
+        except Exception:
+            log.debug("Failed shutting down external GA web worker", exc_info=True)
+    return stopped
+
+
 class _ExternalGaWebTools:
     """Stateful proxy for GA browser tools, running under the resolved Python."""
 
@@ -116,11 +135,19 @@ class _ExternalGaWebTools:
         self.timeout = timeout
         self.idle_timeout = max(0.0, float(idle_timeout))
         self._proc: subprocess.Popen[str] | None = None
+        self._process_group: child_job.ProcessGroupHandle | None = None
         self._responses: dict[str, dict[str, Any]] = {}
         self._cond = threading.Condition()
         self._lock = threading.Lock()
         self._last_used: float = 0.0
         self._idle_timer: threading.Timer | None = None
+        with _ACTIVE_WORKERS_LOCK:
+            _ACTIVE_WORKERS.append(self)
+
+    def shutdown(self) -> None:
+        """Stop the external worker and its entire browser process tree."""
+        with self._lock:
+            self._stop_locked()
 
     def _schedule_idle_reap_locked(self) -> None:
         if self._idle_timer is not None:
@@ -160,10 +187,10 @@ class _ExternalGaWebTools:
                 self._stop_locked()
                 return self._error(f"failed to start external GA web worker with {self.python}: {exc}")
 
-            deadline = time.time() + self.timeout
+            deadline = time.monotonic() + self.timeout
             with self._cond:
                 while req_id not in self._responses:
-                    remaining = deadline - time.time()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self._stop_locked()
                         return self._error(f"external GA web worker timed out after {int(self.timeout)}s")
@@ -219,6 +246,7 @@ class _ExternalGaWebTools:
             marker="web_execute_js",
             **popen_kwargs,
         )
+        self._process_group = child_job.create_process_group(self._proc)
         log.info(
             "GA web worker spawned pid=%s python=%s ga_root=%s",
             self._proc.pid,
@@ -233,16 +261,32 @@ class _ExternalGaWebTools:
             self._idle_timer.cancel()
             self._idle_timer = None
         proc = self._proc
+        group = self._process_group
         self._proc = None
-        if proc and proc.poll() is None:
+        self._process_group = None
+        pid = getattr(proc, "pid", None) if proc is not None else None
+        if group is not None:
             try:
-                proc.kill()
+                if proc is None or proc.poll() is None:
+                    group.terminate(pid, timeout=2.0)
+                else:
+                    group.close()
             except Exception:
                 pass
+        if proc and proc.poll() is None:
+            try:
+                child_job.terminate_tree(pid, timeout=1.0)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         if proc is not None:
             # Abandoned on purpose (failure, timeout, replacement): the worker
             # is gone, so its leak-healing row goes with it.
-            child_job.forget(getattr(proc, "pid", None))
+            child_job.forget(pid)
 
     def _read_stdout(self, proc: subprocess.Popen[str]) -> None:
         if proc.stdout is None:

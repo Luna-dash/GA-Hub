@@ -880,6 +880,23 @@
         }
       }
     },
+    "/api/system/processes": {
+      "get": {
+        "summary": "Managed Processes",
+        "description": "Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry.",
+        "operationId": "managed_processes_api_system_processes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/storage/summary": {
       "get": {
         "tags": [

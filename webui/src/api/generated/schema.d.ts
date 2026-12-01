@@ -459,6 +459,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/processes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Managed Processes
+         * @description Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry.
+         */
+        get: operations["managed_processes_api_system_processes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/storage/summary": {
         parameters: {
             query?: never;
@@ -8645,6 +8665,26 @@ export interface operations {
         };
     };
     core_contract_health_api_health_core_contract_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    managed_processes_api_system_processes_get: {
         parameters: {
             query?: never;
             header?: never;
