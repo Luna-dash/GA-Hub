@@ -2192,3 +2192,51 @@ def test_p1_semantic_auto_title_and_question_cancel_decision(tmp_path, monkeypat
         )
         assert resp_sess.status_code == 200
         assert recorded_approvals == [(approval_id, "cancel", None), (approval_id, "cancel", None)]
+
+
+def test_p1_current_mode_update_syncs_session_mode_and_preserves_permission(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    db = tmp_path / "anti_p1_mode.sqlite"
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "admin")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    published: list[dict] = []
+    monkeypatch.setattr(engine.AntiSessions, "_publish_anti_runtime", staticmethod(lambda payload: published.append(dict(payload))))
+
+    turn_num = {"n": 0}
+    runtime = FakeRuntime()
+
+    def mode_run_turn(self, *, on_event, **kwargs):
+        turn_num["n"] += 1
+        if turn_num["n"] == 1:
+            on_event({"seq": 0, "type": "session.mode", "mode": "plan", "raw_mode_id": "plan"})
+            return {"status": "success", "conversation_id": "conv-mode", "answer": "planned", "usage": {}}
+        on_event({"seq": 0, "type": "session.mode", "mode": "accept-edits", "raw_mode_id": "accept-edits"})
+        return {"status": "success", "conversation_id": "conv-mode", "answer": "edited", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", mode_run_turn)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sid = client.post(
+            "/api/anti/sessions",
+            json={"project": "project", "mode": "accept-edits", "permission_mode": "full-access"},
+        ).json()["id"]
+
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-m1", "prompt": "/plan design"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+        sess1 = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess1["mode"] == "plan"
+        assert sess1["permission_mode"] == "full-access"
+        assert any(p.get("session_id") == sid and p.get("mode") == "plan" for p in published)
+
+        r2 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-m2", "prompt": "proceed"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r2['id']}")["status"] == "success"
+        sess2 = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess2["mode"] == "accept-edits"
+        assert sess2["permission_mode"] == "full-access"
+        assert any(p.get("session_id") == sid and p.get("mode") == "accept-edits" for p in published)

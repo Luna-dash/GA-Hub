@@ -156,6 +156,9 @@ class AntiSessions:
         set_session_title = getattr(self.runtime, "set_session_title_handler", None)
         if callable(set_session_title):
             set_session_title(str(self._db_key), self._handle_worker_session_title)
+        set_session_mode = getattr(self.runtime, "set_session_mode_handler", None)
+        if callable(set_session_mode):
+            set_session_mode(str(self._db_key), self._handle_worker_session_mode)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1104,6 +1107,10 @@ class AntiSessions:
                     raw_t = evt.get("title")
                     if isinstance(raw_t, str) and raw_t.strip():
                         self._apply_auto_title(sid, raw_t, status="running", run_id=rid)
+                elif etype == "session.mode":
+                    raw_m = evt.get("mode")
+                    if isinstance(raw_m, str) and raw_m in ("plan", "accept-edits"):
+                        self._apply_upstream_mode(sid, raw_m, status="running", run_id=rid)
                 elif etype == "approval.requested":
                     approval_obj = evt.get("approval") if isinstance(evt.get("approval"), dict) else {}
                     prompt_type = (
@@ -1716,6 +1723,44 @@ class AntiSessions:
         status = "running" if active_turn is not None else "idle"
         run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
         self._apply_auto_title(sid, title, status=status, run_id=run_id)
+
+    def _apply_upstream_mode(
+        self,
+        sid: str,
+        mode: str,
+        *,
+        status: str,
+        run_id: str | None,
+    ) -> bool:
+        if mode not in ("plan", "accept-edits"):
+            return False
+        try:
+            with self.connect() as db, db:
+                cur = db.execute(
+                    "UPDATE sessions SET mode=? WHERE id=? AND COALESCE(mode, 'accept-edits') != ?",
+                    (mode, sid, mode),
+                )
+                updated = cur.rowcount > 0
+        except sqlite3.Error:
+            log.debug("Failed updating upstream session mode for %s", sid, exc_info=True)
+            return False
+        if updated:
+            self._publish_anti_runtime({
+                "session_id": sid,
+                "mode": mode,
+                "status": status,
+                "run_id": run_id,
+            })
+        return updated
+
+    def _handle_worker_session_mode(self, worker: Any, mode: str) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid or mode not in ("plan", "accept-edits"):
+            return
+        active_turn = getattr(worker, "active_turn", None)
+        status = "running" if active_turn is not None else "idle"
+        run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
+        self._apply_upstream_mode(sid, mode, status=status, run_id=run_id)
 
     def _handle_worker_approval_changed(self, worker: Any) -> None:
         sid = str(getattr(worker, "session_id", "") or "")

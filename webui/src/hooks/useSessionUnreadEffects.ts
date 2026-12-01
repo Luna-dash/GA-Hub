@@ -169,6 +169,9 @@ export function useSessionUnreadEffects() {
             ...(typeof payload.context_size === 'number'
               ? { context_size: payload.context_size }
               : {}),
+            ...(payload.mode === 'plan' || payload.mode === 'accept-edits'
+              ? { mode: payload.mode }
+              : {}),
             active_run_id: payload.status === 'running' ? payload.run_id : null,
             completed_run_id: payload.status === 'idle'
               ? (payload.completed_run_id ?? row.completed_run_id ?? null)

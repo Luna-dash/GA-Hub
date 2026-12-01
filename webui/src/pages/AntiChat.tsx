@@ -808,6 +808,17 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [preferredEffort, setEffort] = usePageState(`antiChat.session.${sid}.effort`, initialPrefs.effort)
   const [mode, setMode] = usePageState<AntiMode>(`antiChat.session.${sid}.mode`, initialPrefs.mode)
   const [permissionMode, setPermissionMode] = usePageState<AntiPermissionMode>(`antiChat.session.${sid}.permissionMode`, initialPrefs.permissionMode)
+  const prevServerModeRef = useRef<AntiMode | undefined>(session.mode ?? undefined)
+  useEffect(() => {
+    prevServerModeRef.current = session.mode ?? undefined
+  }, [sid])
+  useEffect(() => {
+    const serverMode = session.mode
+    if (serverMode !== 'plan' && serverMode !== 'accept-edits') return
+    if (prevServerModeRef.current === serverMode) return
+    prevServerModeRef.current = serverMode
+    setMode(serverMode)
+  }, [session.mode, setMode])
   const [slashActiveIndex, setSlashActiveIndex] = useState(0)
   const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null)
   const [policyOpen, setPolicyOpen] = useState(false)

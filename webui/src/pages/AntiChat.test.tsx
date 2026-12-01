@@ -5304,3 +5304,78 @@ it('shows question skip button and routes main composer custom reply through can
     cache.clear()
   }
 })
+
+it('syncs execution mode button when upstream updates session mode', async () => {
+  localStorage.clear()
+  const session = {
+    id: 's-p1-mode',
+    project: 'demo',
+    title: 'Mode Sync',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    active_run_id: null,
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits' as 'plan' | 'accept-edits',
+    permission_mode: 'full-access' as const,
+    engine: 'anti' as const,
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-p1-mode/runs') return reply([])
+    if (path === '/api/anti/sessions/s-p1-mode/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
+      expect(trigger?.textContent).toContain('Edit · 全放行')
+    })
+
+    // Simulate upstream anti:runtime SSE updating session.mode -> 'plan'
+    await act(async () => {
+      cache.setQueryData(['anti-sessions'], [{ ...session, mode: 'plan' }])
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
+      expect(trigger?.textContent).toContain('Plan')
+    })
+
+    // Simulate upstream switching back to 'accept-edits' -> restores Edit · 全放行
+    await act(async () => {
+      cache.setQueryData(['anti-sessions'], [{ ...session, mode: 'accept-edits' }])
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
+      expect(trigger?.textContent).toContain('Edit · 全放行')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

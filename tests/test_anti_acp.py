@@ -2339,3 +2339,23 @@ def test_session_info_update_emits_deduped_session_title():
     # Updated title emits a fresh session.title event
     e2 = norm.normalize({"sessionUpdate": "session_info_update", "title": "Fix Token Refresh Race"})
     assert e2 == [{"seq": 0, "type": "session.title", "title": "Fix Token Refresh Race"}]
+
+
+def test_current_mode_update_maps_and_dedupes_session_mode():
+    norm = proto.SessionUpdateNormalizer()
+    assert proto.map_acp_mode_to_hub_mode("plan") == "plan"
+    assert proto.map_acp_mode_to_hub_mode("accept-edits") == "accept-edits"
+    assert proto.map_acp_mode_to_hub_mode("default") == "accept-edits"
+    assert proto.map_acp_mode_to_hub_mode("unknown-experimental") is None
+
+    e1 = norm.normalize({"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+    assert e1 == [{"seq": 0, "type": "session.mode", "mode": "plan", "raw_mode_id": "plan"}]
+    assert norm.current_mode_id == "plan"
+    # Duplicate mapped mode is deduplicated
+    assert norm.normalize({"sessionUpdate": "current_mode_update", "currentModeId": "plan"}) == []
+    # Switching back to edit emits accept-edits
+    e2 = norm.normalize({"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
+    assert e2 == [{"seq": 0, "type": "session.mode", "mode": "accept-edits", "raw_mode_id": "accept-edits"}]
+    # Unrecognized mode id is recorded on current_mode_id but emits no spurious hub event
+    assert norm.normalize({"sessionUpdate": "current_mode_update", "currentModeId": "custom_x"}) == []
+    assert norm.current_mode_id == "custom_x"

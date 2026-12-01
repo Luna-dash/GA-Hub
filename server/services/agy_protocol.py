@@ -408,6 +408,29 @@ def build_edit_patch(
     return _bound_text(result, _TOOL_TEXT_LIMIT) if result else None
 
 
+def map_acp_mode_to_hub_mode(raw: Any) -> str | None:
+    """Map an upstream ACP `currentModeId` into GA-Hub's canonical mode (`plan` | `accept-edits`)."""
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if not norm:
+        return None
+    if norm == "plan":
+        return "plan"
+    if norm in {
+        "accept-edits",
+        "acceptedits",
+        "accept_edits",
+        "edit",
+        "default",
+        "bypasspermissions",
+        "bypass-permissions",
+        "dontask",
+    }:
+        return "accept-edits"
+    return None
+
+
 def _extract_command(raw_input: dict[str, Any], raw_output: dict[str, Any]) -> str | None:
     for source in (raw_input, raw_output):
         if not isinstance(source, dict):
@@ -990,6 +1013,7 @@ class SessionUpdateNormalizer:
         self._last_context_sig: tuple[int, int] | None = None
         self.session_title: str | None = None
         self._last_session_title: str | None = None
+        self._last_session_mode: str | None = None
         self.prompt_settled = False
         self.reply_open = False
         self._gen_burst_start: float | None = None
@@ -1870,6 +1894,10 @@ class SessionUpdateNormalizer:
             mid = update.get("currentModeId")
             if isinstance(mid, str) and mid:
                 self.current_mode_id = mid
+                mapped = map_acp_mode_to_hub_mode(mid)
+                if mapped and mapped != self._last_session_mode:
+                    self._last_session_mode = mapped
+                    events.append({"seq": 0, "type": "session.mode", "mode": mapped, "raw_mode_id": mid})
             return events
 
         if kind == "session_info_update":

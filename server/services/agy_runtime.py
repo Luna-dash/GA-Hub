@@ -51,6 +51,7 @@ from .agy_protocol import (
     handle_read_text_file,
     has_pending_reply_on_disk,
     inspect_session_subagents_on_disk,
+    map_acp_mode_to_hub_mode,
     normalize_usage_payload,
     parse_version,
     PromptOutcomeWatcher,
@@ -672,6 +673,7 @@ class AgySessionWorker:
         on_approval_changed: Callable[["AgySessionWorker"], None] | None = None,
         on_watch_state_changed: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
         on_session_title: Callable[["AgySessionWorker", str], None] | None = None,
+        on_session_mode: Callable[["AgySessionWorker", str], None] | None = None,
     ):
         self.profile_id = profile_id
         self.session_id = session_id
@@ -687,6 +689,7 @@ class AgySessionWorker:
         self._on_approval_changed = on_approval_changed
         self._on_watch_state_changed = on_watch_state_changed
         self._on_session_title = on_session_title
+        self._on_session_mode = on_session_mode
 
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
@@ -1014,10 +1017,20 @@ class AgySessionWorker:
             if isinstance(cmds, list) and self._on_commands:
                 self._on_commands(cmds)
         idle_title: str | None = None
+        idle_mode: str | None = None
+        mapped_mode = (
+            map_acp_mode_to_hub_mode(update.get("currentModeId"))
+            if update_kind == "current_mode_update"
+            else None
+        )
         wake_cb: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None
         wake_ctx: dict[str, Any] | None = None
         with self._watch_lock:
             turn = self.active_turn
+            if mapped_mode is not None:
+                self._policy_mode = mapped_mode
+                if turn is not None:
+                    turn.mode = mapped_mode
             if turn is None:
                 if update_kind == "session_info_update":
                     raw_title = update.get("title")
@@ -1025,13 +1038,15 @@ class AgySessionWorker:
                         cleaned = " ".join(raw_title.split()).strip()
                         if cleaned:
                             idle_title = cleaned[:120]
+                elif mapped_mode is not None:
+                    idle_mode = mapped_mode
                 if self._watch_state in ("handoff_pending", "watching", "waking") and update_kind in PROMPT_ACTIVITY_UPDATES:
                     if len(self._watch_buffer) >= _MAX_WATCH_BUFFER_FRAMES:
                         self._watch_buffer.pop(0)
                     self._watch_buffer.append(dict(update))
                     if self._watch_state == "watching":
                         wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
-                elif idle_title is None:
+                elif idle_title is None and idle_mode is None:
                     return
         if turn is not None:
             self._deliver_update_to_turn(turn, update)
@@ -1042,6 +1057,13 @@ class AgySessionWorker:
                     cb(self, idle_title)
                 except Exception:
                     log.debug("Failed notifying session title update for session %s", self.session_id, exc_info=True)
+        elif idle_mode is not None:
+            cb_mode = self._on_session_mode
+            if cb_mode is not None:
+                try:
+                    cb_mode(self, idle_mode)
+                except Exception:
+                    log.debug("Failed notifying session mode update for session %s", self.session_id, exc_info=True)
         elif wake_cb is not None and wake_ctx is not None:
             threading.Thread(
                 target=wake_cb,
@@ -3381,6 +3403,7 @@ class AgyRuntimeManager:
         self._approval_changed_handlers: dict[str, Callable[[AgySessionWorker], None]] = {}
         self._watch_state_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._session_title_handlers: dict[str, Callable[[AgySessionWorker, str], None]] = {}
+        self._session_mode_handlers: dict[str, Callable[[AgySessionWorker, str], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
         self._lifecycle_lock = threading.Lock()
@@ -4224,6 +4247,11 @@ class AgyRuntimeManager:
                             if db_key in self._session_title_handlers
                             else None
                         ),
+                        on_session_mode=(
+                            (lambda w, mode, key_db=db_key: self._dispatch_session_mode(key_db, w, mode))
+                            if db_key in self._session_mode_handlers
+                            else None
+                        ),
                     )
                     self._workers[key] = worker
                     self._ensure_reaper_locked()
@@ -4405,6 +4433,34 @@ class AgyRuntimeManager:
                 handler(worker, title)
             except Exception:
                 log.debug("Session title handler failed for session %s", worker.session_id, exc_info=True)
+
+    def set_session_mode_handler(
+        self,
+        db_key: str,
+        handler: Callable[[AgySessionWorker, str], None] | None,
+    ) -> None:
+        with self._lock:
+            if handler is None:
+                self._session_mode_handlers.pop(db_key, None)
+            else:
+                self._session_mode_handlers[db_key] = handler
+            for (w_db, _, _), worker in self._workers.items():
+                if w_db != db_key:
+                    continue
+                worker._on_session_mode = (
+                    (lambda w, mode, key_db=db_key: self._dispatch_session_mode(key_db, w, mode))
+                    if handler is not None
+                    else None
+                )
+
+    def _dispatch_session_mode(self, db_key: str, worker: AgySessionWorker, mode: str) -> None:
+        with self._lock:
+            handler = self._session_mode_handlers.get(db_key)
+        if handler is not None:
+            try:
+                handler(worker, mode)
+            except Exception:
+                log.debug("Session mode handler failed for session %s", worker.session_id, exc_info=True)
 
     def set_watch_state_handler(
         self,
