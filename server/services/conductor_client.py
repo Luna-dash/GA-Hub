@@ -383,7 +383,7 @@ class GahubProcessManager:
             live = True
         try:
             if group is not None:
-                if live and group.terminate(pid, timeout=timeout):
+                if live and group.has_job and group.terminate(pid, timeout=timeout):
                     try:
                         proc.wait(timeout=2.0)
                     except Exception:

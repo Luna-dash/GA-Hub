@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import subprocess
 from typing import Any, Optional
 
+from ..process_utils import hidden_process_kwargs
 from . import child_job
 from .child_job import ProcessGroupHandle
 
@@ -55,7 +56,15 @@ class ProcessSupervisor:
         **popen_kwargs: Any,
     ) -> ManagedProcess:
         eff_marker = marker or child_job._derive_marker(cmd)
-        proc = child_job.spawn(cmd, kind=kind, marker=eff_marker, **popen_kwargs)
+        merged_kwargs = dict(popen_kwargs)
+        existing_flags = int(merged_kwargs.pop("creationflags", 0) or 0)
+        proc = child_job.spawn(
+            cmd,
+            kind=kind,
+            marker=eff_marker,
+            **merged_kwargs,
+            **hidden_process_kwargs(existing_creationflags=existing_flags),
+        )
         group = child_job.create_process_group(proc) if isolated_group else ProcessGroupHandle()
         return ManagedProcess(proc=proc, kind=kind, marker=eff_marker, group=group)
 

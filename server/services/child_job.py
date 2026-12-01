@@ -925,6 +925,11 @@ class ProcessGroupHandle:
         self._api = api
         self._job = job
 
+    @property
+    def has_job(self) -> bool:
+        with self._lock:
+            return self._job is not None and self._api is not None
+
     def close(self) -> None:
         with self._lock:
             api, job = self._api, self._job
@@ -961,7 +966,7 @@ class ProcessGroupHandle:
             return True
         if not valid_pid:
             return terminated_by_job
-        if _terminate_tree(pid, timeout):
+        if terminate_tree(pid, timeout):
             return True
         if os.name == "nt" and pid_alive(pid):
             try:
