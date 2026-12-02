@@ -25,9 +25,13 @@ from .agy_protocol import (
     _extract_subagent_descriptor,
     _inspect_child_waiting_for_user,
     _iter_live_subagent_records,
+    _iter_managed_dir_files,
+    _read_cached_managed_json,
     _read_inbox_messages,
     _read_tail_transcript_step,
     _resolve_managed_path,
+    _scan_transcript_subagent_state,
+    _stat_sig,
 )
 
 _ACTIVE_CHILD_STEP_STATUSES = frozenset({"RUNNING", "PENDING", "IN_PROGRESS", "CORTEX_STEP_STATUS_RUNNING"})
@@ -106,24 +110,22 @@ def _child_is_actively_running(app_data_dir: Path, child_id: str, last_step: dic
 
 def _latest_inbox_mtime_ns_from_sender(app_data_dir: Path, parent_id: str, sender_id: str) -> int:
     msg_dir = ("brain", parent_id, ".system_generated", "messages")
-    inbox = _resolve_managed_path(app_data_dir, msg_dir, "directory")
-    if inbox is None:
+    rows = _iter_managed_dir_files(
+        app_data_dir,
+        msg_dir,
+        suffix=".json",
+        exclude_names={"read.json"},
+        limit=_MAX_MESSAGE_FILES,
+    )
+    if not rows:
         return 0
     latest_ns = 0
-    try:
-        names = [e for e in os.listdir(inbox[0]) if e.endswith(".json") and e != "read.json"]
-    except OSError:
-        return 0
-    for name in names[:_MAX_MESSAGE_FILES]:
-        mf = _resolve_managed_path(app_data_dir, (*msg_dir, name), "file")
-        if mf is None or mf[1].st_size > _MAX_STEP_BYTES:
+    for _, m_path, m_st in rows:
+        ok, data = _read_cached_managed_json(m_path, m_st)
+        if not ok or not isinstance(data, dict):
             continue
-        try:
-            data = json.loads(mf[0].read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if isinstance(data, dict) and data.get("sender") == sender_id:
-            ns = int(getattr(mf[1], "st_mtime_ns", int(mf[1].st_mtime * 1e9)))
+        if data.get("sender") == sender_id:
+            ns = _stat_sig(m_st)[1]
             if ns > latest_ns:
                 latest_ns = ns
     return latest_ns
@@ -176,62 +178,36 @@ def summarize_descendant_subagents_on_disk(
     transcript_mtime_ns = 0
     if t_res is not None and t_res[1].st_size > 0:
         t_path, t_st = t_res
-        transcript_mtime_ns = int(getattr(t_st, "st_mtime_ns", int(t_st.st_mtime * 1e9)))
-        read_start = max(0, int(t_st.st_size) - _TRANSCRIPT_BYTE_CAP)
-        try:
-            with t_path.open("rb") as fh:
-                if read_start > 0:
-                    fh.seek(read_start)
-                chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
-            lines = chunk.splitlines()
-            if read_start > 0 and lines:
-                lines = lines[1:]
-            for raw_line in lines:
-                text = raw_line.decode("utf-8", errors="replace").strip()
-                if not text:
-                    continue
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                stop_step, _ = _apply_subagent_transcript_step(
-                    obj,
-                    root_session_id,
-                    reported=reported_senders,
-                    turn_reported=None,
-                    awakened=awakened_cids,
-                    revived=revived_cids,
-                    killed=killed_cids,
-                    stop_step=stop_step,
-                )
-        except OSError:
-            pass
+        transcript_mtime_ns, scanned_stop, scanned_reported, scanned_awakened, scanned_revived, scanned_killed = (
+            _scan_transcript_subagent_state(t_path, t_st, root_session_id)
+        )
+        if scanned_stop is not None and (stop_step is None or scanned_stop > stop_step):
+            stop_step = scanned_stop
+        reported_senders.update(scanned_reported)
+        awakened_cids.update(scanned_awakened)
+        revived_cids.update(scanned_revived)
+        killed_cids.update(scanned_killed)
 
     if awakened_cids and transcript_mtime_ns > 0:
         msg_dir = ("brain", root_session_id, ".system_generated", "messages")
-        inbox_resolved = _resolve_managed_path(app_data_dir, msg_dir, "directory")
-        if inbox_resolved is not None:
-            try:
-                names = [e for e in os.listdir(inbox_resolved[0]) if e.endswith(".json") and e != "read.json"]
-            except OSError:
-                names = []
-            for name in names[:_MAX_MESSAGE_FILES]:
-                mf = _resolve_managed_path(app_data_dir, (*msg_dir, name), "file")
-                if mf is None or mf[1].st_size > _MAX_STEP_BYTES:
-                    continue
-                m_mtime = int(getattr(mf[1], "st_mtime_ns", int(mf[1].st_mtime * 1e9)))
-                if m_mtime <= transcript_mtime_ns:
-                    continue
-                try:
-                    m_data = json.loads(mf[0].read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, ValueError):
-                    continue
-                sender = m_data.get("sender") if isinstance(m_data, dict) else None
-                if isinstance(sender, str) and sender in awakened_cids:
-                    awakened_cids.discard(sender)
-                    reported_senders.add(sender)
+        msg_rows = _iter_managed_dir_files(
+            app_data_dir,
+            msg_dir,
+            suffix=".json",
+            exclude_names={"read.json"},
+            limit=_MAX_MESSAGE_FILES,
+        )
+        for _, m_path, m_st in msg_rows or ():
+            m_mtime = _stat_sig(m_st)[1]
+            if m_mtime <= transcript_mtime_ns:
+                continue
+            ok, m_data = _read_cached_managed_json(m_path, m_st)
+            if not ok or not isinstance(m_data, dict):
+                continue
+            sender = m_data.get("sender")
+            if isinstance(sender, str) and sender in awakened_cids:
+                awakened_cids.discard(sender)
+                reported_senders.add(sender)
 
     if extra_reported_senders:
         reported_senders.update(extra_reported_senders)
@@ -318,39 +294,9 @@ def summarize_descendant_subagents_on_disk(
             )
             if pt_res is not None and pt_res[1].st_size > 0:
                 pt_path, pt_st = pt_res
-                p_read_start = max(0, int(pt_st.st_size) - _TRANSCRIPT_BYTE_CAP)
-                try:
-                    with pt_path.open("rb") as fh:
-                        if p_read_start > 0:
-                            fh.seek(p_read_start)
-                        p_chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
-                    p_lines = p_chunk.splitlines()
-                    if p_read_start > 0 and p_lines:
-                        p_lines = p_lines[1:]
-                    p_dummy_reported: set[str] = set()
-                    p_dummy_awakened: set[str] = set()
-                    for raw_line in p_lines:
-                        text = raw_line.decode("utf-8", errors="replace").strip()
-                        if not text:
-                            continue
-                        try:
-                            obj = json.loads(text)
-                        except ValueError:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        grand_stop_step, _ = _apply_subagent_transcript_step(
-                            obj,
-                            cid,
-                            reported=p_dummy_reported,
-                            turn_reported=None,
-                            awakened=p_dummy_awakened,
-                            revived=grand_revived,
-                            killed=grand_killed,
-                            stop_step=grand_stop_step,
-                        )
-                except OSError:
-                    pass
+                _, grand_stop_step, _, _, g_revived, g_killed = _scan_transcript_subagent_state(pt_path, pt_st, cid)
+                grand_revived.update(g_revived)
+                grand_killed.update(g_killed)
             for grand_id, grand_rec in _iter_live_subagent_records(app_data_dir, cid, grand_killed):
                 if grand_id in seen_cids or grand_id in grand_killed:
                     continue
@@ -374,8 +320,77 @@ def summarize_descendant_subagents_on_disk(
     return SubagentDiskSummary(state=overall, items=tuple(items))
 
 
+def _safe_lstat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        return _stat_sig(os.lstat(path))
+    except OSError:
+        return None
+
+
+def _dir_files_sig(
+    app_data_dir: Path,
+    segs: tuple[str, ...],
+    *,
+    suffix: str = ".json",
+    exclude_names: set[str] | frozenset[str] = frozenset(),
+) -> tuple[tuple[str, int, int], ...] | None:
+    try:
+        os.lstat(app_data_dir.joinpath(*segs))
+    except OSError:
+        return None
+    rows = _iter_managed_dir_files(
+        app_data_dir,
+        segs,
+        suffix=suffix,
+        exclude_names=exclude_names,
+        sort=True,
+        limit=_MAX_MESSAGE_FILES,
+    )
+    if rows is None:
+        return None
+    return tuple((name, *_stat_sig(st)) for name, _, st in rows)
+
+
+def _compute_subagent_disk_fingerprint(
+    app_data_dir: Path,
+    root_session_id: str,
+    tracked_cids: tuple[str, ...],
+) -> tuple[Any, ...] | None:
+    """Cheap metadata-only fingerprint over all files inspected by subagent tracking.
+
+    Returns `None` when `subagents/` does not exist or has no `.json` files (zero live subagents).
+    """
+    sub_sig = _dir_files_sig(app_data_dir, ("brain", root_session_id, ".system_generated", "subagents"))
+    if not sub_sig:
+        return None
+    root_t_sig = _safe_lstat_sig(
+        app_data_dir / "brain" / root_session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    )
+    root_msg_sig = _dir_files_sig(
+        app_data_dir,
+        ("brain", root_session_id, ".system_generated", "messages"),
+        exclude_names={"read.json"},
+    )
+    child_sigs: list[tuple[Any, ...]] = []
+    for cid in tracked_cids:
+        child_sigs.append(
+            (
+                cid,
+                _safe_lstat_sig(app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"),
+                _safe_lstat_sig(app_data_dir / "conversations" / f"{cid}.db"),
+                _dir_files_sig(app_data_dir, ("brain", cid, ".system_generated", "subagents")),
+                _dir_files_sig(
+                    app_data_dir,
+                    ("brain", cid, ".system_generated", "messages"),
+                    exclude_names={"read.json"},
+                ),
+            )
+        )
+    return (str(app_data_dir), sub_sig, root_t_sig, root_msg_sig, tuple(child_sigs))
+
+
 class SubagentSessionTracker:
-    """Worker-scoped, lock-free-friendly recursive subagent tracker with TTL caching."""
+    """Worker-scoped, lock-free-friendly recursive subagent tracker with TTL + disk-fingerprint caching."""
 
     def __init__(self, *, cache_ttl: float = 2.0) -> None:
         self._lock = threading.Lock()
@@ -384,6 +399,7 @@ class SubagentSessionTracker:
         self._cached_summary: SubagentDiskSummary = SubagentDiskSummary()
         self._cached_at: float = -1e9
         self._cached_session_id: str | None = None
+        self._cached_fingerprint: tuple[Any, ...] | None = None
 
     def cached_summary(self) -> SubagentDiskSummary:
         """Fast in-memory read safe to call under `AgyRuntimeManager._lock` (zero disk I/O)."""
@@ -393,12 +409,14 @@ class SubagentSessionTracker:
     def invalidate(self) -> None:
         with self._lock:
             self._cached_at = -1e9
+            self._cached_fingerprint = None
 
     def reset(self) -> None:
         with self._lock:
             self._cached_summary = SubagentDiskSummary()
             self._cached_at = -1e9
             self._cached_session_id = None
+            self._cached_fingerprint = None
 
     def snapshot(
         self,
@@ -420,12 +438,38 @@ class SubagentSessionTracker:
             with self._lock:
                 if self._cached_session_id == root_session_id and (now - self._cached_at) < self._cache_ttl:
                     return self._cached_summary
+        hints_sig = (
+            frozenset(extra_reported_senders) if extra_reported_senders else (),
+            frozenset(extra_awakened_subagents) if extra_awakened_subagents else (),
+            frozenset(killed_subagents) if killed_subagents else (),
+            stop_before_step,
+        )
         with self._scan_lock:
             if not force and not has_hints and self._cache_ttl > 0:
                 now = time.monotonic()
                 with self._lock:
                     if self._cached_session_id == root_session_id and (now - self._cached_at) < self._cache_ttl:
                         return self._cached_summary
+            with self._lock:
+                prev_sid = self._cached_session_id
+                prev_fp = self._cached_fingerprint
+                prev_summary = self._cached_summary
+            tracked_cids = tuple(item.conversation_id for item in prev_summary.items) if prev_sid == root_session_id else ()
+            disk_fp = _compute_subagent_disk_fingerprint(app_data_dir, root_session_id, tracked_cids)
+            if disk_fp is None:
+                empty = SubagentDiskSummary()
+                with self._lock:
+                    self._cached_summary = empty
+                    self._cached_at = time.monotonic()
+                    self._cached_session_id = root_session_id
+                    self._cached_fingerprint = None
+                return empty
+            full_fp = (root_session_id, disk_fp, hints_sig)
+            if prev_sid == root_session_id and prev_fp == full_fp:
+                with self._lock:
+                    self._cached_at = time.monotonic()
+                return prev_summary
+
             summary = summarize_descendant_subagents_on_disk(
                 app_data_dir,
                 root_session_id,
@@ -434,8 +478,12 @@ class SubagentSessionTracker:
                 killed_subagents=killed_subagents,
                 stop_before_step=stop_before_step,
             )
+            new_tracked_cids = tuple(item.conversation_id for item in summary.items)
+            if new_tracked_cids != tracked_cids:
+                disk_fp = _compute_subagent_disk_fingerprint(app_data_dir, root_session_id, new_tracked_cids)
             with self._lock:
                 self._cached_summary = summary
                 self._cached_at = time.monotonic()
                 self._cached_session_id = root_session_id
+                self._cached_fingerprint = (root_session_id, disk_fp, hints_sig) if disk_fp is not None else None
             return summary

@@ -392,3 +392,109 @@ def test_perf_phase25_readonly_settings_skip_workspace_sync_and_empty_subagent_f
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_resolve_managed_path must be skipped when subagents/ is absent")),
     )
     assert agy_protocol._iter_live_subagent_records(app_dir, conv_id) == []
+
+
+def test_managed_dir_scandir_inbox_cache_incremental_transcript_and_tracker_fingerprint(tmp_path, monkeypatch):
+    import json
+    from server.services import agy_protocol, agy_subagent_tracker
+
+    app_dir = tmp_path / "app"
+    root_cid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
+    child_cid = "cccccccc-4444-5555-6666-dddddddddddd"
+    root_gen = app_dir / "brain" / root_cid / ".system_generated"
+    sub_dir = root_gen / "subagents"
+    msg_dir = root_gen / "messages"
+    log_dir = root_gen / "logs"
+    task_dir = root_gen / "tasks"
+    child_log_dir = app_dir / "brain" / child_cid / ".system_generated" / "logs"
+    for d in (sub_dir, msg_dir, log_dir, task_dir, child_log_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (sub_dir / f"{child_cid}.json").write_text(
+        json.dumps(
+            {
+                "conversationId": child_cid,
+                "state": "SUBAGENT_STATE_ALIVE",
+                "spawnStepIndex": 1,
+                "subagentDescriptor": {"role": "Worker"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (child_log_dir / "transcript.jsonl").write_text(
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n",
+        encoding="utf-8",
+    )
+    for i in range(25):
+        (msg_dir / f"m-{i:03d}.json").write_text(json.dumps({"sender": "other", "seq": i}), encoding="utf-8")
+        (task_dir / f"t-{i:03d}.log").write_text(f"task {i}\n", encoding="utf-8")
+    transcript = log_dir / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "hi"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. DiskTaskActivityTracker.poll() and _read_inbox_messages() must validate directories once, not per-file.
+    resolve_calls = 0
+    real_resolve = agy_protocol._resolve_managed_path
+
+    def counted_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(agy_protocol, "_resolve_managed_path", counted_resolve)
+    monkeypatch.setattr(agy_subagent_tracker, "_resolve_managed_path", counted_resolve)
+
+    dt = agy_protocol.DiskTaskActivityTracker(app_dir, root_cid)
+    dt.prepare()
+    resolve_calls = 0
+    dt.poll()
+    # With 50 files across tasks/ + messages/, per-file resolution would be >= 50 calls.
+    assert resolve_calls < 10
+
+    resolve_calls = 0
+    msgs = agy_protocol._read_inbox_messages(app_dir, root_cid)
+    assert msgs is not None and len(msgs) == 25
+    assert resolve_calls == 1
+
+    # 2. SubagentSessionTracker.snapshot(force=True) short-circuits on unchanged disk fingerprint.
+    tracker = agy_subagent_tracker.SubagentSessionTracker(cache_ttl=0.0)
+    scan_calls = 0
+    real_scan = agy_subagent_tracker.summarize_descendant_subagents_on_disk
+
+    def counted_scan(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(agy_subagent_tracker, "summarize_descendant_subagents_on_disk", counted_scan)
+
+    s1 = tracker.snapshot(app_dir, root_cid, force=True)
+    assert s1.state == "working" and len(s1.items) == 1
+    assert scan_calls == 1
+
+    s2 = tracker.snapshot(app_dir, root_cid, force=True)
+    assert s2 == s1
+    assert scan_calls == 1  # Fingerprint hit: zero full rescan even with force=True & cache_ttl=0
+
+    # Appending child report to transcript triggers incremental scan and flips child to standby.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": f"[Message] sender={child_cid} done",
+                }
+            )
+            + "\n"
+        )
+    s3 = tracker.snapshot(app_dir, root_cid, force=True)
+    assert s3.state == "standby"
+    assert scan_calls == 2
+
+    # Hints change also bypasses fingerprint hit cleanly.
+    s4 = tracker.snapshot(app_dir, root_cid, extra_awakened_subagents={child_cid}, force=True)
+    assert s4.state == "working"
+    assert scan_calls == 3

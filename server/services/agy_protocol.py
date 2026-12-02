@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -2769,7 +2770,6 @@ def _resolve_managed_path(
         return None
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return None
-    root_real = os.path.normcase(os.path.realpath(app_data_dir))
     cur = app_data_dir
     st: os.stat_result | None = None
     for idx, seg in enumerate(segments):
@@ -2789,10 +2789,285 @@ def _resolve_managed_path(
             return None
     if st is None:
         return None
+    root_real = os.path.normcase(os.path.realpath(app_data_dir))
     expected_real = os.path.normcase(os.path.join(root_real, *segments))
     if os.path.normcase(os.path.realpath(cur)) != expected_real:
         return None
     return cur, st
+
+
+_MANAGED_JSON_CACHE_LOCK = threading.Lock()
+_MANAGED_JSON_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_MANAGED_JSON_CACHE_MAX = 1024
+
+_TRANSCRIPT_SCAN_CACHE_LOCK = threading.Lock()
+_TRANSCRIPT_SCAN_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_TRANSCRIPT_SCAN_CACHE_MAX = 64
+_TRANSCRIPT_ANCHOR_BYTES = 64
+
+
+def _stat_sig(st: os.stat_result) -> tuple[int, int]:
+    return (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+
+
+def _iter_managed_dir_files(
+    app_data_dir: Path,
+    dir_segs: tuple[str, ...],
+    *,
+    suffix: str = "",
+    exclude_names: set[str] | frozenset[str] = frozenset(),
+    sort: bool = False,
+    limit: int | None = None,
+    strict: bool = False,
+) -> list[tuple[str, Path, os.stat_result]] | None:
+    """List verified regular (non-symlink) files directly under managed directory `dir_segs`.
+
+    Validates the parent directory chain once with `_resolve_managed_path`, then uses
+    `os.scandir` + `follow_symlinks=False` to avoid per-file `realpath` syscalls.
+    When `strict=True`, any symlink / non-regular matching entry fails closed (`None`).
+    """
+    resolved = _resolve_managed_path(app_data_dir, dir_segs, "directory")
+    if resolved is None:
+        return None
+    dir_path, _ = resolved
+    rows: list[tuple[str, Path, os.stat_result]] = []
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if suffix and not name.endswith(suffix):
+                    continue
+                if name in exclude_names or not name or "/" in name or "\\" in name or name in (".", ".."):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    if strict:
+                        return None
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    if strict:
+                        return None
+                    continue
+                rows.append((name, Path(entry.path), st))
+    except OSError:
+        return None
+    if sort:
+        rows.sort(key=lambda r: r[0])
+    if limit is not None and len(rows) > limit:
+        rows = rows[:limit]
+    return rows
+
+
+def _read_cached_managed_json(path: Path, st: os.stat_result) -> tuple[bool, dict[str, Any] | None]:
+    """Read and parse a managed JSON dict with `(size, mtime_ns)` memoization.
+
+    Returns `(ok, data)`: `ok=False` on oversize/IO/parse error; `ok=True, data=None` if valid non-dict JSON.
+    """
+    if st.st_size > _MAX_STEP_BYTES:
+        return False, None
+    key = str(path)
+    sig = _stat_sig(st)
+    with _MANAGED_JSON_CACHE_LOCK:
+        hit = _MANAGED_JSON_CACHE.get(key)
+        if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
+            return True, hit[2]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, None
+    if not isinstance(data, dict):
+        return True, None
+    with _MANAGED_JSON_CACHE_LOCK:
+        if len(_MANAGED_JSON_CACHE) >= _MANAGED_JSON_CACHE_MAX:
+            _MANAGED_JSON_CACHE.clear()
+        _MANAGED_JSON_CACHE[key] = (sig[0], sig[1], data)
+    return True, data
+
+
+def _scan_transcript_subagent_state(
+    t_path: Path,
+    t_st: os.stat_result,
+    session_id: str,
+) -> tuple[int, int | None, frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Incrementally extract subagent lifecycle markers from a managed `transcript.jsonl`."""
+    size, mtime_ns = _stat_sig(t_st)
+    if size <= 0:
+        return mtime_ns, None, frozenset(), frozenset(), frozenset(), frozenset()
+
+    cache_key = (str(t_path), session_id)
+    with _TRANSCRIPT_SCAN_CACHE_LOCK:
+        cached = _TRANSCRIPT_SCAN_CACHE.get(cache_key)
+        if cached is not None and cached["size"] == size and cached["mtime_ns"] == mtime_ns:
+            return (
+                mtime_ns,
+                cached["stop_step"],
+                cached["reported"],
+                cached["awakened"],
+                cached["revived"],
+                cached["killed"],
+            )
+        prev = dict(cached) if cached is not None else None
+
+    # Try O(delta) incremental read when the file grew cleanly from the last anchor.
+    if (
+        prev is not None
+        and prev["size"] > 0
+        and size > prev["size"]
+        and (size - prev["size"]) <= _TRANSCRIPT_BYTE_CAP
+    ):
+        anchor: bytes = prev["anchor"]
+        anchor_start = max(0, prev["size"] - len(anchor))
+        try:
+            with t_path.open("rb") as fh:
+                fh.seek(anchor_start)
+                buf = fh.read(len(anchor) + (size - prev["size"]))
+            if len(buf) >= len(anchor) and buf[: len(anchor)] == anchor:
+                delta = buf[len(anchor) :]
+                combined = prev["partial"] + delta
+                lines = combined.splitlines(keepends=True)
+                if lines and not lines[-1].endswith((b"\n", b"\r")):
+                    next_partial = lines.pop()
+                else:
+                    next_partial = b""
+                stop_step = prev["stop_step"]
+                reported = set(prev["reported"])
+                awakened = set(prev["awakened"])
+                revived = set(prev["revived"])
+                killed = set(prev["killed"])
+                for raw_line in lines:
+                    text = raw_line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        obj = json.loads(text)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    stop_step, _ = _apply_subagent_transcript_step(
+                        obj,
+                        session_id,
+                        reported=reported,
+                        turn_reported=None,
+                        awakened=awakened,
+                        revived=revived,
+                        killed=killed,
+                        stop_step=stop_step,
+                    )
+                next_anchor = buf[-_TRANSCRIPT_ANCHOR_BYTES:]
+                entry = {
+                    "size": size,
+                    "mtime_ns": mtime_ns,
+                    "anchor": next_anchor,
+                    "partial": next_partial,
+                    "stop_step": stop_step,
+                    "reported": frozenset(reported),
+                    "awakened": frozenset(awakened),
+                    "revived": frozenset(revived),
+                    "killed": frozenset(killed),
+                }
+                with _TRANSCRIPT_SCAN_CACHE_LOCK:
+                    if len(_TRANSCRIPT_SCAN_CACHE) >= _TRANSCRIPT_SCAN_CACHE_MAX:
+                        _TRANSCRIPT_SCAN_CACHE.clear()
+                    _TRANSCRIPT_SCAN_CACHE[cache_key] = entry
+                return (
+                    mtime_ns,
+                    entry["stop_step"],
+                    entry["reported"],
+                    entry["awakened"],
+                    entry["revived"],
+                    entry["killed"],
+                )
+        except OSError:
+            pass
+
+    # Full bounded tail scan (first visit, truncation, in-place rewrite, or large jump).
+    read_start = max(0, size - _TRANSCRIPT_BYTE_CAP)
+    stop_step = None
+    reported: set[str] = set()
+    awakened: set[str] = set()
+    revived: set[str] = set()
+    killed: set[str] = set()
+    next_anchor = b""
+    next_partial = b""
+    try:
+        with t_path.open("rb") as fh:
+            if read_start > 0:
+                fh.seek(read_start)
+            chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
+        next_anchor = chunk[-_TRANSCRIPT_ANCHOR_BYTES:]
+        lines = chunk.splitlines(keepends=True)
+        if read_start > 0 and lines:
+            lines = lines[1:]
+        if lines and not lines[-1].endswith((b"\n", b"\r")):
+            next_partial = lines.pop()
+        for raw_line in lines:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            stop_step, _ = _apply_subagent_transcript_step(
+                obj,
+                session_id,
+                reported=reported,
+                turn_reported=None,
+                awakened=awakened,
+                revived=revived,
+                killed=killed,
+                stop_step=stop_step,
+            )
+        # Also inspect trailing unterminated JSON line if valid (preserves exact behavior on non-newline-terminated files).
+        if next_partial:
+            text = next_partial.decode("utf-8", errors="replace").strip()
+            if text:
+                try:
+                    obj = json.loads(text)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    stop_step, _ = _apply_subagent_transcript_step(
+                        obj,
+                        session_id,
+                        reported=reported,
+                        turn_reported=None,
+                        awakened=awakened,
+                        revived=revived,
+                        killed=killed,
+                        stop_step=stop_step,
+                    )
+                    next_partial = b""
+    except OSError:
+        return mtime_ns, None, frozenset(), frozenset(), frozenset(), frozenset()
+
+    entry = {
+        "size": read_start + len(chunk),
+        "mtime_ns": mtime_ns,
+        "anchor": next_anchor,
+        "partial": next_partial,
+        "stop_step": stop_step,
+        "reported": frozenset(reported),
+        "awakened": frozenset(awakened),
+        "revived": frozenset(revived),
+        "killed": frozenset(killed),
+    }
+    with _TRANSCRIPT_SCAN_CACHE_LOCK:
+        if len(_TRANSCRIPT_SCAN_CACHE) >= _TRANSCRIPT_SCAN_CACHE_MAX:
+            _TRANSCRIPT_SCAN_CACHE.clear()
+        _TRANSCRIPT_SCAN_CACHE[cache_key] = entry
+    return (
+        mtime_ns,
+        entry["stop_step"],
+        entry["reported"],
+        entry["awakened"],
+        entry["revived"],
+        entry["killed"],
+    )
 
 
 def _parse_reset_seconds(text: str, now_ts: float | None = None) -> int | None:
@@ -3318,28 +3593,26 @@ def _discover_subagent_json_children(app_data_dir: Path, parent_id: str) -> list
     if not _NATIVE_ID_RE.fullmatch(parent_id):
         return []
     sub_dir = ("brain", parent_id, ".system_generated", "subagents")
-    children_dir = _resolve_managed_path(app_data_dir, sub_dir, "directory")
-    if children_dir is None:
-        return []
     try:
-        entries = sorted(os.listdir(children_dir[0]))
+        os.lstat(app_data_dir.joinpath(*sub_dir))
     except OSError:
         return []
-    child_ids = [
-        e[:-5]
-        for e in entries
-        if e.endswith(".json") and _NATIVE_ID_RE.fullmatch(e[:-5]) and e[:-5] != parent_id
+    rows = _iter_managed_dir_files(app_data_dir, sub_dir, suffix=".json", sort=True)
+    if not rows:
+        return []
+    matched = [
+        (name[:-5], path, st)
+        for name, path, st in rows
+        if _NATIVE_ID_RE.fullmatch(name[:-5]) and name[:-5] != parent_id
     ]
-    if not child_ids or len(child_ids) > _MAX_DETACHED_CHILDREN:
+    if not matched or len(matched) > _MAX_DETACHED_CHILDREN:
         return []
     valid: list[str] = []
-    for child_id in child_ids:
-        sub_file = _resolve_managed_path(app_data_dir, (*sub_dir, f"{child_id}.json"), "file")
-        if sub_file is None or sub_file[1].st_size > _MAX_STEP_BYTES:
+    for child_id, sub_path, sub_st in matched:
+        if sub_st.st_size > _MAX_STEP_BYTES:
             continue
-        try:
-            record = json.loads(sub_file[0].read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+        ok, record = _read_cached_managed_json(sub_path, sub_st)
+        if not ok:
             valid.append(child_id)
             continue
         if isinstance(record, dict):
@@ -3790,24 +4063,25 @@ def _read_inbox_messages(app_data_dir: Path, conversation_id: str) -> list[dict[
     if not _NATIVE_ID_RE.fullmatch(conversation_id):
         return None
     directory = ("brain", conversation_id, ".system_generated", "messages")
-    inbox = _resolve_managed_path(app_data_dir, directory, "directory")
-    if inbox is None:
-        return []
-    inbox_path, _ = inbox
     try:
-        names = [e for e in os.listdir(inbox_path) if e.endswith(".json") and e != "read.json"]
+        os.lstat(app_data_dir.joinpath(*directory))
     except OSError:
+        return []
+    rows = _iter_managed_dir_files(
+        app_data_dir,
+        directory,
+        suffix=".json",
+        exclude_names={"read.json"},
+        strict=True,
+    )
+    if rows is None:
         return None
-    if len(names) > _MAX_MESSAGE_FILES:
+    if len(rows) > _MAX_MESSAGE_FILES:
         return None
     out: list[dict[str, Any]] = []
-    for name in names:
-        msg_file = _resolve_managed_path(app_data_dir, (*directory, name), "file")
-        if msg_file is None or msg_file[1].st_size > _MAX_STEP_BYTES:
-            return None
-        try:
-            data = json.loads(msg_file[0].read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+    for _, msg_path, msg_st in rows:
+        ok, data = _read_cached_managed_json(msg_path, msg_st)
+        if not ok:
             return None
         if isinstance(data, dict):
             out.append(data)
@@ -3929,32 +4203,22 @@ def _iter_live_subagent_records(
         os.lstat(app_data_dir.joinpath(*sub_dir))
     except OSError:
         return []
-    children_dir = _resolve_managed_path(app_data_dir, sub_dir, "directory")
-    if children_dir is None:
+    rows = _iter_managed_dir_files(app_data_dir, sub_dir, suffix=".json")
+    if not rows:
         return []
-    try:
-        entries = os.listdir(children_dir[0])
-    except OSError:
-        return []
-    child_ids = [
-        e[:-5]
-        for e in entries
-        if e.endswith(".json") and _NATIVE_ID_RE.fullmatch(e[:-5])
+    matched = [
+        (name[:-5], path, st)
+        for name, path, st in rows
+        if _NATIVE_ID_RE.fullmatch(name[:-5])
     ]
-    if not child_ids or len(child_ids) > _MAX_DETACHED_CHILDREN:
+    if not matched or len(matched) > _MAX_DETACHED_CHILDREN:
         return []
     records: list[tuple[str, dict[str, Any]]] = []
-    for child_id in child_ids:
+    for child_id, sub_path, sub_st in matched:
         if child_id in killed_set:
             continue
-        sub_file = _resolve_managed_path(app_data_dir, (*sub_dir, f"{child_id}.json"), "file")
-        if sub_file is None or sub_file[1].st_size > _MAX_STEP_BYTES:
-            continue
-        try:
-            record = json.loads(sub_file[0].read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(record, dict):
+        ok, record = _read_cached_managed_json(sub_path, sub_st)
+        if not ok or not isinstance(record, dict):
             continue
         rec_cid = record.get("conversationId")
         if rec_cid is not None and rec_cid != child_id:
@@ -4330,62 +4594,38 @@ def summarize_session_subagents_on_disk(
     transcript_mtime_ns = 0
     if t_res is not None and t_res[1].st_size > 0:
         t_path, t_st = t_res
-        transcript_mtime_ns = int(getattr(t_st, "st_mtime_ns", int(t_st.st_mtime * 1e9)))
-        read_start = max(0, int(t_st.st_size) - _TRANSCRIPT_BYTE_CAP)
-        try:
-            with t_path.open("rb") as fh:
-                if read_start > 0:
-                    fh.seek(read_start)
-                chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
-            lines = chunk.splitlines()
-            if read_start > 0 and lines:
-                lines = lines[1:]
-            for raw_line in lines:
-                text = raw_line.decode("utf-8", errors="replace").strip()
-                if not text:
-                    continue
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                stop_step, _ = _apply_subagent_transcript_step(
-                    obj,
-                    root_session_id,
-                    reported=reported_senders,
-                    turn_reported=None,
-                    awakened=awakened_cids,
-                    revived=revived_cids,
-                    killed=killed_cids,
-                    stop_step=stop_step,
-                )
-        except OSError:
-            pass
+        transcript_mtime_ns, scanned_stop, scanned_reported, scanned_awakened, scanned_revived, scanned_killed = (
+            _scan_transcript_subagent_state(t_path, t_st, root_session_id)
+        )
+        if scanned_stop is not None and (stop_step is None or scanned_stop > stop_step):
+            stop_step = scanned_stop
+        reported_senders.update(scanned_reported)
+        awakened_cids.update(scanned_awakened)
+        revived_cids.update(scanned_revived)
+        killed_cids.update(scanned_killed)
 
     if awakened_cids and transcript_mtime_ns > 0:
         msg_dir = ("brain", root_session_id, ".system_generated", "messages")
-        inbox_resolved = _resolve_managed_path(app_data_dir, msg_dir, "directory")
-        if inbox_resolved is not None:
-            try:
-                names = [e for e in os.listdir(inbox_resolved[0]) if e.endswith(".json") and e != "read.json"]
-            except OSError:
-                names = []
-            for name in names[:_MAX_MESSAGE_FILES]:
-                mf = _resolve_managed_path(app_data_dir, (*msg_dir, name), "file")
-                if mf is None or mf[1].st_size > _MAX_STEP_BYTES:
-                    continue
-                m_mtime = int(getattr(mf[1], "st_mtime_ns", int(mf[1].st_mtime * 1e9)))
-                if m_mtime <= transcript_mtime_ns:
-                    continue
-                try:
-                    m_data = json.loads(mf[0].read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, ValueError):
-                    continue
-                sender = m_data.get("sender") if isinstance(m_data, dict) else None
-                if isinstance(sender, str) and sender in awakened_cids:
-                    awakened_cids.discard(sender)
-                    reported_senders.add(sender)
+        msg_rows = _iter_managed_dir_files(
+            app_data_dir,
+            msg_dir,
+            suffix=".json",
+            exclude_names={"read.json"},
+            limit=_MAX_MESSAGE_FILES,
+        )
+        for _, m_path, m_st in msg_rows or ():
+            if m_st.st_size > _MAX_STEP_BYTES:
+                continue
+            m_mtime = _stat_sig(m_st)[1]
+            if m_mtime <= transcript_mtime_ns:
+                continue
+            ok, m_data = _read_cached_managed_json(m_path, m_st)
+            if not ok or not isinstance(m_data, dict):
+                continue
+            sender = m_data.get("sender")
+            if isinstance(sender, str) and sender in awakened_cids:
+                awakened_cids.discard(sender)
+                reported_senders.add(sender)
 
     if extra_reported_senders:
         reported_senders.update(extra_reported_senders)
@@ -4593,21 +4833,19 @@ class DiskTaskActivityTracker:
         *,
         exclude_names: set[str] | frozenset[str] = frozenset(),
     ) -> None:
-        resolved = _resolve_managed_path(self.app_data_dir, segs, "directory")
-        if resolved is None:
-            return
-        dir_path, _ = resolved
-        try:
-            names = sorted(e for e in os.listdir(dir_path) if e.endswith(suffix) and e not in exclude_names)
-        except OSError:
+        rows = _iter_managed_dir_files(
+            self.app_data_dir,
+            segs,
+            suffix=suffix,
+            exclude_names=exclude_names,
+            sort=True,
+            limit=_MAX_DISK_TASKS_FILES,
+        )
+        if not rows:
             return
         prefix = "/".join(segs)
-        for name in names[:_MAX_DISK_TASKS_FILES]:
-            f_res = _resolve_managed_path(self.app_data_dir, (*segs, name), "file")
-            if f_res is None:
-                continue
-            _, st = f_res
-            out[f"{prefix}/{name}"] = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+        for name, _, st in rows:
+            out[f"{prefix}/{name}"] = _stat_sig(st)
 
     def _pop_task(self, task_id: str) -> None:
         info = self._tasks.pop(task_id, None)
