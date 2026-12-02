@@ -5,27 +5,25 @@ import {
   CheckCircle2,
   CircleHelp,
   Clock,
-  FileText,
   ListChecks,
   PauseCircle,
   ShieldAlert,
+  Square,
   Users,
 } from 'lucide-react'
 import clsx from 'clsx'
 import type {
   AntiApprovalPrompt,
-  AntiArtifactItem,
   AntiQueuedPromptItem,
   AntiSubagentItem,
   AntiTaskStep,
 } from '@/api/client'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
-import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
 import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
 import { AntiTaskChecklistDock, summarizeChecklist } from '@/components/AntiTaskChecklistDock'
 
-export type AntiDockWidgetId = 'approval' | 'queue' | 'subagents' | 'checklist' | 'artifacts'
+export type AntiDockWidgetId = 'approval' | 'queue' | 'subagents' | 'checklist'
 
 export interface AntiDockTrayProps {
   sessionId: string
@@ -79,9 +77,8 @@ export interface AntiDockTrayProps {
   subagentCount: number
   subagentItems: AntiSubagentItem[]
   onGuideBlockedSubagent?: (item: AntiSubagentItem) => void
-
-  // 5. Artifacts
-  artifacts: AntiArtifactItem[]
+  onStopBackgroundSubagents?: () => void
+  stopBackgroundPending?: boolean
 }
 
 export function AntiDockTray({
@@ -123,7 +120,8 @@ export function AntiDockTray({
   subagentCount,
   subagentItems,
   onGuideBlockedSubagent,
-  artifacts,
+  onStopBackgroundSubagents,
+  stopBackgroundPending = false,
 }: AntiDockTrayProps) {
   const effectiveSubagentState = subagentState && subagentState !== 'none'
     ? subagentState
@@ -135,7 +133,6 @@ export function AntiDockTray({
     || effectiveSubagentState === 'blocked'
     || (hasActiveRun && subagentItems.length > 0)
   const showChecklist = checklistSteps.length > 0
-  const showArtifacts = artifacts.length > 0
 
   const subagentsBlocked = effectiveSubagentState === 'blocked'
   const checklistSummary = summarizeChecklist(checklistSteps, checklistFocus)
@@ -145,7 +142,6 @@ export function AntiDockTray({
   if (showQueue) visibleWidgets.push('queue')
   if (showSubagents) visibleWidgets.push('subagents')
   if (showChecklist) visibleWidgets.push('checklist')
-  if (showArtifacts) visibleWidgets.push('artifacts')
 
   const pickDefaultExpanded = (): AntiDockWidgetId | null => {
     if (showApproval) return 'approval'
@@ -157,7 +153,7 @@ export function AntiDockTray({
 
   const [expandedWidget, setExpandedWidget] = useState<AntiDockWidgetId | null>(() => pickDefaultExpanded())
   const [userMinimized, setUserMinimized] = useState(false)
-  const [externalArtifact, setExternalArtifact] = useState<AntiArtifactItem | null>(null)
+  const [openSubagentStopConfirm, setOpenSubagentStopConfirm] = useState(false)
 
   const prevSessionRef = useRef(sessionId)
   const prevApprovalIdRef = useRef<string | null>(approval?.id ?? null)
@@ -191,7 +187,7 @@ export function AntiDockTray({
       setExpandedWidget(userMinimized ? null : pickDefaultExpanded())
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expandedWidget, showApproval, showQueue, showSubagents, showChecklist, showArtifacts])
+  }, [expandedWidget, showApproval, showQueue, showSubagents, showChecklist])
 
   // Auto-expand when a brand-new approval arrives.
   useEffect(() => {
@@ -268,15 +264,7 @@ export function AntiDockTray({
   }, [visibleWidgets.length])
 
   if (visibleWidgets.length === 0) {
-    return (
-      <AntiArtifactBar
-        sessionId={sessionId}
-        artifacts={artifacts}
-        modalOnly
-        externalOpenItem={externalArtifact}
-        onExternalOpenHandled={() => setExternalArtifact(null)}
-      />
-    )
+    return null
   }
 
   const activeExpanded = expandedWidget && visibleWidgets.includes(expandedWidget)
@@ -363,6 +351,10 @@ export function AntiDockTray({
           embedded
           onMinimize={minimizeActive}
           onGuideBlocked={onGuideBlockedSubagent}
+          onStopBackground={onStopBackgroundSubagents}
+          stopPending={stopBackgroundPending}
+          initialConfirmStop={openSubagentStopConfirm}
+          onConfirmStopHandled={() => setOpenSubagentStopConfirm(false)}
         />
       )}
 
@@ -374,28 +366,6 @@ export function AntiDockTray({
           sessionKey={sessionId}
           embedded
           onMinimize={minimizeActive}
-        />
-      )}
-
-      {activeExpanded === 'artifacts' && showArtifacts && (
-        <AntiArtifactBar
-          sessionId={sessionId}
-          artifacts={artifacts}
-          embedded
-          onMinimize={minimizeActive}
-          externalOpenItem={externalArtifact}
-          onExternalOpenHandled={() => setExternalArtifact(null)}
-        />
-      )}
-
-      {/* Keep artifact preview modal alive even while artifacts widget is minimized */}
-      {activeExpanded !== 'artifacts' && (
-        <AntiArtifactBar
-          sessionId={sessionId}
-          artifacts={artifacts}
-          modalOnly
-          externalOpenItem={externalArtifact}
-          onExternalOpenHandled={() => setExternalArtifact(null)}
         />
       )}
 
@@ -521,6 +491,23 @@ export function AntiDockTray({
                     )}
                     <span className="sr-only">展开详情</span>
                   </button>
+                  {!hasActiveRun && onStopBackgroundSubagents && (
+                    <button
+                      type="button"
+                      data-anti-dock-chip-stop-subagents
+                      disabled={stopBackgroundPending}
+                      onClick={() => {
+                        setOpenSubagentStopConfirm(true)
+                        setExpandedWidget('subagents')
+                        setUserMinimized(false)
+                      }}
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-status-danger-line/60 bg-status-danger-soft/55 text-status-danger transition-colors hover:bg-status-danger-soft disabled:opacity-50"
+                      title="停止后台子代理（点击确认）"
+                      aria-label="停止后台子代理"
+                    >
+                      <Square size={9} className="fill-current" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
               )
             }
@@ -570,51 +557,6 @@ export function AntiDockTray({
                     </span>
                   )}
                 </button>
-              )
-            }
-
-            if (id === 'artifacts' && showArtifacts) {
-              const previewItems = artifacts.slice(0, 2)
-              const extraCount = Math.max(0, artifacts.length - previewItems.length)
-              return (
-                <div
-                  key="artifacts"
-                  data-anti-dock-chip="artifacts"
-                  data-anti-artifact-bar
-                  className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-line/75 bg-bg-card px-2 py-0.5 text-[11px]"
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggleWidget('artifacts')}
-                    className="inline-flex shrink-0 items-center gap-1 py-0.5 text-ink-muted hover:text-ink"
-                    title="点击展开全部会话产物"
-                  >
-                    <FileText size={12} className="text-accent" aria-hidden="true" />
-                    <span>产物 {artifacts.length}</span>
-                  </button>
-                  {previewItems.map(item => (
-                    <button
-                      key={item.name}
-                      type="button"
-                      data-anti-artifact-pill={item.name}
-                      onClick={() => setExternalArtifact(item)}
-                      className="inline-flex max-w-[140px] items-center rounded border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium text-ink transition-colors hover:border-accent/45 hover:bg-accent-soft/35"
-                      title={`预览 ${item.name}`}
-                    >
-                      <span className="truncate">{item.name}</span>
-                    </button>
-                  ))}
-                  {extraCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => toggleWidget('artifacts')}
-                      className="rounded px-1 py-0.5 text-[10px] text-ink-muted hover:text-ink"
-                      title={`还有 ${extraCount} 个产物，点击展开`}
-                    >
-                      +{extraCount}
-                    </button>
-                  )}
-                </div>
               )
             }
 

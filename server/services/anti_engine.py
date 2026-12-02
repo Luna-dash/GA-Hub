@@ -143,6 +143,7 @@ class AntiSessions:
     _terminal_states: dict[tuple[Path, str], dict[str, Any]] = {}
     _session_checklists: dict[tuple[Path, str], tuple[list[dict[str, str]], str | None]] = {}
     _session_contexts: dict[tuple[Path, str], tuple[int, int]] = {}
+    _active_run_artifacts_ctx: dict[tuple[Path, str], tuple[str | None, dict[str, list[int]] | None, set[str]]] = {}
     _local_lock = threading.RLock()
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
@@ -218,6 +219,7 @@ class AntiSessions:
                 attachments_json TEXT, mode TEXT, permission_mode TEXT, usage_json TEXT,
                 started_at TEXT, finished_at TEXT, progress_messages_json TEXT,
                 effective_model TEXT, fallback_notice TEXT, recovery_cursor_json TEXT,
+                artifacts_json TEXT,
                 UNIQUE(session_id, operation)
             );
             CREATE TABLE IF NOT EXISTS run_events (
@@ -232,7 +234,7 @@ class AntiSessions:
             "model", "effort", "references_json", "error_detail",
             "profile_id", "attachments_json", "mode", "permission_mode", "usage_json",
             "started_at", "finished_at", "progress_messages_json",
-            "effective_model", "fallback_notice", "recovery_cursor_json",
+            "effective_model", "fallback_notice", "recovery_cursor_json", "artifacts_json",
         )
         if not set(run_columns).issubset(columns):
             with conn:
@@ -473,6 +475,9 @@ class AntiSessions:
         item["artifacts"] = self._list_artifacts_for_conversation(conv_id) if isinstance(conv_id, str) and conv_id else []
         if item.get("permission_mode") not in (None, *PERMISSION_MODES):
             item["permission_mode"] = default_permission_mode(str(item.get("mode") or "accept-edits"), item.get("permission_mode"))
+        db_completed_run_id = item.pop("_db_completed_run_id", None)
+        db_completed_status = item.pop("_db_completed_status", None)
+        db_completed_error = item.pop("_db_completed_error", None)
         if item.get("active_run_id"):
             item["completed_run_id"] = None
             item["last_outcome"] = None
@@ -480,9 +485,23 @@ class AntiSessions:
         else:
             with self._local_lock:
                 terminal = dict(self._terminal_states.get((self._db_key, item["id"])) or {})
-            item["completed_run_id"] = terminal.get("completed_run_id")
-            item["last_outcome"] = terminal.get("outcome")
-            item["last_error"] = terminal.get("error")
+            if terminal.get("completed_run_id"):
+                item["completed_run_id"] = terminal.get("completed_run_id")
+                item["last_outcome"] = terminal.get("outcome")
+                item["last_error"] = terminal.get("error")
+            elif db_completed_run_id:
+                outcome = (
+                    "completed"
+                    if db_completed_status == "success"
+                    else ("cancelled" if db_completed_status == "cancelled" else "failed")
+                )
+                item["completed_run_id"] = db_completed_run_id
+                item["last_outcome"] = outcome
+                item["last_error"] = db_completed_error if outcome == "failed" else None
+            else:
+                item["completed_run_id"] = None
+                item["last_outcome"] = None
+                item["last_error"] = None
         return item
 
     def list(self) -> list[dict]:
@@ -505,10 +524,30 @@ class AntiSessions:
                  AND r.status IN ({placeholders}) ORDER BY r.rowid DESC LIMIT 1) AS active_run_id,
                 (SELECT COUNT(*) FROM queued_prompts q WHERE q.session_id=s.id) AS queued_count
             FROM sessions s {where} ORDER BY s.rowid DESC
-        """, params)
+        """, params).fetchall()
+        sid_filter = "AND session_id=?" if sid is not None else ""
+        term_params = (*statuses, sid) if sid is not None else statuses
+        run_cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
+        error_col = "error" if "error" in run_cols else "NULL AS error"
+        terminal_by_sid = {
+            r["session_id"]: r
+            for r in db.execute(f"""
+                SELECT session_id, id, status, {error_col}
+                FROM runs
+                WHERE rowid IN (
+                    SELECT MAX(rowid) FROM runs
+                    WHERE status NOT IN ({placeholders}) {sid_filter}
+                    GROUP BY session_id
+                )
+            """, term_params)
+        }
         out = []
         for row in rows:
             item = dict(row) | {"engine": "anti"}
+            term_row = terminal_by_sid.get(item["id"])
+            item["_db_completed_run_id"] = term_row["id"] if term_row else None
+            item["_db_completed_status"] = term_row["status"] if term_row else None
+            item["_db_completed_error"] = term_row["error"] if term_row else None
             raw_steps = item.pop("task_steps_json", None)
             decoded_steps: list[dict[str, str]] = []
             if isinstance(raw_steps, str) and raw_steps.strip():
@@ -568,6 +607,103 @@ class AntiSessions:
             return [row for _, row in items[:20]]
         except OSError:
             return []
+
+    @staticmethod
+    def _snapshot_conversation_artifacts(conversation_id: str | None) -> dict[str, list[int]]:
+        if not conversation_id or not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
+            return {}
+        try:
+            brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conversation_id
+            if not brain_dir.is_dir() or brain_dir.is_symlink():
+                return {}
+            resolved_dir = brain_dir.resolve()
+            snap: dict[str, list[int]] = {}
+            for entry in brain_dir.iterdir():
+                if not entry.name.lower().endswith(".md") or entry.name.startswith("."):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    rp = entry.resolve()
+                    if rp.parent != resolved_dir:
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                snap[entry.name] = [mtime_ns, int(st.st_size)]
+            return snap
+        except OSError:
+            return {}
+
+    @classmethod
+    def _diff_run_artifacts(
+        cls,
+        conversation_id: str | None,
+        pre_snapshot: dict[str, Any] | None,
+        *,
+        touched_names: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not conversation_id or pre_snapshot is None or not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
+            return []
+        try:
+            brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conversation_id
+            if not brain_dir.is_dir() or brain_dir.is_symlink():
+                return []
+            resolved_dir = brain_dir.resolve()
+            items: list[tuple[float, dict[str, Any]]] = []
+            for entry in brain_dir.iterdir():
+                if not entry.name.lower().endswith(".md") or entry.name.startswith("."):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    rp = entry.resolve()
+                    if rp.parent != resolved_dir:
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                sig = [mtime_ns, int(st.st_size)]
+                prev_sig = pre_snapshot.get(entry.name)
+                was_modified = prev_sig is None or (
+                    not isinstance(prev_sig, (list, tuple))
+                    or len(prev_sig) != 2
+                    or [int(prev_sig[0]), int(prev_sig[1])] != sig
+                )
+                was_touched = bool(touched_names and entry.name in touched_names)
+                if not (was_modified or was_touched):
+                    continue
+                items.append((
+                    st.st_mtime,
+                    {
+                        "name": entry.name,
+                        "path": str(rp),
+                        "size": int(st.st_size),
+                        "updated_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+                    },
+                ))
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            return [row for _, row in items[:20]]
+        except OSError:
+            return []
+
+    @staticmethod
+    def _extract_brain_md_name(conversation_id: str | None, raw_path: Any) -> str | None:
+        if not conversation_id or not isinstance(raw_path, str):
+            return None
+        cleaned = raw_path.strip()
+        if not cleaned or not cleaned.lower().endswith(".md") or not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
+            return None
+        try:
+            brain_dir = (agy_profile.workspace_app_data_dir() / "brain" / conversation_id).resolve()
+            candidate = Path(cleaned).resolve()
+            if candidate.parent == brain_dir and not candidate.name.startswith("."):
+                return candidate.name
+        except OSError:
+            return None
+        return None
 
     def read_artifact(self, sid: str, filename: str) -> dict[str, Any]:
         session = self.session(sid)
@@ -693,7 +829,19 @@ class AntiSessions:
             if updates:
                 params.append(sid)
                 db.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id=?", tuple(params))
-            return self._enrich_session(self._public_sessions(db, sid)[0])
+            public_row = self._public_sessions(db, sid)[0]
+        if mode is not None or permission_mode is not None:
+            sync_fn = getattr(self.runtime, "update_session_policy", None)
+            if callable(sync_fn):
+                eff_mode = str(public_row.get("mode") or "accept-edits")
+                eff_perm = default_permission_mode(eff_mode, public_row.get("permission_mode"))
+                sync_fn(
+                    str(self._db_key),
+                    sid,
+                    mode=eff_mode,
+                    permission_mode=eff_perm,
+                )
+        return self._enrich_session(public_row)
 
     def delete(self, sid: str) -> None:
         # Phase 1: validate existence & active SQLite runs, then close worker BEFORE deleting DB rows
@@ -928,7 +1076,8 @@ class AntiSessions:
     @staticmethod
     def _decode_run(row: sqlite3.Row) -> dict:
         item = dict(row)
-        item.pop("recovery_cursor_json", None)
+        raw_cursor = item.pop("recovery_cursor_json", None)
+        raw_artifacts = item.pop("artifacts_json", None)
         raw_attachments = item.get("attachments_json")
         if raw_attachments:
             try:
@@ -966,17 +1115,60 @@ class AntiSessions:
                 item["progress_messages"] = []
         else:
             item["progress_messages"] = []
+        if raw_artifacts:
+            try:
+                parsed_artifacts = json.loads(raw_artifacts)
+                item["artifacts"] = (
+                    [entry for entry in parsed_artifacts if isinstance(entry, dict) and entry.get("name")]
+                    if isinstance(parsed_artifacts, list)
+                    else []
+                )
+            except ValueError:
+                item["artifacts"] = []
+        else:
+            item["artifacts"] = []
+        if raw_cursor and item.get("status") in ACTIVE:
+            item["_recovery_cursor_raw"] = raw_cursor
         if not item.get("mode"):
             item["mode"] = "accept-edits"
         if item.get("permission_mode") not in PERMISSION_MODES:
             item["permission_mode"] = default_permission_mode(item["mode"], item.get("permission_mode"))
         return item
 
+    def _overlay_active_run_artifacts(self, run: dict[str, Any]) -> None:
+        raw_cursor = run.pop("_recovery_cursor_raw", None)
+        if run.get("status") not in ACTIVE or run.get("artifacts"):
+            return
+        art_conv: str | None = None
+        pre_snap: dict[str, Any] | None = None
+        touched: set[str] | None = None
+        with self._local_lock:
+            ctx = self._active_run_artifacts_ctx.get((self._db_key, str(run.get("id") or "")))
+        if ctx is not None:
+            art_conv, pre_snap, ctx_touched = ctx
+            touched = set(ctx_touched)
+        elif isinstance(raw_cursor, str) and raw_cursor.strip():
+            try:
+                parsed = json.loads(raw_cursor)
+                if isinstance(parsed, dict):
+                    raw_cid = str(parsed.get("conversation_id") or "").strip()
+                    art_conv = raw_cid or None
+                    raw_pre = parsed.get("pre_artifacts")
+                    if isinstance(raw_pre, dict):
+                        pre_snap = raw_pre
+            except ValueError:
+                pass
+        if art_conv and pre_snap is not None:
+            live_arts = self._diff_run_artifacts(art_conv, pre_snap, touched_names=touched)
+            if live_arts:
+                run["artifacts"] = live_arts
+
     def history(self, sid: str) -> list[dict]:
         self.session(sid)
         with self.connect() as db:
             runs = [self._decode_run(row) for row in db.execute("SELECT * FROM runs WHERE session_id=? ORDER BY rowid", (sid,))]
         for run in runs:
+            self._overlay_active_run_artifacts(run)
             if run["status"] in ACTIVE:
                 approval = self.runtime.active_turn_approval(self._db_key, run["id"])
                 if approval:
@@ -1103,6 +1295,14 @@ class AntiSessions:
 
         latest_checklist: tuple[list[dict[str, str]], str | None] | None = None
         latest_context: tuple[int, int] | None = None
+        touched_artifact_details: set[str] = set()
+        initial_conv_id = str(conversation or "").strip() or None
+        pre_artifact_conv: str | None = initial_conv_id
+        pre_artifacts_snap: dict[str, list[int]] | None = (
+            self._snapshot_conversation_artifacts(initial_conv_id) if initial_conv_id else None
+        )
+        with self._local_lock:
+            self._active_run_artifacts_ctx[key] = (pre_artifact_conv, pre_artifacts_snap, set())
 
         def on_event(evt: dict[str, Any]) -> None:
             nonlocal latest_checklist, latest_context
@@ -1111,6 +1311,19 @@ class AntiSessions:
                     return
                 etype = evt.get("type")
                 if etype in ("message.delta", "step.update", "steps.update", "context.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
+                    if etype == "step.update":
+                        step_obj = evt.get("step")
+                        raw_detail = step_obj.get("detail") if isinstance(step_obj, dict) else None
+                        if isinstance(raw_detail, str) and raw_detail.strip().lower().endswith(".md"):
+                            touched_artifact_details.add(raw_detail.strip())
+                            with snapshot_lock:
+                                cur_art_conv = pre_artifact_conv
+                            matched_name = self._extract_brain_md_name(cur_art_conv, raw_detail)
+                            if matched_name:
+                                with self._local_lock:
+                                    ctx = self._active_run_artifacts_ctx.get(key)
+                                    if ctx is not None:
+                                        ctx[2].add(matched_name)
                     with self._local_lock:
                         live_buf = self._live_events.get(key)
                         if live_buf is not None:
@@ -1296,19 +1509,36 @@ class AntiSessions:
                                     pass
                             def _on_turn_prepared(cursor: dict[str, Any]) -> None:
                                 nonlocal prepared_effective_model, prepared_planner, prepared_executor, prepared_cursor_json
-                                cursor_json = json.dumps(cursor, ensure_ascii=False)
-                                prepared_conv = str(cursor.get("conversation_id") or "").strip()
-                                prepared_model = str(cursor.get("effective_model") or "").strip() or None
+                                nonlocal pre_artifact_conv, pre_artifacts_snap
+                                cursor_payload = dict(cursor)
+                                prepared_conv = str(cursor_payload.get("conversation_id") or "").strip()
+                                prepared_model = str(cursor_payload.get("effective_model") or "").strip() or None
                                 with snapshot_lock:
+                                    target_art_conv = prepared_conv or pre_artifact_conv
+                                    if target_art_conv and (pre_artifacts_snap is None or target_art_conv != pre_artifact_conv):
+                                        pre_artifact_conv = target_art_conv
+                                        pre_artifacts_snap = self._snapshot_conversation_artifacts(target_art_conv)
+                                    cur_pre_snap = pre_artifacts_snap
+                                    if cur_pre_snap is not None:
+                                        cursor_payload["pre_artifacts"] = cur_pre_snap
+                                    cursor_json = json.dumps(cursor_payload, ensure_ascii=False)
                                     prepared_cursor_json = cursor_json
                                     if prepared_model:
                                         prepared_effective_model = prepared_model
-                                    raw_pl = cursor.get("orchestrator_planner")
+                                    raw_pl = cursor_payload.get("orchestrator_planner")
                                     if isinstance(raw_pl, str) and raw_pl.strip():
                                         prepared_planner = raw_pl.strip()
-                                    raw_ex = cursor.get("orchestrator_executor")
+                                    raw_ex = cursor_payload.get("orchestrator_executor")
                                     if isinstance(raw_ex, str) and raw_ex.strip():
                                         prepared_executor = raw_ex.strip()
+                                if target_art_conv and cur_pre_snap is not None:
+                                    live_touched: set[str] = set()
+                                    for raw_det in touched_artifact_details:
+                                        m_name = self._extract_brain_md_name(target_art_conv, raw_det)
+                                        if m_name:
+                                            live_touched.add(m_name)
+                                    with self._local_lock:
+                                        self._active_run_artifacts_ctx[key] = (target_art_conv, cur_pre_snap, live_touched)
                                 with self.connect() as db, db:
                                     db.execute(
                                         "UPDATE runs SET recovery_cursor_json=?, effective_model=COALESCE(?, effective_model) "
@@ -1448,6 +1678,23 @@ class AntiSessions:
             snap_model = prepared_effective_model
             snap_planner = prepared_planner
             snap_executor = prepared_executor
+            final_art_conv = (str(conv_id).strip() if isinstance(conv_id, str) and str(conv_id).strip() else None) or pre_artifact_conv
+            final_art_pre = (
+                {}
+                if final_art_conv and pre_artifacts_snap is None and initial_conv_id is None
+                else pre_artifacts_snap
+            )
+        final_touched_names: set[str] = set()
+        for raw_det in touched_artifact_details:
+            m_name = self._extract_brain_md_name(final_art_conv, raw_det)
+            if m_name:
+                final_touched_names.add(m_name)
+        run_artifacts = (
+            self._diff_run_artifacts(final_art_conv, final_art_pre, touched_names=final_touched_names)
+            if final_art_conv
+            else []
+        )
+        artifacts_json = json.dumps(run_artifacts, ensure_ascii=False) if run_artifacts else None
         effective_model = result.get("effective_model") or snap_model or model
         if result.get("effective_model") is None:
             if snap_planner is not None:
@@ -1527,11 +1774,11 @@ class AntiSessions:
                         (sid, profile_id, conv_id),
                     )
                 cur = db.execute(
-                    "UPDATE runs SET status=?, answer=?, error=?, error_detail=?, usage_json=COALESCE(?, usage_json), finished_at=?, progress_messages_json=?, effective_model=?, fallback_notice=? WHERE id=? "
+                    "UPDATE runs SET status=?, answer=?, error=?, error_detail=?, usage_json=COALESCE(?, usage_json), finished_at=?, progress_messages_json=?, effective_model=?, fallback_notice=?, artifacts_json=COALESCE(?, artifacts_json) WHERE id=? "
                     "AND status IN ('submitting','queued','running','unknown')",
                     (
                         status, answer, error, error_detail, usage_json, finished_at,
-                        progress_messages_json, effective_model, fallback_notice, rid,
+                        progress_messages_json, effective_model, fallback_notice, artifacts_json, rid,
                     ),
                 )
                 updated = cur.rowcount > 0
@@ -1549,16 +1796,17 @@ class AntiSessions:
                         if extra_slices is not None:
                             final_slices = extra_slices
                         usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
-                    if usage_json or answer or progress_messages_json or effective_model or fallback_notice:
+                    if usage_json or answer or progress_messages_json or effective_model or fallback_notice or artifacts_json:
                         db.execute(
                             "UPDATE runs SET "
                             "usage_json = COALESCE(?, usage_json), "
                             "answer = COALESCE(answer, ?), "
                             "progress_messages_json = COALESCE(progress_messages_json, ?), "
                             "effective_model = COALESCE(effective_model, ?), "
-                            "fallback_notice = COALESCE(fallback_notice, ?) "
+                            "fallback_notice = COALESCE(fallback_notice, ?), "
+                            "artifacts_json = COALESCE(?, artifacts_json) "
                             "WHERE id=? AND status='cancelled'",
-                            (usage_json, answer, progress_messages_json, effective_model, fallback_notice, rid),
+                            (usage_json, answer, progress_messages_json, effective_model, fallback_notice, artifacts_json, rid),
                         )
                 # Always persist live checklist & context metadata (even if force-cancelled before
                 # _run_background returned) so restarts never revert progress.
@@ -1608,6 +1856,7 @@ class AntiSessions:
                 self._live_run_sids.pop(key, None)
                 self._cancel_requested.discard(key)
                 self._live_events.pop(key, None)
+                self._active_run_artifacts_ctx.pop(key, None)
                 extra_dirs = self._extra_staging_dirs.pop(key, [])
             for directory in extra_dirs:
                 shutil.rmtree(directory, ignore_errors=True)
@@ -2198,7 +2447,9 @@ class AntiSessions:
         return row
 
     def run(self, sid: str, rid: str) -> dict:
-        return self._decode_run(self._raw_run(sid, rid))
+        item = self._decode_run(self._raw_run(sid, rid))
+        self._overlay_active_run_artifacts(item)
+        return item
 
     def edit_count(self) -> int:
         with self._local_lock:
@@ -2414,6 +2665,23 @@ class AntiSessions:
             return None, eff_model, eff_planner, eff_executor
         return usage, eff_model, eff_planner, eff_executor
 
+    @classmethod
+    def _recover_run_artifacts_from_cursor(cls, raw_cursor: str | None) -> str | None:
+        if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+            return None
+        try:
+            parsed = json.loads(raw_cursor)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        conv_id = str(parsed.get("conversation_id") or "").strip()
+        pre_snap = parsed.get("pre_artifacts")
+        if not conv_id or not isinstance(pre_snap, dict):
+            return None
+        artifacts = cls._diff_run_artifacts(conv_id, pre_snap)
+        return json.dumps(artifacts, ensure_ascii=False) if artifacts else None
+
     def _finalize_orphaned_run(self, sid: str, rid: str) -> bool:
         with self.connect() as db:
             row = db.execute(
@@ -2431,6 +2699,7 @@ class AntiSessions:
             raw_cursor=row["recovery_cursor_json"],
             fallback_model=fallback_model,
         )
+        artifacts_json = self._recover_run_artifacts_from_cursor(row["recovery_cursor_json"])
         merged_usage = self._select_higher_usage(recovered_usage, existing_usage)
         public_usage, final_slices = self._strip_internal_usage_fields(merged_usage)
         has_usage = self._has_recorded_usage_metrics(public_usage)
@@ -2443,9 +2712,10 @@ class AntiSessions:
         with self.connect() as db, db:
             cur = db.execute(
                 f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"artifacts_json=COALESCE(?, artifacts_json), "
                 f"effective_model=COALESCE(?, effective_model), finished_at=? "
                 f"WHERE id=? AND status IN ({placeholders})",
-                ("cli_error", dead_error, usage_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
+                ("cli_error", dead_error, usage_json, artifacts_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
             )
             updated = cur.rowcount > 0
             if updated:
@@ -2685,6 +2955,7 @@ class AntiSessions:
         rec_planner: str | None = None
         rec_executor: str | None = None
         existing_usage: dict[str, Any] | None = None
+        artifacts_json: str | None = None
         profile_id = agy_profile.DEFAULT
         fallback_model = DEFAULT_MODEL
         if row is not None:
@@ -2696,6 +2967,7 @@ class AntiSessions:
                 raw_cursor=row["recovery_cursor_json"],
                 fallback_model=fallback_model,
             )
+            artifacts_json = self._recover_run_artifacts_from_cursor(row["recovery_cursor_json"])
         merged_usage = self._select_higher_usage(rec_usage, existing_usage)
         public_usage, final_slices = self._strip_internal_usage_fields(merged_usage)
         eff_model = rec_model or fallback_model
@@ -2711,9 +2983,10 @@ class AntiSessions:
         with self.connect() as db, db:
             cur = db.execute(
                 f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"artifacts_json=COALESCE(?, artifacts_json), "
                 f"effective_model=COALESCE(?, effective_model), finished_at=? WHERE id=? "
                 f"AND status IN ({placeholders})",
-                ("cancelled", reason, usage_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
+                ("cancelled", reason, usage_json, artifacts_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
             )
             updated = cur.rowcount > 0
             if updated:

@@ -1096,6 +1096,11 @@ def test_anti_sessions_track_terminal_state_updated_at_and_publish_events(tmp_pa
         assert row3["completed_run_id"] == r3["id"]
         assert row3["last_outcome"] == "cancelled"
 
+        engine.AntiSessions._terminal_states.pop((db.resolve(), sid), None)
+        row_after_restart = next(item for item in client.get("/api/anti/sessions").json() if item["id"] == sid)
+        assert row_after_restart["completed_run_id"] == r3["id"]
+        assert row_after_restart["last_outcome"] == "cancelled"
+
         assert client.delete(f"/api/anti/sessions/{sid}").status_code == 204
         assert (db.resolve(), sid) not in engine.AntiSessions._terminal_states
 
@@ -2098,12 +2103,39 @@ def test_p0_context_window_artifacts_file_line_fragment_and_mcp_bridge(tmp_path,
     with TestClient(app) as client:
         sid = client.post("/api/anti/sessions", json={"project": "project", "title": "P0"}).json()["id"]
         r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-p0", "prompt": "check"}).json()
-        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+        r1_term = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")
+        assert r1_term["status"] == "success"
+        assert [a["name"] for a in r1_term["artifacts"]] == ["design_plan.md"]
 
         sess = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
         assert sess["context_used"] == 800000
         assert sess["context_size"] == 1000000
         assert [a["name"] for a in sess["artifacts"]] == ["design_plan.md"]
+
+        # Subsequent run touching no artifacts records empty per-run artifacts; third run writing a new file records only that file.
+        turn_phase = {"n": 1}
+
+        def multi_turn(self, *, on_event, **kwargs):
+            turn_phase["n"] += 1
+            if turn_phase["n"] == 3:
+                (brain_dir / "walkthrough.md").write_text("# Walkthrough\n", encoding="utf-8")
+            return {"status": "success", "conversation_id": conv_uuid, "answer": f"done-{turn_phase['n']}", "usage": {}}
+
+        monkeypatch.setattr(FakeWorker, "run_turn", multi_turn)
+        r2 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-p0-2", "prompt": "chat"}).json()
+        r2_term = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r2['id']}")
+        assert r2_term["artifacts"] == []
+
+        r3 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-p0-3", "prompt": "report"}).json()
+        r3_term = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r3['id']}")
+        assert [a["name"] for a in r3_term["artifacts"]] == ["walkthrough.md"]
+
+        # Simulate legacy run row (artifacts_json IS NULL) -> returns [].
+        svc = engine.AntiSessions(db, runtime)
+        with svc.connect() as conn, conn:
+            conn.execute("UPDATE runs SET artifacts_json=NULL WHERE id=?", (r1["id"],))
+        history_rows = client.get(f"/api/anti/sessions/{sid}/runs").json()
+        assert next(row for row in history_rows if row["id"] == r1["id"])["artifacts"] == []
 
         art = client.get(f"/api/anti/sessions/{sid}/artifacts/design_plan.md")
         assert art.status_code == 200
@@ -2366,3 +2398,37 @@ def test_audit_p0_delete_protects_db_when_worker_protected_and_thread_broken_cle
     with pytest.raises(engine.AntiError) as gone_err:
         svc.session(sid)
     assert gone_err.value.status == 404
+
+
+def test_update_preferences_hot_upgrades_live_worker_policy(tmp_path, monkeypatch):
+    from server.services import anti_engine as engine
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (root, tmp_path / "artifacts"))
+
+    policy_sync_calls: list[tuple[str, str, str | None, str | None]] = []
+
+    class PolicyAwareRuntime:
+        def __init__(self):
+            self._pending = [{"id": "ap1", "title": "cargo test", "details": "cargo test", "prompt_type": "approval", "tool_kind": "execute", "allow_always": True}]
+
+        def session_pending_approvals(self, db_key, session_id):
+            return list(self._pending)
+
+        def update_session_policy(self, db_key, session_id, *, mode=None, permission_mode=None):
+            policy_sync_calls.append((db_key, session_id, mode, permission_mode))
+            if permission_mode == "full-access":
+                self._pending.clear()
+                return {"applied": True, "requires_restart": False, "auto_approved": 1}
+            return {"applied": True, "requires_restart": False, "auto_approved": 0}
+
+    runtime = PolicyAwareRuntime()
+    svc = engine.AntiSessions(tmp_path / "anti.db", runtime=runtime)
+    sess = svc.create("proj", "热升级测试", mode="accept-edits", permission_mode="auto-accept-edits")
+    assert len(sess["pending_approvals"]) == 1
+
+    updated = svc.update_preferences(sess["id"], permission_mode="full-access")
+    assert updated["permission_mode"] == "full-access"
+    assert updated["pending_approvals"] == []
+    assert policy_sync_calls == [(str(svc._db_key), sess["id"], "accept-edits", "full-access")]

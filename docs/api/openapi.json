@@ -11781,6 +11781,13 @@
             },
             "type": "array",
             "title": "Progress Messages"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/AntiArtifactItem"
+            },
+            "type": "array",
+            "title": "Artifacts"
           }
         },
         "additionalProperties": true,

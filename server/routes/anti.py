@@ -379,6 +379,7 @@ class AntiRunResp(BaseModel):
     started_at: str | None = None
     finished_at: str | None = None
     progress_messages: list[str] = Field(default_factory=list)
+    artifacts: list[AntiArtifactItem] = Field(default_factory=list)
 
 
 class AntiSessionCreate(BaseModel):

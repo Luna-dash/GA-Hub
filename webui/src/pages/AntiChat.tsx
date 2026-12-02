@@ -19,6 +19,7 @@ import { AntiDaemonControl, useAntiDaemonStatus } from '@/components/AntiDaemonC
 import { AntiAgyProfiles, useAgyProfiles } from '@/components/AntiAgyProfiles'
 import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
+import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiDockTray } from '@/components/AntiDockTray'
 import {
   AntiModelSelector,
@@ -229,7 +230,7 @@ const EXECUTION_POLICIES: readonly ExecutionPolicyOption[] = [
     permissionMode: 'auto-accept-edits',
     label: 'Edit · 自动改文件',
     triggerLabel: 'Edit · 自动改文件',
-    description: '工作区内改写自动放行，命令行或跨目录仍需确认',
+    description: '工作区内改写与纯只读命令自动放行，其他命令或跨目录仍需确认',
   },
   {
     id: 'accept-edits:full-access',
@@ -1007,6 +1008,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const prefSaveSeqRef = useRef(0)
   const persistSessionPreferences = useCallback((patch: SessionPreferencePatch) => {
     const seq = ++prefSaveSeqRef.current
+    const prevPendingCount = (cache.getQueryData<Session[]>(sessionsKey)?.find(row => row.id === sid)?.pending_approvals ?? []).length
     cache.setQueryData<Session[]>(sessionsKey, old =>
       old?.map(row => (row.id === sid ? { ...row, ...patch } : row)),
     )
@@ -1015,6 +1017,13 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         cache.setQueryData<Session[]>(sessionsKey, old =>
           old?.map(row => (row.id === updated.id ? { ...row, ...updated } : row)),
         )
+        if (patch.mode !== undefined || patch.permission_mode !== undefined) {
+          void cache.invalidateQueries({ queryKey: ['anti-live', sid] })
+          const nextPendingCount = (updated.pending_approvals ?? []).length
+          if (prevPendingCount > 0 && nextPendingCount < prevPendingCount) {
+            toast.success('已切换执行策略并自动放行待审批项')
+          }
+        }
       }
     }).catch(err => {
       if (err instanceof HttpError && (err.status === 404 || err.status === 405)) return
@@ -2243,6 +2252,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
                           </AntiTaskProgress>
                         </FileTransferConclusion.Provider>
                       </div>
+                      <AntiArtifactBar sessionId={sid} artifacts={displayRun.artifacts ?? []} />
                       {isRunActive && approval && (
                         <div
                           data-anti-approval-inline-hint
@@ -2373,7 +2383,12 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         setPrompt(nextText)
         composerWrapRef.current?.querySelector('textarea')?.focus()
       }}
-      artifacts={session.artifacts ?? []}
+      onStopBackgroundSubagents={
+        !current && (Boolean(session.background_watching) || hasLiveSubagents)
+          ? () => resetAcp.mutate(true)
+          : undefined
+      }
+      stopBackgroundPending={resetAcp.isPending}
     />
     {cancelSubagentConfirmOpen && current && (
       <div

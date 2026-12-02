@@ -5130,7 +5130,33 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
     if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
     if (path === '/api/anti/sessions') return reply([session])
-    if (path === '/api/anti/sessions/s-p0-ui/runs') return reply([])
+    if (path === '/api/anti/sessions/s-p0-ui/runs') {
+      return reply([
+        {
+          id: 'run-legacy-no-art',
+          status: 'success',
+          operation: 'op-0',
+          prompt: '旧会话轮次',
+          answer: '旧回答',
+          model: 'gemini-4-hydrogen-high',
+          mode: 'accept-edits',
+          permission_mode: 'auto-accept-edits',
+        },
+        {
+          id: 'run-with-art',
+          status: 'success',
+          operation: 'op-1',
+          prompt: '出个计划',
+          answer: '计划已写入',
+          model: 'gemini-4-hydrogen-high',
+          mode: 'plan',
+          permission_mode: 'approval-required',
+          artifacts: [
+            { name: 'plan.md', path: 'D:/brain/plan.md', size: 120, updated_at: '2026-12-01T10:00:00Z' },
+          ],
+        },
+      ])
+    }
     if (path === '/api/anti/sessions/s-p0-ui/queue') return reply({ items: [], paused: false, pause_reason: null })
     if (path === '/api/anti/sessions/s-p0-ui/artifacts/plan.md') {
       return reply({ name: 'plan.md', path: 'D:/brain/plan.md', content: '# 实施方案\n\n步骤内容', truncated: false })
@@ -5157,7 +5183,10 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       expect(ctxBar?.textContent).toContain('上下文 80%')
       expect(ctxBar?.textContent).toContain('800k / 1.0M')
       expect(host.querySelector('[data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
-      expect(host.querySelector('[data-anti-artifact-pill="plan.md"]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-dock-tray] [data-anti-artifact-bar]')).toBeNull()
+      expect(host.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
+      expect(host.querySelector('[data-anti-turn="0"] [data-anti-artifact-bar]')).toBeNull()
+      expect(host.querySelector('[data-anti-turn="1"] [data-chat-box] [data-anti-artifact-pill="plan.md"]')).not.toBeNull()
     })
 
     // Expand subagent strip -> verify grandchild badge + latest activity status

@@ -4522,6 +4522,8 @@ export interface components {
             finished_at?: string | null;
             /** Progress Messages */
             progress_messages?: string[];
+            /** Artifacts */
+            artifacts?: components["schemas"]["AntiArtifactItem"][];
         } & {
             [key: string]: unknown;
         };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, Copy, ExternalLink, FileText, Minimize2, RefreshCw } from 'lucide-react'
+import { Check, Copy, ExternalLink, FileText, RefreshCw } from 'lucide-react'
 import clsx from 'clsx'
 import { antiApi, api, type AntiArtifactContent, type AntiArtifactItem } from '@/api/client'
 import { CloseIconButton } from '@/components/ActionIcons'
@@ -12,22 +12,13 @@ import { errorMessageFromError } from '@/utils/sessionUi'
 export interface AntiArtifactBarProps {
   sessionId: string
   artifacts: AntiArtifactItem[]
-  embedded?: boolean
-  modalOnly?: boolean
-  onMinimize?: () => void
-  /** Controlled modal open trigger from compact chip strip. */
-  externalOpenItem?: AntiArtifactItem | null
-  onExternalOpenHandled?: () => void
+  className?: string
 }
 
 export function AntiArtifactBar({
   sessionId,
   artifacts,
-  embedded = false,
-  modalOnly = false,
-  onMinimize,
-  externalOpenItem = null,
-  onExternalOpenHandled,
+  className,
 }: AntiArtifactBarProps) {
   const [selectedName, setSelectedName] = useState<string | null>(null)
   const [loaded, setLoaded] = useState<AntiArtifactContent | null>(null)
@@ -78,13 +69,6 @@ export function AntiArtifactBar({
     abortRef.current?.abort()
   }, [])
 
-  useEffect(() => {
-    if (externalOpenItem) {
-      void loadArtifact(externalOpenItem.name)
-      onExternalOpenHandled?.()
-    }
-  }, [externalOpenItem, loadArtifact, onExternalOpenHandled])
-
   const revealLocal = async (path: string) => {
     try {
       await api.revealFile(path, 'open')
@@ -109,46 +93,32 @@ export function AntiArtifactBar({
 
   return (
     <>
-      {hasArtifacts && !modalOnly && (
+      {hasArtifacts && (
         <div
           data-anti-artifact-bar
           role="region"
-          aria-label="会话产物"
+          aria-label="本轮产物"
           className={clsx(
-            'flex w-full flex-wrap items-center justify-between gap-1.5 rounded-xl border border-line/70 bg-bg-card/90 px-3 py-1.5 text-xs',
-            !embedded && 'mx-auto mb-1.5 max-w-4xl',
+            'mt-2.5 flex w-full flex-wrap items-center gap-1.5 border-t border-line/55 pt-2 text-xs',
+            className,
           )}
         >
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ink-muted">
-              <FileText size={12} className="text-accent" aria-hidden="true" />
-              <span>产物</span>
-            </span>
-            {artifacts.map((item) => (
-              <button
-                key={item.name}
-                type="button"
-                data-anti-artifact-pill={item.name}
-                onClick={() => { void loadArtifact(item.name) }}
-                className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-line/75 bg-bg-soft px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:border-accent/45 hover:bg-accent-soft/35"
-                title={item.path}
-              >
-                <span className="truncate">{item.name}</span>
-              </button>
-            ))}
-          </div>
-          {onMinimize && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ink-faint">
+            <FileText size={12} className="text-accent" aria-hidden="true" />
+            <span>产物</span>
+          </span>
+          {artifacts.map((item) => (
             <button
+              key={item.name}
               type="button"
-              data-anti-dock-minimize="artifacts"
-              className="ga-btn-icon h-6 w-6 shrink-0 rounded-md text-ink-muted hover:text-ink"
-              title="最小化会话产物栏"
-              aria-label="最小化会话产物栏"
-              onClick={onMinimize}
+              data-anti-artifact-pill={item.name}
+              onClick={() => { void loadArtifact(item.name) }}
+              className="inline-flex max-w-[240px] items-center gap-1 rounded-md border border-line/75 bg-bg-soft/80 px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:border-accent/45 hover:bg-accent-soft/35"
+              title={item.path}
             >
-              <Minimize2 size={12} aria-hidden="true" />
+              <span className="truncate">{item.name}</span>
             </button>
-          )}
+          ))}
         </div>
       )}
 
