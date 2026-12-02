@@ -5656,6 +5656,24 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
     w_perm._handle_incoming_request("edit-1", "session/request_permission", edit_params)
     assert replies["edit-1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "always_allow"}}
 
+    # Catastrophic command in Auto mode is immediately auto-denied without queueing an approval prompt!
+    catastrophic_params = {
+        "sessionId": w_perm.acp_session_id,
+        "toolCall": {
+            "toolCallId": "call-catastrophic-1",
+            "kind": "execute",
+            "title": r"Remove-Item -Recurse -Force C:\Windows",
+            "rawInput": {"CommandLine": r"Remove-Item -Recurse -Force C:\Windows"},
+        },
+        "options": [
+            {"optionId": "allow_once", "kind": "allow_once"},
+            {"optionId": "deny_once", "kind": "reject_once"},
+        ],
+    }
+    w_perm._handle_incoming_request("cat-1", "session/request_permission", catastrophic_params)
+    assert replies["cat-1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "deny_once"}}
+    assert mgr.session_pending_approvals(str(db), "s-perm") == []
+
     # Second: two concurrent execute requests (parent + subagent) queue cleanly without overwriting each other!
     # Switch worker to approval-required so non-destructive test commands (`pytest -q`, `cargo test`) prompt & test rule persistence.
     w_perm._policy_permission_mode = "approval-required"

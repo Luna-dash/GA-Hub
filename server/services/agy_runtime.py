@@ -1245,8 +1245,22 @@ class AgySessionWorker:
                     if prompt_info.get("prompt_type") == "question":
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                         return
-                    oid = prompt_info.get("default_option") or "reject"
-                    self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": oid}})
+                    reject_oid = (
+                        option_map.get("reject")
+                        or option_map.get("reject_always")
+                        or prompt_info.get("default_option")
+                    )
+                    log.warning(
+                        "Agy ACP auto-denied catastrophic request session=%s kind=%s title=%s command=%s",
+                        self.acp_session_id or "",
+                        prompt_info.get("tool_kind"),
+                        prompt_info.get("title"),
+                        str(prompt_info.get("command") or "")[:200],
+                    )
+                    if reject_oid:
+                        self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
+                    else:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
 
                 # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.

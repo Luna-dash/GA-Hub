@@ -515,12 +515,13 @@ def is_safe_readonly_command(command: str | None) -> bool:
 
 _DESTRUCTIVE_DELETE_BINS = frozenset({
     "rm", "rmdir", "unlink", "shred", "srm", "wipe",
+    "rimraf", "sdelete", "del-item",
     "del", "erase", "rd",
     "remove-item", "ri", "clear-content", "clc", "clear-item", "cli",
     "remove-itemproperty", "rp",
 })
 _DESTRUCTIVE_SYSTEM_BINS = frozenset({
-    "format", "diskpart", "fdisk", "parted", "dd",
+    "format", "diskpart", "fdisk", "parted", "dd", "wipefs", "mkfs",
     "shutdown", "reboot", "poweroff", "halt",
     "stop-computer", "restart-computer",
     "clear-disk", "initialize-disk", "remove-partition",
@@ -533,7 +534,7 @@ _SHELL_WRAPPER_BINS = frozenset({
     "pwsh", "powershell", "cmd",
 })
 _SCRIPT_INLINE_BINS = frozenset({"python", "python3", "py", "node", "deno", "bun", "ruby", "perl"})
-_DB_CLI_BINS = frozenset({"sqlite3", "psql", "mysql", "mariadb", "sqlcmd", "duckdb"})
+_DB_CLI_BINS = frozenset({"sqlite3", "psql", "mysql", "mariadb", "sqlcmd", "duckdb", "mongosh", "mongo"})
 _INLINE_DELETE_RE = re.compile(
     r"(?:"
     r"shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)\s*\("
@@ -546,11 +547,51 @@ _INLINE_DELETE_RE = re.compile(
     re.IGNORECASE,
 )
 _DESTRUCTIVE_SQL_RE = re.compile(
-    r"\b(?:drop\s+(?:table|database|schema|index|view)|truncate\s+table)\b",
+    r"\b(?:drop\s+(?:table|database|schema|index|view|collection)|truncate\s+table)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_MONGO_RE = re.compile(
+    r"\.(?:drop|dropDatabase)\s*\(",
     re.IGNORECASE,
 )
 _DESTRUCTIVE_TOOL_NAME_RE = re.compile(
     r"(?:^|[._:/-])(?:delete|remove|destroy|drop|purge|wipe|truncate|rmdir|unlink|rm)(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+_CATASTROPHIC_POSIX_OS_ROOTS = frozenset({
+    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64",
+    "proc", "root", "sbin", "sys", "usr",
+    "system", "library", "applications", "volumes",
+})
+_CATASTROPHIC_POSIX_TOP_ONLY = frozenset({"opt", "srv", "var", "private"})
+_CATASTROPHIC_DD_DEV_RE = re.compile(
+    r"^of=(?:/dev/|[\\/]{2}\.[\\/])(?:sd|hd|nvme|disk|physicaldrive)",
+    re.IGNORECASE,
+)
+_CATASTROPHIC_REG_HIVE_RE = re.compile(
+    r"^(?:hklm|hkey_local_machine|hkcr|hkey_classes_root)(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+_WINDOWS_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[\\/]*\*?$")
+_POSIX_DRIVE_ROOT_RE = re.compile(r"^/(?:mnt/)?[A-Za-z](?:/\*?)?$")
+_HOME_ENV_ROOT_RE = re.compile(
+    r"^(?:~|\$home|\$\{home\}|\$env:(?:userprofile|home)|%userprofile%|%home%)(?:[\\/]\*?)?$",
+    re.IGNORECASE,
+)
+_WINDOWS_USERS_ROOT_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/]|/(?:mnt/)?[A-Za-z]/)users(?:[\\/][^\\/\s]+)?(?:[\\/]\*?)?$",
+    re.IGNORECASE,
+)
+_POSIX_USERS_ROOT_RE = re.compile(
+    r"^/(?:home|users)(?:/[^/\s]+)?(?:/\*?)?$",
+    re.IGNORECASE,
+)
+_WINDOWS_SYS_DIR_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/]|/(?:mnt/)?[A-Za-z]/)windows(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+_WINDOWS_PROGRAM_ROOT_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/]|/(?:mnt/)?[A-Za-z]/)(?:program\s*files(?:\s*\(x86\))?|programdata)(?:[\\/]\*?)?$",
     re.IGNORECASE,
 )
 
@@ -886,10 +927,23 @@ def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
                     return True
         return False
 
-    # Inspect DB CLIs for DROP TABLE/DATABASE or TRUNCATE TABLE
+    # Inspect DB CLIs for DROP TABLE/DATABASE/COLLECTION or TRUNCATE TABLE
     if exe in _DB_CLI_BINS:
         joined = " ".join(rest)
-        return bool(_DESTRUCTIVE_SQL_RE.search(joined))
+        if _DESTRUCTIVE_SQL_RE.search(joined):
+            return True
+        if exe in ("mongosh", "mongo") and _DESTRUCTIVE_MONGO_RE.search(joined):
+            return True
+        return False
+
+    # Mirror/sync commands that delete target files
+    if exe == "rsync":
+        return any(
+            a == "--delete" or a.startswith("--delete-") or a == "--remove-source-files"
+            for a in rest_low
+        )
+    if exe == "robocopy":
+        return any(a in ("/mir", "-mir", "/purge", "-purge") for a in rest_low)
 
     # Container / cluster destructive cleanup
     if exe == "docker" and rest_low:
@@ -902,6 +956,204 @@ def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
     if exe == "kubectl" and rest_low and rest_low[0] == "delete":
         return True
 
+    return False
+
+
+def _extract_delete_target_candidates(args: list[str], *, exe: str = "") -> list[str]:
+    """Extract target path arguments from a delete command (skipping flags except -Path/-LiteralPath values)."""
+    targets: list[str] = []
+    cmd_switch_bin = exe in ("del", "erase", "rd", "rmdir")
+    i = 0
+    while i < len(args):
+        tok = args[i].strip()
+        if not tok:
+            i += 1
+            continue
+        low = tok.lower()
+        # PowerShell `-Path:C:\Windows` or `-LiteralPath=C:\Windows`
+        for prefix in ("-path:", "-path=", "-literalpath:", "-literalpath="):
+            if low.startswith(prefix):
+                val = tok[len(prefix) :].strip()
+                if val:
+                    targets.append(val)
+                break
+        else:
+            if low in ("-path", "-literalpath") and i + 1 < len(args):
+                targets.append(args[i + 1].strip())
+                i += 2
+                continue
+            if tok == "--":
+                targets.extend(a.strip() for a in args[i + 1 :] if a.strip())
+                break
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if cmd_switch_bin and len(tok) == 2 and tok[0] == "/" and tok[1].lower() in ("f", "s", "q", "p", "a"):
+                i += 1
+                continue
+            targets.append(tok)
+        i += 1
+    return targets
+
+
+def _is_catastrophic_delete_target(raw_target: str) -> bool:
+    """Return True if `raw_target` points to a drive root, OS system directory, or user home root."""
+    t = raw_target.strip().strip("\"'")
+    if not t:
+        return False
+    norm_slash = t.replace("\\", "/")
+    # Collapse redundant trailing slashes except bare root `/`
+    trimmed = norm_slash.rstrip("/") if norm_slash.strip("/") else "/"
+
+    # Drive roots (`C:\`, `D:/`, `C:\*`, `/c/`, `/mnt/c/`) and POSIX root (`/`, `/*`)
+    if _WINDOWS_DRIVE_ROOT_RE.match(t) or _POSIX_DRIVE_ROOT_RE.match(norm_slash):
+        return True
+    if re.match(r"^/+\*?$", norm_slash):
+        return True
+
+    # User home / profile roots (`~`, `$HOME`, `%USERPROFILE%`, `C:\Users\<user>`, `/home/<user>`)
+    if _HOME_ENV_ROOT_RE.match(t):
+        return True
+    if _WINDOWS_USERS_ROOT_RE.match(t) or _POSIX_USERS_ROOT_RE.match(norm_slash):
+        return True
+
+    # Windows OS directories (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`)
+    if _WINDOWS_SYS_DIR_RE.match(t) or _WINDOWS_PROGRAM_ROOT_RE.match(t):
+        return True
+
+    # POSIX / macOS OS system directories
+    if trimmed.startswith("/"):
+        parts = [p for p in trimmed.split("/") if p]
+        if parts:
+            top = parts[0].lower()
+            if top in _CATASTROPHIC_POSIX_OS_ROOTS:
+                return True
+            if top in _CATASTROPHIC_POSIX_TOP_ONLY:
+                # Block `/var`, `/var/*`, `/opt`, `/opt/*`, `/srv`, `/private` roots,
+                # while allowing specific subdirs like `/var/tmp/build` to stay normal `ask`.
+                if len(parts) == 1 or (len(parts) == 2 and parts[1] == "*"):
+                    return True
+    return False
+
+
+def _strip_command_wrappers(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens):
+        raw = tokens[idx]
+        if raw == "&":
+            idx += 1
+            continue
+        if "=" in raw and not raw.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+            idx += 1
+            continue
+        exe = _norm_bin_name(raw)
+        if exe in _TRANSPARENT_PREFIX_BINS:
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-u", "-n", "-g", "-C", "--chdir", "--user") and idx < len(tokens):
+                    idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _is_catastrophic_tokens(tokens: list[str], *, depth: int = 0) -> bool:
+    if not tokens or depth > 4:
+        return False
+    cmd_tokens = _strip_command_wrappers(tokens)
+    if not cmd_tokens:
+        return False
+    exe = _norm_bin_name(cmd_tokens[0])
+    rest = cmd_tokens[1:]
+    rest_low = [t.lower() for t in rest]
+
+    # 1. Deleting catastrophic system/drive/home targets
+    if exe in _DESTRUCTIVE_DELETE_BINS:
+        for target in _extract_delete_target_candidates(rest, exe=exe):
+            if _is_catastrophic_delete_target(target):
+                return True
+        return False
+
+    # 2. Disk formatting / raw block-device wipe
+    if exe == "format" and any(re.match(r"^[A-Za-z]:$", a) for a in rest):
+        return True
+    if exe == "diskpart" and any(a == "clean" for a in rest_low):
+        return True
+    if exe in ("mkfs", "wipefs", "clear-disk", "initialize-disk") or exe.startswith("mkfs."):
+        return True
+    if exe == "dd" and any(_CATASTROPHIC_DD_DEV_RE.match(a) for a in rest):
+        return True
+
+    # 3. Critical Windows Registry hive deletion (`HKLM` / `HKCR`)
+    if exe == "reg" and rest_low and rest_low[0] == "delete":
+        if any(_CATASTROPHIC_REG_HIVE_RE.match(a) for a in rest[1:]):
+            return True
+        return False
+
+    # 4. Unwrap shell / xargs / find / fd wrappers
+    if exe in _SHELL_WRAPPER_BINS:
+        for i, arg in enumerate(rest_low):
+            if arg in ("-c", "/c", "-command", "-cmd") and i + 1 < len(rest):
+                return is_catastrophic_command(" ".join(rest[i + 1 :]), _depth=depth + 1)
+        return False
+    if exe == "xargs":
+        j = 0
+        while j < len(rest):
+            arg = rest[j]
+            if arg.startswith("-"):
+                j += 1
+                if arg in ("-I", "-L", "-n", "-P", "-d", "-E", "-s") and j < len(rest):
+                    j += 1
+                continue
+            break
+        if j < len(rest):
+            return _is_catastrophic_tokens(rest[j:], depth=depth + 1)
+        return False
+    if exe == "find":
+        for i, arg in enumerate(rest_low):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(rest):
+                if _is_catastrophic_tokens(rest[i + 1 :], depth=depth + 1):
+                    return True
+        return False
+    if exe in ("fd", "fdfind"):
+        for i, arg in enumerate(rest_low):
+            if arg in ("-x", "--exec", "-X", "--exec-batch") and i + 1 < len(rest):
+                if _is_catastrophic_tokens(rest[i + 1 :], depth=depth + 1):
+                    return True
+        return False
+
+    return False
+
+
+def is_catastrophic_command(command: str | None, *, _depth: int = 0) -> bool:
+    """Return True if `command` targets OS/drive/home roots, raw disk wipes, or HKLM/HKCR registry deletes."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if _depth > 4:
+        return False
+    if _depth == 0 and is_safe_readonly_command(command):
+        return False
+    for sub_expr in _extract_subshell_expressions(command):
+        if is_catastrophic_command(sub_expr, _depth=_depth + 1):
+            return True
+    segments = _split_command_segments(command)
+    has_diskpart = False
+    has_clean_feed = False
+    for segment in segments:
+        tokens = _tokenize_segment(segment)
+        if _is_catastrophic_tokens(tokens, depth=_depth):
+            return True
+        cmd_tokens = _strip_command_wrappers(tokens)
+        if cmd_tokens:
+            head = _norm_bin_name(cmd_tokens[0])
+            if head == "diskpart":
+                has_diskpart = True
+            elif head in ("echo", "printf", "write-output") and re.search(r"\bclean\b", segment, re.IGNORECASE):
+                has_clean_feed = True
+    if has_diskpart and has_clean_feed:
+        return True
     return False
 
 
@@ -972,6 +1224,17 @@ def evaluate_permission(
     effective_perm = default_permission_mode(mode, permission_mode)
     if effective_perm == "full-access":
         return "allow"
+    # Catastrophic hard-deny rail (applies before session grants so `allow_always` cannot bypass it):
+    # blocks drive/OS/home-root deletions, raw disk wipes, and HKLM/HKCR registry deletion.
+    if kind == "execute":
+        cmd = _extract_tool_command(tool_call)
+        if cmd and is_catastrophic_command(cmd):
+            return "deny"
+    elif kind == "delete":
+        for loc in tool_call.get("locations") or ():
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                if _is_catastrophic_delete_target(loc["path"]):
+                    return "deny"
     if grants.allows(kind):
         return "allow"
     if mode == "plan":

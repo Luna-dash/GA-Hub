@@ -2599,8 +2599,9 @@ def test_readonly_command_classifier_and_builtin_read_tools(tmp_path):
     for cmd in unsafe_cmds:
         assert proto.is_safe_readonly_command(cmd) is False, f"expected unsafe: {cmd}"
         req = {"toolCall": {"toolCallId": "c2", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
-        # Plan mode stays strictly read-only and prompts on every non-readonly command.
-        assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == "ask"
+        # Plan mode stays strictly read-only: catastrophic commands are hard-denied, other unsafe commands prompt.
+        expected = "deny" if proto.is_catastrophic_command(cmd) else "ask"
+        assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == expected
 
     # Builtin read tool tagged kind="other" is allowed in Plan mode; MCP tool tagged kind="other" still asks in Plan.
     builtin_read_other = {
@@ -2636,17 +2637,28 @@ def test_auto_mode_destructive_only_blacklist(tmp_path):
         "curl -sS https://example.com",
         "cat a.txt > out.txt",
         'python -c "print(1 + 2)"',
+        "rsync -av src/ dst/",
+        "robocopy src dst /E",
+        'git commit -m "delete old rimraf helper"',
+        'rg "robocopy /MIR" docs/',
     ]
     for cmd in allowed_cmds:
         assert proto.is_destructive_command(cmd) is False, f"unexpectedly flagged destructive: {cmd}"
+        assert proto.is_catastrophic_command(cmd) is False, f"unexpectedly flagged catastrophic: {cmd}"
         req = {"toolCall": {"toolCallId": "ok", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
         assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "allow", cmd
 
     destructive_cmds = [
         "",
         "rm -rf dist",
+        "rm -rf /home/alice/project/dist",
+        r"Remove-Item -Recurse -Force C:\Users\alice\repo\temp",
+        "rm -rf /var/tmp/build",
         "rmdir /s /q build",
         "del /q foo.py",
+        "rimraf dist",
+        "sdelete -p 1 secret.bin",
+        "del-item temp.log",
         "Remove-Item -Recurse -Force temp/a",
         "ri ./cache",
         "Clear-Content app.log",
@@ -2678,12 +2690,18 @@ def test_auto_mode_destructive_only_blacklist(tmp_path):
         "git checkout -- .",
         "git restore app.py",
         "git filter-repo --path secrets.txt",
-        "format C:",
+        "rsync -av --delete src/ dst/",
+        "rsync -a --delete-excluded src/ dst/",
+        "robocopy src dst /MIR",
+        "robocopy src dst /PURGE",
         "diskpart",
+        "dd if=in.bin of=out.bin bs=1M",
         "shutdown /s /t 0",
         r"reg delete HKCU\Software\Foo /f",
         'sqlite3 app.db "DROP TABLE runs"',
         'psql -c "TRUNCATE TABLE users"',
+        'psql -c "DROP COLLECTION events"',
+        'mongosh --eval "db.users.drop()"',
         "docker system prune -f",
         "docker rm -f web",
         "kubectl delete pod api",
@@ -2691,6 +2709,7 @@ def test_auto_mode_destructive_only_blacklist(tmp_path):
     for cmd in destructive_cmds:
         if cmd:
             assert proto.is_destructive_command(cmd) is True, f"expected destructive: {cmd}"
+            assert proto.is_catastrophic_command(cmd) is False, f"expected ask not deny: {cmd}"
         req = {"toolCall": {"toolCallId": "bad", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
         assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "ask", cmd
         assert proto.evaluate_permission("accept-edits", "full-access", req, grants, workspace) == "allow", cmd
@@ -2710,3 +2729,59 @@ def test_auto_mode_destructive_only_blacklist(tmp_path):
     assert proto.evaluate_permission("accept-edits", "full-access", mcp_delete, grants, workspace) == "allow"
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", ask_user_req, grants, workspace) == "ask"
     assert proto.evaluate_permission("accept-edits", "full-access", ask_user_req, grants, workspace) == "ask"
+
+
+def test_catastrophic_commands_hard_denied_even_with_session_grants(tmp_path):
+    """Catastrophic OS/drive/home/disk/registry wipes are hard-denied in Auto mode, even with session grants."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    grants = proto.RuntimeGrants()
+    grants.record("execute")
+    grants.record("delete")
+
+    catastrophic_cmds = [
+        r"rm -rf C:\\",
+        r"del /f /s /q D:\\",
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf /c/",
+        "rm -rf /mnt/c/",
+        "rm -rf /etc",
+        "rm -rf /usr/local",
+        "rm -rf /System",
+        "rm -rf /var/*",
+        r"Remove-Item -Recurse -Force C:\Windows",
+        r'Remove-Item -Path "C:\Program Files\*" -Recurse -Force',
+        r"Remove-Item -LiteralPath C:\ProgramData -Recurse",
+        "rm -rf ~",
+        "rm -rf ~/*",
+        "rm -rf $HOME",
+        'rm -rf "${HOME}"',
+        "Remove-Item -Recurse -Force $env:USERPROFILE",
+        "del /f /s /q %USERPROFILE%",
+        "rm -rf /home/alice",
+        "rm -rf /Users/alice/*",
+        r"rm -rf C:\Users\alice",
+        r"Remove-Item -Recurse C:\Users",
+        'bash -c "rm -rf /"',
+        'pwsh -Command "Remove-Item -Recurse -Force C:\\Windows"',
+        "format C:",
+        "echo clean | diskpart",
+        "mkfs.ext4 /dev/sda1",
+        "wipefs -a /dev/sdb",
+        "dd if=/dev/zero of=/dev/sda bs=1M",
+        r"dd if=/dev/zero of=\\.\PhysicalDrive0",
+        r"reg delete HKLM\Software\Microsoft /f",
+        r"reg delete HKEY_LOCAL_MACHINE\SYSTEM /f",
+        r"reg delete HKEY_CLASSES_ROOT\exefile /f",
+    ]
+    for cmd in catastrophic_cmds:
+        assert proto.is_catastrophic_command(cmd) is True, f"expected catastrophic: {cmd}"
+        req = {"toolCall": {"toolCallId": "cat1", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "deny", cmd
+        assert proto.evaluate_permission("accept-edits", "approval-required", req, grants, workspace) == "deny", cmd
+        assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == "deny", cmd
+
+    # Native `kind="delete"` tool targeting a catastrophic directory is also hard-denied despite session delete grant.
+    del_win = {"toolCall": {"toolCallId": "cat_del", "kind": "delete", "locations": [{"path": r"C:\Windows"}]}}
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_win, grants, workspace) == "deny"
