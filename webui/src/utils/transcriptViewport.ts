@@ -106,12 +106,21 @@ export function getFirstVisibleDomItemIndex(
   const threshold = hasLiveRects
     ? scrollerRect.top + scroller.clientTop + offsetPx
     : scroller.scrollTop + offsetPx
+  let lo = 0
+  let hi = nodes.length - 1
   let current = 0
-  nodes.forEach((node, idx) => {
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const node = nodes[mid]
     const rect = node.getBoundingClientRect?.()
     const top = hasLiveRects && rect && rect.height > 0 ? rect.top : node.offsetTop
-    if (top <= threshold) current = idx
-  })
+    if (top <= threshold) {
+      current = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
   return current
 }
 

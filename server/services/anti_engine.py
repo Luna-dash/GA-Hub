@@ -4,9 +4,11 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import closing, nullcontext
@@ -147,6 +149,10 @@ class AntiSessions:
     _local_lock = threading.RLock()
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
+    _artifact_cache_lock = threading.Lock()
+    _artifact_list_cache: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
+    _ARTIFACT_CACHE_TTL = 5.0
+    _ARTIFACT_CACHE_MAX = 256
     _EVENT_FLUSH_INTERVAL = 0.10
     _EVENT_FLUSH_BATCH_SIZE = 64
 
@@ -229,6 +235,8 @@ class AntiSessions:
                 payload_json TEXT NOT NULL,
                 PRIMARY KEY(run_id, seq)
             );
+            CREATE INDEX IF NOT EXISTS idx_runs_session_status ON runs(session_id, status);
+            CREATE INDEX IF NOT EXISTS idx_queued_prompts_session ON queued_prompts(session_id);
         """)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
         run_columns = (
@@ -537,20 +545,27 @@ class AntiSessions:
         """, params).fetchall()
         sid_filter = "AND session_id=?" if sid is not None else ""
         term_params = (*statuses, sid) if sid is not None else statuses
-        run_cols = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
-        error_col = "error" if "error" in run_cols else "NULL AS error"
-        terminal_by_sid = {
-            r["session_id"]: r
-            for r in db.execute(f"""
-                SELECT session_id, id, status, {error_col}
+        try:
+            terminal_rows = db.execute(f"""
+                SELECT session_id, id, status, error
                 FROM runs
                 WHERE rowid IN (
                     SELECT MAX(rowid) FROM runs
                     WHERE status NOT IN ({placeholders}) {sid_filter}
                     GROUP BY session_id
                 )
-            """, term_params)
-        }
+            """, term_params).fetchall()
+        except sqlite3.OperationalError:
+            terminal_rows = db.execute(f"""
+                SELECT session_id, id, status, NULL AS error
+                FROM runs
+                WHERE rowid IN (
+                    SELECT MAX(rowid) FROM runs
+                    WHERE status NOT IN ({placeholders}) {sid_filter}
+                    GROUP BY session_id
+                )
+            """, term_params).fetchall()
+        terminal_by_sid = {r["session_id"]: r for r in terminal_rows}
         out = []
         for row in rows:
             item = dict(row) | {"engine": "anti"}
@@ -582,14 +597,33 @@ class AntiSessions:
             out.append(item)
         return out
 
-    @staticmethod
-    def _list_artifacts_for_conversation(conversation_id: str) -> list[dict[str, Any]]:
+    @classmethod
+    def _invalidate_artifact_cache(cls, conversation_id: str | None) -> None:
+        if not conversation_id:
+            return
+        try:
+            cache_key = str(agy_profile.workspace_app_data_dir() / "brain" / conversation_id)
+        except Exception:
+            return
+        with cls._artifact_cache_lock:
+            cls._artifact_list_cache.pop(cache_key, None)
+
+    @classmethod
+    def _list_artifacts_for_conversation(cls, conversation_id: str) -> list[dict[str, Any]]:
         if not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
             return []
         try:
             brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conversation_id
-            if not brain_dir.is_dir() or brain_dir.is_symlink():
+            dir_st = os.lstat(brain_dir)
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
                 return []
+            dir_mtime_ns = int(getattr(dir_st, "st_mtime_ns", int(dir_st.st_mtime * 1_000_000_000)))
+            cache_key = str(brain_dir)
+            now = time.monotonic()
+            with cls._artifact_cache_lock:
+                cached = cls._artifact_list_cache.get(cache_key)
+                if cached is not None and cached[1] == dir_mtime_ns and (now - cached[0]) < cls._ARTIFACT_CACHE_TTL:
+                    return [dict(row) for row in cached[2]]
             resolved_dir = brain_dir.resolve()
             items: list[tuple[float, dict[str, Any]]] = []
             for entry in brain_dir.iterdir():
@@ -614,7 +648,14 @@ class AntiSessions:
                     },
                 ))
             items.sort(key=lambda pair: pair[0], reverse=True)
-            return [row for _, row in items[:20]]
+            result = [row for _, row in items[:20]]
+            with cls._artifact_cache_lock:
+                if len(cls._artifact_list_cache) >= cls._ARTIFACT_CACHE_MAX and cache_key not in cls._artifact_list_cache:
+                    oldest_key = next(iter(cls._artifact_list_cache), None)
+                    if oldest_key is not None:
+                        cls._artifact_list_cache.pop(oldest_key, None)
+                cls._artifact_list_cache[cache_key] = (time.monotonic(), dir_mtime_ns, result)
+            return [dict(row) for row in result]
         except OSError:
             return []
 
@@ -695,6 +736,7 @@ class AntiSessions:
                     },
                 ))
             items.sort(key=lambda pair: pair[0], reverse=True)
+            cls._invalidate_artifact_cache(conversation_id)
             return [row for _, row in items[:20]]
         except OSError:
             return []
@@ -2372,11 +2414,6 @@ class AntiSessions:
                     ).fetchone()
                     conversation = conv_row[0] if conv_row else None
                 handoff_summary = self._build_handoff_summary(db, sid)
-                if isinstance(conversation, str) and conversation:
-                    try:
-                        agy_profile.rescue_conversation_files(conversation)
-                    except Exception:
-                        log.debug("Could not rescue conversation files for %s", conversation, exc_info=True)
 
                 now = _now()
                 run = {
@@ -2453,44 +2490,50 @@ class AntiSessions:
             self._local_runs.add((self._db_key, rid))
             self._live_run_sids[(self._db_key, rid)] = sid
             self._terminal_states.pop((self._db_key, sid), None)
-            threading.Thread(
-                target=self._run_background,
-                kwargs={
-                    "sid": sid,
-                    "rid": rid,
-                    "workspace": workspace_dir,
-                    "profile_id": profile_id,
-                    "conversation": conversation,
-                    "prompt_text": cli_prompt,
-                    "model": model,
-                    "effort": effort,
-                    "mode": mode,
-                    "permission_mode": resolved_permission,
-                    "staged": staged,
-                    "staging_dirs": staging_dirs,
-                    "attachments": staged_attachments,
-                    "fallback_handoff_context": handoff_summary,
-                    "orchestrator_planner": orchestrator_planner,
-                    "orchestrator_executor": orchestrator_executor,
-                },
-                daemon=True,
-            ).start()
-            start_payload: dict[str, Any] = {
-                "session_id": sid,
-                "event_kind": "transition",
-                "title": effective_title,
-                "status": "running",
-                "run_id": rid,
-                "completed_run_id": None,
-                "outcome": None,
-                "error": None,
-                "updated_at": now,
-            }
-            if clear_finished_checklist:
-                start_payload["task_steps"] = []
-                start_payload["task_focus"] = None
-            self._publish_anti_runtime(start_payload)
-            return self._decode_run(self._raw_run(sid, rid))
+
+        if isinstance(conversation, str) and conversation:
+            try:
+                agy_profile.rescue_conversation_files(conversation)
+            except Exception:
+                log.debug("Could not rescue conversation files for %s", conversation, exc_info=True)
+        threading.Thread(
+            target=self._run_background,
+            kwargs={
+                "sid": sid,
+                "rid": rid,
+                "workspace": workspace_dir,
+                "profile_id": profile_id,
+                "conversation": conversation,
+                "prompt_text": cli_prompt,
+                "model": model,
+                "effort": effort,
+                "mode": mode,
+                "permission_mode": resolved_permission,
+                "staged": staged,
+                "staging_dirs": staging_dirs,
+                "attachments": staged_attachments,
+                "fallback_handoff_context": handoff_summary,
+                "orchestrator_planner": orchestrator_planner,
+                "orchestrator_executor": orchestrator_executor,
+            },
+            daemon=True,
+        ).start()
+        start_payload: dict[str, Any] = {
+            "session_id": sid,
+            "event_kind": "transition",
+            "title": effective_title,
+            "status": "running",
+            "run_id": rid,
+            "completed_run_id": None,
+            "outcome": None,
+            "error": None,
+            "updated_at": now,
+        }
+        if clear_finished_checklist:
+            start_payload["task_steps"] = []
+            start_payload["task_focus"] = None
+        self._publish_anti_runtime(start_payload)
+        return self._decode_run(self._raw_run(sid, rid))
 
     def _raw_run(self, sid: str, rid: str) -> sqlite3.Row:
         self.session(sid)

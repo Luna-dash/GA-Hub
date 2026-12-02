@@ -4248,9 +4248,13 @@ def _inspect_child_waiting_for_user(
     child_id: str,
     *,
     check_blocked: bool = True,
+    tail_step_hint: tuple[dict[str, Any] | None, float | None] | None = None,
 ) -> tuple[str | None, float | None]:
     """Check whether a child subagent is stalled in `WAITING_FOR_USER` on disk."""
-    last_step, last_activity_at = _read_tail_transcript_step(app_data_dir, child_id)
+    if tail_step_hint is not None:
+        last_step, last_activity_at = tail_step_hint
+    else:
+        last_step, last_activity_at = _read_tail_transcript_step(app_data_dir, child_id)
     if not check_blocked:
         return None, last_activity_at
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, Copy, ExternalLink, FileText, RefreshCw } from 'lucide-react'
 import clsx from 'clsx'
@@ -15,7 +15,7 @@ export interface AntiArtifactBarProps {
   className?: string
 }
 
-export function AntiArtifactBar({
+export const AntiArtifactBar = memo(function AntiArtifactBar({
   sessionId,
   artifacts,
   className,
@@ -191,4 +191,4 @@ export function AntiArtifactBar({
       )}
     </>
   )
-}
+})

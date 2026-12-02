@@ -650,4 +650,57 @@ describe('AntiTaskProgress SSE stability', () => {
     expect(blocked?.kind).toBe('subagent_blocked')
     expect(blocked?.title).toBe('子智能体疑似阻塞')
   })
+
+  it('deduplicates onContextChange across subsequent streaming deltas with unchanged context usage', async () => {
+    const onContextChange = vi.fn()
+    const loadEvents = vi.fn().mockResolvedValue([])
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active
+            runKey="s-ctx/r-ctx"
+            loadEvents={loadEvents}
+            streamUrl="/api/anti/sessions/s-ctx/runs/r-ctx/events/stream"
+            onEventsChanged={() => {}}
+            onContextChange={onContextChange}
+          >
+            {partial => <div data-testid="reply">{partial}</div>}
+          </AntiTaskProgress>
+        </QueryClientProvider>,
+      )
+    })
+
+    const source = FakeEventSource.instances[0]
+    act(() => {
+      source.onopen?.()
+      source.emit('context.update', { seq: 1, type: 'context.update', used: 12000, size: 1000000 })
+    })
+    await vi.waitFor(() => {
+      expect(onContextChange).toHaveBeenCalledTimes(1)
+      expect(onContextChange).toHaveBeenLastCalledWith({ used: 12000, size: 1000000 })
+    })
+
+    // Streaming text deltas should NOT re-fire onContextChange when context usage is unchanged.
+    act(() => {
+      source.emit('message.delta', { seq: 2, type: 'message.delta', text: 'chunk 1', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } })
+    })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    act(() => {
+      source.emit('message.delta', { seq: 3, type: 'message.delta', text: 'chunk 2', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } })
+    })
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="reply"]')?.textContent).toBe('chunk 1chunk 2')
+    })
+    expect(onContextChange).toHaveBeenCalledTimes(1)
+
+    // When context usage actually changes, onContextChange fires again.
+    act(() => {
+      source.emit('context.update', { seq: 4, type: 'context.update', used: 18500, size: 1000000 })
+    })
+    await vi.waitFor(() => {
+      expect(onContextChange).toHaveBeenCalledTimes(2)
+      expect(onContextChange).toHaveBeenLastCalledWith({ used: 18500, size: 1000000 })
+    })
+  })
 })

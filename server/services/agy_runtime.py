@@ -3817,29 +3817,43 @@ class AgyRuntimeManager:
                     version=version,
                     supports_steering=steering,
                 )
-            proxy_state = agy_profile.agy_proxy_status(check_reachable=True)
-            if not proxy_state["ok"]:
-                return AntiDaemonStatus(
-                    state="unavailable",
-                    detail=proxy_state["message"],
-                    agy_available=True,
-                    active_count=0,
-                    auth_state="unverified" if verify_auth else None,
-                    managed=True,
-                    version=version,
-                    supports_steering=steering,
-                )
-            active_id = agy_profile.snapshot()[0]
+        proxy_state = agy_profile.agy_proxy_status(check_reachable=True)
+        if not proxy_state["ok"]:
             return AntiDaemonStatus(
-                state="ready",
-                detail=None,
+                state="unavailable",
+                detail=proxy_state["message"],
                 agy_available=True,
-                active_count=self._active_turn_count(),
-                auth_state=self._auth_state_fast(active_id) if verify_auth else None,
+                active_count=0,
+                auth_state="unverified" if verify_auth else None,
                 managed=True,
                 version=version,
                 supports_steering=steering,
             )
+        active_id = agy_profile.snapshot()[0]
+        auth_state = self._auth_state_fast(active_id) if verify_auth else None
+        with self._lock:
+            if self._stopped_manually:
+                return AntiDaemonStatus(
+                    state="stopped",
+                    detail="Agy 运行时已手动停止",
+                    agy_available=True,
+                    active_count=0,
+                    auth_state=None,
+                    managed=True,
+                    version=version,
+                    supports_steering=steering,
+                )
+            active_count = self._active_turn_count()
+        return AntiDaemonStatus(
+            state="ready",
+            detail=None,
+            agy_available=True,
+            active_count=active_count,
+            auth_state=auth_state,
+            managed=True,
+            version=version,
+            supports_steering=steering,
+        )
 
     def panel_status(self) -> AntiDaemonStatus:
         return self.status(verify_auth=False)

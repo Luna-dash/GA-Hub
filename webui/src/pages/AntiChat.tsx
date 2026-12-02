@@ -1,10 +1,10 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState } from './AntiTaskProgress'
+import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
 import { AlertCircle, AlertTriangle, Check, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
@@ -66,7 +66,7 @@ import { resolveApiUrl } from '@/runtime/runtimeConfig'
 import { queryKeys } from '@/queries/queryKeys'
 import {
   antiApi, api, HttpError,
-  type AgyProfiles, type AntiApprovalPrompt, type AntiAttachmentRef, type AntiMode,
+  type AgyProfiles, type AntiApprovalPrompt, type AntiArtifactItem, type AntiAttachmentRef, type AntiMode,
   type AntiPermissionMode, type AntiQueuedPromptItem, type AntiQueueEnqueueSubmission,
   type AntiQueueState, type AntiRun, type AntiSession, type AntiSteerSubmission, type AntiSubmission,
 } from '@/api/client'
@@ -78,6 +78,7 @@ const isCancelledStatus = (status?: string | null) => status === 'cancelled' || 
 const sessionsKey = queryKeys.antiSessions
 type Submission = AntiSubmission
 const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
+const EMPTY_ARTIFACTS: AntiArtifactItem[] = []
 
 type AntiEffort = NonNullable<AntiSession['effort']>
 
@@ -625,22 +626,38 @@ export default function AntiChat() {
     },
   })
   const selected = sessions.data?.find(row => row.id === sid) ?? sessions.data?.[0]
-  const available = projects.data?.items.filter(item => !item.dangling) ?? []
+  const available = useMemo(() => projects.data?.items.filter(item => !item.dangling) ?? [], [projects.data?.items])
   const selectedProject = available.find(item => item.name === project)
-  const railSessions: HubSession[] = (sessions.data ?? []).map(row => ({
-    id: row.id, title: row.title, project_name: row.project, project_path: row.workspace,
-    created_at: '', updated_at: row.updated_at ?? '', llm_index: null, archive_path: null,
-  }))
-  const railRuntimes: Record<string, SessionRuntime> = Object.fromEntries(
-    (sessions.data ?? []).map(row => [row.id, antiSessionToRuntime(row)]),
+  const railSessions: HubSession[] = useMemo(
+    () => (sessions.data ?? []).map(row => ({
+      id: row.id, title: row.title, project_name: row.project, project_path: row.workspace,
+      created_at: '', updated_at: row.updated_at ?? '', llm_index: null, archive_path: null,
+    })),
+    [sessions.data],
+  )
+  const railRuntimes: Record<string, SessionRuntime> = useMemo(
+    () => Object.fromEntries(
+      (sessions.data ?? []).map(row => [row.id, antiSessionToRuntime(row)]),
+    ),
+    [sessions.data],
   )
   const hasActiveAntiRun = (daemon.status.data?.active_count ?? 0) > 0
     || Object.values(railRuntimes).some(rt => sessionActivity(rt) === 'active')
-  const openCreate = () => {
+  const openCreate = useCallback(() => {
     create.reset()
     setProject(available.some(item => item.name === selected?.project) ? selected?.project ?? null : null)
     setCreating(true)
-  }
+  }, [available, create, selected?.project])
+  const handleRailRename = useCallback(
+    (id: string, title: string) => rename.mutateAsync({ id, title }).then(() => undefined),
+    [rename],
+  )
+  const handleRailDelete = useCallback(
+    (id: string) => remove.mutateAsync(id),
+    [remove],
+  )
+  const handleOpenProfiles = useCallback(() => setProfilesOpen(true), [])
+  const handleOpenOrchestratorSettings = useCallback(() => setOrchestratorOpen(true), [])
   const closeCreate = () => { if (!create.isPending) setCreating(false) }
   const selectedProfile = profiles.data?.profiles.find(item => item.id === profiles.data?.active)
   const cachedUsage = selectedProfile?.usage
@@ -676,8 +693,8 @@ export default function AntiChat() {
     <div className="flex h-full min-h-0 min-w-0 flex-col md:flex-row">
       <SessionRail storageScope="anti" projects={projects.data?.items} sessions={railSessions}
         runtimes={railRuntimes} currentId={selected?.id ?? null} creating={create.isPending} onSelect={selectSession} onCreate={openCreate}
-        onRename={(id, title) => rename.mutateAsync({ id, title }).then(() => undefined)}
-        onDelete={id => remove.mutateAsync(id)}
+        onRename={handleRailRename}
+        onDelete={handleRailDelete}
         deleteDetail="将删除此会话及消息记录，不删除本地项目文件。" />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {daemon.state === 'stopped' && !daemon.busy && (
@@ -724,8 +741,8 @@ export default function AntiChat() {
           profileId={profiles.data?.active}
           profilesData={profiles.data}
           supportsSteering={daemon.status.data?.supports_steering}
-          onOpenProfiles={() => setProfilesOpen(true)}
-          onOpenOrchestratorSettings={() => setOrchestratorOpen(true)}
+          onOpenProfiles={handleOpenProfiles}
+          onOpenOrchestratorSettings={handleOpenOrchestratorSettings}
           onPreferencesChange={handleActivePreferencesChange} /> :
           <div className="relative flex flex-1 overflow-hidden">
             <ChatUtilityDock fileTransfer={{ canInsert: false, onInsert: () => { } }} />
@@ -801,14 +818,824 @@ const LiveRunElapsed = memo(function LiveRunElapsed({ startedMs }: { startedMs: 
   return <>已运行 {formatDuration(Math.max(0, now - startedMs))}</>
 })
 
+const AntiTurnCard = memo(function AntiTurnCard({
+  sid,
+  project,
+  run,
+  liveRun,
+  runIndex,
+  runModelLabel,
+  fontScale,
+  messageFontStyle,
+  antiFileLinkContext,
+  antiTransferContext,
+  fallbackChecklist,
+  canRetryTurn,
+  onRetryTurn,
+  onEventsChanged,
+  onTurnApprovalRequested,
+  onTurnStreamEnded,
+  onWaitStateChange,
+  onContextChange,
+  onJumpToApproval,
+}: {
+  sid: string
+  project: string
+  run: Run
+  liveRun?: Run
+  runIndex: number
+  runModelLabel: string | null
+  fontScale: number
+  messageFontStyle: CSSProperties
+  antiFileLinkContext: { sessionId: string; projectPath: string; project: string; engine: 'anti' }
+  antiTransferContext: { engine: 'anti'; sessionId: string; project: string }
+  fallbackChecklist: AntiTaskChecklistState | null
+  canRetryTurn: boolean
+  onRetryTurn: (displayRun: Run) => void
+  onEventsChanged: () => void
+  onTurnApprovalRequested: (rid: string) => void
+  onTurnStreamEnded: (rid: string) => void
+  onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
+  onContextChange?: (ctx: AntiContextWindowState | null) => void
+  onJumpToApproval: (approvalId: string) => void
+}) {
+  const displayRun = liveRun ?? run
+  const isRunActive = active(displayRun)
+  const userAttachments = useMemo(
+    () => toUserAttachments(run.id, run.attachments),
+    [run.id, run.attachments],
+  )
+  const approval: AntiApprovalPrompt | null | undefined = liveRun?.approval ?? run.approval
+  const startedMs = parseIsoMs(displayRun.started_at)
+  const finishedMs = parseIsoMs(displayRun.finished_at)
+  const userTimeLabel = formatRunTime(startedMs)
+  const assistantTimeLabel = formatRunTime(finishedMs ?? startedMs)
+  const durationNode = startedMs !== null
+    ? (isRunActive
+      ? <LiveRunElapsed startedMs={startedMs} />
+      : finishedMs !== null
+        ? `用时 ${formatDuration(Math.max(0, finishedMs - startedMs))}`
+        : null)
+    : null
+  const policyLabel = displayRun.mode === 'accept-edits'
+    ? `Edit · ${permissionLabels[displayRun.permission_mode] ?? displayRun.permission_mode}`
+    : 'Plan'
+  const usageInfo = formatRunUsage(displayRun.usage)
+  const timeAndDurationNode = (assistantTimeLabel || durationNode)
+    ? <>{assistantTimeLabel}{assistantTimeLabel && durationNode ? ' · ' : ''}{durationNode}</>
+    : null
+  const metaParts = [
+    timeAndDurationNode,
+    runModelLabel,
+    policyLabel,
+  ].filter(Boolean)
+  const isSubagentWakeup = Boolean(displayRun.operation?.startsWith('subagent_wakeup'))
+  const showUserRow = !isSubagentWakeup || Boolean(displayRun.prompt) || userAttachments.length > 0
+  const loadEvents = useCallback(
+    (signal: AbortSignal) => antiApi.runEvents<AntiEvent[]>(sid, run.id, signal),
+    [sid, run.id],
+  )
+  const handleApprovalRequested = useCallback(
+    () => onTurnApprovalRequested(run.id),
+    [onTurnApprovalRequested, run.id],
+  )
+  const handleStreamEnded = useCallback(
+    () => onTurnStreamEnded(run.id),
+    [onTurnStreamEnded, run.id],
+  )
+  const artifacts = displayRun.artifacts && displayRun.artifacts.length > 0
+    ? displayRun.artifacts
+    : EMPTY_ARTIFACTS
+
+  return (
+    <article className="space-y-2" data-anti-turn={runIndex} data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}>
+      {showUserRow && (
+        <div className="flex justify-start">
+          <div className="max-w-[80%] flex items-end gap-1.5">
+            <div className="min-w-0 flex flex-col items-start gap-2">
+              {userAttachments.length > 0 && <UserAttachments atts={userAttachments} />}
+              {displayRun.prompt && (
+                <div data-chat-box className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`} style={messageFontStyle}>
+                  <UserPromptContent content={displayRun.prompt} fontScalePercent={chatFontPercent(fontScale)} />
+                </div>
+              )}
+            </div>
+            {userTimeLabel && (
+              <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
+                {userTimeLabel}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      <div className="flex justify-start">
+        <div className={clsx('max-w-full min-w-0 flex flex-col items-start gap-1.5', isRunActive && 'w-full')}>
+          <FileLinkContext.Provider value={antiFileLinkContext}>
+            <div
+              data-chat-box
+              className={clsx(
+                isRunActive && 'w-full',
+                'group/msg min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
+                bubbleTone('assistant').surfaceClass,
+              )}
+            >
+              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none items-center justify-between gap-3 text-[11px] font-medium text-ink-muted">
+                <span className="inline-flex shrink-0 items-center gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                  Agy Agent
+                  {isSubagentWakeup && (
+                    <span
+                      data-anti-subagent-wakeup-badge
+                      className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                    >
+                      子代理自动汇总
+                    </span>
+                  )}
+                </span>
+                {!isRunActive && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
+                  <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+                    {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
+                      <button
+                        type="button"
+                        data-anti-retry-turn
+                        className="ga-btn-link inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-accent"
+                        title="使用相同输入重新发送本轮"
+                        onClick={() => onRetryTurn(displayRun)}
+                      >
+                        <RefreshCw size={11} aria-hidden="true" />
+                        <span>重试</span>
+                      </button>
+                    )}
+                    {displayRun.answer?.trim() && (
+                      <ReplyActions text={displayRun.answer} engine="anti" project={project} canSave={displayRun.status === 'success'} />
+                    )}
+                  </div>
+                )}
+              </div>
+              {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && !isCancelledStatus(displayRun.status) && (
+                <p role="status" className="mb-2 text-xs text-ink-muted">
+                  {formatRunStatusLabel(displayRun.status)}{displayRun.error ? ` · ${displayRun.error}` : ''}
+                  {displayRun.error_detail && <span className="mt-1 block text-sm text-ink">{displayRun.error_detail}</span>}
+                </p>
+              )}
+              {displayRun.fallback_notice && (
+                <p data-anti-fallback-notice role="status" className="mb-2 rounded-md border border-status-warning-line/60 bg-status-warning-soft/60 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {displayRun.fallback_notice}
+                </p>
+              )}
+              <div style={messageFontStyle}>
+                <FileTransferConclusion.Provider value={!isRunActive && displayRun.status === 'success' ? antiTransferContext : null}>
+                  <AntiTaskProgress
+                    active={isRunActive}
+                    loadEvents={loadEvents}
+                    streamUrl={isRunActive ? resolveApiUrl(`/api/anti/sessions/${sid}/runs/${run.id}/events/stream`) : undefined}
+                    runKey={`${sid}/${run.id}`}
+                    fallbackChecklist={fallbackChecklist}
+                    onEventsChanged={onEventsChanged}
+                    onApprovalRequested={handleApprovalRequested}
+                    onWaitStateChange={isRunActive ? onWaitStateChange : undefined}
+                    onContextChange={isRunActive ? onContextChange : undefined}
+                    onStreamEnded={handleStreamEnded}
+                    renderBeforeProcess={(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
+                      const persistedProgress = displayRun.progress_messages ?? []
+                      const liveTrailing = isRunActive && partial.trim() ? partial : ''
+                      const progressCount = isRunActive
+                        ? liveProgressMessages.length + (liveTrailing ? 1 : 0)
+                        : (persistedProgress.length > 0 ? persistedProgress.length : liveProgressMessages.length)
+                      const { wait, placement } = resolveBannerPlacement({
+                        isRunActive,
+                        hasApproval: Boolean(approval),
+                        runStatus: displayRun.status,
+                        liveWait,
+                        awaitingFirstActivity,
+                        hasVisibleSteps,
+                        hasProgress: progressCount > 0,
+                        hasPartial: Boolean(partial.trim()),
+                      })
+                      return placement === 'before-process'
+                        ? <AntiLiveWaitBanner wait={wait} startedMs={startedMs} className="mb-2.5" />
+                        : null
+                    }}
+                  >
+                    {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
+                      const persistedProgress = displayRun.progress_messages ?? []
+                      const liveTrailing = isRunActive && partial.trim() ? partial : ''
+                      const progressMessages = isRunActive
+                        ? (liveTrailing ? [...liveProgressMessages, liveTrailing] : liveProgressMessages)
+                        : (persistedProgress.length > 0 ? persistedProgress : liveProgressMessages)
+                      const finalAnswer = isRunActive ? '' : (displayRun.answer ?? partial)
+                      const hasProgress = progressMessages.length > 0
+                      const isSuccess = displayRun.status === 'success'
+                      const showFinal = !isRunActive && Boolean(finalAnswer.trim())
+                      const liveOutputActive = isRunActive && Boolean(liveTrailing) && !approval
+                      const { wait: bannerWait, placement } = resolveBannerPlacement({
+                        isRunActive,
+                        hasApproval: Boolean(approval),
+                        runStatus: displayRun.status,
+                        liveWait,
+                        awaitingFirstActivity,
+                        hasVisibleSteps,
+                        hasProgress,
+                        hasPartial: Boolean(partial.trim()),
+                      })
+                      return <>
+                        {hasProgress && (
+                          <section
+                            data-anti-progress-outputs
+                            aria-label="过程阶段输出"
+                            className={clsx(
+                              showFinal ? 'mb-3' : 'mb-1',
+                              'rounded-lg border border-line/65 bg-bg-soft/65 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]',
+                            )}
+                          >
+                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>过程输出</span>
+                                {liveOutputActive && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
+                                    <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                                    实时输出
+                                  </span>
+                                )}
+                              </span>
+                              <span className="tabular-nums">{progressMessages.length} 条</span>
+                            </div>
+                            <ul className="list-disc space-y-1.5 pl-4 text-ink-muted marker:text-accent/65">
+                              {progressMessages.map((msg, idx) => {
+                                const isLiveItem = isRunActive && Boolean(liveTrailing) && idx === progressMessages.length - 1
+                                return (
+                                  <li
+                                    key={idx}
+                                    data-anti-progress-live={isLiveItem ? 'true' : undefined}
+                                    className={clsx(
+                                      'anti-progress-item min-w-0',
+                                      isLiveItem && 'anti-progress-item-live',
+                                      isLiveItem && !approval && 'cursor-blink',
+                                    )}
+                                  >
+                                    <MessageContent format="markdown" content={msg} cache={!isLiveItem} />
+                                  </li>
+                                )
+                              })}
+                            </ul>
+                          </section>
+                        )}
+                        {showFinal && (
+                          <div data-anti-final-answer className="pt-0.5">
+                            {isSuccess && <FinalConclusionDivider />}
+                            <MessageContent format="markdown" content={finalAnswer} cache />
+                          </div>
+                        )}
+                        {placement === 'after-progress' && (
+                          <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} className="mt-2" />
+                        )}
+                      </>
+                    }}
+                  </AntiTaskProgress>
+                </FileTransferConclusion.Provider>
+              </div>
+              <AntiArtifactBar sessionId={sid} artifacts={artifacts} />
+              {isRunActive && approval && (
+                <div
+                  data-anti-approval-inline-hint
+                  className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/35 bg-bg-soft/75 px-3 py-2 text-xs text-ink-muted"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <ShieldAlert size={14} className="shrink-0 text-accent" aria-hidden="true" />
+                    <span className="truncate">
+                      {approval.prompt_type === 'question' ? '等待你的选择：' : '等待审批确认：'}
+                      <span className="font-medium text-ink">{approval.title}</span>
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="ga-btn-link shrink-0 text-[11px] font-medium text-accent"
+                    onClick={() => onJumpToApproval(approval.id)}
+                  >
+                    查看下方操作栏
+                  </button>
+                </div>
+              )}
+              {isCancelledStatus(displayRun.status) && (
+                <p className="mt-2 flex items-center gap-1.5 text-xs italic leading-5 text-status-warning-muted">
+                  <Square size={10} className="shrink-0 fill-current" aria-hidden="true" />
+                  <span>任务中止</span>
+                </p>
+              )}
+            </div>
+          </FileLinkContext.Provider>
+          {(metaParts.length > 0 || usageInfo) && (
+            <div className="flex select-none flex-wrap items-center gap-x-1.5 gap-y-0.5 px-0.5 text-[10px] leading-4 tabular-nums text-ink-faint">
+              {metaParts.length > 0 && (
+                <span>
+                  {metaParts.map((part, idx) => (
+                    <Fragment key={idx}>{idx > 0 ? ' · ' : null}{part}</Fragment>
+                  ))}
+                </span>
+              )}
+              {metaParts.length > 0 && usageInfo && <span aria-hidden="true">·</span>}
+              {usageInfo && (
+                <span data-anti-run-usage title={usageInfo.title} className="cursor-help">
+                  {usageInfo.text}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </article>
+  )
+})
+
+const AntiComposerBanners = memo(function AntiComposerBanners({
+  current,
+  activeApprovalId,
+  healthyWaitState,
+  lastActivityAtRef,
+  activityNotifyRef,
+  canForceStop,
+  recoveryDismissed,
+  showUncertainSendNotice,
+  isRateLimited,
+  rateLimitDismissed,
+  queryErrorMessage,
+  dismissedQueryError,
+  cancelSubagentConfirmOpen,
+  subagentCount,
+  sendPending,
+  cancelPending,
+  cancelForce,
+  resetAcpPending,
+  switchAndRetryPending,
+  fallbackProfile,
+  onConfirmStopSubagents,
+  onCancelStopSubagents,
+  onRetryUncertain,
+  onAbandonUncertain,
+  onForceCancel,
+  onForceResetAcp,
+  onDismissRecovery,
+  onSwitchAndRetry,
+  onOpenProfiles,
+  onDismissRateLimit,
+  onRetryQueries,
+  onDismissQueryError,
+}: {
+  current: Run | undefined
+  activeApprovalId: string | null
+  healthyWaitState: AntiLiveWaitState | null
+  lastActivityAtRef: MutableRefObject<number>
+  activityNotifyRef: MutableRefObject<(() => void) | null>
+  canForceStop: boolean
+  recoveryDismissed: boolean
+  showUncertainSendNotice: boolean
+  isRateLimited: boolean
+  rateLimitDismissed: boolean
+  queryErrorMessage: string | null
+  dismissedQueryError: string | null
+  cancelSubagentConfirmOpen: boolean
+  subagentCount: number
+  sendPending: boolean
+  cancelPending: boolean
+  cancelForce: boolean
+  resetAcpPending: boolean
+  switchAndRetryPending: boolean
+  fallbackProfile: ReturnType<typeof pickBestFallbackProfile>
+  onConfirmStopSubagents: () => void
+  onCancelStopSubagents: () => void
+  onRetryUncertain: () => void
+  onAbandonUncertain: () => void
+  onForceCancel: () => void
+  onForceResetAcp: () => void
+  onDismissRecovery: () => void
+  onSwitchAndRetry: (profileId: string) => void
+  onOpenProfiles: () => void
+  onDismissRateLimit: () => void
+  onRetryQueries: () => void
+  onDismissQueryError: (msg: string) => void
+}) {
+  const [silentNow, setSilentNow] = useState(Date.now)
+  useEffect(() => {
+    if (!current || activeApprovalId) return
+    setSilentNow(Date.now())
+    const timer = window.setInterval(() => setSilentNow(Date.now()), 5000)
+    return () => window.clearInterval(timer)
+  }, [current, activeApprovalId])
+  const silentSeconds = current && !activeApprovalId ? Math.max(0, Math.floor((silentNow - lastActivityAtRef.current) / 1000)) : 0
+  const silentStuckThreshold =
+    healthyWaitState || current?.status === 'queued' || current?.status === 'submitting'
+      ? 240
+      : SILENT_STUCK_SECONDS
+  const isSilentStuck = silentSeconds >= silentStuckThreshold
+  const isSilentStuckRef = useRef(isSilentStuck)
+  isSilentStuckRef.current = isSilentStuck
+  useEffect(() => {
+    activityNotifyRef.current = () => {
+      if (isSilentStuckRef.current) setSilentNow(Date.now())
+    }
+    return () => {
+      activityNotifyRef.current = null
+    }
+  }, [activityNotifyRef])
+  const showRecoveryBar = Boolean(current && (canForceStop || isSilentStuck))
+  const showRecoveryNotice = !showUncertainSendNotice && Boolean(showRecoveryBar && current && !recoveryDismissed)
+  const showRateLimitNotice = !showUncertainSendNotice && !showRecoveryNotice && Boolean(isRateLimited && !rateLimitDismissed)
+  const showQueryErrorNotice = !showUncertainSendNotice && !showRecoveryNotice && !showRateLimitNotice
+    && Boolean(queryErrorMessage && dismissedQueryError !== queryErrorMessage)
+
+  return (
+    <>
+      {cancelSubagentConfirmOpen && current ? (
+        <div
+          data-anti-cancel-subagent-confirm
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/70 bg-status-warning-soft/75 px-3 py-1.5 text-xs text-ink"
+        >
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
+            <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0">
+              当前有 {subagentCount || 1} 个子代理仍在运行，停止本轮将同时中止这些子代理，确认停止？
+            </span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="ga-btn-sm-danger"
+              onClick={onConfirmStopSubagents}
+            >
+              确认停止
+            </button>
+            <button
+              type="button"
+              className="ga-btn-sm"
+              onClick={onCancelStopSubagents}
+            >
+              继续等待
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {!(cancelSubagentConfirmOpen && current) && showUncertainSendNotice && (
+        <div
+          data-anti-uncertain-send-bar
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
+        >
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
+            <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0">无法确认请求是否已送达，重试将沿用同一请求</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="ga-btn-sm-primary"
+              disabled={sendPending}
+              onClick={onRetryUncertain}
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              className="ga-btn-link px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+              onClick={onAbandonUncertain}
+            >
+              继续编辑
+            </button>
+          </div>
+        </div>
+      )}
+      {!(cancelSubagentConfirmOpen && current) && showRecoveryNotice && current && (
+        <div
+          data-anti-force-stop-bar
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
+        >
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
+            <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0">
+              {canForceStop
+                ? '任务暂未响应停止，可强制终止（保留上下文）'
+                : `已 ${silentSeconds}s 无新输出，可能已卡住（保留上下文）`}
+            </span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="ga-btn-sm-danger"
+              disabled={cancelPending && cancelForce}
+              onClick={onForceCancel}
+            >
+              {cancelPending && cancelForce ? '强制终止中…' : '强制终止'}
+            </button>
+            <button
+              type="button"
+              className="ga-btn-link-muted px-1.5 py-0.5 text-[11px]"
+              disabled={resetAcpPending}
+              onClick={onForceResetAcp}
+            >
+              {resetAcpPending ? '重连中…' : '强制重连 ACP'}
+            </button>
+            <CloseIconButton
+              label="关闭提示"
+              title="暂时隐藏提示"
+              variant="compact"
+              iconSize={13}
+              className="rounded-md"
+              onClick={onDismissRecovery}
+            />
+          </div>
+        </div>
+      )}
+      {!(cancelSubagentConfirmOpen && current) && showRateLimitNotice && (
+        <div
+          data-anti-rate-limit-switch
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
+        >
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
+            <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0">当前账号额度受限，可切换账号继续当前上下文</span>
+          </span>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {fallbackProfile && (
+              <button
+                type="button"
+                className="ga-btn-sm-primary shrink-0"
+                disabled={switchAndRetryPending || Boolean(current)}
+                onClick={() => onSwitchAndRetry(fallbackProfile.profile.id)}
+              >
+                {switchAndRetryPending
+                  ? '切换重试中…'
+                  : `一键切换到「${fallbackProfile.profile.name}」${typeof fallbackProfile.pct === 'number' ? `（剩余 ${fallbackProfile.pct}%）` : ''}并重试`}
+              </button>
+            )}
+            <button type="button" className="ga-btn-warning-sm shrink-0" onClick={onOpenProfiles}>
+              切换可用账号
+            </button>
+            <CloseIconButton
+              label="关闭提示"
+              title="关闭提示"
+              variant="compact"
+              iconSize={13}
+              className="rounded-md"
+              onClick={onDismissRateLimit}
+            />
+          </div>
+        </div>
+      )}
+      {!(cancelSubagentConfirmOpen && current) && showQueryErrorNotice && queryErrorMessage && (
+        <div
+          data-anti-query-error-bar
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-t-xl border-b border-status-danger-line/55 bg-status-danger-soft/50 px-3 py-1.5 text-xs text-status-danger"
+        >
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+            <AlertCircle size={14} className="shrink-0" aria-hidden="true" />
+            <span className="min-w-0 truncate" title={queryErrorMessage}>{queryErrorMessage}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="ga-btn-sm"
+              onClick={onRetryQueries}
+            >
+              重试
+            </button>
+            <CloseIconButton
+              label="关闭提示"
+              title="关闭提示"
+              variant="compact"
+              iconSize={13}
+              className="rounded-md"
+              onClick={() => onDismissQueryError(queryErrorMessage)}
+            />
+          </div>
+        </div>
+      )}
+    </>
+  )
+})
+
+function AntiComposerInput({
+  draftKey,
+  effectiveProfileId,
+  hasConversation,
+  composerWrapRef,
+  hasCurrent,
+  hasPending,
+  isActiveQuestion,
+  activeApprovalId,
+  canNativeSteer,
+  historyIsSuccess,
+  sendIsPending,
+  sendIsError,
+  replyingQuestion,
+  approveIsPending,
+  steerIsPending,
+  enqueueIsPending,
+  hasLiveSubagents,
+  canForceStop,
+  composerStopActive,
+  composerStopState,
+  isStoppingPending,
+  pendingCancelling,
+  cancelIsPending,
+  cancelForce,
+  submitAccessory,
+  onSubmit,
+  onReplyToQuestion,
+  onQueueCurrentInput,
+  onSteerCurrentInput,
+  onStop,
+}: {
+  draftKey: string
+  effectiveProfileId: string
+  hasConversation: boolean
+  composerWrapRef: RefObject<HTMLDivElement>
+  hasCurrent: boolean
+  hasPending: boolean
+  isActiveQuestion: boolean
+  activeApprovalId: string | null
+  canNativeSteer: boolean
+  historyIsSuccess: boolean
+  sendIsPending: boolean
+  sendIsError: boolean
+  replyingQuestion: boolean
+  approveIsPending: boolean
+  steerIsPending: boolean
+  enqueueIsPending: boolean
+  hasLiveSubagents: boolean
+  canForceStop: boolean
+  composerStopActive: boolean
+  composerStopState: 'idle' | 'stopping' | 'force'
+  isStoppingPending: boolean
+  pendingCancelling: boolean
+  cancelIsPending: boolean
+  cancelForce: boolean
+  submitAccessory: ReactNode
+  onSubmit: () => void
+  onReplyToQuestion: () => void
+  onQueueCurrentInput: () => void
+  onSteerCurrentInput: () => void
+  onStop: () => void
+}) {
+  const prompt = useDraftStore(state => state.texts[draftKey] ?? '')
+  const attachments = useDraftStore(state => state.attachments[draftKey] ?? EMPTY_ATTACHMENTS)
+  const setPrompt = useCallback((value: string) => useDraftStore.getState().setText(draftKey, value), [draftKey])
+  const setAttachments = useCallback((value: PasteAttachment[]) => useDraftStore.getState().setAttachments(draftKey, value), [draftKey])
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0)
+  const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null)
+
+  const slashMatch = /^\/(\S*)$/.exec(prompt.trimStart())
+  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : ''
+  const showSlashMenu = !hasPending && Boolean(slashMatch) && dismissedSlashText !== prompt
+  const commands = useQuery({
+    queryKey: ['anti-commands', effectiveProfileId],
+    enabled: Boolean(effectiveProfileId && (showSlashMenu || hasConversation)),
+    queryFn: ({ signal }) => antiApi.commands(signal),
+    staleTime: 60_000,
+    retry: false,
+  })
+  const { refetch: refetchCommands } = commands
+  const prevShowSlashRef = useRef(false)
+  useEffect(() => {
+    const openedNow = showSlashMenu && !prevShowSlashRef.current
+    prevShowSlashRef.current = showSlashMenu
+    if (openedNow && effectiveProfileId && commands.dataUpdatedAt > 0) {
+      void refetchCommands()
+    }
+  }, [showSlashMenu, effectiveProfileId, commands.dataUpdatedAt, refetchCommands])
+  const rawCommands = commands.data?.items ?? DEFAULT_ANTI_COMMANDS
+  const {
+    items: filteredCommands,
+    hiddenCount: hiddenCommandCount,
+    totalAvailable: availableCommandCount,
+  } = useMemo(
+    () => filterAntiSlashCommands(rawCommands, slashQuery),
+    [rawCommands, slashQuery],
+  )
+  const safeSlashActiveIndex = filteredCommands.length > 0
+    ? Math.max(0, Math.min(slashActiveIndex, filteredCommands.length - 1))
+    : 0
+
+  useEffect(() => {
+    setSlashActiveIndex(0)
+  }, [prompt])
+
+  const applySlashCommand = (cmdName: string) => {
+    setPrompt(`/${cmdName} `)
+    setDismissedSlashText(null)
+    requestAnimationFrame(() => composerWrapRef.current?.querySelector('textarea')?.focus())
+  }
+
+  return (
+    <ImagePasteInput
+      key={draftKey}
+      text={prompt}
+      onText={(value) => {
+        setDismissedSlashText(null)
+        setPrompt(value)
+      }}
+      attachments={attachments}
+      onAttachments={setAttachments}
+      inputLabel="发给 Agy"
+      placeholder={isActiveQuestion
+        ? (hasCurrent
+          ? '可点击上方选项，或直接在此输入自定义回答（Enter 跳过选项并发送给 Agy）…'
+          : '可点击上方选项，或直接在此输入自定义回答发送给 Agy…')
+        : (hasCurrent
+          ? (activeApprovalId
+            ? '当前任务正在等待上方审批确认；可提前输入下一条消息加入排队…'
+            : canNativeSteer
+              ? '任务运行中：Enter 加入排队，Ctrl+Enter 插话纠偏…'
+              : '任务运行中，输入内容后按 Enter 加入排队，本轮结束后自动发送…')
+          : '发给 Agy，输入 / 查看原生命令，可粘贴/拖放图片或文件…')}
+      readOnly={hasPending}
+      maxLength={24000}
+      onSubmit={onSubmit}
+      submitDisabled={hasCurrent || sendIsPending || replyingQuestion || !historyIsSuccess}
+      activeSubmit={hasCurrent && !hasPending ? (
+        isActiveQuestion
+          ? {
+            label: '自定义回复',
+            title: '跳过上方选项，将当前输入作为自定义回答发送给 Agy',
+            icon: 'send',
+            disabled: replyingQuestion || approveIsPending || steerIsPending || enqueueIsPending || sendIsPending || !historyIsSuccess,
+            onSubmit: onReplyToQuestion,
+          }
+          : {
+            label: '加入排队',
+            title: canNativeSteer
+              ? '加入待发队列（Enter 加入排队 · Ctrl+Enter 插话纠偏）'
+              : '加入排队，本轮结束后自动发送',
+            icon: 'queue',
+            disabled: enqueueIsPending || sendIsPending || !historyIsSuccess,
+            onSubmit: onQueueCurrentInput,
+            ...(canNativeSteer ? {
+              secondary: {
+                disabled: steerIsPending || sendIsPending || !historyIsSuccess,
+                onSubmit: onSteerCurrentInput,
+              },
+            } : {}),
+          }
+      ) : undefined}
+      slashAutocomplete={{
+        open: showSlashMenu,
+        ariaLabel: 'Agy 原生命令',
+        items: filteredCommands.map(cmd => ({
+          name: cmd.name,
+          displayName: `/${cmd.name}`,
+          hint: cmd.hint,
+          description: cmd.description,
+        })),
+        emptyMessage: availableCommandCount === 0
+          ? '当前没有可用的原生命令，按 Esc 关闭'
+          : `未找到匹配 /${slashQuery} 的原生命令，按 Esc 关闭或继续输入`,
+        footerHint: hiddenCommandCount > 0
+          ? `已折叠 ${hiddenCommandCount} 个低频命令，继续输入关键词可搜索`
+          : undefined,
+        itemCount: filteredCommands.length,
+        activeIndex: safeSlashActiveIndex,
+        onActiveIndexChange: setSlashActiveIndex,
+        onSelectIndex: (idx) => {
+          const clamped = filteredCommands.length > 0 ? Math.max(0, Math.min(idx, filteredCommands.length - 1)) : -1
+          const picked = clamped >= 0 ? filteredCommands[clamped] : undefined
+          if (picked) applySlashCommand(picked.name)
+        },
+        onClose: () => {
+          setDismissedSlashText(prompt)
+        },
+      }}
+      submitAccessory={submitAccessory}
+      submitLabel={hasPending && sendIsError ? '查询或重试同一请求' : '发送'}
+      stopActive={composerStopActive}
+      stopState={composerStopState}
+      stopDisabled={isStoppingPending
+        ? pendingCancelling
+        : (cancelIsPending && (!canForceStop || cancelForce))}
+      stopTitle={canForceStop
+        ? '强制终止当前任务并重置 ACP 进程'
+        : (composerStopState === 'stopping'
+          ? '正在停止当前任务…'
+          : (isStoppingPending
+            ? '取消本次发送'
+            : (hasLiveSubagents
+              ? '停止当前任务（将同时中止运行中的子代理）'
+              : '停止当前会话任务')))}
+      onStop={onStop}
+    />
+  )
+}
+
 function Conversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings, onPreferencesChange }: {
   session: Session; headerActions: HTMLDivElement | null; profileId?: string; profilesData?: AgyProfiles; supportsSteering?: boolean | null; onOpenProfiles: () => void; onOpenOrchestratorSettings: () => void; onPreferencesChange?: (next: { sid: string; familyKey: string; preferences: SessionPreferenceSnapshot }) => void
 }) {
   const { id: sid, project, workspace } = session
   const cache = useQueryClient()
   const draftKey = `antiChat:${sid}`
-  const prompt = useDraftStore(state => state.texts[draftKey] ?? '')
-  const attachments = useDraftStore(state => state.attachments[draftKey] ?? EMPTY_ATTACHMENTS)
+  const transferCount = useDraftStore(
+    state => (state.attachments[draftKey] ?? EMPTY_ATTACHMENTS).filter(item => item.file_id.startsWith(TRANSFER_PREFIX)).length,
+  )
   const setPrompt = useCallback((value: string) => useDraftStore.getState().setText(draftKey, value), [draftKey])
   const setAttachments = useCallback((value: PasteAttachment[]) => useDraftStore.getState().setAttachments(draftKey, value), [draftKey])
   const [pending, setPending] = useState<Submission>()
@@ -824,8 +1651,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
   const [forceStopEligible, setForceStopEligible] = useState(false)
   const [healthyWaitState, setHealthyWaitState] = useState<AntiLiveWaitState | null>(null)
-  const [lastActivityAt, setLastActivityAt] = useState(() => Date.now())
-  const lastActivityAtRef = useRef(lastActivityAt)
+  const lastActivityAtRef = useRef(Date.now())
+  const activityNotifyRef = useRef<(() => void) | null>(null)
   const prevActiveRunIdRef = useRef<string | null | undefined>(undefined)
   const initialPrefs = useMemo(() => deriveInitialSessionPreferences(session), [session.id])
   const [familyKey, setFamilyKey] = usePageState(`antiChat.session.${sid}.modelFamily`, initialPrefs.familyKey)
@@ -874,8 +1701,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       effort: serverEffort,
     }
   }, [sid, session.mode, session.permission_mode, session.model, session.effort, setMode, setPermissionMode, setFamilyKey, setEffort])
-  const [slashActiveIndex, setSlashActiveIndex] = useState(0)
-  const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null)
   const [policyOpen, setPolicyOpen] = useState(false)
   const [contextOpen, setContextOpen] = useState(false)
   const policyAnchorRef = useRef<HTMLDivElement>(null)
@@ -937,10 +1762,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       window.removeEventListener(UI_SETTINGS_HYDRATED_EVENT, syncHydrated)
     }
   }, [])
-  const messageFontStyle = {
+  const messageFontStyle = useMemo(() => ({
     fontSize: `${chatFontPercent(fontScale)}%`,
     '--chat-scale': chatFontPercent(fontScale) / 100,
-  } as CSSProperties
+  }) as CSSProperties, [fontScale])
   const transcript = useRef<HTMLDivElement>(null)
   const utilityRailRef = useRef<HTMLElement>(null)
   const models = useQuery({
@@ -1237,7 +2062,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   useEffect(() => {
     const now = Date.now()
     lastActivityAtRef.current = now
-    setLastActivityAt(now)
+    activityNotifyRef.current?.()
     setRecoveryDismissed(false)
     if (!activeRunId) {
       setStoppingRunId(null)
@@ -1353,49 +2178,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       resetAcp.reset()
     },
   })
-  const slashMatch = /^\/(\S*)$/.exec(prompt.trimStart())
-  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : ''
-  const showSlashMenu = !pending && Boolean(slashMatch) && dismissedSlashText !== prompt
-  const commands = useQuery({
-    queryKey: ['anti-commands', effectiveProfileId],
-    enabled: Boolean(effectiveProfileId && (showSlashMenu || session.has_conversation)),
-    queryFn: ({ signal }) => antiApi.commands(signal),
-    staleTime: 60_000,
-    retry: false,
-  })
-  const { refetch: refetchCommands } = commands
-  const prevShowSlashRef = useRef(false)
-  useEffect(() => {
-    const openedNow = showSlashMenu && !prevShowSlashRef.current
-    prevShowSlashRef.current = showSlashMenu
-    // Refetch once only on false -> true opening transition when already fetched previously,
-    // avoiding duplicate fetches on initial mount while staying fresh on reopen.
-    if (openedNow && effectiveProfileId && commands.dataUpdatedAt > 0) {
-      void refetchCommands()
-    }
-  }, [showSlashMenu, effectiveProfileId, commands.dataUpdatedAt, refetchCommands])
-  const rawCommands = commands.data?.items ?? DEFAULT_ANTI_COMMANDS
-  const {
-    items: filteredCommands,
-    hiddenCount: hiddenCommandCount,
-    totalAvailable: availableCommandCount,
-  } = useMemo(
-    () => filterAntiSlashCommands(rawCommands, slashQuery),
-    [rawCommands, slashQuery],
-  )
-  const safeSlashActiveIndex = filteredCommands.length > 0
-    ? Math.max(0, Math.min(slashActiveIndex, filteredCommands.length - 1))
-    : 0
-
-  useEffect(() => {
-    setSlashActiveIndex(0)
-  }, [prompt])
-
-  const applySlashCommand = (cmdName: string) => {
-    setPrompt(`/${cmdName} `)
-    setDismissedSlashText(null)
-    requestAnimationFrame(() => composerWrapRef.current?.querySelector('textarea')?.focus())
-  }
 
   const runs = history.data ?? []
   const turnItemIndexes = useMemo(() => runs.map((_, index) => index), [runs.length])
@@ -1459,7 +2241,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     const now = Date.now()
     if (now - lastActivityAtRef.current >= 1000) {
       lastActivityAtRef.current = now
-      setLastActivityAt(now)
+      activityNotifyRef.current?.()
     }
     pinScrollToBottom()
   }, [pinScrollToBottom])
@@ -1500,23 +2282,8 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   useEffect(() => {
     setApprovalCollapsed(false)
   }, [activeApprovalId])
-  const [silentNow, setSilentNow] = useState(Date.now)
-  useEffect(() => {
-    if (!current || activeApprovalId) return
-    setSilentNow(Date.now())
-    const timer = window.setInterval(() => setSilentNow(Date.now()), 5000)
-    return () => window.clearInterval(timer)
-  }, [current, activeApprovalId])
-  const silentSeconds = current && !activeApprovalId ? Math.max(0, Math.floor((silentNow - lastActivityAt) / 1000)) : 0
-  const silentStuckThreshold =
-    healthyWaitState || current?.status === 'queued' || current?.status === 'submitting'
-      ? 240
-      : SILENT_STUCK_SECONDS
-  const isSilentStuck = silentSeconds >= silentStuckThreshold
   const canForceStop = Boolean(current && forceStopEligible && stoppingRunId === current.id)
-  const showRecoveryBar = Boolean(current && (canForceStop || isSilentStuck))
   const canNativeSteer = Boolean(current && supportsSteering !== false && !canForceStop && !activeApprovalId)
-  const transferCount = attachments.filter(item => item.file_id.startsWith(TRANSFER_PREFIX)).length
   const createSubmission = useCallback((rawPrompt: string, itemAttachments: PasteAttachment[]): Submission => {
     const effectivePermission = mode === 'plan' ? 'approval-required' : permissionMode
     return {
@@ -1632,13 +2399,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const fallbackProfile = isRateLimited ? pickBestFallbackProfile(profilesData, effectiveProfileId) : null
   const grants = session.grants ?? []
   const submit = () => {
-    const trimmedPrompt = prompt.trim()
-    if (current || send.isPending || replyingQuestion || !history.isSuccess || (!trimmedPrompt && !attachments.length)) return
+    const draftState = useDraftStore.getState()
+    const currentPrompt = draftState.texts[draftKey] ?? ''
+    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    const trimmedPrompt = currentPrompt.trim()
+    if (current || send.isPending || replyingQuestion || !history.isSuccess || (!trimmedPrompt && !currentAttachments.length)) return
     if (isActiveQuestion) {
       void replyToQuestionFromComposer()
       return
     }
-    const body = pending ?? createSubmission(prompt, attachments)
+    const body = pending ?? createSubmission(currentPrompt, currentAttachments)
     pendingCancelRequestedRef.current = false
     setPendingCancelling(false)
     setRateLimitDismissed(false)
@@ -1799,23 +2569,29 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   })
   const queueCurrentInput = () => {
     if (!current || enqueue.isPending || send.isPending || !history.isSuccess) return
-    const trimmed = prompt.trim()
-    if (!trimmed && !attachments.length) return
+    const draftState = useDraftStore.getState()
+    const currentPrompt = draftState.texts[draftKey] ?? ''
+    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    const trimmed = currentPrompt.trim()
+    if (!trimmed && !currentAttachments.length) return
     enqueue.mutate({
-      payload: buildQueuePayload(prompt, attachments),
-      rawPrompt: prompt,
-      rawAttachments: attachments,
+      payload: buildQueuePayload(currentPrompt, currentAttachments),
+      rawPrompt: currentPrompt,
+      rawAttachments: currentAttachments,
     })
   }
   const steerCurrentInput = () => {
     if (!current || !canNativeSteer || steer.isPending || send.isPending || !history.isSuccess) return
-    const trimmed = prompt.trim()
-    if (!trimmed && !attachments.length) return
+    const draftState = useDraftStore.getState()
+    const currentPrompt = draftState.texts[draftKey] ?? ''
+    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    const trimmed = currentPrompt.trim()
+    if (!trimmed && !currentAttachments.length) return
     steer.mutate({
       rid: current.id,
-      body: buildRunInputs(prompt, attachments),
-      rawPrompt: prompt,
-      rawAttachments: attachments,
+      body: buildRunInputs(currentPrompt, currentAttachments),
+      rawPrompt: currentPrompt,
+      rawAttachments: currentAttachments,
     })
   }
   const replyToQuestionFromComposer = async () => {
@@ -1829,10 +2605,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       || send.isPending
       || !history.isSuccess
     ) return
-    const trimmed = prompt.trim()
-    if (!trimmed && !attachments.length) return
-    const rawPrompt = prompt
-    const rawAttachments = attachments
+    const draftState = useDraftStore.getState()
+    const rawPrompt = draftState.texts[draftKey] ?? ''
+    const rawAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    const trimmed = rawPrompt.trim()
+    if (!trimmed && !rawAttachments.length) return
     const targetApprovalId = activeApproval.id
     const targetRunId = current?.id ?? null
     setReplyingQuestion(true)
@@ -1893,11 +2670,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   }
   const applyEditQueuedItem = async (item: AntiQueuedPromptItem, stashCurrentDraft: boolean) => {
     if (enqueue.isPending || removeQueued.isPending) return
-    if (stashCurrentDraft && (prompt.trim() || attachments.length > 0)) {
+    const draftState = useDraftStore.getState()
+    const currentPrompt = draftState.texts[draftKey] ?? ''
+    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    if (stashCurrentDraft && (currentPrompt.trim() || currentAttachments.length > 0)) {
       await enqueue.mutateAsync({
-        payload: buildQueuePayload(prompt, attachments),
-        rawPrompt: prompt,
-        rawAttachments: attachments,
+        payload: buildQueuePayload(currentPrompt, currentAttachments),
+        rawPrompt: currentPrompt,
+        rawAttachments: currentAttachments,
         silent: true,
       })
     }
@@ -1920,7 +2700,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     requestAnimationFrame(() => composerWrapRef.current?.querySelector('textarea')?.focus())
   }
   const handleEditQueuedItem = (item: AntiQueuedPromptItem) => {
-    if (prompt.trim() || attachments.length > 0) {
+    const draftState = useDraftStore.getState()
+    const currentPrompt = draftState.texts[draftKey] ?? ''
+    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    if (currentPrompt.trim() || currentAttachments.length > 0) {
       setPendingEditItem(item)
     } else {
       void applyEditQueuedItem(item, false).catch(() => undefined)
@@ -1935,10 +2718,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const queryError = history.error ?? live.error ?? null
   const queryErrorMessage = queryError ? extractErrorMessage(queryError, '状态同步失败') : null
   const showUncertainSendNotice = Boolean(pending && send.isError && !current)
-  const showRecoveryNotice = !showUncertainSendNotice && Boolean(showRecoveryBar && current && !recoveryDismissed)
-  const showRateLimitNotice = !showUncertainSendNotice && !showRecoveryNotice && Boolean(isRateLimited && !rateLimitDismissed)
-  const showQueryErrorNotice = !showUncertainSendNotice && !showRecoveryNotice && !showRateLimitNotice
-    && Boolean(queryErrorMessage && dismissedQueryError !== queryErrorMessage)
   const isStoppingPending = Boolean(pending && send.isPending && !current)
   const composerStopActive = Boolean(current) || isStoppingPending
   const composerStopState: 'idle' | 'stopping' | 'force' = canForceStop
@@ -1954,6 +2733,59 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     () => ({ engine: 'anti' as const, sessionId: sid, project }),
     [sid, project],
   )
+  const modelDisplayById = useMemo(
+    () => new Map((models.data?.items ?? []).map(item => [item.id, item.display_name])),
+    [models.data?.items],
+  )
+  const lastRunFallbackChecklist = useMemo<AntiTaskChecklistState | null>(
+    () => ((session.task_steps?.length ?? 0) > 0
+      ? { steps: session.task_steps!, focus: session.task_focus ?? null }
+      : null),
+    [session.task_steps, session.task_focus],
+  )
+  const canRetryTurn = Boolean(!current && !pending && !send.isPending)
+  const handleRetryTurn = useCallback((displayRun: Run) => {
+    const base = createSubmission(
+      displayRun.prompt,
+      toUserAttachments(displayRun.id, displayRun.attachments),
+    )
+    const body: Submission = {
+      ...base,
+      ...(Array.isArray(displayRun.references) && displayRun.references.length > 0
+        ? { references: displayRun.references }
+        : {}),
+    }
+    pendingCancelRequestedRef.current = false
+    setPendingCancelling(false)
+    setRateLimitDismissed(false)
+    send.reset()
+    cancel.reset()
+    resetAcp.reset()
+    followTail()
+    setPending(body)
+    send.mutate(body)
+  }, [cancel, createSubmission, followTail, resetAcp, send])
+  const handleTurnApprovalRequested = useCallback((rid: string) => {
+    void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
+  }, [cache, sid])
+  const handleTurnStreamEnded = useCallback((rid: string) => {
+    void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
+    void cache.invalidateQueries({ queryKey: ['anti-runs', sid] })
+    void cache.invalidateQueries({ queryKey: ['anti-queue', sid] })
+    void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
+    void cache.invalidateQueries({ queryKey: ['anti-stats'] })
+    void cache.invalidateQueries({ queryKey: ['anti-quota'] })
+    void cache.invalidateQueries({ queryKey: queryKeys.tokenStats })
+  }, [cache, sid])
+  const pendingApprovalsRef = useRef(pendingApprovals)
+  pendingApprovalsRef.current = pendingApprovals
+  const handleJumpToApproval = useCallback((approvalId: string) => {
+    const idx = pendingApprovalsRef.current.findIndex(item => item.id === approvalId)
+    if (idx >= 0) setApprovalQueueIndex(idx)
+    setApprovalCollapsed(false)
+    setFocusApprovalNonce(n => n + 1)
+    requestAnimationFrame(() => approvalDockRef.current?.focus())
+  }, [])
   return <>
     {headerActions && createPortal(<>
       <AntiModelSelector
@@ -2033,311 +2865,37 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         </div>}
         <div className="space-y-3">
           {history.data?.map((run, runIndex) => {
-            const userAttachments = toUserAttachments(run.id, run.attachments)
             const liveRun = current?.id === run.id ? live.data : undefined
             const displayRun = liveRun ?? run
-            const isRunActive = active(displayRun)
-            const approval: AntiApprovalPrompt | null | undefined = liveRun?.approval ?? run.approval
-            const startedMs = parseIsoMs(displayRun.started_at)
-            const finishedMs = parseIsoMs(displayRun.finished_at)
-            const userTimeLabel = formatRunTime(startedMs)
-            const assistantTimeLabel = formatRunTime(finishedMs ?? startedMs)
-            const durationNode = startedMs !== null
-              ? (isRunActive
-                ? <LiveRunElapsed startedMs={startedMs} />
-                : finishedMs !== null
-                  ? `用时 ${formatDuration(Math.max(0, finishedMs - startedMs))}`
-                  : null)
-              : null
-            const policyLabel = displayRun.mode === 'accept-edits'
-              ? `Edit · ${permissionLabels[displayRun.permission_mode] ?? displayRun.permission_mode}`
-              : 'Plan'
             const rawRunModel = displayRun.effective_model || displayRun.model
             const runModelLabel = rawRunModel
-              ? (models.data?.items.find(item => item.id === rawRunModel)?.display_name ?? rawRunModel)
+              ? (modelDisplayById.get(rawRunModel) ?? rawRunModel)
               : null
-            const usageInfo = formatRunUsage(displayRun.usage)
-            const timeAndDurationNode = (assistantTimeLabel || durationNode)
-              ? <>{assistantTimeLabel}{assistantTimeLabel && durationNode ? ' · ' : ''}{durationNode}</>
-              : null
-            const metaParts = [
-              timeAndDurationNode,
-              runModelLabel,
-              policyLabel,
-            ].filter(Boolean)
-            const isSubagentWakeup = Boolean(displayRun.operation?.startsWith('subagent_wakeup'))
-            const showUserRow = !isSubagentWakeup || Boolean(displayRun.prompt) || userAttachments.length > 0
             const isLastRun = runIndex === (history.data?.length ?? 0) - 1
-            return <article className="space-y-2" key={run.id} data-anti-turn={runIndex} data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}>
-              {showUserRow && (
-                <div className="flex justify-start">
-                  <div className="max-w-[80%] flex items-end gap-1.5">
-                    <div className="min-w-0 flex flex-col items-start gap-2">
-                      {userAttachments.length > 0 && <UserAttachments atts={userAttachments} />}
-                      {displayRun.prompt && (
-                        <div data-chat-box className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`} style={messageFontStyle}>
-                          <UserPromptContent content={displayRun.prompt} fontScalePercent={chatFontPercent(fontScale)} />
-                        </div>
-                      )}
-                    </div>
-                    {userTimeLabel && (
-                      <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
-                        {userTimeLabel}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
-              <div className="flex justify-start">
-                <div className={clsx('max-w-full min-w-0 flex flex-col items-start gap-1.5', isRunActive && 'w-full')}>
-                  <FileLinkContext.Provider value={antiFileLinkContext}>
-                    <div
-                      data-chat-box
-                      className={clsx(
-                        isRunActive && 'w-full',
-                        'group/msg min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
-                        bubbleTone('assistant').surfaceClass,
-                      )}
-                    >
-                      <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none items-center justify-between gap-3 text-[11px] font-medium text-ink-muted">
-                        <span className="inline-flex shrink-0 items-center gap-2">
-                          <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-                          Agy Agent
-                          {isSubagentWakeup && (
-                            <span
-                              data-anti-subagent-wakeup-badge
-                              className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
-                            >
-                              子代理自动汇总
-                            </span>
-                          )}
-                        </span>
-                        {!isRunActive && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && !current && !pending && !send.isPending)) && (
-                          <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                            {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && !current && !pending && !send.isPending && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
-                              <button
-                                type="button"
-                                data-anti-retry-turn
-                                className="ga-btn-link inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-accent"
-                                title="使用相同输入重新发送本轮"
-                                onClick={() => {
-                                  const base = createSubmission(
-                                    displayRun.prompt,
-                                    toUserAttachments(displayRun.id, displayRun.attachments),
-                                  )
-                                  const body: Submission = {
-                                    ...base,
-                                    ...(Array.isArray(displayRun.references) && displayRun.references.length > 0
-                                      ? { references: displayRun.references }
-                                      : {}),
-                                  }
-                                  pendingCancelRequestedRef.current = false
-                                  setPendingCancelling(false)
-                                  setRateLimitDismissed(false)
-                                  send.reset()
-                                  cancel.reset()
-                                  resetAcp.reset()
-                                  followTail()
-                                  setPending(body)
-                                  send.mutate(body)
-                                }}
-                              >
-                                <RefreshCw size={11} aria-hidden="true" />
-                                <span>重试</span>
-                              </button>
-                            )}
-                            {displayRun.answer?.trim() && (
-                              <ReplyActions text={displayRun.answer} engine="anti" project={project} canSave={displayRun.status === 'success'} />
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && !isCancelledStatus(displayRun.status) && (
-                        <p role="status" className="mb-2 text-xs text-ink-muted">
-                          {formatRunStatusLabel(displayRun.status)}{displayRun.error ? ` · ${displayRun.error}` : ''}
-                          {displayRun.error_detail && <span className="mt-1 block text-sm text-ink">{displayRun.error_detail}</span>}
-                        </p>
-                      )}
-                      {displayRun.fallback_notice && (
-                        <p data-anti-fallback-notice role="status" className="mb-2 rounded-md border border-status-warning-line/60 bg-status-warning-soft/60 px-2.5 py-1.5 text-[11px] text-status-warning">
-                          {displayRun.fallback_notice}
-                        </p>
-                      )}
-                      <div style={messageFontStyle}>
-                        <FileTransferConclusion.Provider value={!isRunActive && displayRun.status === 'success' ? antiTransferContext : null}>
-                          <AntiTaskProgress
-                            active={isRunActive}
-                            loadEvents={signal => antiApi.runEvents<AntiEvent[]>(sid, run.id, signal)}
-                            streamUrl={isRunActive ? resolveApiUrl(`/api/anti/sessions/${sid}/runs/${run.id}/events/stream`) : undefined}
-                            runKey={`${sid}/${run.id}`}
-                            fallbackChecklist={isLastRun && (session.task_steps?.length ?? 0) > 0 ? { steps: session.task_steps!, focus: session.task_focus ?? null } : null}
-                            onEventsChanged={handleEventsChanged}
-                            onApprovalRequested={() => { void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] }) }}
-                            onWaitStateChange={isRunActive ? setHealthyWaitState : undefined}
-                            onContextChange={isRunActive ? setLiveContext : undefined}
-                              onStreamEnded={() => {
-                              void cache.invalidateQueries({ queryKey: ['anti-live', sid, run.id] })
-                              void cache.invalidateQueries({ queryKey: key })
-                              void cache.invalidateQueries({ queryKey: queueKey })
-                              void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
-                              void cache.invalidateQueries({ queryKey: ['anti-stats'] })
-                              void cache.invalidateQueries({ queryKey: ['anti-quota'] })
-                              void cache.invalidateQueries({ queryKey: queryKeys.tokenStats })
-                            }}
-                            renderBeforeProcess={(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
-                              const persistedProgress = displayRun.progress_messages ?? []
-                              const liveTrailing = isRunActive && partial.trim() ? partial : ''
-                              const progressCount = isRunActive
-                                ? liveProgressMessages.length + (liveTrailing ? 1 : 0)
-                                : (persistedProgress.length > 0 ? persistedProgress.length : liveProgressMessages.length)
-                              const { wait, placement } = resolveBannerPlacement({
-                                isRunActive,
-                                hasApproval: Boolean(approval),
-                                runStatus: displayRun.status,
-                                liveWait,
-                                awaitingFirstActivity,
-                                hasVisibleSteps,
-                                hasProgress: progressCount > 0,
-                                hasPartial: Boolean(partial.trim()),
-                              })
-                              return placement === 'before-process'
-                                ? <AntiLiveWaitBanner wait={wait} startedMs={startedMs} className="mb-2.5" />
-                                : null
-                            }}
-                          >
-                            {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
-                              const persistedProgress = displayRun.progress_messages ?? []
-                              const liveTrailing = isRunActive && partial.trim() ? partial : ''
-                              const progressMessages = isRunActive
-                                ? (liveTrailing ? [...liveProgressMessages, liveTrailing] : liveProgressMessages)
-                                : (persistedProgress.length > 0 ? persistedProgress : liveProgressMessages)
-                              const finalAnswer = isRunActive ? '' : (displayRun.answer ?? partial)
-                              const hasProgress = progressMessages.length > 0
-                              const isSuccess = displayRun.status === 'success'
-                              const showFinal = !isRunActive && Boolean(finalAnswer.trim())
-                              const liveOutputActive = isRunActive && Boolean(liveTrailing) && !approval
-                              const { wait: bannerWait, placement } = resolveBannerPlacement({
-                                isRunActive,
-                                hasApproval: Boolean(approval),
-                                runStatus: displayRun.status,
-                                liveWait,
-                                awaitingFirstActivity,
-                                hasVisibleSteps,
-                                hasProgress,
-                                hasPartial: Boolean(partial.trim()),
-                              })
-                              return <>
-                                {hasProgress && (
-                                  <section
-                                    data-anti-progress-outputs
-                                    aria-label="过程阶段输出"
-                                    className={clsx(
-                                      showFinal ? 'mb-3' : 'mb-1',
-                                      'rounded-lg border border-line/65 bg-bg-soft/65 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]',
-                                    )}
-                                  >
-                                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
-                                      <span className="inline-flex items-center gap-1.5">
-                                        <span>过程输出</span>
-                                        {liveOutputActive && (
-                                          <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
-                                            <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                                            实时输出
-                                          </span>
-                                        )}
-                                      </span>
-                                      <span className="tabular-nums">{progressMessages.length} 条</span>
-                                    </div>
-                                    <ul className="list-disc space-y-1.5 pl-4 text-ink-muted marker:text-accent/65">
-                                      {progressMessages.map((msg, idx) => {
-                                        const isLiveItem = isRunActive && Boolean(liveTrailing) && idx === progressMessages.length - 1
-                                        return (
-                                          <li
-                                            key={idx}
-                                            data-anti-progress-live={isLiveItem ? 'true' : undefined}
-                                            className={clsx(
-                                              'anti-progress-item min-w-0',
-                                              isLiveItem && 'anti-progress-item-live',
-                                              isLiveItem && !approval && 'cursor-blink',
-                                            )}
-                                          >
-                                            <MessageContent format="markdown" content={msg} cache={!isLiveItem} />
-                                          </li>
-                                        )
-                                      })}
-                                    </ul>
-                                  </section>
-                                )}
-                                {showFinal && (
-                                  <div data-anti-final-answer className="pt-0.5">
-                                    {isSuccess && <FinalConclusionDivider />}
-                                    <MessageContent format="markdown" content={finalAnswer} cache />
-                                  </div>
-                                )}
-                                {placement === 'after-progress' && (
-                                  <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} className="mt-2" />
-                                )}
-                              </>
-                            }}
-                          </AntiTaskProgress>
-                        </FileTransferConclusion.Provider>
-                      </div>
-                      <AntiArtifactBar sessionId={sid} artifacts={displayRun.artifacts ?? []} />
-                      {isRunActive && approval && (
-                        <div
-                          data-anti-approval-inline-hint
-                          className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/35 bg-bg-soft/75 px-3 py-2 text-xs text-ink-muted"
-                        >
-                          <span className="inline-flex min-w-0 items-center gap-1.5">
-                            <ShieldAlert size={14} className="shrink-0 text-accent" aria-hidden="true" />
-                            <span className="truncate">
-                              {approval.prompt_type === 'question' ? '等待你的选择：' : '等待审批确认：'}
-                              <span className="font-medium text-ink">{approval.title}</span>
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            className="ga-btn-link shrink-0 text-[11px] font-medium text-accent"
-                            onClick={() => {
-                              const idx = pendingApprovals.findIndex(item => item.id === approval.id)
-                              if (idx >= 0) setApprovalQueueIndex(idx)
-                              setApprovalCollapsed(false)
-                              setFocusApprovalNonce(n => n + 1)
-                              requestAnimationFrame(() => approvalDockRef.current?.focus())
-                            }}
-                          >
-                            查看下方操作栏
-                          </button>
-                        </div>
-                      )}
-                      {isCancelledStatus(displayRun.status) && (
-                        <p className="mt-2 flex items-center gap-1.5 text-xs italic leading-5 text-status-warning-muted">
-                          <Square size={10} className="shrink-0 fill-current" aria-hidden="true" />
-                          <span>任务中止</span>
-                        </p>
-                      )}
-                    </div>
-                  </FileLinkContext.Provider>
-                  {(metaParts.length > 0 || usageInfo) && (
-                    <div className="flex select-none flex-wrap items-center gap-x-1.5 gap-y-0.5 px-0.5 text-[10px] leading-4 tabular-nums text-ink-faint">
-                      {metaParts.length > 0 && (
-                        <span>
-                          {metaParts.map((part, idx) => (
-                            <Fragment key={idx}>{idx > 0 ? ' · ' : null}{part}</Fragment>
-                          ))}
-                        </span>
-                      )}
-                      {metaParts.length > 0 && usageInfo && <span aria-hidden="true">·</span>}
-                      {usageInfo && (
-                        <span data-anti-run-usage title={usageInfo.title} className="cursor-help">
-                          {usageInfo.text}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </article>
+            return (
+              <AntiTurnCard
+                key={run.id}
+                sid={sid}
+                project={project}
+                run={run}
+                liveRun={liveRun}
+                runIndex={runIndex}
+                runModelLabel={runModelLabel}
+                fontScale={fontScale}
+                messageFontStyle={messageFontStyle}
+                antiFileLinkContext={antiFileLinkContext}
+                antiTransferContext={antiTransferContext}
+                fallbackChecklist={isLastRun ? lastRunFallbackChecklist : null}
+                canRetryTurn={canRetryTurn}
+                onRetryTurn={handleRetryTurn}
+                onEventsChanged={handleEventsChanged}
+                onTurnApprovalRequested={handleTurnApprovalRequested}
+                onTurnStreamEnded={handleTurnStreamEnded}
+                onWaitStateChange={setHealthyWaitState}
+                onContextChange={setLiveContext}
+                onJumpToApproval={handleJumpToApproval}
+              />
+            )
           })}
         </div>
       </div>
@@ -2420,255 +2978,90 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     />
     <div ref={composerWrapRef}>
       <ChatComposerFrame className="sm:pr-[76px]">
-        {cancelSubagentConfirmOpen && current ? (
-          <div
-            data-anti-cancel-subagent-confirm
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/70 bg-status-warning-soft/75 px-3 py-1.5 text-xs text-ink"
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
-              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-              <span className="min-w-0">
-                当前有 {Math.max(session.subagent_count ?? 0, activeSubagents.length) || 1} 个子代理仍在运行，停止本轮将同时中止这些子代理，确认停止？
-              </span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="ga-btn-sm-danger"
-                onClick={() => {
-                  setCancelSubagentConfirmOpen(false)
-                  cancel.mutate({ rid: current.id, force: false })
-                }}
-              >
-                确认停止
-              </button>
-              <button
-                type="button"
-                className="ga-btn-sm"
-                onClick={() => setCancelSubagentConfirmOpen(false)}
-              >
-                继续等待
-              </button>
-            </div>
-          </div>
-        ) : null}
-        {!(cancelSubagentConfirmOpen && current) && showUncertainSendNotice && (
-          <div
-            data-anti-uncertain-send-bar
-            role="status"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
-              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-              <span className="min-w-0">无法确认请求是否已送达，重试将沿用同一请求</span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="ga-btn-sm-primary"
-                disabled={send.isPending}
-                onClick={submit}
-              >
-                重试
-              </button>
-              <button
-                type="button"
-                className="ga-btn-link px-1.5 py-0.5 text-[11px] text-ink-muted hover:text-ink"
-                onClick={() => { setPending(undefined); send.reset() }}
-              >
-                继续编辑
-              </button>
-            </div>
-          </div>
-        )}
-        {!(cancelSubagentConfirmOpen && current) && showRecoveryNotice && current && (
-          <div
-            data-anti-force-stop-bar
-            role="status"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
-              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-              <span className="min-w-0">
-                {canForceStop
-                  ? '任务暂未响应停止，可强制终止（保留上下文）'
-                  : `已 ${silentSeconds}s 无新输出，可能已卡住（保留上下文）`}
-              </span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="ga-btn-sm-danger"
-                disabled={cancel.isPending && Boolean(cancel.variables?.force)}
-                onClick={() => cancel.mutate({ rid: current.id, force: true })}
-              >
-                {cancel.isPending && cancel.variables?.force ? '强制终止中…' : '强制终止'}
-              </button>
-              <button
-                type="button"
-                className="ga-btn-link-muted px-1.5 py-0.5 text-[11px]"
-                disabled={resetAcp.isPending}
-                onClick={() => resetAcp.mutate(true)}
-              >
-                {resetAcp.isPending ? '重连中…' : '强制重连 ACP'}
-              </button>
-              <CloseIconButton
-                label="关闭提示"
-                title="暂时隐藏提示"
-                variant="compact"
-                iconSize={13}
-                className="rounded-md"
-                onClick={() => setRecoveryDismissed(true)}
-              />
-            </div>
-          </div>
-        )}
-        {!(cancelSubagentConfirmOpen && current) && showRateLimitNotice && (
-          <div
-            data-anti-rate-limit-switch
-            role="status"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-t-xl border-b border-status-warning-line/55 bg-status-warning-soft/50 px-3 py-1.5 text-xs text-ink"
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
-              <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-              <span className="min-w-0">当前账号额度受限，可切换账号继续当前上下文</span>
-            </span>
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {fallbackProfile && (
-                <button
-                  type="button"
-                  className="ga-btn-sm-primary shrink-0"
-                  disabled={switchAndRetry.isPending || Boolean(current)}
-                  onClick={() => switchAndRetry.mutate(fallbackProfile.profile.id)}
-                >
-                  {switchAndRetry.isPending
-                    ? '切换重试中…'
-                    : `一键切换到「${fallbackProfile.profile.name}」${typeof fallbackProfile.pct === 'number' ? `（剩余 ${fallbackProfile.pct}%）` : ''}并重试`}
-                </button>
-              )}
-              <button type="button" className="ga-btn-warning-sm shrink-0" onClick={onOpenProfiles}>
-                切换可用账号
-              </button>
-              <CloseIconButton
-                label="关闭提示"
-                title="关闭提示"
-                variant="compact"
-                iconSize={13}
-                className="rounded-md"
-                onClick={() => { setRateLimitDismissed(true); send.reset() }}
-              />
-            </div>
-          </div>
-        )}
-        {!(cancelSubagentConfirmOpen && current) && showQueryErrorNotice && queryErrorMessage && (
-          <div
-            data-anti-query-error-bar
-            role="alert"
-            className="flex items-center justify-between gap-2 rounded-t-xl border-b border-status-danger-line/55 bg-status-danger-soft/50 px-3 py-1.5 text-xs text-status-danger"
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
-              <AlertCircle size={14} className="shrink-0" aria-hidden="true" />
-              <span className="min-w-0 truncate" title={queryErrorMessage}>{queryErrorMessage}</span>
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className="ga-btn-sm"
-                onClick={() => {
-                  void history.refetch()
-                  if (current) void live.refetch()
-                }}
-              >
-                重试
-              </button>
-              <CloseIconButton
-                label="关闭提示"
-                title="关闭提示"
-                variant="compact"
-                iconSize={13}
-                className="rounded-md"
-                onClick={() => setDismissedQueryError(queryErrorMessage)}
-              />
-            </div>
-          </div>
-        )}
-        <ImagePasteInput
-          key={draftKey}
-          text={prompt}
-          onText={(value) => {
-            setDismissedSlashText(null)
-            setPrompt(value)
+        <AntiComposerBanners
+          current={current}
+          activeApprovalId={activeApprovalId}
+          healthyWaitState={healthyWaitState}
+          lastActivityAtRef={lastActivityAtRef}
+          activityNotifyRef={activityNotifyRef}
+          canForceStop={canForceStop}
+          recoveryDismissed={recoveryDismissed}
+          showUncertainSendNotice={showUncertainSendNotice}
+          isRateLimited={isRateLimited}
+          rateLimitDismissed={rateLimitDismissed}
+          queryErrorMessage={queryErrorMessage}
+          dismissedQueryError={dismissedQueryError}
+          cancelSubagentConfirmOpen={cancelSubagentConfirmOpen}
+          subagentCount={Math.max(session.subagent_count ?? 0, activeSubagents.length)}
+          sendPending={send.isPending}
+          cancelPending={cancel.isPending}
+          cancelForce={Boolean(cancel.variables?.force)}
+          resetAcpPending={resetAcp.isPending}
+          switchAndRetryPending={switchAndRetry.isPending}
+          fallbackProfile={fallbackProfile}
+          onConfirmStopSubagents={() => {
+            if (!current) return
+            setCancelSubagentConfirmOpen(false)
+            cancel.mutate({ rid: current.id, force: false })
           }}
-          attachments={attachments}
-          onAttachments={setAttachments}
-          inputLabel="发给 Agy"
-          placeholder={isActiveQuestion
-            ? (current
-              ? '可点击上方选项，或直接在此输入自定义回答（Enter 跳过选项并发送给 Agy）…'
-              : '可点击上方选项，或直接在此输入自定义回答发送给 Agy…')
-            : (current
-              ? (activeApprovalId
-                ? '当前任务正在等待上方审批确认；可提前输入下一条消息加入排队…'
-                : canNativeSteer
-                  ? '任务运行中：Enter 加入排队，Ctrl+Enter 插话纠偏…'
-                  : '任务运行中，输入内容后按 Enter 加入排队，本轮结束后自动发送…')
-              : '发给 Agy，输入 / 查看原生命令，可粘贴/拖放图片或文件…')}
-          readOnly={Boolean(pending)}
-          maxLength={24000}
+          onCancelStopSubagents={() => setCancelSubagentConfirmOpen(false)}
+          onRetryUncertain={submit}
+          onAbandonUncertain={() => { setPending(undefined); send.reset() }}
+          onForceCancel={() => { if (current) cancel.mutate({ rid: current.id, force: true }) }}
+          onForceResetAcp={() => resetAcp.mutate(true)}
+          onDismissRecovery={() => setRecoveryDismissed(true)}
+          onSwitchAndRetry={(targetProfileId) => switchAndRetry.mutate(targetProfileId)}
+          onOpenProfiles={onOpenProfiles}
+          onDismissRateLimit={() => { setRateLimitDismissed(true); send.reset() }}
+          onRetryQueries={() => {
+            void history.refetch()
+            if (current) void live.refetch()
+          }}
+          onDismissQueryError={(msg) => setDismissedQueryError(msg)}
+        />
+        <AntiComposerInput
+          draftKey={draftKey}
+          effectiveProfileId={effectiveProfileId}
+          hasConversation={Boolean(session.has_conversation)}
+          composerWrapRef={composerWrapRef}
+          hasCurrent={Boolean(current)}
+          hasPending={Boolean(pending)}
+          isActiveQuestion={isActiveQuestion}
+          activeApprovalId={activeApprovalId}
+          canNativeSteer={canNativeSteer}
+          historyIsSuccess={history.isSuccess}
+          sendIsPending={send.isPending}
+          sendIsError={send.isError}
+          replyingQuestion={replyingQuestion}
+          approveIsPending={approve.isPending}
+          steerIsPending={steer.isPending}
+          enqueueIsPending={enqueue.isPending}
+          hasLiveSubagents={hasLiveSubagents}
+          canForceStop={canForceStop}
+          composerStopActive={composerStopActive}
+          composerStopState={composerStopState}
+          isStoppingPending={isStoppingPending}
+          pendingCancelling={pendingCancelling}
+          cancelIsPending={cancel.isPending}
+          cancelForce={Boolean(cancel.variables?.force)}
           onSubmit={submit}
-          submitDisabled={Boolean(current) || send.isPending || replyingQuestion || !history.isSuccess}
-          activeSubmit={current && !pending ? (
-            isActiveQuestion
-              ? {
-                label: '自定义回复',
-                title: '跳过上方选项，将当前输入作为自定义回答发送给 Agy',
-                icon: 'send',
-                disabled: replyingQuestion || approve.isPending || steer.isPending || enqueue.isPending || send.isPending || !history.isSuccess,
-                onSubmit: () => { void replyToQuestionFromComposer() },
+          onReplyToQuestion={() => { void replyToQuestionFromComposer() }}
+          onQueueCurrentInput={queueCurrentInput}
+          onSteerCurrentInput={steerCurrentInput}
+          onStop={() => {
+            if (current) {
+              if (hasLiveSubagents && !canForceStop && !cancelSubagentConfirmOpen) {
+                setCancelSubagentConfirmOpen(true)
+                return
               }
-              : {
-                label: '加入排队',
-                title: canNativeSteer
-                  ? '加入待发队列（Enter 加入排队 · Ctrl+Enter 插话纠偏）'
-                  : '加入排队，本轮结束后自动发送',
-                icon: 'queue',
-                disabled: enqueue.isPending || send.isPending || !history.isSuccess,
-                onSubmit: queueCurrentInput,
-                ...(canNativeSteer ? {
-                  secondary: {
-                    disabled: steer.isPending || send.isPending || !history.isSuccess,
-                    onSubmit: steerCurrentInput,
-                  },
-                } : {}),
-              }
-          ) : undefined}
-          slashAutocomplete={{
-            open: showSlashMenu,
-            ariaLabel: 'Agy 原生命令',
-            items: filteredCommands.map(cmd => ({
-              name: cmd.name,
-              displayName: `/${cmd.name}`,
-              hint: cmd.hint,
-              description: cmd.description,
-            })),
-            emptyMessage: availableCommandCount === 0
-              ? '当前没有可用的原生命令，按 Esc 关闭'
-              : `未找到匹配 /${slashQuery} 的原生命令，按 Esc 关闭或继续输入`,
-            footerHint: hiddenCommandCount > 0
-              ? `已折叠 ${hiddenCommandCount} 个低频命令，继续输入关键词可搜索`
-              : undefined,
-            itemCount: filteredCommands.length,
-            activeIndex: safeSlashActiveIndex,
-            onActiveIndexChange: setSlashActiveIndex,
-            onSelectIndex: (idx) => {
-              const clamped = filteredCommands.length > 0 ? Math.max(0, Math.min(idx, filteredCommands.length - 1)) : -1
-              const picked = clamped >= 0 ? filteredCommands[clamped] : undefined
-              if (picked) applySlashCommand(picked.name)
-            },
-            onClose: () => {
-              setDismissedSlashText(prompt)
-            },
+              setCancelSubagentConfirmOpen(false)
+              cancel.mutate({ rid: current.id, force: canForceStop })
+              return
+            }
+            if (isStoppingPending && !pendingCancelRequestedRef.current) {
+              pendingCancelRequestedRef.current = true
+              setPendingCancelling(true)
+            }
           }}
           submitAccessory={
             <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
@@ -2971,36 +3364,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
               </div>
             </div>
           }
-          submitLabel={pending && send.isError ? '查询或重试同一请求' : '发送'}
-          stopActive={composerStopActive}
-          stopState={composerStopState}
-          stopDisabled={isStoppingPending
-            ? pendingCancelling
-            : (cancel.isPending && (!canForceStop || Boolean(cancel.variables?.force)))}
-          stopTitle={canForceStop
-            ? '强制终止当前任务并重置 ACP 进程'
-            : (composerStopState === 'stopping'
-              ? '正在停止当前任务…'
-              : (isStoppingPending
-                ? '取消本次发送'
-                : (hasLiveSubagents
-                  ? '停止当前任务（将同时中止运行中的子代理）'
-                  : '停止当前会话任务')))}
-          onStop={() => {
-            if (current) {
-              if (hasLiveSubagents && !canForceStop && !cancelSubagentConfirmOpen) {
-                setCancelSubagentConfirmOpen(true)
-                return
-              }
-              setCancelSubagentConfirmOpen(false)
-              cancel.mutate({ rid: current.id, force: canForceStop })
-              return
-            }
-            if (isStoppingPending && !pendingCancelRequestedRef.current) {
-              pendingCancelRequestedRef.current = true
-              setPendingCancelling(true)
-            }
-          }}
         />
       </ChatComposerFrame>
     </div>

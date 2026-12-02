@@ -274,7 +274,7 @@ def summarize_descendant_subagents_on_disk(
         if cid not in p_reported:
             is_busy = True
 
-        last_step, _ = _read_tail_transcript_step(app_data_dir, cid)
+        last_step, last_tail_mtime = _read_tail_transcript_step(app_data_dir, cid)
         if not is_busy and _child_is_actively_running(app_data_dir, cid, last_step):
             is_busy = True
 
@@ -283,6 +283,7 @@ def summarize_descendant_subagents_on_disk(
             app_data_dir,
             cid,
             check_blocked=True,
+            tail_step_hint=(last_step, last_tail_mtime),
         )
         if blocked_reason:
             item_state: Literal["working", "standby", "blocked"] = "blocked"
@@ -376,8 +377,9 @@ def summarize_descendant_subagents_on_disk(
 class SubagentSessionTracker:
     """Worker-scoped, lock-free-friendly recursive subagent tracker with TTL caching."""
 
-    def __init__(self, *, cache_ttl: float = 0.8) -> None:
+    def __init__(self, *, cache_ttl: float = 2.0) -> None:
         self._lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self._cache_ttl = max(0.0, float(cache_ttl))
         self._cached_summary: SubagentDiskSummary = SubagentDiskSummary()
         self._cached_at: float = -1e9
@@ -418,16 +420,22 @@ class SubagentSessionTracker:
             with self._lock:
                 if self._cached_session_id == root_session_id and (now - self._cached_at) < self._cache_ttl:
                     return self._cached_summary
-        summary = summarize_descendant_subagents_on_disk(
-            app_data_dir,
-            root_session_id,
-            extra_reported_senders=extra_reported_senders,
-            extra_awakened_subagents=extra_awakened_subagents,
-            killed_subagents=killed_subagents,
-            stop_before_step=stop_before_step,
-        )
-        with self._lock:
-            self._cached_summary = summary
-            self._cached_at = time.monotonic()
-            self._cached_session_id = root_session_id
-        return summary
+        with self._scan_lock:
+            if not force and not has_hints and self._cache_ttl > 0:
+                now = time.monotonic()
+                with self._lock:
+                    if self._cached_session_id == root_session_id and (now - self._cached_at) < self._cache_ttl:
+                        return self._cached_summary
+            summary = summarize_descendant_subagents_on_disk(
+                app_data_dir,
+                root_session_id,
+                extra_reported_senders=extra_reported_senders,
+                extra_awakened_subagents=extra_awakened_subagents,
+                killed_subagents=killed_subagents,
+                stop_before_step=stop_before_step,
+            )
+            with self._lock:
+                self._cached_summary = summary
+                self._cached_at = time.monotonic()
+                self._cached_session_id = root_session_id
+            return summary

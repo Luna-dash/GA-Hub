@@ -273,3 +273,84 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
         assert watch_w._config_epoch < mgr._config_epoch
     finally:
         agy_profile._paths.reset_config_cache()
+
+
+def test_perf_phase2_nonblocking_status_lock_probe_cache_and_artifact_cache(tmp_path, monkeypatch):
+    import threading
+    from server.services.agy_runtime import AgyRuntimeManager
+    from server.services.anti_engine import AntiSessions
+
+    # 1. probe_agy_executable caches valid probes by (path, mtime, size)
+    exe = tmp_path / ("agy.exe" if agy_profile.os.name == "nt" else "agy")
+    exe.write_text("v1", encoding="utf-8")
+    probe_calls = 0
+
+    def _counting_run(cmd, **kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        return subprocess.CompletedProcess(cmd, 0, "1.5.21\n", "")
+
+    monkeypatch.setattr(agy_profile.subprocess, "run", _counting_run)
+    r1 = agy_profile.probe_agy_executable(str(exe), source="path")
+    r2 = agy_profile.probe_agy_executable(str(exe), source="config")
+    assert r1["valid"] is True and r1["version"] == "1.5.21"
+    assert r2["valid"] is True and r2["source"] == "config"
+    assert probe_calls == 1
+
+    # 2. AgyRuntimeManager.status() does NOT hold self._lock across agy_proxy_status()
+    mgr = AgyRuntimeManager()
+    mgr._cached_version = "1.5.21"
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: str(exe))
+    monkeypatch.setattr(agy_profile, "snapshot", lambda: ("default", []))
+    lock_free_during_proxy_probe: list[bool] = []
+
+    def _check_lock_free(**kwargs):
+        acquired_in_other_thread = False
+
+        def _try_acquire():
+            nonlocal acquired_in_other_thread
+            if mgr._lock.acquire(blocking=False):
+                acquired_in_other_thread = True
+                mgr._lock.release()
+
+        t = threading.Thread(target=_try_acquire)
+        t.start()
+        t.join(timeout=2)
+        lock_free_during_proxy_probe.append(acquired_in_other_thread)
+        return {"ok": True, "message": ""}
+
+    monkeypatch.setattr(agy_profile, "agy_proxy_status", _check_lock_free)
+    st = mgr.status(verify_auth=False)
+    assert st.state == "ready"
+    assert lock_free_during_proxy_probe == [True]
+
+    # 3. AntiSessions._list_artifacts_for_conversation caches by dir mtime and refreshes on change
+    conv_id = "11111111-2222-3333-4444-555555555555"
+    brain_dir = tmp_path / "app_data" / "brain" / conv_id
+    brain_dir.mkdir(parents=True)
+    (brain_dir / "plan.md").write_text("# Plan", encoding="utf-8")
+    monkeypatch.setattr(agy_profile, "workspace_app_data_dir", lambda: tmp_path / "app_data")
+    AntiSessions._invalidate_artifact_cache(conv_id)
+
+    iter_calls = 0
+    real_iterdir = agy_profile.Path.iterdir
+
+    def _counting_iterdir(self):
+        nonlocal iter_calls
+        if self == brain_dir:
+            iter_calls += 1
+        return real_iterdir(self)
+
+    monkeypatch.setattr(agy_profile.Path, "iterdir", _counting_iterdir)
+    first = AntiSessions._list_artifacts_for_conversation(conv_id)
+    second = AntiSessions._list_artifacts_for_conversation(conv_id)
+    assert [a["name"] for a in first] == ["plan.md"]
+    assert [a["name"] for a in second] == ["plan.md"]
+    assert iter_calls == 1
+
+    # Adding a new file or explicitly invalidating refreshes immediately.
+    (brain_dir / "walkthrough.md").write_text("# Done", encoding="utf-8")
+    AntiSessions._invalidate_artifact_cache(conv_id)
+    third = AntiSessions._list_artifacts_for_conversation(conv_id)
+    assert {a["name"] for a in third} == {"plan.md", "walkthrough.md"}
+    assert iter_calls == 2

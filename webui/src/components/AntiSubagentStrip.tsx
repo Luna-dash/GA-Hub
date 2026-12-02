@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronUp, Clock, MessageSquarePlus, Minimize2, Square, Users } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiSubagentItem } from '@/api/client'
@@ -57,7 +57,7 @@ export function orderSubagentTree(items: AntiSubagentItem[]): AntiSubagentItem[]
   return orderedItems
 }
 
-export function AntiSubagentStrip({
+export const AntiSubagentStrip = memo(function AntiSubagentStrip({
   backgroundWatching,
   hasActiveRun,
   subagentState,
@@ -337,4 +337,4 @@ export function AntiSubagentStrip({
       )}
     </div>
   )
-}
+})

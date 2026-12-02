@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   didGrowWhilePinnedAtBottom,
+  getFirstVisibleDomItemIndex,
   isBottomClamped,
   isNearBottom,
   normalizeSavedScrollPosition,
@@ -73,5 +74,23 @@ describe('transcriptViewport pure helpers', () => {
     expect(resolveActiveTurnIndex([0, 3, 7], 0)).toBe(0)
     expect(resolveActiveTurnIndex([0, 3, 7], 5)).toBe(1)
     expect(resolveActiveTurnIndex([0, 3, 7], 9)).toBe(2)
+  })
+
+  it('binary-searches the first visible DOM item index accurately', () => {
+    const scroller = document.createElement('div')
+    scroller.getBoundingClientRect = () => ({ top: 100, height: 500 } as DOMRect)
+    const tops = [-220, -40, 120, 260, 480]
+    tops.forEach((top, idx) => {
+      const node = document.createElement('article')
+      node.setAttribute('data-anti-turn', String(idx))
+      node.getBoundingClientRect = () => ({ top, height: 100 } as DOMRect)
+      scroller.appendChild(node)
+    })
+    // threshold = 100 + 0 + 48 = 148 => last item with top <= 148 is index 2 (top=120)
+    expect(getFirstVisibleDomItemIndex(scroller, '[data-anti-turn]', 48)).toBe(2)
+    // threshold = 100 + 0 + 0 = 100 => last item with top <= 100 is index 1 (top=-40)
+    expect(getFirstVisibleDomItemIndex(scroller, '[data-anti-turn]', 0)).toBe(1)
+    // threshold = 100 + 400 = 500 => index 4
+    expect(getFirstVisibleDomItemIndex(scroller, '[data-anti-turn]', 400)).toBe(4)
   })
 })

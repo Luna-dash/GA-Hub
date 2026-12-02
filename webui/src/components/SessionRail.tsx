@@ -688,7 +688,7 @@ function SessionRailComponent({ projects: projectItems, sessions, runtimes, curr
               title={`${sessionTitle(session)} · ${activityLabel[activity]}`}
               aria-label={`${sessionTitle(session)}，${activityLabel[activity]}`}
               className={clsx(
-                'group flex h-6 w-6 min-w-6 flex-none items-center justify-center rounded-full border border-line bg-bg-card/95 p-0 shadow-sm backdrop-blur-sm transition-[background-color,box-shadow,transform] hover:-translate-y-px hover:bg-bg-card hover:shadow-md focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 md:hover:-translate-x-px md:hover:translate-y-0',
+                'group flex h-6 w-6 min-w-6 flex-none items-center justify-center rounded-full border border-line bg-bg-card p-0 shadow-sm transition-[background-color,box-shadow,transform] hover:-translate-y-px hover:bg-bg-card hover:shadow-md focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 md:hover:-translate-x-px md:hover:translate-y-0',
                 currentId === session.id && 'border-accent bg-bg-card ring-1 ring-accent/40 shadow-md',
               )}
             >

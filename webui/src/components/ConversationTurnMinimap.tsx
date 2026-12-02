@@ -363,7 +363,7 @@ export const ConversationTurnMinimap = memo(function ConversationTurnMinimap({
       {hoveredItem && (
         <div
           role="status"
-          className="ga-paper-popover pointer-events-none absolute right-full mr-2.5 w-56 -translate-y-1/2 rounded-xl px-3 py-2 text-left"
+          className="pointer-events-none absolute right-full mr-2.5 w-56 -translate-y-1/2 rounded-xl border border-line bg-bg-card px-3 py-2 text-left shadow-[inset_0_1px_0_var(--c-inset-highlight),0_10px_24px_rgba(28,25,23,0.16)]"
           style={{ top: tooltipTop }}
         >
           <div className="flex items-center justify-between gap-2 text-[10px] font-semibold">

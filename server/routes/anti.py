@@ -1213,6 +1213,8 @@ def events(sid: str, rid: str, after: int = Query(default=0, ge=0)) -> list[Anti
 @router.get("/sessions/{sid}/runs/{rid}/events/stream")
 async def events_stream(sid: str, rid: str, request: Request, after: int = Query(default=0, ge=0)):
     sessions_svc = _get_sessions()
+    key = (sessions_svc._db_key, rid)
+    initial_ver = anti_engine._EVENT_BUS.version(key)
     try:
         cursor, eph_cursor, initial_chunks, done = await asyncio.to_thread(
             sessions_svc.poll_stream_step, sid, rid, after, 0
@@ -1221,18 +1223,22 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
         raise HTTPException(exc.status, str(exc)) from exc
 
     async def iter_sse():
-        cur, eph_cur = cursor, eph_cursor
+        cur, eph_cur, ver = cursor, eph_cursor, initial_ver
         for chunk in initial_chunks:
             yield chunk
         if done:
             return
-        key = (sessions_svc._db_key, rid)
         while not await request.is_disconnected():
             await asyncio.to_thread(
-                anti_engine._EVENT_BUS.wait, key, 0.6, after_eph_seq=eph_cur
+                anti_engine._EVENT_BUS.wait,
+                key,
+                0.6,
+                after_eph_seq=eph_cur,
+                after_version=ver,
             )
             if await request.is_disconnected():
                 return
+            ver = anti_engine._EVENT_BUS.version(key)
             try:
                 cur, eph_cur, chunks, finished = await asyncio.to_thread(
                     sessions_svc.poll_stream_step, sid, rid, cur, eph_cur

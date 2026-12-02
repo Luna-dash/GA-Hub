@@ -871,6 +871,11 @@ def agy_executable() -> str:
     return found
 
 
+_probe_exec_cache_lock = threading.Lock()
+_probe_exec_cache: dict[tuple[str, int, int, int], tuple[float, dict[str, Any]]] = {}
+_PROBE_EXEC_CACHE_TTL = 30.0
+
+
 def probe_agy_executable(path: str, *, source: str = "custom") -> dict[str, Any]:
     """Check whether `path` points to a runnable agy CLI and read its version."""
     raw = (path or "").strip()
@@ -908,6 +913,23 @@ def probe_agy_executable(path: str, *, source: str = "custom") -> dict[str, Any]
             "supports_steering": None,
             "error": "文件不存在",
         }
+    cache_key: tuple[str, int, int, int] | None = None
+    try:
+        st = candidate.stat()
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+        cache_key = (
+            resolved.lower() if os.name == "nt" else resolved,
+            mtime_ns,
+            int(st.st_size),
+            id(subprocess.run),
+        )
+        now = time.monotonic()
+        with _probe_exec_cache_lock:
+            cached = _probe_exec_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < _PROBE_EXEC_CACHE_TTL:
+                return {**cached[1], "source": source}
+    except OSError:
+        cache_key = None
     try:
         proc = subprocess.run(
             [resolved, "--version"],
@@ -944,7 +966,7 @@ def probe_agy_executable(path: str, *, source: str = "custom") -> dict[str, Any]
     error = None
     if not valid:
         error = "无法识别 agy 版本输出" if proc.returncode == 0 else f"进程退出码 {proc.returncode}"
-    return {
+    result = {
         "path": resolved,
         "source": source,
         "exists": True,
@@ -953,6 +975,12 @@ def probe_agy_executable(path: str, *, source: str = "custom") -> dict[str, Any]
         "supports_steering": _supports_steering(version),
         "error": error,
     }
+    if valid and cache_key is not None:
+        with _probe_exec_cache_lock:
+            if len(_probe_exec_cache) >= 32:
+                _probe_exec_cache.clear()
+            _probe_exec_cache[cache_key] = (time.monotonic(), dict(result))
+    return result
 
 
 def discover_agy_candidates() -> list[dict[str, Any]]:

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, Minimize2, MinusCircle } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiTaskStep } from '@/api/client'
@@ -34,7 +34,7 @@ export function summarizeChecklist(steps: AntiTaskStep[], focus?: string | null)
   return { total, doneCount, skippedCount, terminalCount, failedStep, activeStep, allCompleted, pct, headline, statusTag }
 }
 
-export function AntiTaskChecklistDock({
+export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
   steps,
   focus = null,
   running = false,
@@ -203,7 +203,7 @@ export function AntiTaskChecklistDock({
                     {isDone ? (
                       <CheckCircle2 size={13} className="text-status-success" />
                     ) : isInProgress ? (
-                      <span className="mt-0.5 block h-2.5 w-2.5 animate-pulse rounded-full bg-accent" />
+                      <span className={clsx('mt-0.5 block h-2.5 w-2.5 rounded-full bg-accent', running && 'animate-pulse')} />
                     ) : isFailed ? (
                       <AlertCircle size={13} className="text-status-danger" />
                     ) : isSkipped ? (
@@ -247,4 +247,4 @@ export function AntiTaskChecklistDock({
       )}
     </section>
   )
-}
+})

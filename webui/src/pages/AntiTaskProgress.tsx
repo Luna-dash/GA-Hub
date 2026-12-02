@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { components } from '@/api/generated/schema'
 import { ChevronRight } from 'lucide-react'
@@ -332,7 +332,39 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
+function sameContextWindow(a: AntiContextWindowState | null, b: AntiContextWindowState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.used === b.used && a.size === b.size
+}
+
+function sameLiveWait(a: AntiLiveWaitState | null, b: AntiLiveWaitState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.kind === b.kind
+    && a.title === b.title
+    && a.detail === b.detail
+    && a.waitUntilMs === b.waitUntilMs
+    && a.source === b.source
+    && a.key === b.key
+    && a.promoteAfterMs === b.promoteAfterMs
+  )
+}
+
+function sameChecklist(a: AntiTaskChecklistState | null, b: AntiTaskChecklistState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.focus !== b.focus || a.steps.length !== b.steps.length) return false
+  for (let i = 0; i < a.steps.length; i += 1) {
+    if (a.steps[i].title !== b.steps[i].title || a.steps[i].status !== b.steps[i].status) {
+      return false
+    }
+  }
+  return true
+}
+
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -381,12 +413,18 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallba
   const [expandedDiffSteps, setExpandedDiffSteps] = useState<Record<number, boolean>>({})
   const prevRunKeyRef = useRef(runKey)
   const lastEventsRef = useRef<AntiEvent[] | undefined>(undefined)
+  const lastEmittedChecklistRef = useRef<AntiTaskChecklistState | null>(null)
+  const lastEmittedContextRef = useRef<AntiContextWindowState | null>(null)
+  const lastEmittedWaitRef = useRef<AntiLiveWaitState | null>(null)
   useEffect(() => {
     setExpandedCodeSteps({})
     setExpandedDiffSteps({})
     if (prevRunKeyRef.current !== runKey) {
       prevRunKeyRef.current = runKey
       lastEventsRef.current = undefined
+      lastEmittedChecklistRef.current = null
+      lastEmittedContextRef.current = null
+      lastEmittedWaitRef.current = null
       setStreamEvents([])
       setStreamConnected(false)
     }
@@ -525,18 +563,31 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallba
   }, [events, active])
   const { steps, partial, progressMessages, checklist, contextWindow } = useMemo(() => collectEvents(events), [events])
   useEffect(() => {
-    if (active && checklist) {
+    if (!active) {
+      lastEmittedChecklistRef.current = null
+      return
+    }
+    if (checklist && !sameChecklist(lastEmittedChecklistRef.current, checklist)) {
+      lastEmittedChecklistRef.current = checklist
       onChecklistChangeRef.current?.(checklist)
     }
   }, [active, checklist])
   useEffect(() => {
-    if (active && contextWindow) {
+    if (!active) {
+      lastEmittedContextRef.current = null
+      return
+    }
+    if (contextWindow && !sameContextWindow(lastEmittedContextRef.current, contextWindow)) {
+      lastEmittedContextRef.current = contextWindow
       onContextChangeRef.current?.(contextWindow)
     }
   }, [active, contextWindow])
   const rawLiveWait = useMemo(() => (active ? deriveLiveWaitState(steps) : null), [active, steps])
   useEffect(() => {
-    onWaitStateChangeRef.current?.(rawLiveWait)
+    if (!sameLiveWait(lastEmittedWaitRef.current, rawLiveWait)) {
+      lastEmittedWaitRef.current = rawLiveWait
+      onWaitStateChangeRef.current?.(rawLiveWait)
+    }
   }, [rawLiveWait])
   const promotedLiveWait = usePromotedWaitState(rawLiveWait)
   const foregroundLiveWait = useMemo(
@@ -702,4 +753,4 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallba
     )}
     {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
   </>
-}
+})
