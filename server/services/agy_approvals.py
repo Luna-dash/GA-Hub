@@ -7,6 +7,7 @@ import re
 import shlex
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,73 @@ from uuid import uuid4
 PERMISSION_MODES = ("approval-required", "auto-accept-edits", "full-access")
 _READ_KINDS = frozenset({"read", "search", "think"})
 _MUTATION_KINDS = frozenset({"edit", "delete", "move"})
+_READ_TOOL_NAMES = frozenset({
+    "read_file",
+    "read_text_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "glob",
+})
+_READONLY_SIMPLE_BINS = frozenset({
+    "ls", "dir", "tree", "pwd", "stat", "file", "wc", "cat", "head", "tail", "nl", "type",
+    "grep", "egrep", "fgrep", "ag", "ack", "findstr",
+    "which", "where", "whoami", "hostname", "uname", "realpath", "readlink",
+    "dirname", "basename", "cmp", "comm", "uniq", "cut", "tr", "du", "df", "printenv",
+})
+_READONLY_RG_BINS = frozenset({"rg", "ripgrep"})
+_READONLY_FD_BINS = frozenset({"fd", "fdfind"})
+_READONLY_PWSH_CMDLETS = frozenset({
+    "get-childitem", "gci",
+    "get-content", "gc",
+    "select-string", "sls",
+    "get-item", "gi",
+    "get-itemproperty",
+    "get-location", "gl",
+    "test-path",
+    "resolve-path",
+    "measure-object", "measure",
+    "select-object", "select",
+    "sort-object",
+    "format-table", "ft",
+    "format-list", "fl",
+    "get-filehash",
+    "get-date",
+})
+_READONLY_GIT_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
+    "describe", "shortlog", "blame", "grep", "cat-file", "merge-base", "name-rev",
+    "for-each-ref", "show-ref", "check-ignore", "count-objects",
+    "diff-tree", "diff-files", "diff-index", "whatchanged",
+})
+_FIND_UNSAFE_FLAGS = frozenset({
+    "-exec", "-execdir", "-ok", "-okdir", "-delete",
+    "-fls", "-fprint", "-fprint0", "-fprintf",
+})
+_RG_UNSAFE_FLAGS = frozenset({"--pre", "--pre-glob"})
+_FD_UNSAFE_FLAGS = frozenset({"-x", "--exec", "-X", "--exec-batch"})
+_GIT_BRANCH_UNSAFE_FLAGS = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u",
+    "--delete", "--move", "--copy", "--force",
+    "--set-upstream-to", "--unset-upstream", "--edit-description", "--create-reflog",
+})
+_GIT_BRANCH_READ_FLAGS = frozenset({
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+    "-l", "--list", "--show-current", "--merged", "--no-merged",
+    "--contains", "--no-contains", "--points-at", "--abbrev", "--no-abbrev",
+    "--color", "--no-color", "--column", "--no-column", "--ignore-case", "-i",
+})
+_GIT_TAG_UNSAFE_FLAGS = frozenset({"-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "-f", "--force", "-m", "-F"})
+_GIT_CONFIG_READ_FLAGS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope"})
+_GIT_CONFIG_UNSAFE_FLAGS = frozenset({
+    "--unset", "--unset-all", "--add", "--replace-all",
+    "--rename-section", "--remove-section", "-e", "--edit",
+})
+_MAX_READONLY_CMD_LEN = 1024
+_MAX_READONLY_PIPELINE_SEGMENTS = 3
 _NATIVE_SUBAGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/\\-]+$")
 _SHELL_METACHARS_RE = re.compile(r"(?:&&|\|\||[;|><`\r\n]|\$\()")
@@ -192,6 +260,249 @@ def resolve_subagent_label(
     return child_id[:8]
 
 
+def _extract_tool_command(tool_call: dict[str, Any]) -> str | None:
+    """Extract the full command string exclusively from `toolCall.rawInput` (never truncated titles)."""
+    raw_input = tool_call.get("rawInput")
+    if not isinstance(raw_input, dict):
+        return None
+    for key in ("CommandLine", "command_line", "commandLine", "command", "cmd"):
+        val = raw_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _is_builtin_read_tool_call(tool_call: dict[str, Any]) -> bool:
+    """Detect builtin pure-read tools even when upstream tags `kind` as `'other'`."""
+    meta = tool_call.get("_meta")
+    if isinstance(meta, dict) and meta.get("is_mcp_tool_call") is True:
+        return False
+    if _extract_tool_command(tool_call) is not None:
+        return False
+    raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for key in ("ToolName", "tool", "name"):
+        raw_name = raw_input.get(key)
+        if isinstance(raw_name, str) and raw_name.strip().lower() in _READ_TOOL_NAMES:
+            return True
+    title_low = str(tool_call.get("title") or "").strip().lower()
+    return title_low in _READ_TOOL_NAMES
+
+
+def _split_safe_readonly_pipeline(command: str) -> list[str] | None:
+    """Split a shell command on unquoted `|` while rejecting all unsafe shell syntax."""
+    text = command.strip()
+    if not text or len(text) > _MAX_READONLY_CMD_LEN:
+        return None
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("\r", "\n", "\x00"):
+            return None
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            # Reject command substitution and backtick escapes/substitution inside double quotes.
+            if ch == "`":
+                return None
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                return None
+            if ch == "\\" and i + 1 < n and text[i + 1] == '"':
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        # Outside quotes
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "|":
+            # Reject `||` (logical OR); allow single `|` as pipeline delimiter.
+            if i + 1 < n and text[i + 1] == "|":
+                return None
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            segments.append(seg)
+            if len(segments) >= _MAX_READONLY_PIPELINE_SEGMENTS:
+                return None
+            buf.clear()
+            i += 1
+            continue
+        if ch in (";", "&", ">", "<", "`", "(", ")", "{", "}"):
+            return None
+        buf.append(ch)
+        i += 1
+    if quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    segments.append(tail)
+    return segments
+
+
+def _split_command_tokens(segment: str) -> list[str] | None:
+    try:
+        raw_tokens = shlex.split(segment, posix=False)
+    except ValueError:
+        return None
+    if not raw_tokens:
+        return None
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            tokens.append(tok[1:-1])
+        else:
+            tokens.append(tok)
+    return tokens
+
+
+def _is_safe_readonly_git(tokens: list[str]) -> bool:
+    """Allow strictly read-only git invocations; reject `-c`, `--output`, and mutating subcommands."""
+    idx = 1
+    n = len(tokens)
+    while idx < n and tokens[idx].startswith("-"):
+        opt = tokens[idx]
+        if opt in ("--no-pager", "-P", "--literal-pathspecs", "--no-optional-locks"):
+            idx += 1
+            continue
+        if opt in ("-C", "--git-dir", "--work-tree"):
+            idx += 2
+            continue
+        if opt.startswith(("--git-dir=", "--work-tree=")):
+            idx += 1
+            continue
+        # Reject `-c`, `--config-env`, `--exec-path`, or any unknown global flag.
+        return False
+    if idx >= n:
+        return False
+    sub = tokens[idx].lower()
+    rest = tokens[idx + 1:]
+    for arg in rest:
+        low = arg.lower()
+        if low in ("-o", "--output", "--ext-diff") or low.startswith("--output="):
+            return False
+    if sub in _READONLY_GIT_SUBCOMMANDS:
+        return True
+    if sub == "branch":
+        if not rest:
+            return True
+        has_read_flag = False
+        for arg in rest:
+            low = arg.lower()
+            if low in _GIT_BRANCH_UNSAFE_FLAGS or low.startswith(("--set-upstream-to=", "--delete=")):
+                return False
+            if low in _GIT_BRANCH_READ_FLAGS or low.startswith(("--format=", "--sort=", "--contains=", "--merged=", "--no-merged=", "--points-at=")):
+                has_read_flag = True
+                continue
+            if low.startswith("-"):
+                return False
+            # Positional args only allowed when explicitly listing (e.g. `git branch --list main*`).
+            if not has_read_flag:
+                return False
+        return has_read_flag
+    if sub == "tag":
+        if not rest:
+            return True
+        has_list = False
+        for arg in rest:
+            low = arg.lower()
+            if low in _GIT_TAG_UNSAFE_FLAGS:
+                return False
+            if low in ("-l", "--list"):
+                has_list = True
+        return has_list
+    if sub == "remote":
+        if not rest:
+            return True
+        if rest in (["-v"], ["--verbose"]):
+            return True
+        return rest[0].lower() in ("show", "get-url")
+    if sub == "stash":
+        return bool(rest) and rest[0].lower() in ("list", "show")
+    if sub == "config":
+        has_read = False
+        for arg in rest:
+            low = arg.lower()
+            if low in _GIT_CONFIG_UNSAFE_FLAGS:
+                return False
+            if low in _GIT_CONFIG_READ_FLAGS:
+                has_read = True
+        return has_read
+    return False
+
+
+def _is_safe_readonly_segment(segment: str) -> bool:
+    tokens = _split_command_tokens(segment)
+    if not tokens:
+        return False
+    first = tokens[0]
+    if not first or "=" in first:
+        return False
+    exe_full = Path(first).name.lower()
+    if exe_full.endswith((".bat", ".cmd", ".ps1", ".sh")):
+        return False
+    exe = exe_full[:-4] if exe_full.endswith(".exe") else exe_full
+    if not exe or exe in _UNSAFE_WRAPPER_BINS:
+        return False
+    rest = tokens[1:]
+    rest_low = [a.lower() for a in rest]
+
+    if exe == "git":
+        return _is_safe_readonly_git(tokens)
+    if exe in _READONLY_RG_BINS:
+        for arg in rest_low:
+            if arg in _RG_UNSAFE_FLAGS or arg.startswith(("--pre=", "--pre-glob=")):
+                return False
+        return True
+    if exe in _READONLY_FD_BINS:
+        for arg in rest_low:
+            if arg in _FD_UNSAFE_FLAGS or arg.startswith(("--exec=", "--exec-batch=")):
+                return False
+        return True
+    if exe == "find":
+        return not any(arg in _FIND_UNSAFE_FLAGS for arg in rest_low)
+    if exe in ("sort", "diff"):
+        for arg in rest_low:
+            if arg in ("-o", "--output", "--compress-program") or arg.startswith(("--output=", "--compress-program=")):
+                return False
+        return True
+    if exe in _READONLY_SIMPLE_BINS:
+        return True
+    if exe in _READONLY_PWSH_CMDLETS:
+        # Reject scriptblocks / output variable / file-writing flags even if quoted inside PowerShell expressions.
+        for arg in rest_low:
+            if "{" in arg or "}" in arg or arg in ("-outvariable", "-ov"):
+                return False
+        return True
+    return False
+
+
+def is_safe_readonly_command(command: str | None) -> bool:
+    """Return True iff `command` is a strictly verified read-only inspection command/pipeline."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    segments = _split_safe_readonly_pipeline(command)
+    if not segments:
+        return False
+    return all(_is_safe_readonly_segment(seg) for seg in segments)
+
+
 def evaluate_permission(
     mode: str,
     permission_mode: str,
@@ -205,13 +516,17 @@ def evaluate_permission(
         return "ask"
     tool_call = params.get("toolCall") or {}
     kind = str(tool_call.get("kind") or "other")
-    if kind in _READ_KINDS:
+    if kind in _READ_KINDS or (kind == "other" and _is_builtin_read_tool_call(tool_call)):
         return "allow"
     effective_perm = default_permission_mode(mode, permission_mode)
     if effective_perm == "full-access":
         return "allow"
     if grants.allows(kind):
         return "allow"
+    if kind == "execute" and (effective_perm == "auto-accept-edits" or mode == "plan"):
+        cmd = _extract_tool_command(tool_call)
+        if is_safe_readonly_command(cmd):
+            return "allow"
     if effective_perm == "auto-accept-edits":
         if kind in _MUTATION_KINDS:
             locations = tool_call.get("locations") or []
@@ -296,9 +611,10 @@ def build_persistent_permission_rule(
 class PendingApproval:
     """Single in-flight permission/question request inside `ApprovalBroker`."""
 
-    def __init__(self, prompt: dict[str, Any]):
+    def __init__(self, prompt: dict[str, Any], *, raw_params: dict[str, Any] | None = None):
         self.id = uuid4().hex
         self.prompt = prompt
+        self.raw_params = raw_params
         self.event = threading.Event()
         self.decision: str | None = None
         self.option_id: str | None = None
@@ -337,8 +653,8 @@ class ApprovalBroker:
         self._lock = threading.Lock()
         self._queue: OrderedDict[str, PendingApproval] = OrderedDict()
 
-    def enqueue(self, prompt: dict[str, Any]) -> PendingApproval:
-        item = PendingApproval(prompt)
+    def enqueue(self, prompt: dict[str, Any], *, raw_params: dict[str, Any] | None = None) -> PendingApproval:
+        item = PendingApproval(prompt, raw_params=raw_params)
         with self._lock:
             self._queue[item.id] = item
         return item
@@ -382,6 +698,21 @@ class ApprovalBroker:
             item.persist = bool(persist)
             item.event.set()
             return True
+
+    def auto_approve_matching(self, predicate: Callable[[PendingApproval], bool]) -> int:
+        """Auto-approve queued non-question approvals matching `predicate` (e.g. live policy upgrade)."""
+        matched: list[PendingApproval] = []
+        with self._lock:
+            for aid, item in list(self._queue.items()):
+                if item.prompt.get("prompt_type") != "approval":
+                    continue
+                if predicate(item):
+                    self._queue.pop(aid, None)
+                    item.decision = "allow"
+                    matched.append(item)
+        for item in matched:
+            item.event.set()
+        return len(matched)
 
     def cancel_all(self) -> int:
         with self._lock:

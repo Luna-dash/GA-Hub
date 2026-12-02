@@ -5712,10 +5712,12 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
         assert by_title["cargo test"]["allow_always"] is True
         assert by_title["cargo test"]["persistable_rule"] == "command(cargo test)"
 
-        # Switching skip_permissions while approvals are pending is rejected with 409
+        # Downgrading a protected full-access worker (`skip_permissions=True -> False`) is rejected with 409
+        w_full._watch_state = "watching"
         with pytest.raises(agy_profile.AgyProfileError) as exc_info:
-            mgr.get_worker(str(db), "default", "s-perm", ws, skip_permissions=True)
+            mgr.get_worker(str(db), "default", "s-iso", ws, skip_permissions=False)
         assert exc_info.value.status == 409
+        w_full._watch_state = "none"
 
         # Approve subagent with allow_always + persist=True -> persists rule to settings.json and replies allow_once
         assert mgr.approve_session(str(db), "s-perm", by_title["cargo test"]["id"], "allow_always", persist=True) is True
@@ -5731,6 +5733,82 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
         w_perm.approvals.cancel_all()
         t1.join(timeout=1.0)
         t2.join(timeout=1.0)
+
+    # 5. Asymmetric live permission hot-upgrade (`skip_permissions=False -> full-access`) while a subagent
+    #    approval AND an interactive question are pending: reuses worker without 409 deadlock, auto-approves
+    #    the waiting subagent approval, and keeps the interactive question pending for the user.
+    w_up = mgr.get_worker(str(db), "default", "s-upgrade", ws, skip_permissions=False)
+    w_up.acp_session_id = "22222222-2222-2222-2222-222222222222"
+    w_up._policy_mode = "accept-edits"
+    w_up._policy_permission_mode = "auto-accept-edits"
+    w_up._policy_allowed_roots = [ws]
+    w_up._watch_state = "watching"
+    w_up._watch_context = {"mode": "accept-edits", "permission_mode": "auto-accept-edits"}
+    w_up.proc = SimpleNamespace(pid=9992, stdin=None, stdout=None, poll=lambda: None)
+
+    up_replies: dict[str, dict] = {}
+
+    def fake_up_reply(req_id, result=None, error=None):
+        with reply_lock:
+            up_replies[str(req_id)] = {"result": result, "error": error}
+
+    monkeypatch.setattr(w_up, "_reply", fake_up_reply)
+
+    req_sub_exec = {
+        "sessionId": w_up.acp_session_id,
+        "toolCall": {
+            "toolCallId": f"{child_cid}:call-build",
+            "kind": "execute",
+            "title": "cargo build",
+            "rawInput": {"CommandLine": "cargo build"},
+        },
+        "options": [
+            {"optionId": "allow_once_id", "kind": "allow_once"},
+            {"optionId": "deny_id", "kind": "reject_once"},
+        ],
+    }
+    req_sub_question = {
+        "sessionId": w_up.acp_session_id,
+        "toolCall": {
+            "toolCallId": f"{child_cid}:interaction_q1",
+            "kind": "other",
+            "title": "Choose branch",
+            "rawInput": {"question": "Choose target branch?"},
+        },
+        "options": [
+            {"optionId": "main", "name": "main"},
+            {"optionId": "dev", "name": "dev"},
+        ],
+    }
+
+    tq_exec = threading.Thread(target=w_up._handle_incoming_request, args=("u1", "session/request_permission", req_sub_exec), daemon=True)
+    tq_q = threading.Thread(target=w_up._handle_incoming_request, args=("u2", "session/request_permission", req_sub_question), daemon=True)
+    tq_exec.start()
+    tq_q.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if len(mgr.session_pending_approvals(str(db), "s-upgrade")) == 2:
+                break
+            time.sleep(0.02)
+        assert len(mgr.session_pending_approvals(str(db), "s-upgrade")) == 2
+
+        # Hot-upgrading via get_worker(..., skip_permissions=True) reuses the live worker instead of 409!
+        reused = mgr.get_worker(str(db), "default", "s-upgrade", ws, skip_permissions=True)
+        assert reused is w_up
+        assert w_up._policy_permission_mode == "full-access"
+        assert w_up._watch_context["permission_mode"] == "full-access"
+
+        tq_exec.join(timeout=3.0)
+        assert up_replies["u1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "allow_once_id"}}
+        # Interactive question must NOT be auto-approved!
+        remaining = mgr.session_pending_approvals(str(db), "s-upgrade")
+        assert len(remaining) == 1
+        assert remaining[0]["prompt_type"] == "question"
+    finally:
+        w_up.approvals.cancel_all()
+        tq_exec.join(timeout=1.0)
+        tq_q.join(timeout=1.0)
 
 
 def test_phase2_native_1_5_20_subagent_hold_version_check():

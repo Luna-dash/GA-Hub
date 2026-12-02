@@ -2527,3 +2527,81 @@ def test_audit_p1_protocol_normalizer_edit_diff_compaction_checklist_clear_and_m
     assert res_block["resource"]["mimeType"] == "text/typescript"
     assert img_block["mimeType"] == "image/webp"
     assert aud_block["mimeType"] == "audio/mp4"
+
+
+def test_readonly_command_classifier_and_builtin_read_tools(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    grants = proto.RuntimeGrants()
+
+    safe_cmds = [
+        'rg -n "EXECUTION_POLICIES|auto-accept-edits" server/ webui/src/',
+        "git status -sb",
+        "git log -n 10 --oneline",
+        "git -C subrepo diff --stat",
+        "git show HEAD --stat",
+        "git branch -a",
+        "git branch --show-current",
+        "git tag -l",
+        "git remote -v",
+        "git stash list",
+        "git config --get user.name",
+        "Get-ChildItem docs/plans -Name",
+        "Get-Content server/routes/anti.py -TotalCount 40",
+        'Select-String -Path server/*.py -Pattern "foo"',
+        "ls -la",
+        "dir",
+        "cat README.md",
+        "git log --oneline -n 20 | head -n 10",
+    ]
+    for cmd in safe_cmds:
+        assert proto.is_safe_readonly_command(cmd) is True, f"expected safe: {cmd}"
+        req = {"toolCall": {"toolCallId": "c1", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        # Allowed automatically in auto-accept-edits and plan modes
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "allow"
+        assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == "allow"
+        # Still prompts when user explicitly chose Edit · approval-required
+        assert proto.evaluate_permission("accept-edits", "approval-required", req, grants, workspace) == "ask"
+
+    unsafe_cmds = [
+        "pytest -q",
+        "npm test -- --run",
+        'python -c "print(1)"',
+        'pwsh -c "Get-ChildItem"',
+        "git status; rm -rf /",
+        "git status && rm -rf /",
+        "git status || calc",
+        "cat a.txt > b.txt",
+        'rg "$(whoami)" server/',
+        'rg "`whoami`" server/',
+        "rg --pre=sh foo server/",
+        "fd -x rm {} .",
+        "find . -delete",
+        "find . -exec rm {} +",
+        "sort -o out.txt in.txt",
+        "git -c core.pager=calc log",
+        "git diff --output=out.patch",
+        "git branch -D feature",
+        "git branch new-branch",
+        "git checkout main",
+        "git reset --hard",
+        "git push origin main",
+        "Select-Object @{N='x';E={calc}}",
+        "git log | xargs rm",
+        "cat a.txt | sh",
+    ]
+    for cmd in unsafe_cmds:
+        assert proto.is_safe_readonly_command(cmd) is False, f"expected unsafe: {cmd}"
+        req = {"toolCall": {"toolCallId": "c2", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "ask"
+        assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == "ask"
+
+    # Builtin read tool tagged kind="other" is allowed; MCP tool tagged kind="other" still asks.
+    builtin_read_other = {
+        "toolCall": {"toolCallId": "r1", "kind": "other", "title": "read_file", "rawInput": {"ToolName": "read_file", "Path": "a.py"}}
+    }
+    mcp_other = {
+        "toolCall": {"toolCallId": "m1", "kind": "other", "title": "read_file", "_meta": {"is_mcp_tool_call": True}, "rawInput": {}}
+    }
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", builtin_read_other, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", mcp_other, grants, workspace) == "ask"

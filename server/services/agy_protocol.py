@@ -32,6 +32,7 @@ from .agy_approvals import (  # noqa: F401
     build_persistent_permission_rule,
     default_permission_mode,
     evaluate_permission,
+    is_safe_readonly_command,
     is_user_input_request,
     parse_subagent_source_id,
     resolve_subagent_label,

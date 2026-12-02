@@ -746,6 +746,60 @@ class AgySessionWorker:
         with self._watch_lock:
             return self._watch_state in ("handoff_pending", "watching", "waking")
 
+    def apply_live_policy(
+        self,
+        mode: str | None = None,
+        permission_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-update in-memory permission policy on a live worker when safe.
+
+        Asymmetric security invariant:
+        - Downgrading a `--dangerously-skip-permissions` worker (`skip_permissions=True`)
+          to a restricted policy cannot be enforced in-process and must wait for process replacement.
+        - Updating a restricted worker (`skip_permissions=False`) — including upgrading to
+          `full-access` — is safe because every tool call already routes through GA-Hub's
+          `evaluate_permission()`. Any queued non-question approvals now permitted by the new
+          policy are auto-approved immediately to unblock stalled subagents.
+        """
+        eff_mode = mode if mode in ("plan", "accept-edits") else self._policy_mode
+        eff_perm = default_permission_mode(eff_mode, permission_mode if permission_mode is not None else self._policy_permission_mode)
+        if self.skip_permissions and eff_perm != "full-access":
+            if self.protection_reason(refresh_disk=False) is None:
+                self._dirty = True
+            return {"applied": False, "requires_restart": True, "auto_approved": 0}
+
+        self._policy_mode = eff_mode
+        self._policy_permission_mode = eff_perm
+        if eff_mode != "plan":
+            self._pre_plan_permission_mode = eff_perm
+        turn = self.active_turn
+        if turn is not None:
+            turn.mode = eff_mode
+            turn.permission_mode = eff_perm
+        with self._watch_lock:
+            if isinstance(self._watch_context, dict):
+                self._watch_context["mode"] = eff_mode
+                self._watch_context["permission_mode"] = eff_perm
+
+        eff_roots = list(turn.allowed_roots) if turn is not None else list(self._policy_allowed_roots)
+        eff_workspace = turn.workspace if turn is not None else self.workspace
+
+        def _now_allowed(item: Any) -> bool:
+            raw_params = getattr(item, "raw_params", None)
+            if isinstance(raw_params, dict):
+                return evaluate_permission(
+                    eff_mode,
+                    eff_perm,
+                    raw_params,
+                    self.grants,
+                    eff_workspace,
+                    eff_roots[1:],
+                ) == "allow"
+            return eff_perm == "full-access"
+
+        auto_approved = self.approvals.auto_approve_matching(_now_allowed)
+        return {"applied": True, "requires_restart": False, "auto_approved": auto_approved}
+
     def protection_reason(self, *, refresh_disk: bool = False) -> str | None:
         """Unified guard predicate used by reaper, stop/restart, profile switch, orchestrator, GC, and login."""
         if self._closed or self._dirty:
@@ -1190,7 +1244,7 @@ class AgySessionWorker:
                     return
 
                 # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.
-                pending = self.approvals.enqueue(prompt_info)
+                pending = self.approvals.enqueue(prompt_info, raw_params=params)
                 try:
                     view = pending.public_view()
                     queue_views = self.approvals.list_views()
@@ -3616,6 +3670,7 @@ class AgyRuntimeManager:
         self._cached_version: str | None = None
         self._version_checked = False
         self._version_epoch = 0
+        self._config_epoch = 0
         self._cached_models: dict[str, list[dict[str, str]]] = {}
         self._cached_commands: dict[str, list[dict[str, Any]]] = {}
         self._login: subprocess.Popen | None = None
@@ -3640,6 +3695,54 @@ class AgyRuntimeManager:
             self._cached_version = None
             self._version_checked = False
             self._version_epoch += 1
+
+    def invalidate_runtime_config(self, *, recycle_idle: bool = True) -> int:
+        """Advance runtime config epoch and optionally recycle idle unprotected workers."""
+        with self._lock:
+            self._config_epoch += 1
+            if not recycle_idle:
+                return 0
+            epoch = self._config_epoch
+            candidates: list[tuple[tuple[str, str, str], Any]] = []
+            for key, worker in self._workers.items():
+                if worker in self._active_turns.values() or getattr(worker, "active_turn", None) is not None:
+                    continue
+                if getattr(worker, "_closed", False):
+                    continue
+                if self._worker_protection_reason(worker, refresh_disk=False) is not None:
+                    continue
+                if getattr(worker, "_config_epoch", epoch) != epoch:
+                    candidates.append((key, worker))
+        if not candidates:
+            return 0
+        # Inspect disk subagent state outside self._lock before detaching idle workers.
+        detach_keys: list[tuple[str, str, str]] = []
+        for key, worker in candidates:
+            try:
+                has_live_sub, has_busy_sub = self._worker_subagent_state(worker)
+            except Exception:
+                has_live_sub, has_busy_sub = (False, False)
+            if not has_live_sub and not has_busy_sub:
+                detach_keys.append(key)
+        if not detach_keys:
+            return 0
+        with self._lock:
+            verified_keys = [
+                key
+                for key in detach_keys
+                if (w := self._workers.get(key)) is not None
+                and not getattr(w, "_closed", False)
+                and self._worker_protection_reason(w, refresh_disk=False) is None
+            ]
+            detached = self._detach_workers_locked(verified_keys)
+        if detached:
+            threading.Thread(
+                target=self._close_detached,
+                args=(detached,),
+                name="agy-config-recycle",
+                daemon=True,
+            ).start()
+        return len(detached)
 
     def _probe_version_once(self, executable: str) -> str | None:
         with self._lock:
@@ -4001,7 +4104,8 @@ class AgyRuntimeManager:
                     if (self._idle_ttl > 0 and has_live_sub)
                     else self._idle_ttl
                 )
-                if effective_ttl > 0 and (current - worker.last_used) >= effective_ttl:
+                config_stale = getattr(worker, "_config_epoch", self._config_epoch) != self._config_epoch
+                if (not has_live_sub and config_stale) or (effective_ttl > 0 and (current - worker.last_used) >= effective_ttl):
                     stale_keys.append(key)
                     seen_stale.add(key)
                 elif not has_live_sub:
@@ -4429,6 +4533,10 @@ class AgyRuntimeManager:
                 and not worker._dirty
                 and not worker._retired
                 and not worker._abort_event.is_set()
+                and (
+                    getattr(worker, "_config_epoch", self._config_epoch) == self._config_epoch
+                    or self._worker_protection_reason(worker, refresh_disk=False) is not None
+                )
             ):
                 return worker
         executable = agy_profile.agy_executable()
@@ -4482,6 +4590,7 @@ class AgyRuntimeManager:
                             else None
                         ),
                     )
+                    worker._config_epoch = self._config_epoch
                     self._workers[key] = worker
                     self._ensure_reaper_locked()
                     break
@@ -4492,15 +4601,48 @@ class AgyRuntimeManager:
                     and not worker._dirty
                     and not worker._retired
                     and not worker._abort_event.is_set()
+                    and (
+                        getattr(worker, "_config_epoch", self._config_epoch) == self._config_epoch
+                        or self._worker_protection_reason(worker, refresh_disk=False) is not None
+                    )
                 ):
                     worker.last_used = time.monotonic()
                     return worker
                 if self._worker_protection_reason(worker, refresh_disk=False) is not None:
-                    raise AgyProfileError(
-                        409,
-                        "当前会话仍有活跃任务、后台子代理或待审批项，无法切换进程权限边界，请等待完成或先停止。",
-                    )
-                detached = self._detach_workers_locked([key])
+                    # Asymmetric boundary rule:
+                    # - Upgrading a restricted worker (`skip_permissions=False`) to `full-access`
+                    #   (`want_skip=True`) while protected is safe because every tool call still
+                    #   routes through GA-Hub's `evaluate_permission()`. Hot-upgrade in place so
+                    #   active/background subagents and follow-up messages are never deadlocked.
+                    # - Downgrading a `--dangerously-skip-permissions` worker while protected
+                    #   MUST still be rejected because GA-Hub cannot intercept its tool calls.
+                    if (
+                        worker.workspace == workspace
+                        and not worker._closed
+                        and not worker._dirty
+                        and not worker._retired
+                        and not worker._abort_event.is_set()
+                        and not getattr(worker, "skip_permissions", False)
+                        and want_skip
+                    ):
+                        worker.last_used = time.monotonic()
+                        upgraded_worker = worker
+                    elif getattr(worker, "skip_permissions", False) and not want_skip:
+                        raise AgyProfileError(
+                            409,
+                            "当前全放行进程仍有活跃任务、后台子代理或待审批项，无法直接降级权限，请先停止后台子代理或强制重连会话。",
+                        )
+                    else:
+                        raise AgyProfileError(
+                            409,
+                            "当前会话仍有活跃任务、后台子代理或待审批项，无法切换运行进程，请等待完成或先停止。",
+                        )
+                else:
+                    upgraded_worker = None
+                    detached = self._detach_workers_locked([key])
+            if upgraded_worker is not None:
+                upgraded_worker.apply_live_policy("accept-edits", "full-access")
+                return upgraded_worker
             self._close_detached(detached)
         try:
             evicted_count = self._evict_excess_idle_workers(exclude={key})
@@ -4829,6 +4971,40 @@ class AgyRuntimeManager:
                 if single is not None:
                     views.append(single)
         return views
+
+    def update_session_policy(
+        self,
+        db_key: str,
+        session_id: str,
+        *,
+        mode: str | None = None,
+        permission_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize updated session execution/permission policy onto live worker(s)."""
+        with self._lock:
+            workers = [
+                w
+                for (w_db, _, w_sid), w in self._workers.items()
+                if w_db == db_key and w_sid == session_id and not getattr(w, "_closed", False)
+            ]
+        applied = False
+        requires_restart = False
+        auto_approved = 0
+        for worker in workers:
+            fn = getattr(worker, "apply_live_policy", None)
+            if not callable(fn):
+                continue
+            res = fn(mode, permission_mode)
+            if res.get("applied"):
+                applied = True
+            if res.get("requires_restart"):
+                requires_restart = True
+            auto_approved += int(res.get("auto_approved") or 0)
+        return {
+            "applied": applied,
+            "requires_restart": requires_restart,
+            "auto_approved": auto_approved,
+        }
 
     def approve_session(
         self,
