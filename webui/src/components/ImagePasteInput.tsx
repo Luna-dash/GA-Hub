@@ -44,6 +44,8 @@ interface Props {
     label: string
     title?: string
     icon?: 'send' | 'queue'
+    /** Keyboard-only active submit (Enter / Ctrl+Enter) without rendering a composer button. */
+    hideButton?: boolean
     disabled?: boolean
     onSubmit: () => void
     secondary?: {
@@ -745,7 +747,7 @@ export function ImagePasteInput({
           </button>
         )}
         {submitAccessory}
-        {stopActive && activeSubmit && (() => {
+        {stopActive && activeSubmit && !activeSubmit.hideButton && (() => {
           const PrimaryActiveIcon = (activeSubmit.icon ?? 'send') === 'queue' ? ListPlus : SendHorizontal
           return (
             <button

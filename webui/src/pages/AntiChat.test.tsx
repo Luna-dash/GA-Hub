@@ -276,7 +276,8 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
     expect(transcript.contains(control('中转箱'))).toBe(false)
     const policyTrigger = control('发送').previousElementSibling?.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
     expect(policyTrigger?.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
-    expect(policyTrigger?.title).toContain('Edit · 自动改文件')
+    expect(policyTrigger?.title).toContain('Auto')
+    expect(policyTrigger?.textContent).toContain('Auto')
     expect(policyTrigger?.className).toContain('h-10')
     expect(control('发送').previousElementSibling?.className).toContain('mb-0.5')
     expect(control('发送').className).toContain('mb-0.5')
@@ -950,12 +951,18 @@ it('supports Edit mode switching, permission policy selection, and interactive A
 
     const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
     expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
-    expect(policyBtn.title).toContain('Edit · 自动改文件')
+    expect(policyBtn.title).toContain('Auto')
     await act(async () => { policyBtn.click() })
     await flush()
 
-    const autoAcceptOpt = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="执行与审批模式选项"] [role="option"]')]
-      .find(b => b.textContent?.includes('Edit · 自动改文件'))!
+    const policyOptions = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="执行与审批模式选项"] [role="option"]')]
+    expect(policyOptions).toHaveLength(2)
+    expect(policyOptions.map(b => b.textContent)).toEqual([
+      expect.stringContaining('Auto'),
+      expect.stringContaining('Turbo'),
+    ])
+    expect(host.querySelector('[role="dialog"][aria-label="执行与审批模式面板"]')?.textContent).toContain('/plan')
+    const autoAcceptOpt = policyOptions.find(b => b.textContent?.includes('Auto'))!
     await act(async () => { autoAcceptOpt.click() })
     await flush()
     expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
@@ -1170,7 +1177,7 @@ it('wires slash commands, ACP session reset, run usage footer, quota calibration
     await wait(() => expect(host.textContent).toContain('120 in · 30 out · 缓存 50%'))
 
     // 1. History run badge & token usage footer
-    expect(host.textContent).toContain('Edit · 自动改文件')
+    expect(host.textContent).toContain('Auto')
 
     // 2. Duplicate header buttons ("重连 ACP 会话", "压缩会话上下文", "同步上游模型") are removed from header
     expect(host.querySelector('button[aria-label="重连 ACP 会话"]')).toBeNull()
@@ -2266,10 +2273,11 @@ it('escalates daemon 409 conflicts to force confirm, shows active workers, and s
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('button[aria-label="加入排队"]')).not.toBeNull()
+      expect(host.querySelector('button[aria-label="停止"]')).not.toBeNull()
     })
 
-    // 1. Default Enter & primary click enqueue into QueueDock above composer without split chevron or calling /steer
+    // 1. Default Enter enqueues into QueueDock above composer without rendering a queue button or calling /steer
+    expect(host.querySelector('button[aria-label="加入排队"]')).toBeNull()
     expect(host.querySelector('button[aria-label="选择发送或排队方式"]')).toBeNull()
     const textarea = host.querySelector('textarea')!
     expect(textarea.placeholder).toContain('Enter 加入排队')
@@ -2289,12 +2297,14 @@ it('escalates daemon 409 conflicts to force confirm, shows active workers, and s
     })
     expect(called.some(c => c.path === `/api/anti/sessions/${session.id}/runs/r-active-1/steer`)).toBe(false)
 
-    // Primary button click enqueues a 2nd item, showing multi-item FIFO dock & allowing reorder/immediate steer
+    // Enter enqueues a 2nd item, showing multi-item FIFO dock & allowing reorder/immediate steer
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '排队第2条')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
-    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="加入排队"]')!.click() })
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
     await vi.waitFor(async () => {
       await flush()
       const dock = host.querySelector('[data-anti-queued-dock]')
@@ -2393,12 +2403,12 @@ it('escalates daemon 409 conflicts to force confirm, shows active workers, and s
       expect(called.some(c => c.path === `/api/anti/sessions/${session.id}/runs/r-active-1/steer` && (c.body as { prompt?: string })?.prompt === '先跑单测')).toBe(true)
     })
 
-    // 2. When supports_steering is false, Ctrl+Enter hint disappears; primary queue button remains and paused dock offers "继续发送" -> /queue/dispatch.
+    // 2. When supports_steering is false, Ctrl+Enter hint disappears; Enter still enqueues without a queue button and paused dock offers "继续发送" -> /queue/dispatch.
     supportsSteering = false
     await act(async () => { await cache.invalidateQueries({ queryKey: ['anti-daemon-status'] }) })
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('button[aria-label="加入排队"]')).not.toBeNull()
+      expect(host.querySelector('button[aria-label="加入排队"]')).toBeNull()
       expect(host.querySelector('button[aria-label="选择发送或排队方式"]')).toBeNull()
       expect(textarea.placeholder).not.toContain('Ctrl+Enter 插话纠偏')
     })
@@ -2406,7 +2416,9 @@ it('escalates daemon 409 conflicts to force confirm, shows active workers, and s
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '排队补充总结')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
-    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="加入排队"]')!.click() })
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
     await vi.waitFor(async () => {
       await flush()
       expect(host.querySelector('[data-anti-queued-dock]')?.textContent).toContain('排队补充总结')
@@ -4363,7 +4375,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
       expect(policyBtn?.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
     })
 
-    // Change session 2 to Claude Sonnet 5.5 + Edit · 逐次审批
+    // Change session 2 to Claude Sonnet 5.5 + Turbo
     const modelBtn2 = host.querySelector<HTMLButtonElement>('button[aria-label="模型"]')!
     await act(async () => { modelBtn2.click() })
     const claudeOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
@@ -4377,17 +4389,17 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
 
     const policyBtn2 = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
     await act(async () => { policyBtn2.click() })
-    const approveOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
-      el => el.textContent?.includes('Edit · 逐次审批'),
+    const turboOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      el => el.textContent?.includes('Turbo'),
     )!
-    await act(async () => { approveOpt.click() })
+    await act(async () => { turboOpt.click() })
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('accept-edits:approval-required')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
       expect(called.some(c =>
         c.method === 'PATCH'
         && c.path === '/api/anti/sessions/s-iso-2/preferences'
-        && (c.body as { permission_mode?: string })?.permission_mode === 'approval-required',
+        && (c.body as { permission_mode?: string })?.permission_mode === 'full-access',
       )).toBe(true)
     })
 
@@ -4428,11 +4440,12 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
       expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('plan')
     })
 
-    // Mutating newly created s-iso-3 policy does not change s-iso-1
+    // Mutating newly created s-iso-3 policy does not change s-iso-1 (and popover shows Plan exit notice)
     const policyBtn3 = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
     await act(async () => { policyBtn3.click() })
+    expect(document.body.querySelector('[data-anti-plan-notice]')).not.toBeNull()
     const fullAccessOpt = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
-      el => el.textContent?.includes('Edit · 全放行'),
+      el => el.textContent?.includes('Turbo'),
     )!
     await act(async () => { fullAccessOpt.click() })
     await vi.waitFor(async () => {
@@ -5409,7 +5422,8 @@ it('syncs execution mode button when upstream updates session mode', async () =>
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
       expect(trigger?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
-      expect(trigger?.title).toContain('Edit · 全放行')
+      expect(trigger?.title).toContain('Turbo')
+      expect(trigger?.textContent).toContain('Turbo')
     })
 
     // Simulate upstream anti:runtime SSE updating session.mode -> 'plan'
@@ -5421,9 +5435,10 @@ it('syncs execution mode button when upstream updates session mode', async () =>
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
       expect(trigger?.getAttribute('data-anti-policy')).toBe('plan')
       expect(trigger?.title).toContain('Plan')
+      expect(trigger?.textContent).toContain('Plan')
     })
 
-    // Simulate upstream switching back to 'accept-edits' -> restores Edit · 全放行
+    // Simulate upstream switching back to 'accept-edits' -> restores Turbo
     await act(async () => {
       cache.setQueryData(['anti-sessions'], [{ ...session, mode: 'accept-edits' }])
     })
@@ -5431,7 +5446,8 @@ it('syncs execution mode button when upstream updates session mode', async () =>
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
       expect(trigger?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
-      expect(trigger?.title).toContain('Edit · 全放行')
+      expect(trigger?.title).toContain('Turbo')
+      expect(trigger?.textContent).toContain('Turbo')
     })
   } finally {
     await act(async () => root.unmount())

@@ -5,7 +5,7 @@ import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, Check, ClipboardList, Clock, Pencil, RefreshCw, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Check, ClipboardList, Clock, RefreshCw, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
@@ -145,8 +145,9 @@ function deriveInitialSessionPreferences(session: Session): {
     ? session.mode
     : 'accept-edits'
   const rawPerm = (session.permission_mode || '').trim() as AntiPermissionMode
-  const fallbackPerm: AntiPermissionMode = initialMode === 'plan' ? 'approval-required' : 'auto-accept-edits'
-  const initialPerm: AntiPermissionMode = VALID_PERMISSION_MODES.has(rawPerm) ? rawPerm : fallbackPerm
+  const initialPerm: AntiPermissionMode = rawPerm === 'full-access'
+    ? 'full-access'
+    : 'auto-accept-edits'
   return {
     familyKey: initialFamily,
     effort: initialEffort,
@@ -201,8 +202,8 @@ function AntiRouteSessionSync({
 
 const permissionLabels: Record<AntiPermissionMode, string> = {
   'approval-required': '逐次审批',
-  'auto-accept-edits': '自动改文件',
-  'full-access': '全放行',
+  'auto-accept-edits': 'Auto',
+  'full-access': 'Turbo',
 }
 
 interface ExecutionPolicyOption {
@@ -210,37 +211,35 @@ interface ExecutionPolicyOption {
   mode: AntiMode
   permissionMode: AntiPermissionMode
   label: string
+  shortLabel: string
   description: string
+}
+
+const PLAN_POLICY_OPTION: ExecutionPolicyOption = {
+  id: 'plan',
+  mode: 'plan',
+  permissionMode: 'approval-required',
+  label: 'Plan · 规划模式',
+  shortLabel: 'Plan',
+  description: '当前由 /plan 进入只读规划模式，选择 Auto 或 Turbo 可切回执行',
 }
 
 const EXECUTION_POLICIES: readonly ExecutionPolicyOption[] = [
   {
-    id: 'plan',
-    mode: 'plan',
-    permissionMode: 'approval-required',
-    label: 'Plan · 只读规划',
-    description: '先调研分析并输出结构化方案，不修改工作区文件',
-  },
-  {
-    id: 'accept-edits:approval-required',
-    mode: 'accept-edits',
-    permissionMode: 'approval-required',
-    label: 'Edit · 逐次审批',
-    description: '修改文件或执行命令行前每次弹窗确认',
-  },
-  {
     id: 'accept-edits:auto-accept-edits',
     mode: 'accept-edits',
     permissionMode: 'auto-accept-edits',
-    label: 'Edit · 自动改文件',
-    description: '工作区内改写与纯只读命令自动放行，其他命令或跨目录仍需确认',
+    label: 'Auto',
+    shortLabel: 'Auto',
+    description: '读写、改代码与常规命令自动放行，仅在删除、清空或不可逆破坏前确认',
   },
   {
     id: 'accept-edits:full-access',
     mode: 'accept-edits',
     permissionMode: 'full-access',
-    label: 'Edit · 全放行',
-    description: '服务端直通所有文件、命令与子代理工具，无需逐次审批',
+    label: 'Turbo',
+    shortLabel: 'Turbo',
+    description: '全放行直通所有文件、命令与子代理工具，不做破坏性拦截',
   },
 ]
 
@@ -248,12 +247,10 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
   switch (policyId) {
     case 'plan':
       return <ClipboardList size={size} className="shrink-0 text-ink-muted" aria-hidden="true" />
-    case 'accept-edits:approval-required':
-      return <ShieldCheck size={size} className="shrink-0 text-status-warning" aria-hidden="true" />
     case 'accept-edits:full-access':
       return <Zap size={size} className="shrink-0 text-status-danger" aria-hidden="true" />
     default:
-      return <Pencil size={size} className="shrink-0 text-accent" aria-hidden="true" />
+      return <ShieldCheck size={size} className="shrink-0 text-accent" aria-hidden="true" />
   }
 }
 
@@ -899,7 +896,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
         : null)
     : null
   const policyLabel = displayRun.mode === 'accept-edits'
-    ? `Edit · ${permissionLabels[displayRun.permission_mode] ?? displayRun.permission_mode}`
+    ? (permissionLabels[displayRun.permission_mode] ?? displayRun.permission_mode)
     : 'Plan'
   const usageInfo = formatRunUsage(displayRun.usage)
   const timeAndDurationNode = (assistantTimeLabel || durationNode)
@@ -1597,6 +1594,7 @@ const AntiComposerInput = memo(function AntiComposerInput({
               ? '加入待发队列（Enter 加入排队 · Ctrl+Enter 插话纠偏）'
               : '加入排队，本轮结束后自动发送',
             icon: 'queue',
+            hideButton: true,
             disabled: enqueueIsPending || sendIsPending || !historyIsSuccess,
             onSubmit: onQueueCurrentInput,
             ...(canNativeSteer ? {
@@ -1722,7 +1720,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     if (serverPerm && (switchedSession || prev.permissionMode !== serverPerm)) {
       if (serverMode !== 'plan' || switchedSession) {
-        setPermissionMode(serverPerm)
+        setPermissionMode(serverPerm === 'full-access' ? 'full-access' : 'auto-accept-edits')
       }
     }
     if (serverModel && (switchedSession || prev.model !== serverModel)) {
@@ -1750,10 +1748,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const composerWrapRef = useRef<HTMLDivElement>(null)
   const activePolicy = mode === 'plan'
-    ? EXECUTION_POLICIES[0]
+    ? PLAN_POLICY_OPTION
     : (EXECUTION_POLICIES.find(p => p.mode === 'accept-edits' && p.permissionMode === permissionMode)
-      ?? EXECUTION_POLICIES.find(p => p.id === 'accept-edits:auto-accept-edits')
-      ?? EXECUTION_POLICIES[1])
+      ?? EXECUTION_POLICIES[0])
 
   useOverlayRegistration({
     active: policyOpen,
@@ -1886,7 +1883,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       : (family?.variants[effort] ?? family?.plain ?? DEFAULT_MODEL.id))
   const sessionModelToPersist = isOrchestratorSelected ? (resolvedFamilyKey || DEFAULT_FAMILY) : model
   const sessionEffortToPersist = toAntiEffort(effort)
-  const sessionPermissionToPersist: AntiPermissionMode = mode === 'plan' ? 'approval-required' : permissionMode
+  const sessionPermissionToPersist: AntiPermissionMode = mode === 'plan'
+    ? 'approval-required'
+    : activePolicy.permissionMode
   useEffect(() => {
     if (models.isPending) return
     onPreferencesChange?.({
@@ -2329,7 +2328,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const canForceStop = Boolean(current && forceStopEligible && stoppingRunId === current.id)
   const canNativeSteer = Boolean(current && supportsSteering !== false && !canForceStop && !activeApprovalId)
   const createSubmission = useCallback((rawPrompt: string, itemAttachments: PasteAttachment[]): Submission => {
-    const effectivePermission = mode === 'plan' ? 'approval-required' : permissionMode
+    const effectivePermission = mode === 'plan' ? 'approval-required' : activePolicy.permissionMode
     return {
       ...buildRunInputs(rawPrompt, itemAttachments),
       model,
@@ -2342,7 +2341,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       } : {}),
       operation: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     }
-  }, [effort, isOrchestratorSelected, mode, model, permissionMode, selectedOrchPreset])
+  }, [activePolicy.permissionMode, effort, isOrchestratorSelected, mode, model, selectedOrchPreset])
   const switchAndRetry = useMutation({
     mutationFn: async (targetProfileId: string) => {
       const updatedProfiles = await antiApi.switchProfile(targetProfileId)
@@ -3110,9 +3109,10 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             setContextOpen(false)
             setPolicyOpen(v => !v)
           }}
-          className="ga-btn relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink"
+          className="ga-btn relative inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-ink"
         >
-          <PolicyModeIcon policyId={activePolicy.id} size={16} />
+          <PolicyModeIcon policyId={activePolicy.id} size={15} />
+          <span>{activePolicy.shortLabel}</span>
           {grants.length > 0 && (
             <span
               data-anti-grants-badge
@@ -3130,6 +3130,17 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             style={{ zIndex: Z_LAYERS.contextMenu }}
             className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl p-1.5"
           >
+            {activePolicy.mode === 'plan' && (
+              <div
+                data-anti-plan-notice
+                className="mb-1.5 flex items-start gap-2 rounded-lg border border-line/70 bg-bg-soft/80 px-2.5 py-2 text-[11px] text-ink-muted"
+              >
+                <PolicyModeIcon policyId="plan" size={14} />
+                <span className="leading-snug">
+                  当前处于 <strong className="font-semibold text-ink">Plan</strong> 只读规划模式（由 <code className="font-mono">/plan</code> 触发）；选择下方模式可切回执行。
+                </span>
+              </div>
+            )}
             <div role="listbox" aria-label="执行与审批模式选项">
               {EXECUTION_POLICIES.map(option => {
                 const selected = option.id === activePolicy.id
@@ -3141,7 +3152,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                     aria-selected={selected}
                     onClick={() => {
                       setMode(option.mode)
-                      if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
+                      setPermissionMode(option.permissionMode)
                       persistSessionPreferences({
                         mode: option.mode,
                         permission_mode: option.permissionMode,
@@ -3165,6 +3176,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 )
               })}
             </div>
+            <p className="mt-1 px-2 text-[11px] leading-snug text-ink-faint">
+              需要只读规划时可直接输入 <code className="font-mono text-ink-muted">/plan</code>
+            </p>
             {grants.length > 0 && (
               <div
                 data-anti-session-grants

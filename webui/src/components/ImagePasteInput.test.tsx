@@ -362,6 +362,49 @@ describe('ImagePasteInput attachment presentation', () => {
     expect(onQueue).toHaveBeenCalledTimes(2)
   })
 
+  it('supports hideButton on activeSubmit so Enter and Ctrl+Enter work without rendering a composer queue button', () => {
+    const onQueue = vi.fn()
+    const onSteer = vi.fn()
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+
+    act(() => {
+      root?.render(
+        <ImagePasteInput
+          text="queued while running"
+          onText={vi.fn()}
+          attachments={[]}
+          onAttachments={vi.fn()}
+          onSubmit={vi.fn()}
+          onStop={vi.fn()}
+          stopActive
+          activeSubmit={{
+            label: '加入排队',
+            icon: 'queue',
+            hideButton: true,
+            onSubmit: onQueue,
+            secondary: {
+              onSubmit: onSteer,
+            },
+          }}
+        />,
+      )
+    })
+
+    expect(container.querySelector('button[aria-label="加入排队"]')).toBeNull()
+    expect(container.querySelector('button[aria-label="停止"]')).not.toBeNull()
+    const textarea = container.querySelector('textarea')!
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(onQueue).toHaveBeenCalledTimes(1)
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+    })
+    expect(onSteer).toHaveBeenCalledTimes(1)
+  })
+
   it('suppresses inner focus outline on textarea and shifts subtle focus border to ChatComposerFrame', () => {
     container = document.createElement('div')
     document.body.appendChild(container)
