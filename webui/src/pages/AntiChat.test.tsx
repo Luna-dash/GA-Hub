@@ -274,8 +274,10 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
     const transcript = host.querySelector('[data-anti-chat-scroll]')!
     expect(transcript.parentElement?.contains(control('中转箱'))).toBe(true)
     expect(transcript.contains(control('中转箱'))).toBe(false)
-    expect(control('发送').previousElementSibling?.textContent).toBe('Edit · 自动改文件')
-    expect(control('发送').previousElementSibling?.querySelector('button')?.className).toContain('h-10')
+    const policyTrigger = control('发送').previousElementSibling?.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
+    expect(policyTrigger?.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
+    expect(policyTrigger?.title).toContain('Edit · 自动改文件')
+    expect(policyTrigger?.className).toContain('h-10')
     expect(control('发送').previousElementSibling?.className).toContain('mb-0.5')
     expect(control('发送').className).toContain('mb-0.5')
     expect(host.querySelector('[data-file-composer] label[aria-label="添加文件"]')).not.toBeNull()
@@ -940,7 +942,8 @@ it('supports Edit mode switching, permission policy selection, and interactive A
     await flush()
 
     const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
-    expect(policyBtn.textContent).toBe('Edit · 自动改文件')
+    expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
+    expect(policyBtn.title).toContain('Edit · 自动改文件')
     await act(async () => { policyBtn.click() })
     await flush()
 
@@ -948,7 +951,7 @@ it('supports Edit mode switching, permission policy selection, and interactive A
       .find(b => b.textContent?.includes('Edit · 自动改文件'))!
     await act(async () => { autoAcceptOpt.click() })
     await flush()
-    expect(policyBtn.textContent).toBe('Edit · 自动改文件')
+    expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
 
     const input = host.querySelector('textarea')!
     await act(async () => {
@@ -2642,8 +2645,10 @@ it('converges UI to single-account mode with account pill, backup quota refresh,
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('[data-anti-session-grants]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-grants-badge]')).not.toBeNull()
     })
+    // Grants no longer sit above composer bar; they live inside the policy popover
+    expect(host.querySelector('[data-anti-session-grants]')).toBeNull()
 
     // 0. Composer has NO per-session account selector or isolated account label; top bar shows IDE account pill
     expect(host.querySelector('select[aria-label="本会话 Agy 账号"]')).toBeNull()
@@ -2680,7 +2685,13 @@ it('converges UI to single-account mode with account pill, backup quota refresh,
     await act(async () => { closeModalBtn.click() })
     await flush()
 
-    // 1. Revoke all session grants via [data-anti-session-grants]
+    // 1. Open policy popover and revoke all session grants via [data-anti-session-grants]
+    const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
+    await act(async () => { policyBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-session-grants]')).not.toBeNull()
+    })
     const revokeAllBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-session-grants] button')].find(
       b => b.textContent?.includes('全部收回'),
     )!
@@ -4327,7 +4338,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
     await vi.waitFor(async () => {
       await flush()
       expect(host.querySelector('button[aria-label="模型"]')?.textContent).toContain('Claude Sonnet 5.5')
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('plan')
     })
 
     expect(host.querySelector('button[aria-label="模型"]')?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('Med')
@@ -4338,10 +4349,10 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
     await vi.waitFor(async () => {
       await flush()
       const modelBtn = host.querySelector('button[aria-label="模型"]')
-      const policyBtn = host.querySelector('button[aria-label="执行与审批模式"]')
+      const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
       expect(modelBtn?.textContent).toContain('Gemini 4 Hydrogen')
       expect(modelBtn?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('High')
-      expect(policyBtn?.textContent).toContain('Edit · 自动改文件')
+      expect(policyBtn?.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
     })
 
     // Change session 2 to Claude Sonnet 5.5 + Edit · 逐次审批
@@ -4364,7 +4375,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
     await act(async () => { approveOpt.click() })
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Edit · 逐次审批')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('accept-edits:approval-required')
       expect(called.some(c =>
         c.method === 'PATCH'
         && c.path === '/api/anti/sessions/s-iso-2/preferences'
@@ -4379,7 +4390,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
       await flush()
       expect(host.querySelector('button[aria-label="模型"]')?.textContent).toContain('Claude Sonnet 5.5')
       expect(host.querySelector('button[aria-label="模型"]')?.querySelector('[data-anti-effort-badge]')?.textContent).toBe('Med')
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('plan')
     })
 
     // Create a new session while s-iso-1 is active -> inherits s-iso-1's model, effort, and Plan policy
@@ -4406,7 +4417,7 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
         permission_mode: 'approval-required',
       })
       expect(host.querySelector('[data-session-id="s-iso-3"] [aria-current="page"]')).not.toBeNull()
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('plan')
     })
 
     // Mutating newly created s-iso-3 policy does not change s-iso-1
@@ -4418,14 +4429,14 @@ it('keeps model, effort, and execution policy isolated per Agy session and inher
     await act(async () => { fullAccessOpt.click() })
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Edit · 全放行')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
     })
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-session-id="s-iso-1"] button')!.click()
     })
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelector('button[aria-label="执行与审批模式"]')?.textContent).toContain('Plan')
+      expect(host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')?.getAttribute('data-anti-policy')).toBe('plan')
     })
   } finally {
     await act(async () => root.unmount())
@@ -5050,20 +5061,21 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const dock = host.querySelector('[data-anti-task-checklist="in_progress"]')
+      const dock = host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist="in_progress"]')
       expect(dock).not.toBeNull()
       expect(dock?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
       expect(dock?.textContent).toContain('实现清单小面板')
       expect(dock?.textContent).toContain('构建底部任务进度条')
-      expect(host.querySelectorAll('[data-anti-checklist-item]').length).toBe(3)
+      expect(dock?.querySelectorAll('[data-anti-checklist-item]').length).toBe(3)
+      expect(host.querySelector('[data-anti-dock-tray]')).toBeNull()
     })
 
-    // Collapse hides checklist body while keeping compact 1-line bar visible
+    // Collapse hides checklist body while keeping compact 1-line bar visible inside reply bubble
     const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起任务进度清单"]')!
     await act(async () => { toggleBtn.click() })
     await flush()
     expect(host.querySelector('[data-anti-checklist-body]')).toBeNull()
-    expect(host.querySelector('[data-anti-task-checklist="in_progress"]')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist="in_progress"]')).not.toBeNull()
   } finally {
     await act(async () => root.unmount())
     host.remove()
@@ -5178,10 +5190,11 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const ctxBar = host.querySelector('[data-anti-context-bar="warning"]')
-      expect(ctxBar).not.toBeNull()
-      expect(ctxBar?.textContent).toContain('上下文 80%')
-      expect(ctxBar?.textContent).toContain('800k / 1.0M')
+      const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')
+      expect(ctxRing).not.toBeNull()
+      expect(ctxRing?.title).toContain('上下文 80%')
+      expect(ctxRing?.title).toContain('800k / 1.0M')
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 800k / 1.0M')
       expect(host.querySelector('[data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
       expect(host.querySelector('[data-anti-dock-tray] [data-anti-artifact-bar]')).toBeNull()
       expect(host.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
@@ -5207,7 +5220,11 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       expect(modal?.textContent).toContain('实施方案')
     })
 
-    // Click compact button in context bar -> posts /compact
+    // Open context ring popover and click compact button -> posts /compact
+    const ctxRingBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')!
+    await act(async () => { ctxRingBtn.click() })
+    await flush()
+    expect(host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')?.textContent).toContain('80%')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()
@@ -5381,7 +5398,8 @@ it('syncs execution mode button when upstream updates session mode', async () =>
     await vi.waitFor(async () => {
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
-      expect(trigger?.textContent).toContain('Edit · 全放行')
+      expect(trigger?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
+      expect(trigger?.title).toContain('Edit · 全放行')
     })
 
     // Simulate upstream anti:runtime SSE updating session.mode -> 'plan'
@@ -5391,7 +5409,8 @@ it('syncs execution mode button when upstream updates session mode', async () =>
     await vi.waitFor(async () => {
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
-      expect(trigger?.textContent).toContain('Plan')
+      expect(trigger?.getAttribute('data-anti-policy')).toBe('plan')
+      expect(trigger?.title).toContain('Plan')
     })
 
     // Simulate upstream switching back to 'accept-edits' -> restores Edit · 全放行
@@ -5401,7 +5420,8 @@ it('syncs execution mode button when upstream updates session mode', async () =>
     await vi.waitFor(async () => {
       await flush()
       const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
-      expect(trigger?.textContent).toContain('Edit · 全放行')
+      expect(trigger?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
+      expect(trigger?.title).toContain('Edit · 全放行')
     })
   } finally {
     await act(async () => root.unmount())

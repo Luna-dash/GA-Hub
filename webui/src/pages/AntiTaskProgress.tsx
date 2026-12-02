@@ -7,6 +7,7 @@ import { CollapseToLatestButton } from '@/components/CollapseToLatestButton'
 import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
 import { AntiDiffView } from '@/components/AntiDiffView'
+import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
 
 type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
@@ -331,11 +332,12 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
+export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
   streamUrl?: string
+  fallbackChecklist?: AntiTaskChecklistState | null
   onEventsChanged: () => void
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
@@ -551,6 +553,7 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
   const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
   const hasVisibleSteps = visibleSteps.length > 0
   const latest = visibleSteps.at(-1)
+  const effectiveChecklist = checklist ?? ((!isPending && data !== undefined) ? null : (fallbackChecklist ?? null))
 
   return <>
     {renderBeforeProcess?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
@@ -686,6 +689,17 @@ export function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, onEven
     </details>
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
+    {effectiveChecklist && effectiveChecklist.steps.length > 0 && (
+      <div className="mb-2.5">
+        <AntiTaskChecklistDock
+          steps={effectiveChecklist.steps}
+          focus={effectiveChecklist.focus}
+          running={active}
+          sessionKey={runKey}
+          embedded
+        />
+      </div>
+    )}
     {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
   </>
 }

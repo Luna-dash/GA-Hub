@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AntiDockTray } from './AntiDockTray'
-import type { AntiApprovalPrompt, AntiQueuedPromptItem, AntiSubagentItem, AntiTaskStep } from '@/api/client'
+import type { AntiApprovalPrompt, AntiQueuedPromptItem, AntiSubagentItem } from '@/api/client'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -27,12 +27,6 @@ const queueFixture: AntiQueuedPromptItem[] = [
     permission_mode: 'auto-accept-edits',
     created_at: '2026-12-01T10:00:00Z',
   },
-]
-
-const checklistFixture: AntiTaskStep[] = [
-  { title: '分析架构', status: 'done' },
-  { title: '实现可最小化小组件', status: 'in_progress' },
-  { title: '回归验证', status: 'pending' },
 ]
 
 const subagentFixture: AntiSubagentItem[] = [
@@ -96,8 +90,6 @@ describe('AntiDockTray collapsible widget architecture', () => {
           onConfirmEditStashDraft={noop}
           onConfirmEditOverwriteDraft={noop}
           onCancelPendingEdit={noop}
-          checklistSteps={checklistFixture}
-          checklistFocus="重构托盘"
           backgroundWatching={false}
           subagentState="working"
           subagentCount={1}
@@ -109,16 +101,16 @@ describe('AntiDockTray collapsible widget architecture', () => {
     // Highest priority (approval) is expanded; command is rendered inside approval body.
     expect(host.querySelector('[data-anti-approval-dock]')).not.toBeNull()
     expect(host.querySelector('[data-anti-approval-command]')?.textContent).toContain('npm test -- --run')
-    // All other 3 widgets are minimized into the compact chip strip instead of stacking vertically; artifacts live per reply bubble now.
+    // All other widgets are minimized into the compact chip strip instead of stacking vertically; artifacts & checklists live per reply bubble now.
     expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
-    expect(host.querySelector('[data-anti-checklist-body]')).toBeNull()
     expect(host.querySelector('[data-anti-subagent-details]')).toBeNull()
     const chipBar = host.querySelector('[data-anti-dock-tray-chips]')!
     expect(chipBar).not.toBeNull()
     expect(chipBar.querySelector('[data-anti-dock-chip="queue"]')?.textContent).toContain('队列 1')
-    expect(chipBar.querySelector('[data-anti-dock-chip="checklist"]')?.textContent).toContain('1/3')
     expect(chipBar.querySelector('[data-anti-dock-chip="subagents"]')?.textContent).toContain('子代理 1')
+    expect(chipBar.querySelector('[data-anti-dock-chip="checklist"]')).toBeNull()
     expect(chipBar.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
+    expect(host.querySelector('[data-anti-task-checklist]')).toBeNull()
     expect(host.querySelector('[data-anti-artifact-bar]')).toBeNull()
 
     // Minimizing approval collapses everything down to the single compact chip row.
@@ -129,16 +121,16 @@ describe('AntiDockTray collapsible widget architecture', () => {
     expect(approvalChip).not.toBeNull()
     expect(approvalChip.textContent).toContain('待审批')
 
-    // Clicking checklist chip expands checklist while keeping approval minimized as a pulsing chip.
-    const checklistChip = host.querySelector<HTMLButtonElement>('[data-anti-dock-chip="checklist"]')!
-    act(() => { checklistChip.click() })
-    expect(host.querySelector('[data-anti-checklist-body]')).not.toBeNull()
+    // Clicking queue chip expands queue while keeping approval minimized as a pulsing chip.
+    const queueChip = host.querySelector<HTMLButtonElement>('[data-anti-dock-chip="queue"]')!
+    act(() => { queueChip.click() })
+    expect(host.querySelector('[data-anti-queued-dock]')).not.toBeNull()
     expect(host.querySelector('[data-anti-dock-chip="approval"]')).not.toBeNull()
 
-    // Clicking approval chip brings approval back and automatically minimizes checklist.
+    // Clicking approval chip brings approval back and automatically minimizes queue.
     act(() => { host!.querySelector<HTMLButtonElement>('[data-anti-dock-chip="approval"]')!.click() })
     expect(host.querySelector('[data-anti-approval-dock]')).not.toBeNull()
-    expect(host.querySelector('[data-anti-checklist-body]')).toBeNull()
+    expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
   })
 
   it('exposes a two-step background subagent stop control when idle in BACKGROUND_WATCH', () => {
@@ -178,8 +170,6 @@ describe('AntiDockTray collapsible widget architecture', () => {
           onConfirmEditStashDraft={vi.fn()}
           onConfirmEditOverwriteDraft={vi.fn()}
           onCancelPendingEdit={vi.fn()}
-          checklistSteps={[]}
-          checklistFocus={null}
           backgroundWatching
           subagentState="blocked"
           subagentCount={1}

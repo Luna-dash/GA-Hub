@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import {
-  AlertCircle,
   AlertTriangle,
-  CheckCircle2,
   CircleHelp,
   Clock,
-  ListChecks,
   PauseCircle,
   ShieldAlert,
   Square,
@@ -16,14 +13,12 @@ import type {
   AntiApprovalPrompt,
   AntiQueuedPromptItem,
   AntiSubagentItem,
-  AntiTaskStep,
 } from '@/api/client'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
 import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
-import { AntiTaskChecklistDock, summarizeChecklist } from '@/components/AntiTaskChecklistDock'
 
-export type AntiDockWidgetId = 'approval' | 'queue' | 'subagents' | 'checklist'
+export type AntiDockWidgetId = 'approval' | 'queue' | 'subagents'
 
 export interface AntiDockTrayProps {
   sessionId: string
@@ -67,11 +62,7 @@ export interface AntiDockTrayProps {
   onConfirmEditOverwriteDraft: () => void
   onCancelPendingEdit: () => void
 
-  // 3. Task checklist
-  checklistSteps: AntiTaskStep[]
-  checklistFocus: string | null
-
-  // 4. Subagents
+  // 3. Subagents
   backgroundWatching: boolean
   subagentState: 'none' | 'working' | 'standby' | 'blocked' | null | undefined
   subagentCount: number
@@ -113,8 +104,6 @@ export function AntiDockTray({
   onConfirmEditStashDraft,
   onConfirmEditOverwriteDraft,
   onCancelPendingEdit,
-  checklistSteps,
-  checklistFocus,
   backgroundWatching,
   subagentState,
   subagentCount,
@@ -132,22 +121,18 @@ export function AntiDockTray({
     || effectiveSubagentState === 'working'
     || effectiveSubagentState === 'blocked'
     || (hasActiveRun && subagentItems.length > 0)
-  const showChecklist = checklistSteps.length > 0
 
   const subagentsBlocked = effectiveSubagentState === 'blocked'
-  const checklistSummary = summarizeChecklist(checklistSteps, checklistFocus)
 
   const visibleWidgets: AntiDockWidgetId[] = []
   if (showApproval) visibleWidgets.push('approval')
   if (showQueue) visibleWidgets.push('queue')
   if (showSubagents) visibleWidgets.push('subagents')
-  if (showChecklist) visibleWidgets.push('checklist')
 
   const pickDefaultExpanded = (): AntiDockWidgetId | null => {
     if (showApproval) return 'approval'
     if (showSubagents && subagentsBlocked) return 'subagents'
     if (showQueue) return 'queue'
-    if (showChecklist && (!checklistSummary.allCompleted || hasActiveRun)) return 'checklist'
     return null
   }
 
@@ -159,8 +144,6 @@ export function AntiDockTray({
   const prevApprovalIdRef = useRef<string | null>(approval?.id ?? null)
   const prevSubagentsBlockedRef = useRef(subagentsBlocked)
   const prevHadQueueRef = useRef(showQueue)
-  const prevHadChecklistRef = useRef(showChecklist)
-  const prevChecklistDoneRef = useRef(checklistSummary.allCompleted)
   const prevFocusNonceRef = useRef(focusApprovalNonce)
   const trayRef = useRef<HTMLDivElement | null>(null)
   const onLayoutChangeRef = useRef(onLayoutChange)
@@ -175,8 +158,6 @@ export function AntiDockTray({
       prevApprovalIdRef.current = approval?.id ?? null
       prevSubagentsBlockedRef.current = subagentsBlocked
       prevHadQueueRef.current = showQueue
-      prevHadChecklistRef.current = showChecklist
-      prevChecklistDoneRef.current = checklistSummary.allCompleted
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
@@ -187,7 +168,7 @@ export function AntiDockTray({
       setExpandedWidget(userMinimized ? null : pickDefaultExpanded())
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expandedWidget, showApproval, showQueue, showSubagents, showChecklist])
+  }, [expandedWidget, showApproval, showQueue, showSubagents])
 
   // Auto-expand when a brand-new approval arrives.
   useEffect(() => {
@@ -231,24 +212,6 @@ export function AntiDockTray({
     }
     prevSubagentsBlockedRef.current = subagentsBlocked
   }, [subagentsBlocked, showApproval, expandedWidget])
-
-  // Auto-expand new active checklist; auto-minimize once all steps complete and run finishes.
-  useEffect(() => {
-    if (!prevHadChecklistRef.current && showChecklist && !showApproval && !showQueue && !subagentsBlocked && !userMinimized) {
-      if (!checklistSummary.allCompleted || hasActiveRun) {
-        setExpandedWidget('checklist')
-      }
-    } else if (
-      checklistSummary.allCompleted
-      && !prevChecklistDoneRef.current
-      && !hasActiveRun
-      && expandedWidget === 'checklist'
-    ) {
-      setExpandedWidget(null)
-    }
-    prevHadChecklistRef.current = showChecklist
-    prevChecklistDoneRef.current = checklistSummary.allCompleted
-  }, [showChecklist, showApproval, showQueue, subagentsBlocked, userMinimized, checklistSummary.allCompleted, hasActiveRun, expandedWidget])
 
   // Single ResizeObserver keeps transcript pinned to bottom whenever any dock widget opens/resizes.
   useEffect(() => {
@@ -355,17 +318,6 @@ export function AntiDockTray({
           stopPending={stopBackgroundPending}
           initialConfirmStop={openSubagentStopConfirm}
           onConfirmStopHandled={() => setOpenSubagentStopConfirm(false)}
-        />
-      )}
-
-      {activeExpanded === 'checklist' && showChecklist && (
-        <AntiTaskChecklistDock
-          steps={checklistSteps}
-          focus={checklistFocus}
-          running={hasActiveRun}
-          sessionKey={sessionId}
-          embedded
-          onMinimize={minimizeActive}
         />
       )}
 
@@ -509,54 +461,6 @@ export function AntiDockTray({
                     </button>
                   )}
                 </div>
-              )
-            }
-
-            if (id === 'checklist' && showChecklist) {
-              return (
-                <button
-                  key="checklist"
-                  type="button"
-                  data-anti-dock-chip="checklist"
-                  data-anti-task-checklist={checklistSummary.statusTag}
-                  onClick={() => toggleWidget('checklist')}
-                  className={clsx(
-                    'inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors',
-                    checklistSummary.failedStep
-                      ? 'border-status-danger-line/80 bg-status-danger-soft/50 text-status-danger'
-                      : checklistSummary.allCompleted
-                        ? 'border-line/80 bg-bg-card text-ink-muted hover:text-ink'
-                        : 'border-accent/35 bg-bg-card text-ink hover:border-accent/60',
-                  )}
-                  title={`${checklistSummary.headline}（点击展开任务进度清单）`}
-                >
-                  {checklistSummary.failedStep ? (
-                    <AlertCircle size={12} className="shrink-0 text-status-danger" aria-hidden="true" />
-                  ) : checklistSummary.allCompleted ? (
-                    <CheckCircle2 size={12} className="shrink-0 text-status-success" aria-hidden="true" />
-                  ) : (
-                    <ListChecks size={12} className="shrink-0 text-accent" aria-hidden="true" />
-                  )}
-                  <span className="shrink-0">任务</span>
-                  <span
-                    data-anti-checklist-counter
-                    className={clsx(
-                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums',
-                      checklistSummary.failedStep
-                        ? 'bg-status-danger-soft text-status-danger'
-                        : checklistSummary.allCompleted
-                          ? 'bg-status-success-soft text-status-success'
-                          : 'bg-accent-soft/80 text-accent',
-                    )}
-                  >
-                    {checklistSummary.doneCount}/{checklistSummary.total}
-                  </span>
-                  {checklistSummary.activeStep && (
-                    <span className="hidden min-w-0 truncate text-ink-muted sm:inline">
-                      {checklistSummary.activeStep.title}
-                    </span>
-                  )}
-                </button>
               )
             }
 
