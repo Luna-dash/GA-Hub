@@ -4942,7 +4942,22 @@ it('renders all-phase subagent strip with blocked guidance, queue subagent badge
     if (path === '/api/anti/sessions') return reply([session])
     if (path === '/api/anti/sessions/s-sub-ui/runs') return reply([activeRun])
     if (path === '/api/anti/sessions/s-sub-ui/runs/run-sub-1') return reply(activeRun)
-    if (path.startsWith('/api/anti/sessions/s-sub-ui/runs/run-sub-1/events')) return reply([])
+    if (path.startsWith('/api/anti/sessions/s-sub-ui/runs/run-sub-1/events')) {
+      return reply([
+        {
+          seq: 1,
+          type: 'step',
+          step: {
+            index: 0,
+            kind: 'tool_call',
+            tool: 'agy_wait',
+            wait_kind: 'subagent_blocked',
+            state: 'ACTIVE',
+            detail: '子智能体（DeepTester）疑似等待审批或输入（已静默 1分20秒），请检查或中止重试',
+          },
+        },
+      ])
+    }
     if (path === '/api/anti/sessions/s-sub-ui/runs/run-sub-1/cancel' && method === 'POST') {
       activeRun.status = 'cancelled'
       return reply(activeRun)
@@ -4978,18 +4993,22 @@ it('renders all-phase subagent strip with blocked guidance, queue subagent badge
       expect(pill).not.toBeNull()
       expect(pill?.textContent).toContain('子代理 2')
       expect(pill?.textContent).toContain('阻塞')
+      expect(pill?.querySelector('[data-anti-subagent-silent-badge]')?.textContent).toContain('已静默 1分20秒')
+      // Subagent blocked heartbeat must NOT render a duplicate full-width banner in the reply body
+      expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
       expect(host.querySelector('[data-anti-subagent-popover]')).toBeNull()
       const badge = host.querySelector('[data-anti-queue-subagent-badge="blocked"]')
       expect(badge).not.toBeNull()
       expect(badge?.textContent).toContain('子代理阻塞 · 2')
     })
 
-    // Click subagent capsule in bubble header -> opens bounded dropdown popover with subagent list
+    // Click subagent capsule in bubble header -> opens bounded dropdown popover with live notice + subagent list
     const pill = host.querySelector<HTMLButtonElement>('[data-anti-turn="0"] [data-chat-box-chrome] [data-anti-subagent-pill]')!
     await act(async () => { pill.click() })
     await flush()
     const popover = host.querySelector('[data-anti-subagent-popover]')
     expect(popover).not.toBeNull()
+    expect(popover?.querySelector('[data-anti-subagent-live-notice="subagent_blocked"]')?.textContent).toContain('已静默 1分20秒')
     expect(popover?.textContent).toContain('子代理等待处理 (2)')
     expect(popover?.textContent).toContain('DeepTester')
     expect(popover?.textContent).toContain('等待命令审批')

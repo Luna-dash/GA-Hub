@@ -136,4 +136,36 @@ describe('AntiSubagentStrip bubble-header capsule dropdown', () => {
     expect(onStopBg).toHaveBeenCalledTimes(1)
     expect(host.querySelector('[data-anti-subagent-popover]')).toBeNull()
   })
+
+  it('surfaces live subagent_blocked heartbeat directly on the compact capsule and inside its dropdown even before session poll populates items', () => {
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+
+    const detail = '子智能体（DeepTester）疑似等待审批或输入（已静默 1分20秒），请检查或中止重试'
+    act(() => {
+      root!.render(
+        <AntiSubagentStrip
+          backgroundWatching={false}
+          hasActiveRun
+          subagentState="none"
+          subagentCount={0}
+          items={[]}
+          liveWait={{ kind: 'subagent_blocked', title: '子智能体疑似阻塞', detail }}
+        />,
+      )
+    })
+
+    const strip = host.querySelector('[data-anti-subagent-strip="blocked"]')
+    expect(strip).not.toBeNull()
+    const pill = host.querySelector<HTMLButtonElement>('[data-anti-subagent-pill]')!
+    expect(pill.textContent).toContain('阻塞')
+    expect(pill.querySelector('[data-anti-subagent-silent-badge]')?.textContent).toContain('已静默 1分20秒')
+    expect(pill.title).toContain(detail)
+
+    act(() => { pill.click() })
+    const notice = host.querySelector('[data-anti-subagent-live-notice="subagent_blocked"]')
+    expect(notice).not.toBeNull()
+    expect(notice?.textContent).toContain(detail)
+  })
 })

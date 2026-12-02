@@ -3,15 +3,28 @@ import { AlertTriangle, ChevronDown, Clock, MessageSquarePlus, Square, Users } f
 import clsx from 'clsx'
 import type { AntiSubagentItem } from '@/api/client'
 
+export interface AntiSubagentLiveWaitNotice {
+  kind: 'subagent' | 'subagent_blocked'
+  title: string
+  detail: string
+}
+
 export interface AntiSubagentStripProps {
   backgroundWatching: boolean
   hasActiveRun: boolean
   subagentState: 'none' | 'working' | 'standby' | 'blocked' | null | undefined
   subagentCount: number
   items: AntiSubagentItem[]
+  liveWait?: AntiSubagentLiveWaitNotice | null
   onGuideBlocked?: (item: AntiSubagentItem) => void
   onStopBackground?: () => void
   stopPending?: boolean
+}
+
+function extractSilentLabel(detail?: string | null): string | null {
+  if (!detail) return null
+  const match = detail.match(/已静默\s*([^），,。]+)/)
+  return match?.[1]?.trim() ? `已静默 ${match[1].trim()}` : null
 }
 
 const STATE_LABELS: Record<string, string> = {
@@ -59,13 +72,16 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
   subagentState,
   subagentCount,
   items,
+  liveWait = null,
   onGuideBlocked,
   onStopBackground,
   stopPending = false,
 }: AntiSubagentStripProps) {
-  const effectiveState = subagentState && subagentState !== 'none'
-    ? subagentState
-    : (backgroundWatching ? 'working' : 'none')
+  const effectiveState = subagentState === 'blocked' || liveWait?.kind === 'subagent_blocked'
+    ? 'blocked'
+    : subagentState && subagentState !== 'none'
+      ? subagentState
+      : (backgroundWatching || liveWait?.kind === 'subagent' ? 'working' : 'none')
   const shouldShow = backgroundWatching
     || effectiveState === 'working'
     || effectiveState === 'blocked'
@@ -159,6 +175,10 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
       : '停止本轮将同时中止运行中的子代理'
 
   const orderedItems = orderSubagentTree(items)
+  const silentLabel = extractSilentLabel(liveWait?.detail)
+  const pillTitle = liveWait?.detail
+    ? `${liveWait.detail}（点击${open ? '收起' : '展开'}详情）`
+    : `${headline}（点击${open ? '收起' : '展开'}详情）`
 
   return (
     <div
@@ -175,7 +195,7 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         onClick={() => setOpen(prev => !prev)}
-        title={`${headline}（点击${open ? '收起' : '展开'}详情）`}
+        title={pillTitle}
         className={clsx(
           'inline-flex h-[22px] items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
           isBlocked
@@ -201,6 +221,17 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
           子代理{displayCount > 0 ? ` ${displayCount}` : ''}
           {isBlocked ? ' · 阻塞' : ''}
         </span>
+        {silentLabel && (
+          <span
+            data-anti-subagent-silent-badge
+            className={clsx(
+              'shrink-0 whitespace-nowrap text-[10px] font-normal tabular-nums',
+              isBlocked ? 'text-status-warning/90' : 'text-ink-muted',
+            )}
+          >
+            · {silentLabel}
+          </span>
+        )}
         {grandchildCount > 0 && (
           <span
             data-anti-grandchild-summary
@@ -295,6 +326,21 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
             </div>
           )}
 
+          {liveWait?.detail && (
+            <div
+              data-anti-subagent-live-notice={liveWait.kind}
+              role={liveWait.kind === 'subagent_blocked' ? 'alert' : 'status'}
+              className={clsx(
+                'border-t px-3 py-2 text-[11px] leading-4',
+                liveWait.kind === 'subagent_blocked'
+                  ? 'border-status-warning-line/50 bg-status-warning-soft/45 text-status-warning'
+                  : 'border-line/50 bg-accent-soft/20 text-ink-muted',
+              )}
+            >
+              {liveWait.detail}
+            </div>
+          )}
+
           {orderedItems.length > 0 ? (
             <div
               data-anti-subagent-details
@@ -376,11 +422,11 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
                 )
               })}
             </div>
-          ) : (
+          ) : !liveWait?.detail ? (
             <div className="border-t border-line/50 px-3 py-2 text-[11px] text-ink-muted">
               {helperHint}
             </div>
-          )}
+          ) : null}
 
           {orderedItems.length > 0 && (
             <div className="border-t border-line/45 bg-bg-soft/35 px-3 py-1.5 text-[10px] text-ink-faint">

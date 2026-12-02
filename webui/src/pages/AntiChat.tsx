@@ -322,6 +322,10 @@ function resolveBannerPlacement({
   hasPartial: boolean
 }): { wait: AntiLiveWaitState | null; placement: 'before-process' | 'after-progress' } {
   if (!isRunActive || hasApproval) return { wait: null, placement: 'after-progress' }
+  // Subagent running/blocked wait heartbeats are surfaced directly on the bubble-header subagent capsule.
+  if (liveWait && (liveWait.kind === 'subagent' || liveWait.kind === 'subagent_blocked')) {
+    return { wait: null, placement: 'after-progress' }
+  }
   const wait: AntiLiveWaitState | null = liveWait
     ? liveWait
     : runStatus === 'queued'
@@ -2876,10 +2880,20 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [resetAcpMutate])
   const backgroundWatching = Boolean(session.background_watching)
   const hasActiveRun = Boolean(current)
+  const liveSubagentWait = useMemo(() => {
+    if (!hasActiveRun || !healthyWaitState) return null
+    if (healthyWaitState.kind !== 'subagent' && healthyWaitState.kind !== 'subagent_blocked') return null
+    return {
+      kind: healthyWaitState.kind,
+      title: healthyWaitState.title,
+      detail: healthyWaitState.detail,
+    }
+  }, [hasActiveRun, healthyWaitState])
   const showSubagentPill = Boolean(
     backgroundWatching
     || session.subagent_state === 'working'
     || session.subagent_state === 'blocked'
+    || Boolean(liveSubagentWait)
     || (hasActiveRun && activeSubagents.length > 0),
   )
   const canStopBackgroundSubagents = !hasActiveRun && (backgroundWatching || hasLiveSubagents)
@@ -2891,6 +2905,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       subagentState: session.subagent_state,
       subagentCount: session.subagent_count ?? 0,
       items: activeSubagents,
+      liveWait: liveSubagentWait,
       onGuideBlocked: handleGuideBlockedSubagent,
       onStopBackground: canStopBackgroundSubagents ? handleStopBackgroundSubagents : undefined,
       stopPending: resetAcp.isPending,
@@ -2902,6 +2917,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     session.subagent_state,
     session.subagent_count,
     activeSubagents,
+    liveSubagentWait,
     handleGuideBlockedSubagent,
     canStopBackgroundSubagents,
     handleStopBackgroundSubagents,
