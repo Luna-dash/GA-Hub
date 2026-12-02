@@ -644,7 +644,7 @@ export default function AntiChat() {
   const closeCreate = () => { if (!create.isPending) setCreating(false) }
   const selectedProfile = profiles.data?.profiles.find(item => item.id === profiles.data?.active)
   const cachedUsage = selectedProfile?.usage
-  return <PageShell title="Agy 会话" wrapHeader
+  return <PageShell title="Agy 会话" wrapHeader scrollBody={false}
     titleExtra={<>{inRouter && <AntiRouteSessionSync sid={sid} onSession={setSid} syncUrlRef={syncUrlRef} />}<AntiDaemonControl {...daemon} diagnosticsOpen={daemonDiagOpen} onDiagnosticsOpenChange={setDaemonDiagOpen} /></>}
     actions={<>
       <div ref={setHeaderActions} className="empty:hidden flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2" />
@@ -679,7 +679,7 @@ export default function AntiChat() {
         onRename={(id, title) => rename.mutateAsync({ id, title }).then(() => undefined)}
         onDelete={id => remove.mutateAsync(id)}
         deleteDetail="将删除此会话及消息记录，不删除本地项目文件。" />
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {daemon.state === 'stopped' && !daemon.busy && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-bg-soft px-4 py-2 text-xs text-ink-muted">
             <span>Agy ACP 运行时当前已停止，需要启用后才能发送消息或检测额度。</span>
@@ -727,7 +727,7 @@ export default function AntiChat() {
           onOpenProfiles={() => setProfilesOpen(true)}
           onOpenOrchestratorSettings={() => setOrchestratorOpen(true)}
           onPreferencesChange={handleActivePreferencesChange} /> :
-          <div className="relative flex flex-1">
+          <div className="relative flex flex-1 overflow-hidden">
             <ChatUtilityDock fileTransfer={{ canInsert: false, onInsert: () => { } }} />
             <div className="m-auto flex max-w-sm flex-col items-center gap-3 px-5 text-center text-sm text-ink-muted">
               <AntiIcon className="h-11 w-11 text-accent" />
@@ -1970,9 +1970,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       />
       {models.error && <button type="button" className="ga-btn-icon h-[35px] w-[35px] rounded-[9px]" title="重试加载模型" aria-label="重试加载模型" onClick={() => void models.refetch()}><RotateCw size={16} aria-hidden="true" /></button>}
     </>, headerActions)}
-    <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      <ChatUtilityDock fileTransfer={{
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
+        <ChatUtilityDock fileTransfer={{
         canInsert: !current && !pending && !send.isPending && transferCount < 8,
         insertDisabledReason: transferCount >= 8
           ? '单次最多引用 8 个中转箱文件，请先移除部分后再添加'
@@ -2002,6 +2002,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         {runs.length > 0 && (
           <TranscriptUtilityRail
             railRef={utilityRailRef}
+            className="pointer-events-auto hidden min-h-0 w-14 flex-1 flex-col items-center gap-2 sm:flex"
             onPointerDown={(event) => focusChatScrollFromUtilityRail(event, transcript.current)}
             minimap={runs.length > 1 ? (
               <ConversationTurnMinimap
@@ -2340,10 +2341,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
           })}
         </div>
       </div>
-    </div>
-    </ConversationCollapseProvider>
-    <AntiDockTray
-      sessionId={sid}
+      </ConversationCollapseProvider>
+      <AntiDockTray
+        sessionId={sid}
+        className="sm:mr-[76px]"
       hasActiveRun={Boolean(current)}
       onLayoutChange={pinScrollToBottom}
       approval={activeApproval}
@@ -2418,7 +2419,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       stopBackgroundPending={resetAcp.isPending}
     />
     <div ref={composerWrapRef}>
-      <ChatComposerFrame>
+      <ChatComposerFrame className="sm:pr-[76px]">
         {cancelSubagentConfirmOpen && current ? (
           <div
             data-anti-cancel-subagent-confirm
@@ -3003,5 +3004,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         />
       </ChatComposerFrame>
     </div>
+  </div>
   </>
 }

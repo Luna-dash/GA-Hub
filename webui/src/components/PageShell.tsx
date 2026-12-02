@@ -9,10 +9,11 @@ interface Props {
   children: ReactNode
   layout?: 'panel' | 'workspace'
   wrapHeader?: boolean
+  scrollBody?: boolean
   className?: string
 }
 
-export function PageShell({ title, titleExtra, middleArea, actions, children, layout = 'panel', wrapHeader = false, className = '' }: Props) {
+export function PageShell({ title, titleExtra, middleArea, actions, children, layout = 'panel', wrapHeader = false, scrollBody = true, className = '' }: Props) {
   return (
     <div className={`ga-page-shell flex min-w-0 flex-col h-full relative overflow-hidden ${layout === 'panel' ? 'p-3' : ''} ${className}`}>
       <section className={`ga-page-surface relative z-10 flex flex-col flex-1 min-h-0 overflow-hidden bg-transparent ${layout === 'panel' ? 'rounded-2xl border border-line shadow-[0_6px_18px_rgba(28,25,23,0.10)]' : ''}`}>
@@ -32,7 +33,7 @@ export function PageShell({ title, titleExtra, middleArea, actions, children, la
           {middleArea && <div className={`min-w-0 flex-1 flex items-center justify-start ${layout === 'panel' ? 'pl-0 lg:pl-10 xl:pl-24' : ''} ${wrapHeader ? 'basis-full md:basis-56' : ''}`}>{middleArea}</div>}
           <div className={`flex items-center gap-2 flex-wrap justify-end shrink-0 ml-auto ${wrapHeader ? 'max-w-full' : ''}`}>{actions}</div>
         </header>
-        <div className="flex-1 min-h-0 overflow-y-auto bg-transparent">{children}</div>
+        <div className={`flex-1 min-h-0 ${scrollBody ? 'overflow-y-auto' : 'overflow-hidden'} bg-transparent`}>{children}</div>
       </section>
     </div>
   )

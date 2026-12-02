@@ -24,6 +24,7 @@ export interface AntiDockTrayProps {
   sessionId: string
   hasActiveRun: boolean
   onLayoutChange?: () => void
+  className?: string
 
   // 1. Approval / Question
   approval: AntiApprovalPrompt | null
@@ -76,6 +77,7 @@ export function AntiDockTray({
   sessionId,
   hasActiveRun,
   onLayoutChange,
+  className,
   approval,
   approvalQueueCount,
   approvalQueueIndex,
@@ -257,7 +259,7 @@ export function AntiDockTray({
     <div
       ref={trayRef}
       data-anti-dock-tray
-      className="mx-3 mt-1.5 flex shrink-0 flex-col gap-1.5"
+      className={clsx('mx-3 mt-1.5 flex shrink-0 flex-col gap-1.5', className)}
     >
       {/* Active expanded widget (single-active drawer to avoid vertical stacking) */}
       {activeExpanded === 'approval' && approval && (

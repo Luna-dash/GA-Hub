@@ -818,6 +818,7 @@ export default function LiveChat() {
     <FileLinkContext.Provider value={fileLinkContextValue}>
       <PageShell
         wrapHeader
+        scrollBody={false}
         title="实时聊天"
         titleExtra={
           <StatusIconBadge
@@ -895,7 +896,7 @@ export default function LiveChat() {
             onDelete={deleteSession}
           />
           {/* Keep the composer in the transcript column so the rail spans the full height. */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <LiveChatTranscript
               key={session?.id ?? 'transcript-empty'}
               ref={transcriptRef}

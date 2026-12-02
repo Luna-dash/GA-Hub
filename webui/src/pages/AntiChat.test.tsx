@@ -5529,3 +5529,100 @@ it('lists and removes persisted workspace permission allowlist rules inside poli
     cache.clear()
   }
 })
+
+it('keeps right utility rail spanning the full conversation column beside approval dock and locks outer workspace scroll', async () => {
+  localStorage.clear()
+  const session = {
+    id: 's-rail-layout',
+    project: 'demo',
+    title: 'Layout Isolation',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    active_run_id: 'run-rail-1',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits' as const,
+    permission_mode: 'approval-required' as const,
+    engine: 'anti' as const,
+  }
+  const activeRun = {
+    id: 'run-rail-1',
+    session_id: 's-rail-layout',
+    operation: 'op-rail-1',
+    prompt: '运行验证命令',
+    status: 'running',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'approval-required',
+    started_at: '2026-12-01T10:00:00Z',
+    approval: {
+      id: 'apr-rail-1',
+      prompt_type: 'approval',
+      tool_kind: 'execute',
+      title: 'Run shell command',
+      details: 'pytest tests -q',
+      allow_always: true,
+    },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-rail-layout/runs') return reply([activeRun])
+    if (path === '/api/anti/sessions/s-rail-layout/runs/run-rail-1') return reply(activeRun)
+    if (path.startsWith('/api/anti/sessions/s-rail-layout/runs/run-rail-1/events')) return reply([])
+    if (path === '/api/anti/sessions/s-rail-layout/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-approval-dock]')).not.toBeNull()
+    })
+
+    const transcriptEl = host.querySelector<HTMLElement>('[data-anti-chat-scroll]')!
+    const trayEl = host.querySelector<HTMLElement>('[data-anti-dock-tray]')!
+    const utilityRail = host.querySelector<HTMLElement>('aside[aria-label="对话功能区"]')!
+    const pageSurfaceBody = host.querySelector<HTMLElement>('.ga-page-surface > div')!
+
+    // Utility dock shares the full-height conversation container with transcript, tray, and composer
+    // so approval / queue / composer growth never pushes the right utility rail upward.
+    const conversationRoot = transcriptEl.parentElement!
+    expect(conversationRoot.className).toContain('overflow-hidden')
+    expect(conversationRoot.contains(utilityRail)).toBe(true)
+    expect(trayEl.parentElement).toBe(conversationRoot)
+    expect(trayEl.className).toContain('sm:mr-[76px]')
+
+    const composerInput = host.querySelector<HTMLElement>('[data-file-composer]')!
+    const composerOuterFrame = composerInput.closest('.border-t')!
+    expect(composerOuterFrame.className).toContain('sm:pr-[76px]')
+
+    // Outer workspace body stays overflow-hidden so SessionRail cannot be scrolled off-screen.
+    expect(pageSurfaceBody.className).toContain('overflow-hidden')
+    expect(pageSurfaceBody.className).not.toContain('overflow-y-auto')
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})

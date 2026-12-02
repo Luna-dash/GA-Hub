@@ -54,9 +54,9 @@ export function TranscriptUtilityRail({
   )
 }
 
-export function ChatComposerFrame({ children }: { children: ReactNode }) {
+export function ChatComposerFrame({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className="shrink-0 border-t border-line/40 bg-transparent px-3 py-2.5">
+    <div className={clsx('shrink-0 border-t border-line/40 bg-transparent px-3 py-2.5', className)}>
       <div className="w-full rounded-xl border border-line/70 bg-bg-card shadow-[inset_0_1px_0_var(--c-inset-highlight),0_2px_8px_rgba(45,34,22,0.08)] transition-colors focus-within:border-accent/70">{children}</div>
     </div>
   )

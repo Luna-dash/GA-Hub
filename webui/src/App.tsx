@@ -108,7 +108,7 @@ export default function App() {
   if (!setup?.configured) {
     return (
       <div className="app-aurora flex h-screen w-screen overflow-hidden">
-        <main className="flex-1 min-w-0 bg-transparent">
+        <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-transparent">
           <ErrorBoundary resetKey="setup">
             <Suspense fallback={routeFallback}>
               <SettingsPage initialMode="setup" />
@@ -125,7 +125,7 @@ export default function App() {
     <div className="app-aurora flex h-screen w-screen overflow-hidden">
       <RuntimeEffects />
       <SidebarNav />
-      <main className="flex-1 min-w-0 bg-transparent">
+      <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-transparent">
         <ErrorBoundary resetKey={pathname} onNavigateHome={() => navigate('/chat')}>
           <Suspense fallback={<div className="h-full flex items-center justify-center text-ink-faint text-sm">载入中…</div>}>
             <Routes>

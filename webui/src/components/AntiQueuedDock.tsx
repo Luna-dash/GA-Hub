@@ -65,7 +65,7 @@ export function AntiQueuedDock({
       aria-label="待发队列"
       data-anti-queued-dock
       className={clsx(
-        'flex shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)]',
+        'flex max-h-[38vh] shrink-0 flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.08)]',
         !embedded && 'mx-3 mt-2',
         paused ? 'border-status-warning-line/85' : 'border-accent/35',
       )}
@@ -199,7 +199,7 @@ export function AntiQueuedDock({
       )}
 
       {!collapsed && (
-        <div className="max-h-44 overflow-y-auto divide-y divide-line/45 border-t border-line/45">
+        <div className="min-h-0 flex-1 max-h-44 overflow-y-auto divide-y divide-line/45 border-t border-line/45">
           {items.map((item, idx) => {
             const totalAtts = (item.attachments?.length ?? 0) + (item.references?.length ?? 0)
             const attNames = [
