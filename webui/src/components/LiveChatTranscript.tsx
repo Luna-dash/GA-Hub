@@ -339,6 +339,13 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       }
     }, [historyStatus, historyHasMore, historyBefore, olderHistoryStatus, loadingAllHistory, handleLoadOlderHistory])
 
+    const handleLoadProcess = useCallback(
+      (ordinal?: number) => (sessionId && typeof ordinal === 'number'
+        ? loadSessionProcess(sessionId, ordinal)
+        : Promise.resolve([])),
+      [sessionId],
+    )
+
     const renderChatMessage = useCallback((message: ChatMsg, _index: number, meta: { isLast: boolean }) => {
       // system 消息（/btw 回答 role='system'；GA-Hub 通知 source='system'；
       // 自动重试状态 source='chat_error_retry_notice'）保留 system 角色：
@@ -376,20 +383,16 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             askUserInteractive={meta.isLast}
             summaryMode={message.summaryMode}
             finalAskUser={message.finalAskUser}
-            processTurns={message.processTurns?.map((t) => ({
-              turn: t.turn,
-              summary: t.summary,
-              content: t.content,
-              rawContent: t.rawContent ?? undefined,
-            }))}
+            processTurns={message.processTurns}
             processTurnCount={message.processTurnCount}
+            processOrdinal={message.ordinal}
             onLoadProcess={message.summaryMode && role === 'assistant' && sessionId && typeof message.ordinal === 'number'
-              ? () => loadSessionProcess(sessionId, message.ordinal!)
+              ? handleLoadProcess
               : undefined}
           />
         </div>
       )
-    }, [onRewind, sessionId])
+    }, [onRewind, sessionId, handleLoadProcess])
 
     return (
       <ConversationCollapseProvider key={sessionId} onAfterCollapse={collapseToLatest}>

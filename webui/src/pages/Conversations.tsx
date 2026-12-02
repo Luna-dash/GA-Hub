@@ -385,7 +385,9 @@ export default function Conversations() {
       }
     }
     if (firstMissing < 0) return
-    const fetchStartIdx = Math.max(0, firstMissing - 10)
+    const fetchStartIdx = firstMissing >= startIdx
+      ? firstMissing
+      : Math.max(0, firstMissing - 2)
     const startOrdinal = outline[fetchStartIdx].ordinal
     const reqKey = `round:${detailScope}:${startOrdinal}`
     if (inFlightRangesRef.current.has(reqKey)) return
@@ -1074,6 +1076,7 @@ export default function Conversations() {
                     : (
                       <FlatView
                         key={`flat:${detail.id}`}
+                        convId={detail.id}
                         messages={loadedMessages}
                         scrollRef={detailScrollRef}
                         listRef={detailListRef}
@@ -1289,6 +1292,7 @@ function RoundView({
       ref={listRef}
       items={rounds}
       scrollRef={scrollRef}
+      cacheScope={convId ? `conv:round:${convId}` : undefined}
       virtualizationThreshold={12}
       overscanPx={700}
       itemKey={roundItemKey}
@@ -1389,12 +1393,14 @@ function RoundProcessPanel({
 }
 
 function FlatView({
+  convId,
   messages,
   scrollRef,
   listRef,
   messageFontStyle,
   onVisibleRangeChange,
 }: {
+  convId?: string
   messages: Msg[]
   scrollRef: RefObject<HTMLDivElement>
   listRef?: RefObject<VirtualMessageListHandle>
@@ -1434,6 +1440,7 @@ function FlatView({
       ref={listRef}
       items={messages}
       scrollRef={scrollRef}
+      cacheScope={convId ? `conv:flat:${convId}` : undefined}
       virtualizationThreshold={12}
       overscanPx={700}
       itemKey={flatMessageKey}

@@ -961,4 +961,45 @@ describe('MessageBubble render isolation', () => {
     expect(onLoadProcess).toHaveBeenCalledTimes(1)
     expect(host.textContent).toContain('检索日志')
   })
+
+  it('preserves MessageBubble.memo when summaryMode props use stable processOrdinal and callback refs', async () => {
+    const turns = [{ turn: 1, summary: '步骤一', content: '' }]
+    const onLoadProcess = vi.fn().mockResolvedValue([{ turn: 1, summary: '步骤一', content: 'trace' }])
+
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="稳定结论。"
+        streaming={false}
+        summaryMode
+        processTurns={turns}
+        processTurnCount={1}
+        processOrdinal={42}
+        onLoadProcess={onLoadProcess}
+      />,
+    ))
+    expect(markdownRender).toHaveBeenCalledTimes(1)
+
+    // Re-render parent with identical stable references: memo skips re-render.
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="稳定结论。"
+        streaming={false}
+        summaryMode
+        processTurns={turns}
+        processTurnCount={1}
+        processOrdinal={42}
+        onLoadProcess={onLoadProcess}
+      />,
+    ))
+    expect(markdownRender).toHaveBeenCalledTimes(1)
+
+    const foldBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('查看执行过程'))!
+    await act(async () => {
+      foldBtn.click()
+      await Promise.resolve()
+    })
+    expect(onLoadProcess).toHaveBeenCalledWith(42)
+  })
 })

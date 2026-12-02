@@ -142,10 +142,12 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
   const lastAppliedRevisionRef = useRef(0)
   const navTargetRef = useRef<{
     index: number
+    targetKey: string
     align: 'start' | 'center' | 'end'
     toBottom: boolean
     smooth: boolean
     needsRealign: boolean
+    awaitingMeasure: boolean
     until: number
   } | null>(null)
   const pendingScrollDeltaRef = useRef(0)
@@ -164,16 +166,8 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
       return occurrence === 0 ? base : `${base}#${occurrence}`
     })
   }, [items, itemKey])
-
-  useEffect(() => {
-    // Only prune stale keys once items are populated so an initial empty
-    // loading frame never wipes a warm scoped height cache.
-    if (items.length === 0) return
-    const active = new Set(keys)
-    for (const key of measuredSizesRef.current.keys()) {
-      if (!active.has(key)) measuredSizesRef.current.delete(key)
-    }
-  }, [items.length, keys])
+  const keysRef = useRef(keys)
+  keysRef.current = keys
 
   const offsets = useMemo(() => {
     const next = buildVirtualOffsets(items.length, (index) => {
@@ -322,6 +316,15 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     pendingScrollDeltaRef.current = 0
     const nav = navTargetRef.current
     if (nav && scroller) {
+      if (!nav.toBottom) {
+        const currentTargetKey = keys[nav.index] ?? ''
+        if (currentTargetKey && currentTargetKey !== nav.targetKey) {
+          nav.targetKey = currentTargetKey
+          nav.awaitingMeasure = !measuredSizesRef.current.has(currentTargetKey)
+          nav.needsRealign = true
+          nav.smooth = false
+        }
+      }
       if (performance.now() >= nav.until) {
         navTargetRef.current = null
         if (nav.toBottom && pinnedToBottom && nav.needsRealign) {
@@ -389,7 +392,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     }
     const onScrollEnd = () => {
       const nav = navTargetRef.current
-      if (nav && nav.smooth && !nav.toBottom && !nav.needsRealign) {
+      if (nav && nav.smooth && !nav.toBottom && !nav.needsRealign && !nav.awaitingMeasure) {
         navTargetRef.current = null
       }
     }
@@ -435,7 +438,13 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     const nav = navTargetRef.current
     const navigating = nav !== null && performance.now() < nav.until
     if (navigating) {
-      if (nav.toBottom || (index <= nav.index && Math.abs(delta) >= 1)) {
+      if (!nav.toBottom && (key === nav.targetKey || (index === nav.index && key === (keysRef.current[nav.index] ?? '')))) {
+        nav.targetKey = key
+        nav.awaitingMeasure = false
+        nav.needsRealign = true
+        nav.smooth = false
+        nav.until = Math.min(nav.until, performance.now() + 900)
+      } else if (nav.toBottom || (index <= nav.index && Math.abs(delta) >= 1)) {
         nav.needsRealign = true
         nav.smooth = false
       }
@@ -562,13 +571,16 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
       const effectiveBehavior: ScrollBehavior = requestedBehavior === 'smooth' && farOrUnmeasured
         ? 'auto'
         : requestedBehavior
+      const targetKey = keys[targetIndex] ?? ''
       navTargetRef.current = {
         index: targetIndex,
+        targetKey,
         align,
         toBottom,
         smooth: effectiveBehavior === 'smooth',
         needsRealign: virtualized || toBottom,
-        until: performance.now() + 900,
+        awaitingMeasure: !toBottom && !measuredSizesRef.current.has(targetKey),
+        until: performance.now() + (toBottom ? 900 : 4000),
       }
       if (virtualized) {
         const nextViewport = {

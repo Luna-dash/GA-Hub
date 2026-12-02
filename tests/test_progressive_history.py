@@ -114,6 +114,46 @@ def test_session_summary_outline_process_and_incremental_append(tmp_path: Path, 
         # Disk cache was populated under isolated ADMIN_DATA
         assert archive_summary_cache._db_path().is_file()
 
+        # Non-existent ordinal returns clean 404 rather than 500 TypeError
+        missing_proc = client.get(f"/api/sessions/{sid}/messages/9999/process")
+        assert missing_proc.status_code == 404
+        assert missing_proc.json()["detail"] == "未找到该消息的执行过程记录。"
+
+
+def test_archive_summary_cache_lru_eviction_and_split_counters(tmp_path: Path, monkeypatch) -> None:
+    import time
+    monkeypatch.setattr(_paths, "ADMIN_DATA", tmp_path / "admin_lru")
+    monkeypatch.setattr(archive_summary_cache, "_MAX_GROUP_ROWS", 2)
+    monkeypatch.setattr(archive_summary_cache, "_PRUNE_INTERVAL", 3)
+    monkeypatch.setattr(archive_summary_cache, "_GROUP_WRITE_COUNT", 0)
+    monkeypatch.setattr(archive_summary_cache, "_INDEX_WRITE_COUNT", 0)
+
+    archive_summary_cache.save_cached_group_summaries([
+        ("h1", [{"role": "user", "content": "one"}]),
+    ])
+    time.sleep(0.01)
+    archive_summary_cache.save_cached_group_summaries([
+        ("h2", [{"role": "user", "content": "two"}]),
+    ])
+    time.sleep(0.01)
+
+    # Reading h1 refreshes its last_used_at so h2 becomes oldest LRU
+    hits = archive_summary_cache.load_cached_group_summaries(["h1"])
+    assert "h1" in hits
+    time.sleep(0.01)
+
+    # Saving index entry increments only _INDEX_WRITE_COUNT, not _GROUP_WRITE_COUNT
+    archive_summary_cache.save_cached_index("p", (1, 1, 1, 1, 10), {"k": 1})
+    assert archive_summary_cache._INDEX_WRITE_COUNT == 1
+    assert archive_summary_cache._GROUP_WRITE_COUNT == 2
+
+    # 3rd group write triggers prune (_PRUNE_INTERVAL=3, _MAX_GROUP_ROWS=2) -> evicts cold h2, keeps hot h1 & h3
+    archive_summary_cache.save_cached_group_summaries([
+        ("h3", [{"role": "user", "content": "three"}]),
+    ])
+    remaining = archive_summary_cache.load_cached_group_summaries(["h1", "h2", "h3"])
+    assert set(remaining.keys()) == {"h1", "h3"}
+
 
 def test_conversation_summary_round_flat_and_process(tmp_path: Path, monkeypatch) -> None:
     archive = tmp_path / "conv_001.txt"

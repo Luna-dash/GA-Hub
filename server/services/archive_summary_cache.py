@@ -28,7 +28,8 @@ _MAX_GROUP_ROWS = 20_000
 _PRUNE_INTERVAL = 200
 
 _DB_LOCK = threading.Lock()
-_WRITE_COUNT = 0
+_INDEX_WRITE_COUNT = 0
+_GROUP_WRITE_COUNT = 0
 
 
 def _db_path() -> Path:
@@ -58,6 +59,10 @@ def _connect() -> sqlite3.Connection | None:
                 payload BLOB NOT NULL,
                 last_used_at REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_group_summaries_last_used
+                ON group_summaries(last_used_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_archive_indexes_updated
+                ON archive_indexes(updated_at DESC);
             """
         )
         return conn
@@ -115,7 +120,7 @@ def save_cached_index(
     sig: tuple[int, int, int, int, int],
     payload: dict[str, Any],
 ) -> None:
-    global _WRITE_COUNT
+    global _INDEX_WRITE_COUNT
     sig_str = _sig_key(sig)
     size = int(sig[4])
     blob = _pack(payload)
@@ -140,11 +145,12 @@ def save_cached_index(
                     """,
                     (path_key, sig_str, size, _CACHE_SCHEMA_VERSION, blob, now),
                 )
-                _WRITE_COUNT += 1
-                if _WRITE_COUNT % _PRUNE_INTERVAL == 0:
+                _INDEX_WRITE_COUNT += 1
+                if _INDEX_WRITE_COUNT >= _PRUNE_INTERVAL:
+                    _INDEX_WRITE_COUNT = 0
                     conn.execute(
-                        "DELETE FROM archive_indexes WHERE path_key NOT IN "
-                        "(SELECT path_key FROM archive_indexes ORDER BY updated_at DESC LIMIT ?)",
+                        "DELETE FROM archive_indexes WHERE rowid IN "
+                        "(SELECT rowid FROM archive_indexes ORDER BY updated_at DESC LIMIT -1 OFFSET ?)",
                         (_MAX_INDEX_ROWS,),
                     )
         except sqlite3.Error as exc:
@@ -154,10 +160,11 @@ def save_cached_index(
 
 
 def load_cached_group_summaries(hashes: list[str]) -> dict[str, list[dict[str, Any]]]:
-    """Batch-fetch content-addressed summary groups from SQLite."""
+    """Batch-fetch content-addressed summary groups from SQLite and refresh LRU timestamp."""
     if not hashes:
         return {}
     out: dict[str, list[dict[str, Any]]] = {}
+    hit_keys: list[str] = []
     with _DB_LOCK:
         conn = _connect()
         if conn is None:
@@ -175,9 +182,21 @@ def load_cached_group_summaries(hashes: list[str]) -> dict[str, list[dict[str, A
                     try:
                         decoded = _unpack(blob)
                         if isinstance(decoded, list):
-                            out[str(key)] = decoded
+                            skey = str(key)
+                            out[skey] = decoded
+                            hit_keys.append(skey)
                     except (ValueError, TypeError, zlib.error):
                         continue
+            if hit_keys:
+                now = time.time()
+                with conn:
+                    for idx in range(0, len(hit_keys), 400):
+                        batch = hit_keys[idx : idx + 400]
+                        placeholders = ",".join("?" for _ in batch)
+                        conn.execute(
+                            f"UPDATE group_summaries SET last_used_at=? WHERE content_hash IN ({placeholders})",
+                            (now, *batch),
+                        )
             return out
         except sqlite3.Error:
             return out
@@ -187,7 +206,7 @@ def load_cached_group_summaries(hashes: list[str]) -> dict[str, list[dict[str, A
 
 def save_cached_group_summaries(entries: list[tuple[str, list[dict[str, Any]]]]) -> None:
     """Batch-persist newly projected summary groups."""
-    global _WRITE_COUNT
+    global _GROUP_WRITE_COUNT
     if not entries:
         return
     now = time.time()
@@ -212,12 +231,12 @@ def save_cached_group_summaries(entries: list[tuple[str, list[dict[str, Any]]]])
                     """,
                     packed,
                 )
-                _WRITE_COUNT += len(packed)
-                if _WRITE_COUNT >= _PRUNE_INTERVAL:
-                    _WRITE_COUNT = 0
+                _GROUP_WRITE_COUNT += len(packed)
+                if _GROUP_WRITE_COUNT >= _PRUNE_INTERVAL:
+                    _GROUP_WRITE_COUNT = 0
                     conn.execute(
-                        "DELETE FROM group_summaries WHERE content_hash NOT IN "
-                        "(SELECT content_hash FROM group_summaries ORDER BY last_used_at DESC LIMIT ?)",
+                        "DELETE FROM group_summaries WHERE rowid IN "
+                        "(SELECT rowid FROM group_summaries ORDER BY last_used_at DESC LIMIT -1 OFFSET ?)",
                         (_MAX_GROUP_ROWS,),
                     )
         except sqlite3.Error as exc:

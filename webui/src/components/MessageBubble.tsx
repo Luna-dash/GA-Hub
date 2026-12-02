@@ -11,7 +11,7 @@
 //   • Fold / tool-trace segments render MarkdownView mode=plain (no math/hljs).
 //   • Hover-revealed "复制" button on assistant messages.
 
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import clsx from 'clsx'
 import { messagePresentation } from '@/utils/messagePresentation'
 import {
@@ -75,9 +75,10 @@ interface Props {
   /** Summary-first projection fields (view=summary): render conclusion directly and load turns lazily. */
   summaryMode?: boolean
   finalAskUser?: { question: string; candidates?: string[] } | null
-  processTurns?: AssistantTranscriptTurn[]
+  processTurns?: readonly { turn: number; summary: string; content: string; rawContent?: string | null }[]
   processTurnCount?: number
-  onLoadProcess?: () => Promise<AssistantTranscriptTurn[]>
+  processOrdinal?: number
+  onLoadProcess?: (ordinal?: number) => Promise<AssistantTranscriptTurn[]>
 }
 
 const LONG_HISTORY_THRESHOLD = 60_000
@@ -258,11 +259,16 @@ export const MessageBubble = memo(function MessageBubble({
   finalAskUser,
   processTurns,
   processTurnCount,
+  processOrdinal,
   onLoadProcess,
 }: Props) {
   const { project } = useContext(FileLinkContext)
   const fontScale = useSyncExternalStore(subscribeFontScale, getFontScaleSnapshot, getFontScaleSnapshot)
   const [longFinalExpanded, setLongFinalExpanded] = useState(false)
+  const triggerLoadProcess = useCallback(
+    () => (onLoadProcess ? onLoadProcess(processOrdinal) : Promise.resolve([])),
+    [onLoadProcess, processOrdinal],
+  )
 
   // fontSize 缩放普通文本；--chat-scale 供 CSS 里 rem 字号规则（标题/表格/
   // 代码块/折叠头）做 calc 同步缩放，见 index.css 的 prose-chat 区块注释。
@@ -284,7 +290,7 @@ export const MessageBubble = memo(function MessageBubble({
         turn: t.turn,
         summary: t.summary,
         content: t.content,
-        rawContent: t.rawContent,
+        rawContent: t.rawContent ?? undefined,
       })),
       finalBody: content,
       finalAskUser: finalAskUser
@@ -406,7 +412,7 @@ export const MessageBubble = memo(function MessageBubble({
           askUserDraftKey={askUserDraftKey}
           askUserInteractive={askUserInteractive}
           processTurnCount={summaryMode ? processTurnCount : undefined}
-          onLoadProcess={summaryMode ? onLoadProcess : undefined}
+          onLoadProcess={summaryMode && onLoadProcess ? triggerLoadProcess : undefined}
         />
       ) : <>
         {segs.map((seg, i) => <div key={i}>

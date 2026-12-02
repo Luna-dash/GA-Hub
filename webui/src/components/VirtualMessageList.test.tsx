@@ -526,9 +526,139 @@ describe('VirtualMessageList', () => {
       act(() => root.render(<div />))
       act(() => root.render(<ScopedHarness scope="anti:s-cache" />))
       expect(handle?.getTotalSize()).toBe(10_160)
+
+      // Temporarily trim message-0 out of items and restore it: scoped cache must survive transient trims.
+      const trimmedItems = items.slice(1)
+      function TrimmedHarness({ list }: { list: string[] }) {
+        const scrollRef = useRef<HTMLDivElement>(null)
+        return (
+          <div ref={scrollRef}>
+            <VirtualMessageList
+              ref={(value) => { handle = value }}
+              items={list}
+              scrollRef={scrollRef}
+              virtualizationThreshold={5}
+              overscanPx={0}
+              cacheScope="anti:s-cache"
+              itemKey={(item) => item}
+              estimateSize={() => 100}
+              renderItem={(item) => <div>{item}</div>}
+            />
+          </div>
+        )
+      }
+      act(() => root.render(<TrimmedHarness list={trimmedItems} />))
+      expect(handle?.getTotalSize()).toBe(9_900)
+      act(() => root.render(<TrimmedHarness list={items} />))
+      expect(handle?.getTotalSize()).toBe(10_160)
     } finally {
       getRect.mockRestore()
       clearVirtualHeightCache()
+    }
+  })
+
+  it('realigns targeted scrollToIndex past 900ms when async placeholder hydration shifts row heights', () => {
+    vi.useFakeTimers()
+    let observerCallback: ResizeObserverCallback | null = null
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) { observerCallback = cb }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    try {
+      const placeholderItems = Array.from({ length: 30 }, (_, i) => ({
+        key: `turn-${i}`,
+        label: `placeholder-${i}`,
+        height: 100,
+      }))
+      const hydratedItems = placeholderItems.map((item, i) => ({
+        ...item,
+        key: i <= 15 ? `turn-${i}:hydrated` : item.key,
+        label: i <= 15 ? `hydrated-${i}` : item.label,
+        height: i === 14 ? 260 : 100,
+      }))
+
+      let listHandle: VirtualMessageListHandle | null = null
+      let scrollerEl: HTMLDivElement | null = null
+      let scrollTopValue = 2000
+      const scrollTopSetter = vi.fn((next: number) => { scrollTopValue = next })
+
+      function AsyncJumpHarness({ rows }: { rows: typeof placeholderItems }) {
+        const scrollRef = useRef<HTMLDivElement>(null)
+        scrollerEl = scrollRef.current
+        return (
+          <div ref={(el) => {
+            (scrollRef as { current: HTMLDivElement | null }).current = el
+            if (el && scrollerEl !== el) {
+              scrollerEl = el
+              Object.defineProperties(el, {
+                clientHeight: { configurable: true, value: 400 },
+                scrollHeight: { configurable: true, value: 3500 },
+                scrollTop: { configurable: true, get: () => scrollTopValue, set: scrollTopSetter },
+              })
+            }
+          }}>
+            <VirtualMessageList
+              ref={(h) => { listHandle = h }}
+              items={rows}
+              scrollRef={scrollRef}
+              virtualizationThreshold={5}
+              overscanPx={200}
+              itemKey={(item) => item.key}
+              estimateSize={() => 100}
+              renderItem={(item) => <div data-row-height={item.height}>{item.label}</div>}
+            />
+          </div>
+        )
+      }
+
+      const getRect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute('data-virtual-index')) {
+          const hAttr = this.querySelector('[data-row-height]')?.getAttribute('data-row-height')
+          const h = hAttr ? Number(hAttr) : 100
+          const top = Number.parseFloat(this.style.top || '0') - scrollTopValue
+          return { top, bottom: top + h, height: h } as DOMRect
+        }
+        if (this === scrollerEl) {
+          return { top: 0, bottom: 400, height: 400 } as DOMRect
+        }
+        return { top: 0, bottom: 100, height: 100 } as DOMRect
+      })
+
+      try {
+        act(() => root.render(<AsyncJumpHarness rows={placeholderItems} />))
+        act(() => { listHandle?.scrollToIndex(15, { align: 'start', behavior: 'auto' }) })
+        const initialTop = scrollTopValue
+        expect(initialTop).toBeGreaterThan(1400)
+
+        // Simulate slow network (> 900ms) before hydrated content lands
+        act(() => { vi.advanceTimersByTime(1500) })
+        scrollTopSetter.mockClear()
+
+        act(() => root.render(<AsyncJumpHarness rows={hydratedItems} />))
+        const row14 = host.querySelector('[data-virtual-index="14"]') as HTMLElement
+        const row15 = host.querySelector('[data-virtual-index="15"]') as HTMLElement
+        expect(row14).not.toBeNull()
+        expect(row15).not.toBeNull()
+
+        act(() => {
+          observerCallback?.(
+            [{ target: row14 } as unknown as ResizeObserverEntry, { target: row15 } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          )
+        })
+
+        // Row 14 expanded +160px above target row 15 -> realigned scrollTop moves up by 160px.
+        expect(scrollTopSetter).toHaveBeenCalledWith(initialTop + 160)
+      } finally {
+        getRect.mockRestore()
+      }
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
     }
   })
 })

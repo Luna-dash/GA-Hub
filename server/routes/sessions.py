@@ -128,8 +128,8 @@ def _api_error(status_code: int, code: str, detail: str, **context) -> HTTPExcep
     })
 
 
-def _not_found() -> HTTPException:
-    return HTTPException(404, "session not found")
+def _not_found(detail: str = "session not found") -> HTTPException:
+    return HTTPException(404, detail)
 
 
 @router.get("/api/projects", response_model_exclude_unset=True)
