@@ -155,3 +155,121 @@ def test_anti_acp_routes_enforce_action_header_and_invalidate_cache(tmp_path, mo
             assert inv.call_count == 2
     finally:
         agy_profile._paths.reset_config_cache()
+
+
+def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, monkeypatch):
+    from server.services.agy_runtime import AgyRuntimeManager
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"ga_root": "D:/ga"}', encoding="utf-8")
+    exe = tmp_path / ("agy.exe" if agy_profile.os.name == "nt" else "agy")
+    exe.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", config_file)
+    agy_profile._paths.reset_config_cache()
+    monkeypatch.delenv(agy_profile.ENV_AGY_AUTO_COMPACT_OVERRIDE, raising=False)
+    monkeypatch.delenv(agy_profile.ENV_AGY_PATH, raising=False)
+    monkeypatch.delenv("ANTICLI_AGY_PATH", raising=False)
+    monkeypatch.setattr(agy_profile.shutil, "which", lambda _name: str(exe))
+    monkeypatch.setattr(
+        agy_profile.subprocess,
+        "run",
+        _fake_runner_factory({str(exe.resolve()): "1.5.21\n"}),
+    )
+
+    try:
+        # 1. Valid formats normalize cleanly and preserve agy_path
+        agy_profile.save_agy_acp_config(str(exe))
+        for raw, expected in [
+            ("800k", "800K"),
+            ("0.85m", "0.85M"),
+            ("80%", "80%"),
+            ("700000", "700000"),
+        ]:
+            cfg = agy_profile.save_agy_acp_config(auto_compact_override=raw)
+            assert cfg["saved_path"] == str(exe.resolve())
+            assert cfg["auto_compact_override"] == expected
+            assert cfg["effective_auto_compact_override"] == expected
+            assert cfg["auto_compact_env_override"] is False
+
+        # 2. Invalid formats are rejected with HTTP 400 cleanly via route & service
+        req = _make_request(headers={"X-GA-Hub-Action": "manage-anti-gateway"})
+        for bad in ("0", "-100", "0%", "101%", "512G", "invalid"):
+            with pytest.raises(HTTPException) as http_err:
+                anti.update_acp_config(anti.AgyAcpConfigUpdateReq(auto_compact_override=bad), req)
+            assert http_err.value.status_code == 400
+        assert agy_profile._saved_auto_compact_override() == "700000"
+
+        # 3. clean_agy_env injects saved AGY_CLI_AUTO_COMPACT_OVERRIDE unless process env overrides
+        monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+        agy_profile.prepare_profile(agy_profile.DEFAULT)
+        injected = agy_profile.clean_agy_env(agy_profile.DEFAULT, {"PATH": ""})
+        assert injected[agy_profile.ENV_AGY_AUTO_COMPACT_OVERRIDE] == "700000"
+
+        monkeypatch.setenv(agy_profile.ENV_AGY_AUTO_COMPACT_OVERRIDE, "900K")
+        cfg_env = agy_profile.get_agy_acp_config(probe=False)
+        assert cfg_env["auto_compact_override"] == "700000"
+        assert cfg_env["effective_auto_compact_override"] == "900K"
+        assert cfg_env["auto_compact_env_override"] is True
+        env_win = agy_profile.clean_agy_env(agy_profile.DEFAULT, dict(agy_profile.os.environ))
+        assert env_win[agy_profile.ENV_AGY_AUTO_COMPACT_OVERRIDE] == "900K"
+        monkeypatch.delenv(agy_profile.ENV_AGY_AUTO_COMPACT_OVERRIDE)
+
+        # 4. Route update triggers invalidate_runtime_config(recycle_idle=True) and clears when empty
+        with mock.patch.object(daemon, "invalidate_runtime_config") as recycle_mock:
+            res_set = anti.update_acp_config(
+                anti.AgyAcpConfigUpdateReq(auto_compact_override="850K"),
+                req,
+            )
+            assert res_set["auto_compact_override"] == "850K"
+            assert res_set["saved_path"] == str(exe.resolve())
+            recycle_mock.assert_called_once_with(recycle_idle=True)
+
+            res_clear = anti.update_acp_config(
+                anti.AgyAcpConfigUpdateReq(auto_compact_override=""),
+                req,
+            )
+            assert res_clear["auto_compact_override"] is None
+            assert res_clear["effective_auto_compact_override"] is None
+            assert recycle_mock.call_count == 2
+
+        # 5. AgyRuntimeManager.invalidate_runtime_config recycles idle workers but protects watching/busy workers
+        mgr = AgyRuntimeManager()
+
+        class _StubWorker:
+            def __init__(self, sid: str, *, watching: bool = False):
+                self.profile_id = "default"
+                self.session_id = sid
+                self.acp_session_id = f"acp-{sid}"
+                self._closed = False
+                self._dirty = False
+                self._retired = False
+                self.active_turn = None
+                self.last_used = 0.0
+                self._config_epoch = mgr._config_epoch
+                self._watching = watching
+                self.closed_calls = 0
+
+            def protection_reason(self, *, refresh_disk: bool = False):
+                return "background_watching" if self._watching else None
+
+            def exit_pending(self):
+                return False
+
+            def close(self, *, force: bool = False):
+                self._closed = True
+                self.closed_calls += 1
+
+        idle_w = _StubWorker("idle-1", watching=False)
+        watch_w = _StubWorker("watch-1", watching=True)
+        with mgr._lock:
+            mgr._workers[("db1", "default", "idle-1")] = idle_w
+            mgr._workers[("db1", "default", "watch-1")] = watch_w
+        with mock.patch.object(mgr, "_worker_subagent_state", return_value=(False, False)):
+            recycled = mgr.invalidate_runtime_config(recycle_idle=True)
+        assert recycled == 1
+        assert ("db1", "default", "idle-1") not in mgr._workers
+        assert ("db1", "default", "watch-1") in mgr._workers
+        assert watch_w._config_epoch < mgr._config_epoch
+    finally:
+        agy_profile._paths.reset_config_cache()

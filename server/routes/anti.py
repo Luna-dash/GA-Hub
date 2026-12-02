@@ -109,6 +109,9 @@ class AgyAcpConfigResp(BaseModel):
     version: str | None = None
     supports_steering: bool | None = None
     recorded: AgyAcpRecordedMeta | None = None
+    auto_compact_override: str | None = None
+    effective_auto_compact_override: str | None = None
+    auto_compact_env_override: bool = False
 
 
 class AgyAcpDiscoverReq(BaseModel):
@@ -121,7 +124,8 @@ class AgyAcpDiscoverResp(BaseModel):
 
 
 class AgyAcpConfigUpdateReq(BaseModel):
-    agy_path: str = Field(default="", max_length=4096)
+    agy_path: str | None = Field(default=None, max_length=4096)
+    auto_compact_override: str | None = Field(default=None, max_length=64)
 
 
 class AntiAccountQuotaRow(BaseModel):
@@ -640,7 +644,7 @@ def daemon_logs(lines: int = Query(default=80, ge=1, le=500)):
 def get_acp_config():
     try:
         return agy_profile.get_agy_acp_config(probe=True)
-    except AntiError as exc:
+    except (AntiError, agy_profile.AgyProfileError) as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
 
@@ -651,8 +655,11 @@ def discover_acp_candidates(request: Request, body: AgyAcpDiscoverReq | None = N
         res = agy_profile.discover_and_record_agy_acp(auto_record=bool(body and body.auto_record))
         if body and body.auto_record:
             daemon.invalidate_executable_cache()
+            invalidate_cfg = getattr(daemon, "invalidate_runtime_config", None)
+            if callable(invalidate_cfg):
+                invalidate_cfg(recycle_idle=True)
         return res
-    except AntiError as exc:
+    except (AntiError, agy_profile.AgyProfileError) as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
 
@@ -660,10 +667,19 @@ def discover_acp_candidates(request: Request, body: AgyAcpDiscoverReq | None = N
 def update_acp_config(body: AgyAcpConfigUpdateReq, request: Request):
     _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
     try:
-        res = agy_profile.save_agy_acp_config(body.agy_path)
+        fields = body.model_fields_set
+        kwargs: dict[str, Any] = {}
+        if "agy_path" in fields:
+            kwargs["agy_path"] = body.agy_path or ""
+        if "auto_compact_override" in fields:
+            kwargs["auto_compact_override"] = body.auto_compact_override or ""
+        res = agy_profile.save_agy_acp_config(**kwargs)
         daemon.invalidate_executable_cache()
+        invalidate_cfg = getattr(daemon, "invalidate_runtime_config", None)
+        if callable(invalidate_cfg) and ("agy_path" in fields or "auto_compact_override" in fields):
+            invalidate_cfg(recycle_idle=True)
         return res
-    except AntiError as exc:
+    except (AntiError, agy_profile.AgyProfileError) as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
 

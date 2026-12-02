@@ -31,12 +31,16 @@ export function AgyAcpPanel() {
     queryFn: ({ signal }) => antiApi.acpConfig(signal),
   })
   const [pathInput, setPathInput] = useState('')
+  const [compactInput, setCompactInput] = useState('')
   const [candidates, setCandidates] = useState<AgyAcpCandidate[] | null>(null)
   const [scanning, setScanning] = useState(false)
   const [picking, setPicking] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [savingCompact, setSavingCompact] = useState(false)
   const dirtyRef = useRef(false)
   const lastSavedRef = useRef<string | null>(null)
+  const compactDirtyRef = useRef(false)
+  const lastSavedCompactRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!configQuery.data) return
@@ -45,12 +49,25 @@ export function AgyAcpPanel() {
       setPathInput(nextSaved)
     }
     lastSavedRef.current = nextSaved
+
+    const nextCompact = configQuery.data.auto_compact_override || ''
+    if (
+      lastSavedCompactRef.current === null
+      || (!compactDirtyRef.current && lastSavedCompactRef.current !== nextCompact)
+    ) {
+      setCompactInput(nextCompact)
+    }
+    lastSavedCompactRef.current = nextCompact
   }, [configQuery.data])
 
   const applyConfigUpdate = async (next: AgyAcpConfig) => {
     dirtyRef.current = false
     lastSavedRef.current = next.saved_path || ''
     setPathInput(next.saved_path || '')
+    compactDirtyRef.current = false
+    const nextCompact = next.auto_compact_override || ''
+    lastSavedCompactRef.current = nextCompact
+    setCompactInput(nextCompact)
     qc.setQueryData(queryKeys.anti.acpConfig, next)
     await qc.invalidateQueries({ queryKey: ['anti-daemon-status'] })
   }
@@ -93,6 +110,23 @@ export function AgyAcpPanel() {
       toast.error(`保存失败：${extractErrorMessage(e)}`)
     } finally {
       setSaving(false)
+    }
+  }
+
+  const saveAutoCompactOverride = async (rawValue: string) => {
+    setSavingCompact(true)
+    try {
+      const saved = await antiApi.saveAcpConfig({ auto_compact_override: rawValue.trim() })
+      await applyConfigUpdate(saved)
+      toast.success(
+        saved.auto_compact_override
+          ? `已保存自动压缩阈值：${saved.auto_compact_override}（新会话与空闲会话自动应用）`
+          : '已恢复 Agy 官方默认自动压缩阈值',
+      )
+    } catch (e: unknown) {
+      toast.error(`保存自动压缩阈值失败：${extractErrorMessage(e)}`)
+    } finally {
+      setSavingCompact(false)
     }
   }
 
@@ -299,6 +333,108 @@ export function AgyAcpPanel() {
                 )}
               </div>
             )}
+
+            <div className="border-t border-line/60 pt-3.5 space-y-2.5" data-anti-auto-compact-section>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="text-sm font-semibold text-ink">上下文自动压缩阈值</div>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                        cfg.auto_compact_env_override
+                          ? 'border-status-warning-line bg-status-warning-soft text-status-warning'
+                          : cfg.auto_compact_override
+                            ? 'border-status-success-line bg-status-success-soft text-status-success'
+                            : 'border-line/60 bg-bg-soft text-ink-muted'
+                      }`}
+                    >
+                      {cfg.auto_compact_env_override
+                        ? `环境变量覆盖 · ${cfg.effective_auto_compact_override}`
+                        : cfg.auto_compact_override
+                          ? `已配置 · ${cfg.auto_compact_override}`
+                          : '官方默认'}
+                    </span>
+                  </div>
+                  <div className="text-xs text-ink-faint mt-0.5">
+                    设置启动 <code className="font-mono">agy acp</code> 时注入的{' '}
+                    <code className="font-mono">AGY_CLI_AUTO_COMPACT_OVERRIDE</code>（需 agy v1.5.15+）。
+                    支持如 <code className="font-mono">800K</code>、<code className="font-mono">0.8M</code>、{' '}
+                    <code className="font-mono">85%</code> 或纯数字 token 数（如 <code className="font-mono">700000</code>）；实际不超过当前模型上下文窗口。
+                  </div>
+                </div>
+              </div>
+
+              {cfg.auto_compact_env_override && (
+                <div className="rounded-lg border border-status-warning-line bg-status-warning-soft px-3 py-2 text-xs text-status-warning">
+                  检测到进程环境变量 <code className="font-mono">AGY_CLI_AUTO_COMPACT_OVERRIDE={cfg.effective_auto_compact_override}</code> 正在优先覆盖此处配置。
+                </div>
+              )}
+
+              <form
+                className="flex flex-wrap items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void saveAutoCompactOverride(compactInput)
+                }}
+              >
+                <input
+                  type="text"
+                  value={compactInput}
+                  onChange={(e) => {
+                    compactDirtyRef.current = true
+                    setCompactInput(e.target.value)
+                  }}
+                  placeholder="留空使用官方默认（例如 800K、0.8M、85% 或 700000）"
+                  aria-label="Agy 自动压缩阈值"
+                  disabled={savingCompact}
+                  className="ga-input min-w-[14rem] flex-1 font-mono text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={savingCompact}
+                  className="ga-btn-primary shrink-0"
+                >
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{savingCompact ? '保存中…' : '保存阈值'}</span>
+                </button>
+                {cfg.auto_compact_override && (
+                  <button
+                    type="button"
+                    disabled={savingCompact}
+                    onClick={() => { void saveAutoCompactOverride('') }}
+                    className="ga-btn shrink-0"
+                  >
+                    <span>恢复默认</span>
+                  </button>
+                )}
+              </form>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-ink-faint">常用预设：</span>
+                {(['512K', '750K', '850K', '90%'] as const).map((preset) => {
+                  const active = cfg.auto_compact_override === preset
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={savingCompact || active}
+                      onClick={() => { void saveAutoCompactOverride(preset) }}
+                      className={`rounded-md border px-2 py-0.5 font-mono transition ${
+                        active
+                          ? 'border-accent/60 bg-accent/10 text-accent cursor-default'
+                          : 'border-line/60 bg-bg-soft/50 text-ink-muted hover:border-line hover:text-ink'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="text-[11px] text-ink-faint">
+                保存后会自动回收当前空闲的 Agy 进程，运行中或带有后台子代理的会话会在闲置后下次启动时生效。
+              </div>
+            </div>
           </div>
         )}
       </QueryLoadState>

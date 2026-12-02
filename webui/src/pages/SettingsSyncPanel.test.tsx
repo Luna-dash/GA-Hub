@@ -337,4 +337,54 @@ describe('Settings sync domain panel', () => {
     const updatesPanel = host.querySelector('#settings-panel-updates')!
     expect(updatesPanel.querySelector('input[aria-label="下载专属代理"]')).toBeTruthy()
   })
+
+  it('allows configuring and resetting Agy auto-compaction override in General settings', async () => {
+    client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
+    antiApiMock.saveAcpConfig.mockImplementation(async (patch: { auto_compact_override?: string }) => ({
+      saved_path: null,
+      saved_exists: true,
+      resolved_path: 'C:/bin/agy.exe',
+      resolved_source: 'home',
+      env_override: false,
+      version: '1.5.21',
+      supports_steering: true,
+      recorded: null,
+      auto_compact_override: patch.auto_compact_override ? patch.auto_compact_override : null,
+      effective_auto_compact_override: patch.auto_compact_override ? patch.auto_compact_override : null,
+      auto_compact_env_override: false,
+    }))
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Settings />
+        </QueryClientProvider>,
+      )
+      await settle()
+    })
+    await settle()
+
+    const compactInput = host.querySelector('input[aria-label="Agy 自动压缩阈值"]') as HTMLInputElement
+    expect(compactInput).toBeTruthy()
+    await setInput(compactInput, '800K')
+    await act(async () => {
+      compactInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+    expect(antiApiMock.saveAcpConfig).toHaveBeenCalledWith({ auto_compact_override: '800K' })
+    expect(host.textContent).toContain('已配置 · 800K')
+
+    const presetBtn = Array.from(host.querySelectorAll('[data-anti-auto-compact-section] button')).find(
+      (b) => b.textContent?.trim() === '850K',
+    ) as HTMLButtonElement
+    await act(async () => { presetBtn.click(); await settle() })
+    expect(antiApiMock.saveAcpConfig).toHaveBeenCalledWith({ auto_compact_override: '850K' })
+
+    const resetBtn = Array.from(host.querySelectorAll('[data-anti-auto-compact-section] button')).find(
+      (b) => b.textContent?.includes('恢复默认'),
+    ) as HTMLButtonElement
+    await act(async () => { resetBtn.click(); await settle() })
+    expect(antiApiMock.saveAcpConfig).toHaveBeenCalledWith({ auto_compact_override: '' })
+    expect(host.textContent).toContain('官方默认')
+  })
 })

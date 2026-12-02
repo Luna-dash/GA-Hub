@@ -8818,6 +8818,33 @@
                 "type": "null"
               }
             ]
+          },
+          "auto_compact_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Compact Override"
+          },
+          "effective_auto_compact_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Auto Compact Override"
+          },
+          "auto_compact_env_override": {
+            "type": "boolean",
+            "title": "Auto Compact Env Override",
+            "default": false
           }
         },
         "type": "object",
@@ -8826,10 +8853,28 @@
       "AgyAcpConfigUpdateReq": {
         "properties": {
           "agy_path": {
-            "type": "string",
-            "maxLength": 4096,
-            "title": "Agy Path",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agy Path"
+          },
+          "auto_compact_override": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Compact Override"
           }
         },
         "type": "object",

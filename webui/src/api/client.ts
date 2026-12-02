@@ -766,10 +766,14 @@ export const antiApi = {
     antiHttp<AgyAcpDiscoverResponse>('POST', '/api/anti/acp/discover', { auto_record: autoRecord }, {
       headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' },
     }),
-  saveAcpConfig: (agyPath: string) =>
-    antiHttp<AgyAcpConfig>('PUT', '/api/anti/acp/config', { agy_path: agyPath }, {
+  saveAcpConfig: (
+    patch: string | { agy_path?: string; auto_compact_override?: string },
+  ) => {
+    const body = typeof patch === 'string' ? { agy_path: patch } : patch
+    return antiHttp<AgyAcpConfig>('PUT', '/api/anti/acp/config', body, {
       headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' },
-    }),
+    })
+  },
   workers: (signal?: AbortSignal) =>
     antiHttp<AntiWorkerList>('GET', '/api/anti/workers', undefined, { signal }),
   profiles: (signal?: AbortSignal) =>

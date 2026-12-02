@@ -3611,14 +3611,22 @@ export interface components {
             /** Supports Steering */
             supports_steering?: boolean | null;
             recorded?: components["schemas"]["AgyAcpRecordedMeta"] | null;
+            /** Auto Compact Override */
+            auto_compact_override?: string | null;
+            /** Effective Auto Compact Override */
+            effective_auto_compact_override?: string | null;
+            /**
+             * Auto Compact Env Override
+             * @default false
+             */
+            auto_compact_env_override: boolean;
         };
         /** AgyAcpConfigUpdateReq */
         AgyAcpConfigUpdateReq: {
-            /**
-             * Agy Path
-             * @default
-             */
-            agy_path: string;
+            /** Agy Path */
+            agy_path?: string | null;
+            /** Auto Compact Override */
+            auto_compact_override?: string | null;
         };
         /** AgyAcpDiscoverReq */
         AgyAcpDiscoverReq: {

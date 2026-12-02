@@ -38,6 +38,11 @@ WORKSPACE_LOCK_ID = "workspace"
 PROFILE_ID = r"(?:default|[0-9a-f]{32})"
 _LOCK_ID = r"(?:default|workspace|[0-9a-f]{32})"
 APP_DATA_DIR_NAME = "antigravity-cli"
+ENV_AGY_AUTO_COMPACT_OVERRIDE = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+_UNSET: Any = object()
+_AUTO_COMPACT_INT_RE = re.compile(r"^\d+$")
+_AUTO_COMPACT_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmM])$")
+_AUTO_COMPACT_PCT_RE = re.compile(r"^(\d+(?:\.\d+)?)%$")
 
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 _LOOPBACK = "localhost,127.0.0.1,::1"
@@ -736,6 +741,59 @@ def _saved_agy_path() -> str | None:
     return None
 
 
+def normalize_auto_compact_override(raw: str | None) -> str | None:
+    """Validate and normalize an AGY_CLI_AUTO_COMPACT_OVERRIDE value.
+
+    Accepts empty/None (use agy default), positive token count (e.g. ``700000``),
+    K/M shorthand (e.g. ``800K``, ``0.8M``), or percentage (``0 < pct <= 100``, e.g. ``80%``).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if _AUTO_COMPACT_INT_RE.match(text):
+        val = int(text)
+        if val <= 0:
+            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：800K、0.8M、80% 或 700000）")
+        return str(val)
+    m_unit = _AUTO_COMPACT_UNIT_RE.match(text)
+    if m_unit:
+        num = float(m_unit.group(1))
+        if num <= 0:
+            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：800K、0.8M、80% 或 700000）")
+        return f"{m_unit.group(1)}{m_unit.group(2).upper()}"
+    m_pct = _AUTO_COMPACT_PCT_RE.match(text)
+    if m_pct:
+        pct = float(m_pct.group(1))
+        if pct <= 0 or pct > 100:
+            raise AgyProfileError(400, "自动压缩百分比须在 (0%, 100%] 之间（示例：80%）")
+        return f"{m_pct.group(1)}%"
+    raise AgyProfileError(400, "自动压缩阈值格式无效，支持如 800K、0.8M、80% 或 700000（留空恢复默认）")
+
+
+def _saved_auto_compact_override() -> str | None:
+    raw = _paths.load_config().get("agy_auto_compact_override")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return normalize_auto_compact_override(raw)
+    except AgyProfileError:
+        return None
+
+
+def resolve_auto_compact_override(
+    *, base_env: dict[str, str] | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(value, source)`` where source is ``'env'``, ``'config'``, or ``None``."""
+    env_map = os.environ if base_env is None else base_env
+    raw_env = env_map.get(ENV_AGY_AUTO_COMPACT_OVERRIDE)
+    if isinstance(raw_env, str) and raw_env.strip():
+        return raw_env.strip(), "env"
+    saved = _saved_auto_compact_override()
+    if saved:
+        return saved, "config"
+    return None, None
+
+
 def _saved_agy_record() -> dict[str, Any] | None:
     raw = _paths.load_config().get("agy_acp")
     if not isinstance(raw, dict):
@@ -939,6 +997,7 @@ def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
         if probed["valid"]:
             version = probed["version"]
             supports_steering = probed["supports_steering"]
+    effective_auto_compact, auto_compact_source = resolve_auto_compact_override()
     return {
         "saved_path": saved_path,
         "saved_exists": saved_exists,
@@ -948,38 +1007,56 @@ def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
         "version": version,
         "supports_steering": supports_steering,
         "recorded": recorded,
+        "auto_compact_override": _saved_auto_compact_override(),
+        "effective_auto_compact_override": effective_auto_compact,
+        "auto_compact_env_override": auto_compact_source == "env",
     }
 
 
-def save_agy_acp_config(agy_path: str) -> dict[str, Any]:
-    """Validate and persist `agy_path` + probe snapshot in local config.json."""
-    raw = (agy_path or "").strip()
-    if not raw:
-        def _clear(cfg: dict[str, Any]) -> None:
-            cfg.pop("agy_path", None)
-            cfg.pop("agy_acp", None)
+def save_agy_acp_config(
+    agy_path: str | None = None,
+    *,
+    auto_compact_override: str | None = _UNSET,
+) -> dict[str, Any]:
+    """Validate and persist Agy ACP settings (`agy_path` and/or `agy_auto_compact_override`) in local config.json."""
+    normalized_compact: str | None = None
+    update_compact = auto_compact_override is not _UNSET
+    if update_compact:
+        normalized_compact = normalize_auto_compact_override(auto_compact_override)
 
-        _paths.update_config(_clear)
-        return get_agy_acp_config(probe=True)
+    update_path = agy_path is not None
+    raw_path = (agy_path or "").strip() if update_path else ""
+    probed: dict[str, Any] | None = None
+    record: dict[str, Any] | None = None
+    if update_path and raw_path:
+        probed = probe_agy_executable(raw_path, source="config")
+        if not probed["exists"]:
+            raise AgyProfileError(400, f"找不到 agy 可执行文件：{probed['path'] or raw_path}")
+        if not probed["valid"]:
+            raise AgyProfileError(400, f"所选文件不是可用的 agy CLI：{probed['error'] or '校验失败'}")
+        record = {
+            "version": probed["version"],
+            "supports_steering": probed["supports_steering"],
+            "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        }
 
-    probed = probe_agy_executable(raw, source="config")
-    if not probed["exists"]:
-        raise AgyProfileError(400, f"找不到 agy 可执行文件：{probed['path'] or raw}")
-    if not probed["valid"]:
-        raise AgyProfileError(400, f"所选文件不是可用的 agy CLI：{probed['error'] or '校验失败'}")
+    def _apply(cfg: dict[str, Any]) -> None:
+        if update_path:
+            if not raw_path:
+                cfg.pop("agy_path", None)
+                cfg.pop("agy_acp", None)
+            elif probed is not None and record is not None:
+                cfg["agy_path"] = probed["path"]
+                cfg["agy_acp"] = record
+        if update_compact:
+            if normalized_compact is None:
+                cfg.pop("agy_auto_compact_override", None)
+            else:
+                cfg["agy_auto_compact_override"] = normalized_compact
 
-    record = {
-        "version": probed["version"],
-        "supports_steering": probed["supports_steering"],
-        "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-    }
-
-    def _save_entry(cfg: dict[str, Any]) -> None:
-        cfg["agy_path"] = probed["path"]
-        cfg["agy_acp"] = record
-
-    _paths.update_config(_save_entry)
-    return get_agy_acp_config(probe=False)
+    if update_path or update_compact:
+        _paths.update_config(_apply)
+    return get_agy_acp_config(probe=not (update_path and bool(raw_path)))
 
 
 def discover_and_record_agy_acp(*, auto_record: bool = False) -> dict[str, Any]:
@@ -1722,6 +1799,10 @@ def clean_agy_env(
     executable = agy_executable_or_none()
     if executable:
         env["ANTICLI_AGY_PATH"] = executable
+    if not (isinstance(env.get(ENV_AGY_AUTO_COMPACT_OVERRIDE), str) and env[ENV_AGY_AUTO_COMPACT_OVERRIDE].strip()):
+        saved_auto_compact = _saved_auto_compact_override()
+        if saved_auto_compact:
+            env[ENV_AGY_AUTO_COMPACT_OVERRIDE] = saved_auto_compact
     return system_proxy_env(env)
 
 
