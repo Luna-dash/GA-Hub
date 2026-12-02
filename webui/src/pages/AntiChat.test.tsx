@@ -6090,3 +6090,186 @@ it('uses /runs/window with full outline placeholders and fetches older windows o
     vi.unstubAllGlobals()
   }
 })
+
+it('aligns context ring denominator with absolute threshold and configures idle-timeout compact model in popover', async () => {
+  localStorage.clear()
+  const staleIso = new Date(Date.now() - 45 * 60_000).toISOString()
+  let acpCfg = {
+    saved_path: null,
+    saved_exists: true,
+    resolved_path: 'C:/bin/agy.exe',
+    resolved_source: 'home',
+    env_override: false,
+    version: '1.5.21',
+    supports_steering: true,
+    recorded: null,
+    auto_compact_override: '400K',
+    effective_auto_compact_override: '400K',
+    auto_compact_env_override: false,
+    compact_idle_minutes: 30,
+    compact_idle_model: null as string | null,
+  }
+  const session = {
+    id: 's-idle-compact',
+    project: 'demo',
+    title: 'Idle Compact Test',
+    workspace: 'D:/demo',
+    updated_at: staleIso,
+    active_run_id: null,
+    completed_run_id: 'r-old',
+    last_outcome: 'completed',
+    last_error: null,
+    has_conversation: true,
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    context_used: 200_000,
+    context_size: 1_048_576,
+    grants: [],
+  }
+  const runs = [
+    {
+      id: 'r-old',
+      session_id: 's-idle-compact',
+      operation: 'op-old',
+      prompt: 'old work',
+      status: 'success',
+      answer: 'done',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      started_at: staleIso,
+      finished_at: staleIso,
+    },
+  ]
+  const compactBodies: Record<string, unknown>[] = []
+  const savedPatches: Record<string, unknown>[] = []
+  const reply = (data: unknown, status = 200) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input.toString()
+    const path = new URL(rawUrl, 'http://localhost').pathname
+    const method = (init?.method ?? 'GET').toUpperCase()
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated', active_count: 0 })
+    if (path === '/api/anti/acp/config' && method === 'GET') return reply(acpCfg)
+    if (path === '/api/anti/acp/config' && method === 'PUT') {
+      const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      savedPatches.push(patch)
+      acpCfg = {
+        ...acpCfg,
+        ...(typeof patch.compact_idle_minutes === 'number' ? { compact_idle_minutes: patch.compact_idle_minutes } : {}),
+        ...(typeof patch.compact_idle_model === 'string' ? { compact_idle_model: patch.compact_idle_model || null } : {}),
+      }
+      return reply(acpCfg)
+    }
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '默认账号', has_credentials: true, auth_state: 'authenticated' }], login_profile: null })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/models') {
+      return reply({
+        items: [
+          { id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'gemini-4-hydrogen-medium', display_name: 'Gemini 4 Hydrogen (Medium)', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'gemini-3.8-flash-low', display_name: 'Gemini 3.8 Flash (Low)', efforts: ['low', 'medium'], default_effort: 'medium' },
+          { id: 'gemini-pro-orchestrator', display_name: 'Orchestrator', is_orchestrator: true },
+        ],
+      })
+    }
+    if (path === '/api/anti/models/config') return reply({ hidden_models: [], orchestrator_presets: [] })
+    if (path === '/api/anti/commands') return reply({ items: [{ name: 'compact', description: '压缩上下文', hint: null }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-idle-compact/runs/window') {
+      return reply({
+        total: 1,
+        start: 0,
+        end: 1,
+        has_more_before: false,
+        has_more_after: false,
+        runs,
+        outline: [{ index: 0, id: 'r-old', prompt_snippet: 'old work', status: 'success', started_at: staleIso }],
+      })
+    }
+    if (path === '/api/anti/sessions/s-idle-compact/runs') return reply(runs)
+    if (path === '/api/anti/sessions/s-idle-compact/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path === '/api/anti/sessions/s-idle-compact/compact' && method === 'POST') {
+      compactBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return reply({ id: 'r-compact', session_id: 's-idle-compact', operation: 'compact', prompt: '/compact', status: 'running' })
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')
+      expect(ctxRing).not.toBeNull()
+      // 200,000 / 400,000 = 50% (aligned with effective_auto_compact_override=400K instead of 512K)
+      expect(ctxRing?.title).toContain('上下文 50%')
+      expect(ctxRing?.title).toContain('200k / 400k')
+    })
+
+    // Open compact popover -> click small settings icon -> pick legal model -> save
+    const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')!
+    await act(async () => { ctxRing.click() })
+    await flush()
+    expect(host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')?.textContent).toContain('200,000 / 400,000 tokens')
+
+    const settingsBtn = host.querySelector<HTMLButtonElement>('[data-anti-compact-settings-btn]')!
+    await act(async () => { settingsBtn.click() })
+    await flush()
+
+    const panel = host.querySelector('[data-anti-compact-settings-panel]')!
+    expect(panel).not.toBeNull()
+    const select = panel.querySelector<HTMLSelectElement>('select[aria-label="超时压缩模型"]')!
+    const optionValues = Array.from(select.options).map(o => o.value)
+    expect(optionValues).toContain('gemini-4-hydrogen')
+    expect(optionValues).toContain('gemini-3.8-flash')
+    expect(optionValues).not.toContain('gemini-pro-orchestrator')
+
+    const minutesInput = panel.querySelector<HTMLInputElement>('input[aria-label="静默超时分钟"]')!
+    const setNative = (el: HTMLInputElement | HTMLSelectElement, val: string) => {
+      const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+      setter?.call(el, val)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    await act(async () => {
+      setNative(minutesInput, '20')
+      setNative(select, 'gemini-4-hydrogen')
+    })
+    await act(async () => {
+      panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await flush()
+    })
+    await vi.waitFor(() => {
+      expect(savedPatches).toContainEqual({ compact_idle_minutes: 20, compact_idle_model: 'gemini-4-hydrogen' })
+    })
+    await flush()
+
+    // Session has been idle 45min >= 20min -> hint shows idle compact model & clicking compact uses it
+    expect(host.querySelector('[data-anti-compact-idle-hint]')?.textContent).toContain('Gemini 4 Hydrogen')
+    const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
+    await act(async () => { compactBtn.click() })
+    await flush()
+    expect(compactBodies).toHaveLength(1)
+    expect(compactBodies[0].model).toBe('gemini-4-hydrogen-medium')
+    expect(compactBodies[0].effort).toBe('medium')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

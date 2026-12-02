@@ -3688,6 +3688,13 @@ export interface components {
              * @default false
              */
             auto_compact_env_override: boolean;
+            /**
+             * Compact Idle Minutes
+             * @default 30
+             */
+            compact_idle_minutes: number;
+            /** Compact Idle Model */
+            compact_idle_model?: string | null;
         };
         /** AgyAcpConfigUpdateReq */
         AgyAcpConfigUpdateReq: {
@@ -3695,6 +3702,10 @@ export interface components {
             agy_path?: string | null;
             /** Auto Compact Override */
             auto_compact_override?: string | null;
+            /** Compact Idle Minutes */
+            compact_idle_minutes?: number | null;
+            /** Compact Idle Model */
+            compact_idle_model?: string | null;
         };
         /** AgyAcpDiscoverReq */
         AgyAcpDiscoverReq: {

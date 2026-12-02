@@ -114,13 +114,18 @@ export function AgyAcpPanel() {
   }
 
   const saveAutoCompactOverride = async (rawValue: string) => {
+    const trimmed = rawValue.trim()
+    if (trimmed && !/^(?:\d+|\d+(?:\.\d+)?[kKmM])$/.test(trimmed)) {
+      toast.error('仅支持绝对 token 数（例如 400K、512K、0.8M 或 700000），不支持百分比')
+      return
+    }
     setSavingCompact(true)
     try {
-      const saved = await antiApi.saveAcpConfig({ auto_compact_override: rawValue.trim() })
+      const saved = await antiApi.saveAcpConfig({ auto_compact_override: trimmed })
       await applyConfigUpdate(saved)
       toast.success(
         saved.auto_compact_override
-          ? `已保存自动压缩阈值：${saved.auto_compact_override}（新会话与空闲会话自动应用）`
+          ? `已保存自动压缩阈值：${saved.auto_compact_override}（已同步至进度环分母，新会话与空闲会话自动应用）`
           : '已恢复 Agy 官方默认自动压缩阈值',
       )
     } catch (e: unknown) {
@@ -358,8 +363,8 @@ export function AgyAcpPanel() {
                   <div className="text-xs text-ink-faint mt-0.5">
                     设置启动 <code className="font-mono">agy acp</code> 时注入的{' '}
                     <code className="font-mono">AGY_CLI_AUTO_COMPACT_OVERRIDE</code>（需 agy v1.5.15+）。
-                    支持如 <code className="font-mono">800K</code>、<code className="font-mono">0.8M</code>、{' '}
-                    <code className="font-mono">85%</code> 或纯数字 token 数（如 <code className="font-mono">700000</code>）；实际不超过当前模型上下文窗口。
+                    仅支持绝对 token 数，如 <code className="font-mono">400K</code>、<code className="font-mono">512K</code>、{' '}
+                    <code className="font-mono">0.8M</code> 或纯数字（如 <code className="font-mono">700000</code>）；该阈值同步对应聊天页上下文进度环的分母（不超过当前模型物理窗口）。
                   </div>
                 </div>
               </div>
@@ -384,7 +389,7 @@ export function AgyAcpPanel() {
                     compactDirtyRef.current = true
                     setCompactInput(e.target.value)
                   }}
-                  placeholder="留空使用官方默认（例如 800K、0.8M、85% 或 700000）"
+                  placeholder="留空使用默认 512K（例如 400K、512K、0.8M 或 700000）"
                   aria-label="Agy 自动压缩阈值"
                   disabled={savingCompact}
                   className="ga-input min-w-[14rem] flex-1 font-mono text-xs"
@@ -411,7 +416,7 @@ export function AgyAcpPanel() {
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-ink-faint">常用预设：</span>
-                {(['512K', '750K', '850K', '90%'] as const).map((preset) => {
+                {(['400K', '512K', '750K', '850K'] as const).map((preset) => {
                   const active = cfg.auto_compact_override === preset
                   return (
                     <button

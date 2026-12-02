@@ -816,7 +816,12 @@ export const antiApi = {
       headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' },
     }),
   saveAcpConfig: (
-    patch: string | { agy_path?: string; auto_compact_override?: string },
+    patch: string | {
+      agy_path?: string
+      auto_compact_override?: string
+      compact_idle_minutes?: number
+      compact_idle_model?: string
+    },
   ) => {
     const body = typeof patch === 'string' ? { agy_path: patch } : patch
     return antiHttp<AgyAcpConfig>('PUT', '/api/anti/acp/config', body, {

@@ -366,8 +366,20 @@ describe('Settings sync domain panel', () => {
     })
     await settle()
 
+    const compactSection = host.querySelector('[data-anti-auto-compact-section]')!
+    expect(compactSection.textContent).not.toContain('%')
     const compactInput = host.querySelector('input[aria-label="Agy 自动压缩阈值"]') as HTMLInputElement
     expect(compactInput).toBeTruthy()
+    expect(compactInput.placeholder).not.toContain('%')
+
+    // Reject percentage input on client side without calling backend
+    await setInput(compactInput, '80%')
+    await act(async () => {
+      compactInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await settle()
+    })
+    expect(antiApiMock.saveAcpConfig).not.toHaveBeenCalled()
+
     await setInput(compactInput, '800K')
     await act(async () => {
       compactInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))

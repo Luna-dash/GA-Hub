@@ -5,7 +5,7 @@ import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, RefreshCw, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, RefreshCw, Settings2, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
@@ -31,6 +31,7 @@ import {
   DEFAULT_FAMILY,
   DEFAULT_MODEL,
   EFFORT_OPTIONS,
+  modelFamilies,
   normalizeOrchestratorPresets,
   normalizeSelectedFamilyKey,
   ORCH_PRESET_KEY_PREFIX,
@@ -278,11 +279,45 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
 }
 
 const AGY_BUILTIN_CONTEXT_SIZE = 512_000
+const DEFAULT_COMPACT_IDLE_MINUTES = 30
 
-function normalizeAntiContextWindow(ctx: AntiContextWindowState): AntiContextWindowState {
+function parseAutoCompactThresholdTokens(
+  raw: string | null | undefined,
+  physicalSize: number,
+): number {
+  const fallback = AGY_BUILTIN_CONTEXT_SIZE
+  if (!raw || typeof raw !== 'string') return fallback
+  const text = raw.trim()
+  if (!text) return fallback
+  if (/^\d+$/.test(text)) {
+    const val = Number.parseInt(text, 10)
+    return Number.isFinite(val) && val > 0 ? val : fallback
+  }
+  const unitMatch = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(text)
+  if (unitMatch) {
+    const num = Number.parseFloat(unitMatch[1])
+    const factor = unitMatch[2].toLowerCase() === 'm' ? 1_000_000 : 1_000
+    const val = Math.round(num * factor)
+    return Number.isFinite(val) && val > 0 ? val : fallback
+  }
+  const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(text)
+  if (pctMatch && physicalSize > 0) {
+    const pct = Number.parseFloat(pctMatch[1])
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+      return Math.max(1, Math.round((physicalSize * pct) / 100))
+    }
+  }
+  return fallback
+}
+
+function normalizeAntiContextWindow(
+  ctx: AntiContextWindowState,
+  autoCompactOverride?: string | null,
+): AntiContextWindowState {
+  const threshold = parseAutoCompactThresholdTokens(autoCompactOverride, ctx.size)
   return {
     used: ctx.used,
-    size: Math.min(ctx.size, AGY_BUILTIN_CONTEXT_SIZE),
+    size: Math.min(ctx.size, threshold),
   }
 }
 
@@ -1938,10 +1973,21 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     staleTime: 60_000,
     retry: false,
   })
+  const acpConfigQuery = useQuery({
+    queryKey: queryKeys.anti.acpConfig,
+    enabled: Boolean(effectiveProfileId),
+    queryFn: ({ signal }) => antiApi.acpConfig(signal),
+    staleTime: 60_000,
+    retry: false,
+  })
   const modelsCatalogReady = Boolean(models.data?.items && models.data.items.length > 0)
   const allUpstreamItems = useMemo(
     () => models.data?.items ?? [DEFAULT_MODEL],
     [models.data?.items],
+  )
+  const legalCompactFamilies = useMemo(
+    () => modelFamilies(allUpstreamItems).filter(item => !item.isOrchestrator),
+    [allUpstreamItems],
   )
   const normalizedPresets = useMemo(
     () => normalizeOrchestratorPresets(modelsConfig.data?.orchestrator_presets),
@@ -2211,23 +2257,96 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   )
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
+  const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
+  const [compactMinutesInput, setCompactMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactModelInput, setCompactModelInput] = useState('')
   useEffect(() => {
     setLiveContext(null)
   }, [sid, activeRunId])
+  const effectiveAutoCompactOverride = acpConfigQuery.data?.effective_auto_compact_override ?? null
+  const compactIdleMinutes = acpConfigQuery.data?.compact_idle_minutes ?? DEFAULT_COMPACT_IDLE_MINUTES
+  const savedCompactIdleModel = acpConfigQuery.data?.compact_idle_model ?? ''
+  const configuredIdleCompactFamily = useMemo(() => {
+    if (!savedCompactIdleModel) return null
+    const parsedFamily = splitModelVariantId(savedCompactIdleModel).familyKey
+    return legalCompactFamilies.find(
+      item => item.key === savedCompactIdleModel || item.key === parsedFamily,
+    ) ?? null
+  }, [legalCompactFamilies, savedCompactIdleModel])
+  const sessionLastActivityMs = useMemo(() => {
+    let latest: number | null = null
+    const recentRuns = history.data ?? EMPTY_RUNS
+    for (let i = recentRuns.length - 1; i >= 0; i -= 1) {
+      const r = recentRuns[i]
+      const ts = parseIsoMs(r.finished_at) ?? parseIsoMs(r.started_at)
+      if (ts !== null) {
+        latest = ts
+        break
+      }
+    }
+    const sessTs = parseIsoMs(session.updated_at)
+    if (sessTs !== null && (latest === null || sessTs > latest)) {
+      latest = sessTs
+    }
+    return latest
+  }, [history.data, session.updated_at])
+  const rawContextSize = useMemo<number | null>(() => {
+    if (liveContext && liveContext.size > 0) return liveContext.size
+    if (typeof session.context_size === 'number' && session.context_size > 0) return session.context_size
+    return null
+  }, [liveContext, session.context_size])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
-    if (liveContext && liveContext.size > 0) return normalizeAntiContextWindow(liveContext)
+    if (liveContext && liveContext.size > 0) {
+      return normalizeAntiContextWindow(liveContext, effectiveAutoCompactOverride)
+    }
     if (typeof session.context_used === 'number' && typeof session.context_size === 'number' && session.context_size > 0) {
-      return normalizeAntiContextWindow({ used: session.context_used, size: session.context_size })
+      return normalizeAntiContextWindow(
+        { used: session.context_used, size: session.context_size },
+        effectiveAutoCompactOverride,
+      )
     }
     return null
-  }, [liveContext, session.context_used, session.context_size])
+  }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
+  const saveCompactSettings = useMutation({
+    mutationFn: (payload: { compact_idle_minutes: number; compact_idle_model: string }) =>
+      antiApi.saveAcpConfig(payload),
+    onSuccess: (saved) => {
+      cache.setQueryData(queryKeys.anti.acpConfig, saved)
+      setCompactSettingsOpen(false)
+      toast.success(
+        saved.compact_idle_model
+          ? `已保存超时压缩设置（静默 ≥${saved.compact_idle_minutes} 分钟切换模型）`
+          : '已保存压缩设置（沿用当前模型）',
+      )
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '保存压缩设置失败'))
+    },
+  })
   const compactContext = useMutation({
-    mutationFn: () => antiApi.compactSession(sid, {
-      model: model || undefined,
-      effort: effort || undefined,
-      mode,
-      permission_mode: sessionPermissionToPersist,
-    }),
+    mutationFn: () => {
+      let targetModel: string | undefined = model || undefined
+      let targetEffort: string | undefined = effort || undefined
+      if (configuredIdleCompactFamily && sessionLastActivityMs !== null) {
+        const idleMins = Math.max(0, (Date.now() - sessionLastActivityMs) / 60_000)
+        if (idleMins >= compactIdleMinutes) {
+          const preferredEffort = configuredIdleCompactFamily.efforts?.includes('medium') || configuredIdleCompactFamily.variants.medium
+            ? 'medium'
+            : configuredIdleCompactFamily.efforts?.includes('low') || configuredIdleCompactFamily.variants.low
+              ? 'low'
+              : (configuredIdleCompactFamily.defaultEffort ?? DEFAULT_EFFORT)
+          const resolvedEffort = resolveEffortForFamily(configuredIdleCompactFamily, preferredEffort)
+          targetModel = composeModelVariantId(configuredIdleCompactFamily.key, resolvedEffort, configuredIdleCompactFamily)
+          targetEffort = resolvedEffort
+        }
+      }
+      return antiApi.compactSession(sid, {
+        model: targetModel,
+        effort: targetEffort,
+        mode,
+        permission_mode: sessionPermissionToPersist,
+      })
+    },
     onSuccess: (run) => {
       setLiveContext(null)
       cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
@@ -3225,6 +3344,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const handleComposerStop = useCallback(() => composerActionsRef.current.onStop(), [])
   const hasActiveOrPending = Boolean(current || pending)
   const hasCurrentRun = Boolean(current)
+  useEffect(() => {
+    if (!contextOpen) setCompactSettingsOpen(false)
+  }, [contextOpen])
   const composerSubmitAccessory = useMemo(() => (
     <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
       {contextWindow !== null && (() => {
@@ -3305,62 +3427,206 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 {contextSummary}
               </div>
             )}
-            {contextOpen && (
-              <div
-                ref={contextMenuRef}
-                role="dialog"
-                aria-label="上下文窗口详情"
-                style={{ zIndex: Z_LAYERS.contextMenu }}
-                className="ga-paper-popover absolute right-0 bottom-full mb-2 w-60 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">上下文窗口</span>
-                  <span
-                    className={clsx(
-                      'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
-                      isDanger
-                        ? 'bg-status-danger-soft text-status-danger'
-                        : isWarn
-                          ? 'bg-status-warning-soft text-status-warning'
-                          : 'bg-bg-soft text-ink-muted',
-                    )}
-                  >
-                    {pct}%
-                  </span>
-                </div>
-                <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
-                  <div
-                    className={clsx(
-                      'h-full rounded-full transition-all duration-300',
-                      isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
-                    )}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-                <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
-                  {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
-                </p>
-                <button
-                  type="button"
-                  data-anti-context-compact-btn
-                  disabled={hasCurrentRun || compactContext.isPending}
-                  onClick={() => {
-                    setContextOpen(false)
-                    compactContext.mutate()
-                  }}
+            {contextOpen && (() => {
+              const idleMinutes = sessionLastActivityMs !== null
+                ? Math.max(0, (Date.now() - sessionLastActivityMs) / 60_000)
+                : 0
+              const willUseIdleModel = Boolean(
+                configuredIdleCompactFamily && sessionLastActivityMs !== null && idleMinutes >= compactIdleMinutes,
+              )
+              return (
+                <div
+                  ref={contextMenuRef}
+                  role="dialog"
+                  aria-label="上下文窗口详情"
+                  style={{ zIndex: Z_LAYERS.contextMenu }}
                   className={clsx(
-                    'mt-2.5 w-full rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-45',
-                    isDanger
-                      ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
-                      : isWarn
-                        ? 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80'
-                        : 'bg-bg-soft text-ink hover:bg-line/40',
+                    'ga-paper-popover absolute right-0 bottom-full mb-2 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink',
+                    compactSettingsOpen ? 'w-72' : 'w-64',
                   )}
                 >
-                  {compactContext.isPending ? '压缩中…' : '压缩上下文'}
-                </button>
-              </div>
-            )}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">上下文窗口</span>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={clsx(
+                          'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
+                          isDanger
+                            ? 'bg-status-danger-soft text-status-danger'
+                            : isWarn
+                              ? 'bg-status-warning-soft text-status-warning'
+                              : 'bg-bg-soft text-ink-muted',
+                        )}
+                      >
+                        {pct}%
+                      </span>
+                      <button
+                        type="button"
+                        data-anti-compact-settings-btn
+                        aria-label="压缩设置"
+                        aria-expanded={compactSettingsOpen}
+                        title="超时压缩设置"
+                        onClick={() => {
+                          setCompactSettingsOpen(open => {
+                            const next = !open
+                            if (next) {
+                              setCompactMinutesInput(String(compactIdleMinutes))
+                              setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
+                            }
+                            return next
+                          })
+                        }}
+                        className={clsx(
+                          'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors',
+                          compactSettingsOpen || configuredIdleCompactFamily
+                            ? 'border-accent/40 bg-accent/10 text-accent'
+                            : 'border-transparent text-ink-muted hover:bg-bg-soft hover:text-ink',
+                        )}
+                      >
+                        <Settings2 size={13} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
+                    <div
+                      className={clsx(
+                        'h-full rounded-full transition-all duration-300',
+                        isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
+                    {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
+                  </p>
+                  {rawContextSize !== null && rawContextSize > contextWindow.size && (
+                    <p className="mt-0.5 text-[10px] text-ink-faint tabular-nums">
+                      模型窗口 {formatCompactTokens(rawContextSize)}（当前按阈值 {formatCompactTokens(contextWindow.size)} 计算）
+                    </p>
+                  )}
+                  {compactSettingsOpen ? (
+                    <form
+                      data-anti-compact-settings-panel
+                      className="mt-2.5 space-y-2 border-t border-line/60 pt-2.5"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        const parsed = Number.parseInt(compactMinutesInput.trim(), 10)
+                        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
+                          toast.error('静默时间须为 1–1440 之间的整数（分钟）')
+                          return
+                        }
+                        if (compactModelInput && !legalCompactFamilies.some(item => item.key === compactModelInput)) {
+                          toast.error('请从合法模型列表中选择超时压缩模型')
+                          return
+                        }
+                        saveCompactSettings.mutate({
+                          compact_idle_minutes: parsed,
+                          compact_idle_model: compactModelInput,
+                        })
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-idle-minutes" className="text-[11px] text-ink-muted shrink-0">
+                          静默超时
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-idle-minutes"
+                            type="number"
+                            min={1}
+                            max={1440}
+                            step={1}
+                            aria-label="静默超时分钟"
+                            value={compactMinutesInput}
+                            onChange={(e) => setCompactMinutesInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className="ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums"
+                          />
+                          <span className="text-[11px] text-ink-faint">分钟</span>
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="anti-compact-idle-model" className="block text-[11px] text-ink-muted">
+                          超时压缩模型
+                        </label>
+                        <select
+                          id="anti-compact-idle-model"
+                          aria-label="超时压缩模型"
+                          value={compactModelInput}
+                          onChange={(e) => setCompactModelInput(e.target.value)}
+                          disabled={saveCompactSettings.isPending}
+                          className="ga-input h-7 w-full px-2 py-0 text-[11px]"
+                        >
+                          <option value="">沿用当前模型（不切换）</option>
+                          {legalCompactFamilies.map(item => (
+                            <option key={item.key} value={item.key}>
+                              {item.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <p className="text-[10px] leading-snug text-ink-faint">
+                        距上次活动超过静默时间后，手动压缩将临时切换至所选低价模型以节省冷缓存消耗。
+                      </p>
+                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={saveCompactSettings.isPending}
+                          onClick={() => setCompactSettingsOpen(false)}
+                          className="ga-btn h-7 px-2 text-[11px]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={saveCompactSettings.isPending}
+                          className="ga-btn-primary h-7 px-2.5 text-[11px]"
+                        >
+                          {saveCompactSettings.isPending ? '保存中…' : '保存'}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      {configuredIdleCompactFamily && (
+                        <p
+                          data-anti-compact-idle-hint
+                          className={clsx(
+                            'mt-2 rounded-md px-2 py-1 text-[10px] leading-snug',
+                            willUseIdleModel
+                              ? 'bg-accent/10 text-accent'
+                              : 'bg-bg-soft/70 text-ink-faint',
+                          )}
+                        >
+                          {willUseIdleModel
+                            ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 将用 ${configuredIdleCompactFamily.name} 压缩`
+                            : `静默 ≥${compactIdleMinutes} 分钟时将用 ${configuredIdleCompactFamily.name} 压缩`}
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        data-anti-context-compact-btn
+                        disabled={hasCurrentRun || compactContext.isPending}
+                        onClick={() => {
+                          setContextOpen(false)
+                          compactContext.mutate()
+                        }}
+                        className={clsx(
+                          'mt-2.5 w-full rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-45',
+                          isDanger
+                            ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
+                            : isWarn
+                              ? 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80'
+                              : 'bg-bg-soft text-ink hover:bg-line/40',
+                        )}
+                      >
+                        {compactContext.isPending ? '压缩中…' : '压缩上下文'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )
+            })()}
           </div>
         )
       })()}
@@ -3548,15 +3814,25 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     clearGrants.mutate,
     compactContext.isPending,
     compactContext.mutate,
+    compactIdleMinutes,
+    compactMinutesInput,
+    compactModelInput,
+    compactSettingsOpen,
+    configuredIdleCompactFamily,
     contextOpen,
     contextWindow,
     grants,
     hasActiveOrPending,
     hasCurrentRun,
+    legalCompactFamilies,
     persistSessionPreferences,
     policyOpen,
+    rawContextSize,
     removeAllowRule.isPending,
     removeAllowRule.mutate,
+    saveCompactSettings.isPending,
+    saveCompactSettings.mutate,
+    sessionLastActivityMs,
     setMode,
     setPermissionMode,
   ])

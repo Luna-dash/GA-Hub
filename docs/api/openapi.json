@@ -9197,6 +9197,22 @@
             "type": "boolean",
             "title": "Auto Compact Env Override",
             "default": false
+          },
+          "compact_idle_minutes": {
+            "type": "integer",
+            "title": "Compact Idle Minutes",
+            "default": 30
+          },
+          "compact_idle_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Idle Model"
           }
         },
         "type": "object",
@@ -9227,6 +9243,31 @@
               }
             ],
             "title": "Auto Compact Override"
+          },
+          "compact_idle_minutes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1440.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Idle Minutes"
+          },
+          "compact_idle_model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Idle Model"
           }
         },
         "type": "object",

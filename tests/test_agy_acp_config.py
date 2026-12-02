@@ -178,12 +178,11 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
     )
 
     try:
-        # 1. Valid formats normalize cleanly and preserve agy_path
+        # 1. Valid absolute formats normalize cleanly and preserve agy_path
         agy_profile.save_agy_acp_config(str(exe))
         for raw, expected in [
             ("800k", "800K"),
             ("0.85m", "0.85M"),
-            ("80%", "80%"),
             ("700000", "700000"),
         ]:
             cfg = agy_profile.save_agy_acp_config(auto_compact_override=raw)
@@ -191,14 +190,42 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
             assert cfg["auto_compact_override"] == expected
             assert cfg["effective_auto_compact_override"] == expected
             assert cfg["auto_compact_env_override"] is False
+            assert cfg["compact_idle_minutes"] == 30
+            assert cfg["compact_idle_model"] is None
 
-        # 2. Invalid formats are rejected with HTTP 400 cleanly via route & service
+        # 2. Invalid formats (including percentages) are rejected with HTTP 400 cleanly via route & service
         req = _make_request(headers={"X-GA-Hub-Action": "manage-anti-gateway"})
-        for bad in ("0", "-100", "0%", "101%", "512G", "invalid"):
+        for bad in ("0", "-100", "80%", "0%", "101%", "512G", "invalid"):
             with pytest.raises(HTTPException) as http_err:
                 anti.update_acp_config(anti.AgyAcpConfigUpdateReq(auto_compact_override=bad), req)
             assert http_err.value.status_code == 400
         assert agy_profile._saved_auto_compact_override() == "700000"
+
+        # 2b. Idle-compact settings persist cleanly, reject invalid values, and do not recycle workers
+        with mock.patch.object(daemon, "invalidate_runtime_config") as no_recycle_mock:
+            res_idle = anti.update_acp_config(
+                anti.AgyAcpConfigUpdateReq(compact_idle_minutes=45, compact_idle_model="gemini-3.8-flash"),
+                req,
+            )
+            assert res_idle["compact_idle_minutes"] == 45
+            assert res_idle["compact_idle_model"] == "gemini-3.8-flash"
+            assert res_idle["auto_compact_override"] == "700000"
+            no_recycle_mock.assert_not_called()
+
+            res_clear_model = anti.update_acp_config(
+                anti.AgyAcpConfigUpdateReq(compact_idle_model=""),
+                req,
+            )
+            assert res_clear_model["compact_idle_minutes"] == 45
+            assert res_clear_model["compact_idle_model"] is None
+            no_recycle_mock.assert_not_called()
+
+        with pytest.raises(HTTPException) as bad_orch:
+            anti.update_acp_config(
+                anti.AgyAcpConfigUpdateReq(compact_idle_model="gemini-pro-orchestrator"),
+                req,
+            )
+        assert bad_orch.value.status_code == 400
 
         # 3. clean_agy_env injects saved AGY_CLI_AUTO_COMPACT_OVERRIDE unless process env overrides
         monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")

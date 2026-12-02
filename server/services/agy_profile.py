@@ -42,7 +42,10 @@ ENV_AGY_AUTO_COMPACT_OVERRIDE = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
 _UNSET: Any = object()
 _AUTO_COMPACT_INT_RE = re.compile(r"^\d+$")
 _AUTO_COMPACT_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmM])$")
-_AUTO_COMPACT_PCT_RE = re.compile(r"^(\d+(?:\.\d+)?)%$")
+DEFAULT_COMPACT_IDLE_MINUTES = 30
+MIN_COMPACT_IDLE_MINUTES = 1
+MAX_COMPACT_IDLE_MINUTES = 1440
+_COMPACT_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 _LOOPBACK = "localhost,127.0.0.1,::1"
@@ -745,29 +748,77 @@ def normalize_auto_compact_override(raw: str | None) -> str | None:
     """Validate and normalize an AGY_CLI_AUTO_COMPACT_OVERRIDE value.
 
     Accepts empty/None (use agy default), positive token count (e.g. ``700000``),
-    K/M shorthand (e.g. ``800K``, ``0.8M``), or percentage (``0 < pct <= 100``, e.g. ``80%``).
+    or K/M shorthand (e.g. ``400K``, ``512K``, ``0.8M``). Percentages are rejected
+    so the configured threshold maps unambiguously to the context ring denominator.
     """
     text = (raw or "").strip()
     if not text:
         return None
+    if text.endswith("%"):
+        raise AgyProfileError(
+            400,
+            "自动压缩阈值仅支持绝对 token 数（如 400K、512K、0.8M 或 700000），不支持百分比",
+        )
     if _AUTO_COMPACT_INT_RE.match(text):
         val = int(text)
         if val <= 0:
-            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：800K、0.8M、80% 或 700000）")
+            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：400K、512K、0.8M 或 700000）")
         return str(val)
     m_unit = _AUTO_COMPACT_UNIT_RE.match(text)
     if m_unit:
         num = float(m_unit.group(1))
         if num <= 0:
-            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：800K、0.8M、80% 或 700000）")
+            raise AgyProfileError(400, "自动压缩阈值必须大于 0（示例：400K、512K、0.8M 或 700000）")
         return f"{m_unit.group(1)}{m_unit.group(2).upper()}"
-    m_pct = _AUTO_COMPACT_PCT_RE.match(text)
-    if m_pct:
-        pct = float(m_pct.group(1))
-        if pct <= 0 or pct > 100:
-            raise AgyProfileError(400, "自动压缩百分比须在 (0%, 100%] 之间（示例：80%）")
-        return f"{m_pct.group(1)}%"
-    raise AgyProfileError(400, "自动压缩阈值格式无效，支持如 800K、0.8M、80% 或 700000（留空恢复默认）")
+    raise AgyProfileError(400, "自动压缩阈值格式无效，仅支持绝对值如 400K、512K、0.8M 或 700000（留空恢复默认）")
+
+
+def normalize_compact_idle_minutes(raw: Any) -> int:
+    """Validate manual-compact idle timeout in minutes."""
+    if raw is None or isinstance(raw, bool):
+        raise AgyProfileError(400, f"静默超时分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise AgyProfileError(400, f"静默超时分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数") from exc
+    if val < MIN_COMPACT_IDLE_MINUTES or val > MAX_COMPACT_IDLE_MINUTES:
+        raise AgyProfileError(400, f"静默超时分钟数须在 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 之间")
+    return val
+
+
+def normalize_compact_idle_model(raw: str | None) -> str | None:
+    """Validate optional model ID used for manual /compact after idle timeout."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower.startswith("orch-preset:") or lower.startswith("gemini-pro-orchestrator"):
+        raise AgyProfileError(400, "超时压缩模型必须选择具体的非编排器模型")
+    if not _COMPACT_MODEL_ID_RE.match(text):
+        raise AgyProfileError(400, "超时压缩模型 ID 格式无效")
+    return text
+
+
+def _saved_compact_idle_minutes() -> int:
+    raw = _paths.load_config().get("agy_compact_idle_minutes")
+    if raw is None:
+        return DEFAULT_COMPACT_IDLE_MINUTES
+    try:
+        return normalize_compact_idle_minutes(raw)
+    except AgyProfileError:
+        return DEFAULT_COMPACT_IDLE_MINUTES
+
+
+def _saved_compact_idle_model() -> str | None:
+    raw = _paths.load_config().get("agy_compact_idle_model")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return normalize_compact_idle_model(raw)
+    except AgyProfileError:
+        return None
 
 
 def _saved_auto_compact_override() -> str | None:
@@ -1038,6 +1089,8 @@ def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
         "auto_compact_override": _saved_auto_compact_override(),
         "effective_auto_compact_override": effective_auto_compact,
         "auto_compact_env_override": auto_compact_source == "env",
+        "compact_idle_minutes": _saved_compact_idle_minutes(),
+        "compact_idle_model": _saved_compact_idle_model(),
     }
 
 
@@ -1045,12 +1098,28 @@ def save_agy_acp_config(
     agy_path: str | None = None,
     *,
     auto_compact_override: str | None = _UNSET,
+    compact_idle_minutes: int | None = _UNSET,
+    compact_idle_model: str | None = _UNSET,
 ) -> dict[str, Any]:
-    """Validate and persist Agy ACP settings (`agy_path` and/or `agy_auto_compact_override`) in local config.json."""
+    """Validate and persist Agy ACP settings in local config.json."""
     normalized_compact: str | None = None
     update_compact = auto_compact_override is not _UNSET
     if update_compact:
         normalized_compact = normalize_auto_compact_override(auto_compact_override)
+
+    normalized_idle_minutes: int | None = None
+    update_idle_minutes = compact_idle_minutes is not _UNSET
+    if update_idle_minutes:
+        normalized_idle_minutes = (
+            DEFAULT_COMPACT_IDLE_MINUTES
+            if compact_idle_minutes is None
+            else normalize_compact_idle_minutes(compact_idle_minutes)
+        )
+
+    normalized_idle_model: str | None = None
+    update_idle_model = compact_idle_model is not _UNSET
+    if update_idle_model:
+        normalized_idle_model = normalize_compact_idle_model(compact_idle_model)
 
     update_path = agy_path is not None
     raw_path = (agy_path or "").strip() if update_path else ""
@@ -1081,8 +1150,15 @@ def save_agy_acp_config(
                 cfg.pop("agy_auto_compact_override", None)
             else:
                 cfg["agy_auto_compact_override"] = normalized_compact
+        if update_idle_minutes:
+            cfg["agy_compact_idle_minutes"] = normalized_idle_minutes
+        if update_idle_model:
+            if normalized_idle_model is None:
+                cfg.pop("agy_compact_idle_model", None)
+            else:
+                cfg["agy_compact_idle_model"] = normalized_idle_model
 
-    if update_path or update_compact:
+    if update_path or update_compact or update_idle_minutes or update_idle_model:
         _paths.update_config(_apply)
     return get_agy_acp_config(probe=not (update_path and bool(raw_path)))
 

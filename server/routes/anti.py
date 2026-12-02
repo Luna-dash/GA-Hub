@@ -113,6 +113,8 @@ class AgyAcpConfigResp(BaseModel):
     auto_compact_override: str | None = None
     effective_auto_compact_override: str | None = None
     auto_compact_env_override: bool = False
+    compact_idle_minutes: int = 30
+    compact_idle_model: str | None = None
 
 
 class AgyAcpDiscoverReq(BaseModel):
@@ -127,6 +129,8 @@ class AgyAcpDiscoverResp(BaseModel):
 class AgyAcpConfigUpdateReq(BaseModel):
     agy_path: str | None = Field(default=None, max_length=4096)
     auto_compact_override: str | None = Field(default=None, max_length=64)
+    compact_idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    compact_idle_model: str | None = Field(default=None, max_length=128)
 
 
 class AntiAccountQuotaRow(BaseModel):
@@ -692,8 +696,13 @@ def update_acp_config(body: AgyAcpConfigUpdateReq, request: Request):
             kwargs["agy_path"] = body.agy_path or ""
         if "auto_compact_override" in fields:
             kwargs["auto_compact_override"] = body.auto_compact_override or ""
+        if "compact_idle_minutes" in fields:
+            kwargs["compact_idle_minutes"] = body.compact_idle_minutes
+        if "compact_idle_model" in fields:
+            kwargs["compact_idle_model"] = body.compact_idle_model or ""
         res = agy_profile.save_agy_acp_config(**kwargs)
-        daemon.invalidate_executable_cache()
+        if "agy_path" in fields:
+            daemon.invalidate_executable_cache()
         invalidate_cfg = getattr(daemon, "invalidate_runtime_config", None)
         if callable(invalidate_cfg) and ("agy_path" in fields or "auto_compact_override" in fields):
             invalidate_cfg(recycle_idle=True)
