@@ -5119,7 +5119,7 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
         latest_activity: '执行命令',
       },
     ],
-    context_used: 800000,
+    context_used: 410000,
     context_size: 1000000,
     artifacts: [
       { name: 'plan.md', path: 'D:/brain/plan.md', size: 120, updated_at: '2026-12-01T10:00:00Z' },
@@ -5194,8 +5194,8 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')
       expect(ctxRing).not.toBeNull()
       expect(ctxRing?.title).toContain('上下文 80%')
-      expect(ctxRing?.title).toContain('800k / 1.0M')
-      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 800k / 1.0M')
+      expect(ctxRing?.title).toContain('410k / 512k')
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410k / 512k')
       expect(host.querySelector('[data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
       expect(host.querySelector('[data-anti-dock-tray] [data-anti-artifact-bar]')).toBeNull()
       expect(host.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
@@ -5225,7 +5225,9 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     const ctxRingBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')!
     await act(async () => { ctxRingBtn.click() })
     await flush()
-    expect(host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')?.textContent).toContain('80%')
+    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')
+    expect(ctxDialog?.textContent).toContain('80%')
+    expect(ctxDialog?.textContent).toContain('410,000 / 512,000 tokens')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()

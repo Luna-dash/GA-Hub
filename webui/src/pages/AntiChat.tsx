@@ -257,6 +257,15 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
   }
 }
 
+const AGY_BUILTIN_CONTEXT_SIZE = 512_000
+
+function normalizeAntiContextWindow(ctx: AntiContextWindowState): AntiContextWindowState {
+  return {
+    used: ctx.used,
+    size: Math.min(ctx.size, AGY_BUILTIN_CONTEXT_SIZE),
+  }
+}
+
 function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
   if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
@@ -2053,9 +2062,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     setLiveContext(null)
   }, [sid, activeRunId])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
-    if (liveContext && liveContext.size > 0) return liveContext
+    if (liveContext && liveContext.size > 0) return normalizeAntiContextWindow(liveContext)
     if (typeof session.context_used === 'number' && typeof session.context_size === 'number' && session.context_size > 0) {
-      return { used: session.context_used, size: session.context_size }
+      return normalizeAntiContextWindow({ used: session.context_used, size: session.context_size })
     }
     return null
   }, [liveContext, session.context_used, session.context_size])
