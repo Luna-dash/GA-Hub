@@ -296,11 +296,18 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
     expect(control('模型').querySelector('[data-anti-effort-badge]')?.textContent).toBe('Low')
     await chooseEffort('medium')
     if (outcome === 'success') {
+      const modelsCallsBeforeFocus = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/anti/models') && !String(url).includes('/config')).length
       await act(async () => {
         focusManager.setFocused(false)
         catalogUpdated = true
         cache.setQueryData(['anti-models', 'default'], cache.getQueryData(['anti-models', 'default']), { updatedAt: Date.now() - 61_000 })
         focusManager.setFocused(true)
+      })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+      const modelsCallsAfterFocus = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/anti/models') && !String(url).includes('/config')).length
+      expect(modelsCallsAfterFocus).toBe(modelsCallsBeforeFocus)
+      await act(async () => {
+        await cache.refetchQueries({ queryKey: ['anti-models', 'default'] })
       })
       await wait(() => expect(cache.getQueryData(['anti-models', 'default'])).toMatchObject({
         items: expect.arrayContaining([expect.objectContaining({ id: 'gemini-4-neon-xhigh' })]),
@@ -5798,5 +5805,66 @@ it('immediately clears input and renders optimistic turn/queue items on submit &
     await act(async () => root.unmount())
     host.remove()
     cache.clear()
+  }
+})
+
+it('retains control-plane query caches with gcTime Infinity under default QueryClient options', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (data: unknown, status = 200) => ({
+    ok: status < 400,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  const session = {
+    id: 's-gc-keep',
+    project: 'demo',
+    title: 'Keep Alive Session',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-02T06:00:00Z',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    active_run_id: null,
+  }
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'http://localhost')
+    const path = url.pathname
+    if (path === '/api/projects') return reply([{ name: 'demo', title: 'Demo project', workspace: 'D:/demo' }])
+    if (path === '/api/anti/status') return reply({ state: 'ready', auth_state: 'authenticated', agy_available: true, active_count: 0, version: '1.5.15', supports_steering: true })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '默认账号', active: true, ready: true, has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen', effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ auto_sync: true, schedule_hours: 24, hide_legacy_models: false, default_model: 'gemini-4-hydrogen-high', default_effort: 'high', orchestrator_presets: [] })
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [] })
+    if (path === `/api/anti/sessions/${session.id}/artifacts`) return reply({ items: [], total: 0 })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  // Intentionally omit defaultOptions.queries.gcTime so per-query gcTime: Infinity is verified.
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+      expect(cache.getQueryState(['anti-sessions'])?.status).toBe('success')
+      expect(cache.getQueryState(['anti-daemon-status'])?.status).toBe('success')
+      expect(cache.getQueryState(['anti-models', 'default'])?.status).toBe('success')
+    })
+
+    expect(cache.getQueryCache().find({ queryKey: ['anti-sessions'] })?.gcTime).toBe(Infinity)
+    expect(cache.getQueryCache().find({ queryKey: ['anti-daemon-status'] })?.gcTime).toBe(Infinity)
+    expect(cache.getQueryCache().find({ queryKey: ['anti-models', 'default'] })?.gcTime).toBe(Infinity)
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
   }
 })

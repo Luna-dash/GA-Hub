@@ -2521,3 +2521,96 @@ def test_auto_title_respects_existing_and_is_one_shot_on_initial_turn(tmp_path, 
     assert renamed["title"] == "手动固定标题"
     assert svc._apply_auto_title(s_multi["id"], "Never Overwrite Manual", status="running", run_id="m-run-2") is False
     assert svc.session(s_multi["id"])["title"] == "手动固定标题"
+
+
+def test_run_event_bus_wait_async_wakes_cross_thread_and_cleans_up(tmp_path):
+    import asyncio
+
+    bus = engine._RunEventBus()
+    key = (tmp_path / "async_bus.sqlite", "run-async")
+
+    async def exercise():
+        ver0 = bus.version(key)
+        # 1. Timeout returns False and removes waiter cleanly.
+        woke_timeout = await bus.wait_async(key, timeout=0.04, after_eph_seq=0, after_version=ver0)
+        assert woke_timeout is False
+        assert key not in bus._async_waiters
+
+        # 2. Cross-thread notify wakes wait_async promptly without blocking an executor thread.
+        def notify_soon():
+            time.sleep(0.03)
+            bus.notify(key, ephemeral={"seq": 0, "type": "approval.requested"})
+
+        t = threading.Thread(target=notify_soon, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        woke_signal = await bus.wait_async(key, timeout=2.0, after_eph_seq=0, after_version=ver0)
+        elapsed = time.monotonic() - t0
+        t.join(timeout=1.0)
+        assert woke_signal is True
+        assert elapsed < 0.5
+        assert key not in bus._async_waiters
+
+        # 3. Already-advanced version returns True immediately without sleeping.
+        t1 = time.monotonic()
+        woke_immediate = await bus.wait_async(key, timeout=2.0, after_eph_seq=0, after_version=ver0)
+        assert woke_immediate is True
+        assert (time.monotonic() - t1) < 0.2
+
+    asyncio.run(exercise())
+
+
+def test_events_stream_uses_async_wait_and_emits_keepalive(tmp_path, monkeypatch):
+    import asyncio
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+    monkeypatch.setattr(anti, "_SSE_WAIT_SLICE", 0.02)
+    monkeypatch.setattr(anti, "_SSE_KEEPALIVE_INTERVAL", 0.05)
+
+    hold_release = threading.Event()
+    entered = threading.Event()
+
+    def slow_turn(self, **kwargs):
+        entered.set()
+        hold_release.wait(2.0)
+        kwargs["on_event"]({"seq": 1, "type": "step.update", "step": {"index": 0, "kind": "reply", "state": "DONE", "detail": "done-after-wait"}})
+        return {"status": "success", "answer": "done-after-wait", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", slow_turn)
+
+    to_thread_targets: list[object] = []
+    real_to_thread = asyncio.to_thread
+
+    async def tracked_to_thread(func, /, *args, **kwargs):
+        to_thread_targets.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(anti.asyncio, "to_thread", tracked_to_thread)
+
+    sessions = engine.AntiSessions(tmp_path / "anti_sse_keepalive.sqlite", FakeRuntime())
+    sid = sessions.create("project")["id"]
+    run = sessions.submit(sid, "sse-keepalive-op", "hold for keepalive")
+    assert entered.wait(2.0)
+
+    def release_later():
+        time.sleep(0.16)
+        hold_release.set()
+
+    releaser = threading.Thread(target=release_later, daemon=True)
+    releaser.start()
+
+    monkeypatch.setattr(anti, "AntiSessions", lambda: sessions)
+    app = FastAPI()
+    app.include_router(anti.router)
+    client = TestClient(app)
+
+    resp = client.get(f"/api/anti/sessions/{sid}/runs/{run['id']}/events/stream")
+    releaser.join(timeout=2.0)
+
+    assert resp.status_code == 200
+    assert ": keepalive\n\n" in resp.text
+    assert "done-after-wait" in resp.text
+    # Idle SSE wait must use _EVENT_BUS.wait_async, never blocking asyncio.to_thread on _EVENT_BUS.wait.
+    assert engine._EVENT_BUS.wait not in to_thread_targets

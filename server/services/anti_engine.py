@@ -1,6 +1,7 @@
 """Project-scoped Antigravity (agy) session & run engine over unified ACP."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -79,8 +80,29 @@ class _RunEventBus:
         self._ephemeral: dict[tuple[Path, str], list[tuple[int, dict[str, Any]]]] = {}
         self._next_seq: dict[tuple[Path, str], int] = {}
         self._versions: dict[tuple[Path, str], int] = {}
+        self._async_waiters: dict[
+            tuple[Path, str],
+            set[tuple[asyncio.AbstractEventLoop, asyncio.Event]],
+        ] = {}
+
+    def _has_update_locked(
+        self,
+        key: tuple[Path, str],
+        *,
+        after_eph_seq: int | None = None,
+        after_version: int | None = None,
+    ) -> bool:
+        entries = self._ephemeral.get(key)
+        has_unseen_eph = (
+            bool(entries)
+            if after_eph_seq is None
+            else bool(entries and entries[-1][0] > after_eph_seq)
+        )
+        version_advanced = after_version is not None and self._versions.get(key, 0) > after_version
+        return has_unseen_eph or version_advanced
 
     def notify(self, key: tuple[Path, str], *, finished: bool = False, ephemeral: dict[str, Any] | None = None) -> None:
+        waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         with self._cond:
             self._versions[key] = self._versions.get(key, 0) + 1
             if ephemeral is not None:
@@ -93,7 +115,16 @@ class _RunEventBus:
                 # Keep version bumped briefly or pop on next prune; cap table size safely.
                 if len(self._versions) > 1024:
                     self._versions.clear()
+            registered = self._async_waiters.pop(key, None)
+            if registered:
+                waiters = list(registered)
             self._cond.notify_all()
+        for loop, ev in waiters:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(ev.set)
+                except RuntimeError:
+                    pass
 
     def version(self, key: tuple[Path, str]) -> int:
         with self._cond:
@@ -120,15 +151,38 @@ class _RunEventBus:
         after_version: int | None = None,
     ) -> None:
         with self._cond:
-            has_unseen_eph = (
-                bool(self._ephemeral.get(key))
-                if after_eph_seq is None
-                else bool(self._ephemeral.get(key) and self._ephemeral[key][-1][0] > after_eph_seq)
-            )
-            version_advanced = after_version is not None and self._versions.get(key, 0) > after_version
-            if not has_unseen_eph and not version_advanced:
+            if not self._has_update_locked(key, after_eph_seq=after_eph_seq, after_version=after_version):
                 # SQLite holds the terminal state. The timeout covers missed notifications.
                 self._cond.wait(timeout)
+
+    async def wait_async(
+        self,
+        key: tuple[Path, str],
+        timeout: float = 0.8,
+        *,
+        after_eph_seq: int | None = None,
+        after_version: int | None = None,
+    ) -> bool:
+        """Async wait without occupying an executor thread during idle SSE streaming."""
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        waiter = (loop, ev)
+        with self._cond:
+            if self._has_update_locked(key, after_eph_seq=after_eph_seq, after_version=after_version):
+                return True
+            self._async_waiters.setdefault(key, set()).add(waiter)
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            with self._cond:
+                bucket = self._async_waiters.get(key)
+                if bucket is not None:
+                    bucket.discard(waiter)
+                    if not bucket:
+                        self._async_waiters.pop(key, None)
 
 
 _EVENT_BUS = _RunEventBus()

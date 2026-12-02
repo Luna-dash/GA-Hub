@@ -26,6 +26,7 @@ export function useAntiDaemonStatus() {
     queryKey: key,
     queryFn: ({ signal }) => antiApi.daemonStatus(signal),
     retry: false,
+    gcTime: Infinity,
     refetchInterval: ({ state }) => state.data?.state === 'starting' || state.data?.auth_state === 'checking' ? 1_000 : 10_000,
     refetchIntervalInBackground: false,
   })

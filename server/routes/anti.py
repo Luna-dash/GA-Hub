@@ -8,6 +8,7 @@ import asyncio
 from dataclasses import asdict
 import json
 import threading
+import time
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -1210,6 +1211,10 @@ def events(sid: str, rid: str, after: int = Query(default=0, ge=0)) -> list[Anti
     return _call("events", sid, rid, after)
 
 
+_SSE_WAIT_SLICE = 0.6
+_SSE_KEEPALIVE_INTERVAL = 15.0
+
+
 @router.get("/sessions/{sid}/runs/{rid}/events/stream")
 async def events_stream(sid: str, rid: str, request: Request, after: int = Query(default=0, ge=0)):
     sessions_svc = _get_sessions()
@@ -1224,15 +1229,16 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
 
     async def iter_sse():
         cur, eph_cur, ver = cursor, eph_cursor, initial_ver
+        last_emit = time.monotonic()
         for chunk in initial_chunks:
             yield chunk
+            last_emit = time.monotonic()
         if done:
             return
         while not await request.is_disconnected():
-            await asyncio.to_thread(
-                anti_engine._EVENT_BUS.wait,
+            await anti_engine._EVENT_BUS.wait_async(
                 key,
-                0.6,
+                _SSE_WAIT_SLICE,
                 after_eph_seq=eph_cur,
                 after_version=ver,
             )
@@ -1245,8 +1251,13 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
                 )
             except AntiError:
                 return
-            for chunk in chunks:
-                yield chunk
+            if chunks:
+                for chunk in chunks:
+                    yield chunk
+                last_emit = time.monotonic()
+            elif not finished and (time.monotonic() - last_emit) >= _SSE_KEEPALIVE_INTERVAL:
+                yield ": keepalive\n\n"
+                last_emit = time.monotonic()
             if finished:
                 return
 

@@ -6018,3 +6018,272 @@ def test_phase2_protection_guards_and_patrol_background_watchers(tmp_path, monke
         assert watch_events[-1][1]["orphan_exited"] is True
     finally:
         mgr.shutdown()
+
+
+def test_pending_approval_does_not_busy_spin_and_preserves_acp_activity(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    sent_frames: list[dict] = []
+    sent_lock = threading.Lock()
+    prompt_seen = threading.Event()
+    perm_replied = threading.Event()
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-perm-no-spin",
+        workspace=tmp_path,
+        executable="agy",
+        version=None,
+    )
+    worker.acp_session_id = "acp-no-spin"
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": "acp-no-spin"}
+    worker.proc = SimpleNamespace(pid=999, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-no-spin")
+
+    def fake_send_frame(frame):
+        with sent_lock:
+            sent_frames.append(frame)
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_seen.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+        elif "result" in frame and "outcome" in frame["result"]:
+            perm_replied.set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send_frame)
+
+    box: dict = {}
+
+    def run_worker():
+        box["result"] = worker.run_turn(
+            run_id="r-no-spin",
+            prompt_text="run command",
+            model="gemini-4-hydrogen-high",
+            effort="high",
+            mode="accept-edits",
+            permission_mode="approval-required",
+            resume_conversation=None,
+            add_dirs=(),
+            staged_paths=[],
+            attachments=[],
+            allowed_roots=[tmp_path],
+            on_event=lambda evt: None,
+        )
+
+    thread = threading.Thread(target=run_worker, daemon=True)
+    thread.start()
+    try:
+        assert prompt_seen.wait(2.0)
+        perm_thread = threading.Thread(
+            target=worker._handle_incoming_request,
+            args=(
+                88,
+                "session/request_permission",
+                {
+                    "toolCall": {"toolCallId": "tc-cmd", "kind": "execute", "title": "Run git commit"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                    ],
+                },
+            ),
+            daemon=True,
+        )
+        perm_thread.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (worker.active_turn is None or not worker.approvals.has_pending()):
+            time.sleep(0.01)
+        assert worker.active_turn is not None and worker.approvals.has_pending()
+
+        turn = worker.active_turn
+        # Let any initial wake from approval.requested settle into wake_event.wait().
+        time.sleep(0.03)
+        acp_before = turn.last_acp_activity
+        has_pending_calls = 0
+        orig_has_pending = turn.approvals.has_pending
+
+        def counted_has_pending():
+            nonlocal has_pending_calls
+            has_pending_calls += 1
+            return orig_has_pending()
+
+        monkeypatch.setattr(turn.approvals, "has_pending", counted_has_pending)
+        time.sleep(0.25)
+        monkeypatch.setattr(turn.approvals, "has_pending", orig_has_pending)
+
+        # Must block on wake_event.wait rather than busy-spinning (was ~100,000 calls in 0.25s).
+        assert has_pending_calls <= 5, f"run_turn busy-spun while waiting for approval: {has_pending_calls} checks"
+        assert turn.last_acp_activity == acp_before
+
+        # Resolving approval wakes immediately and finishes cleanly.
+        pending = worker.approvals.first_view()
+        assert pending is not None
+        assert worker.approvals.decide(pending["id"], "allow") is True
+        assert perm_replied.wait(2.0)
+        with worker._rpc_lock:
+            for req_id, (ev, rpc_box, *_rest) in list(worker._pending_rpcs.items()):
+                rpc_box["result"] = {"stopReason": "end_turn"}
+                ev.set()
+                worker._pending_rpcs.pop(req_id, None)
+        turn.wake_event.set()
+        thread.join(timeout=3.0)
+        perm_thread.join(timeout=2.0)
+    finally:
+        worker.close(force=True)
+
+    assert box["result"]["status"] == "success"
+    perm_reply = next(f for f in sent_frames if f.get("id") == 88)
+    assert perm_reply["result"] == {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+
+
+def test_approval_timeout_auto_cancels_with_explicit_runtime_notice(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_runtime, "APPROVAL_TIMEOUT", 0.08)
+
+    sent_frames: list[dict] = []
+    sent_lock = threading.Lock()
+    events: list[dict] = []
+    prompt_seen = threading.Event()
+    perm_replied = threading.Event()
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-perm-timeout",
+        workspace=tmp_path,
+        executable="agy",
+        version=None,
+    )
+    worker.acp_session_id = "acp-timeout"
+    worker.init_result = {"agentInfo": {"version": "1.5.14"}}
+    worker.setup_result = {"sessionId": "acp-timeout"}
+    worker.proc = SimpleNamespace(pid=999, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-timeout")
+
+    def fake_send_frame(frame):
+        with sent_lock:
+            sent_frames.append(frame)
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_seen.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+        elif "result" in frame and "outcome" in frame["result"]:
+            perm_replied.set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send_frame)
+
+    box: dict = {}
+
+    def run_worker():
+        box["result"] = worker.run_turn(
+            run_id="r-timeout",
+            prompt_text="commit changes",
+            model="gemini-4-hydrogen-high",
+            effort="high",
+            mode="accept-edits",
+            permission_mode="approval-required",
+            resume_conversation=None,
+            add_dirs=(),
+            staged_paths=[],
+            attachments=[],
+            allowed_roots=[tmp_path],
+            on_event=lambda evt: events.append(evt),
+        )
+
+    thread = threading.Thread(target=run_worker, daemon=True)
+    thread.start()
+    try:
+        assert prompt_seen.wait(2.0)
+        # 1. Timeout without user action -> auto-cancel + explicit runtime_notice
+        perm_thread = threading.Thread(
+            target=worker._handle_incoming_request,
+            args=(
+                91,
+                "session/request_permission",
+                {
+                    "toolCall": {"toolCallId": "tc-to", "kind": "execute", "title": "git commit -m test"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                    ],
+                },
+            ),
+            daemon=True,
+        )
+        perm_thread.start()
+        assert perm_replied.wait(2.0)
+        perm_thread.join(timeout=2.0)
+
+        # 2. Explicit user cancel -> cancelled WITHOUT emitting a timeout notice
+        perm_replied.clear()
+        notice_count_after_timeout = sum(
+            1 for e in events if e.get("type") == "step.update" and (e.get("step") or {}).get("tool") == "runtime_notice"
+        )
+        monkeypatch.setattr(agy_runtime, "APPROVAL_TIMEOUT", 5.0)
+        perm_thread2 = threading.Thread(
+            target=worker._handle_incoming_request,
+            args=(
+                92,
+                "session/request_permission",
+                {
+                    "toolCall": {"toolCallId": "tc-cancel", "kind": "execute", "title": "manual cancel cmd"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                    ],
+                },
+            ),
+            daemon=True,
+        )
+        perm_thread2.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not worker.approvals.has_pending():
+            time.sleep(0.01)
+        pending2 = worker.approvals.first_view()
+        assert pending2 is not None
+        assert worker.approvals.decide(pending2["id"], "cancel") is True
+        assert perm_replied.wait(2.0)
+        perm_thread2.join(timeout=2.0)
+
+        with worker._rpc_lock:
+            for req_id, (ev, rpc_box, *_rest) in list(worker._pending_rpcs.items()):
+                rpc_box["result"] = {"stopReason": "end_turn"}
+                ev.set()
+                worker._pending_rpcs.pop(req_id, None)
+        if worker.active_turn is not None:
+            worker.active_turn.wake_event.set()
+        thread.join(timeout=3.0)
+    finally:
+        worker.close(force=True)
+
+    reply_timeout = next(f for f in sent_frames if f.get("id") == 91)
+    assert reply_timeout["result"] == {"outcome": {"outcome": "cancelled"}}
+    reply_cancel = next(f for f in sent_frames if f.get("id") == 92)
+    assert reply_cancel["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    notices = [
+        (e.get("step") or {}).get("detail", "")
+        for e in events
+        if e.get("type") == "step.update" and (e.get("step") or {}).get("tool") == "runtime_notice"
+    ]
+    assert len(notices) == notice_count_after_timeout == 1
+    assert "审批等待超过" in notices[0]
+    assert "已自动取消该操作" in notices[0]
+    assert "git commit -m test" in notices[0]

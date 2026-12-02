@@ -592,6 +592,12 @@ class _ActiveTurn:
         self.last_progress_at = now
         self.wake_event.set()
 
+    def pause_inactivity(self) -> None:
+        """Advance inactivity/progress timestamps without waking `wake_event` or faking ACP traffic."""
+        now = time.monotonic()
+        self.last_activity = now
+        self.last_progress_at = now
+
     def touch_progress(self) -> None:
         self.last_progress_at = time.monotonic()
 
@@ -1245,6 +1251,7 @@ class AgySessionWorker:
 
                 # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.
                 pending = self.approvals.enqueue(prompt_info, raw_params=params)
+                timed_out = False
                 try:
                     view = pending.public_view()
                     queue_views = self.approvals.list_views()
@@ -1255,7 +1262,7 @@ class AgySessionWorker:
                         active_turn.on_event({"seq": 0, "type": "approval.queue_updated", "approvals": queue_views})
                     self._notify_approval_changed()
 
-                    pending.event.wait(APPROVAL_TIMEOUT)
+                    timed_out = not pending.event.wait(APPROVAL_TIMEOUT)
                 finally:
                     self.approvals.remove(pending.id)
                     active_turn = self.active_turn
@@ -1271,6 +1278,24 @@ class AgySessionWorker:
 
                 active_turn = self.active_turn
                 if pending.decision == "cancel" or self._closed or self._abort_event.is_set() or (active_turn is not None and active_turn.cancelled):
+                    if not self._closed:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                    return
+
+                if timed_out and pending.decision is None and not pending.option_id:
+                    is_question = prompt_info.get("prompt_type") == "question"
+                    title = str(prompt_info.get("title") or "").strip()
+                    wait_label = _format_elapsed_cn(int(round(APPROVAL_TIMEOUT)))
+                    subject = "问题回答" if is_question else "审批"
+                    suffix = f"（{title}）" if title else ""
+                    notice_msg = f"{subject}等待超过 {wait_label} 未响应，已自动取消该操作{suffix}"
+                    _append_log(
+                        f"approval timeout ({APPROVAL_TIMEOUT:.0f}s) auto-cancelled for session {self.session_id}: {title or pending.id}"
+                    )
+                    if active_turn is not None and not active_turn.cancelled:
+                        with active_turn.event_lock:
+                            evt = active_turn.normalizer.emit_notice("runtime_notice", notice_msg)
+                            active_turn.on_event(evt)
                     if not self._closed:
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
@@ -2227,15 +2252,15 @@ class AgySessionWorker:
                     now_mono = time.monotonic()
                     _emit_usage_snapshot_if_due(now_mono)
                     # Pause inactivity countdown while waiting for user approval / question input.
-                    if turn.current_approval() is not None:
-                        turn.touch()
+                    if turn.approvals.has_pending():
+                        turn.pause_inactivity()
                         turn.wake_event.wait(min(1.0, INACTIVITY_SLICE, snap_wake_cap))
                         wall_mono_gap = time.time() - time.monotonic()
                         continue
                     now_wall = time.time()
                     cur_gap = now_wall - now_mono
                     if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
-                        turn.touch()
+                        turn.pause_inactivity()
                         with turn.event_lock:
                             turn.normalizer.clear_llm_wait()
                     wall_mono_gap = cur_gap
@@ -3070,7 +3095,7 @@ class AgySessionWorker:
                             turn.touch()
                         steer_wall_gap = cur_g
                         if turn.approvals.has_pending() or turn.inactivity_paused():
-                            turn.touch()
+                            turn.pause_inactivity()
                         elif (now_m - turn.last_activity) >= INACTIVITY_TIMEOUT:
                             steer_timed_out = True
                             self._dirty = True

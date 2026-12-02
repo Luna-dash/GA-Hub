@@ -58,6 +58,7 @@ export function useSessionUnreadEffects() {
           queryKey: queryKeys.antiSessions,
           queryFn: ({ signal }) => antiApi.sessions(signal),
           staleTime: 1000,
+          gcTime: Infinity,
         })
         if (!alive) return
         const validIds = new Set<string>()

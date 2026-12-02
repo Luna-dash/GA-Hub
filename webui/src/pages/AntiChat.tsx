@@ -567,7 +567,13 @@ export default function AntiChat() {
   const daemon = useAntiDaemonStatus()
   const profiles = useAgyProfiles()
   const projects = useQuery({ queryKey: queryKeys.projects, queryFn: api.projects })
-  const sessions = useQuery({ queryKey: sessionsKey, queryFn: ({ signal }) => antiApi.sessions(signal), refetchInterval: 5000, refetchIntervalInBackground: false })
+  const sessions = useQuery({
+    queryKey: sessionsKey,
+    queryFn: ({ signal }) => antiApi.sessions(signal),
+    gcTime: Infinity,
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+  })
   const updateList = async (update: (rows: Session[]) => Session[]) => {
     await cache.cancelQueries({ queryKey: sessionsKey, exact: true })
     cache.setQueryData<Session[]>(sessionsKey, old => update(old ?? []))
@@ -1798,9 +1804,9 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     enabled: Boolean(effectiveProfileId),
     queryFn: ({ signal }) => antiApi.models(signal),
     staleTime: 60_000,
+    gcTime: Infinity,
     refetchInterval: 5 * 60_000,
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
     retry: false,
   })
   const modelsConfig = useQuery({
