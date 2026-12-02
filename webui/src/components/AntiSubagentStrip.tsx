@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, ChevronDown, ChevronUp, Clock, MessageSquarePlus, Minimize2, Users } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, Clock, MessageSquarePlus, Minimize2, Square, Users } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiSubagentItem } from '@/api/client'
 
@@ -12,6 +12,10 @@ export interface AntiSubagentStripProps {
   embedded?: boolean
   onMinimize?: () => void
   onGuideBlocked?: (item: AntiSubagentItem) => void
+  onStopBackground?: () => void
+  stopPending?: boolean
+  initialConfirmStop?: boolean
+  onConfirmStopHandled?: () => void
 }
 
 const STATE_LABELS: Record<string, string> = {
@@ -62,6 +66,10 @@ export function AntiSubagentStrip({
   embedded = false,
   onMinimize,
   onGuideBlocked,
+  onStopBackground,
+  stopPending = false,
+  initialConfirmStop = false,
+  onConfirmStopHandled,
 }: AntiSubagentStripProps) {
   const effectiveState = subagentState && subagentState !== 'none'
     ? subagentState
@@ -73,6 +81,7 @@ export function AntiSubagentStrip({
 
   const isBlocked = effectiveState === 'blocked'
   const [expanded, setExpanded] = useState(isBlocked)
+  const [confirmStopOpen, setConfirmStopOpen] = useState(initialConfirmStop)
   const userToggledRef = useRef(false)
 
   useEffect(() => {
@@ -83,7 +92,22 @@ export function AntiSubagentStrip({
     }
   }, [isBlocked])
 
+  useEffect(() => {
+    if (initialConfirmStop) {
+      setConfirmStopOpen(true)
+      onConfirmStopHandled?.()
+    }
+  }, [initialConfirmStop, onConfirmStopHandled])
+
+  useEffect(() => {
+    if (hasActiveRun || !onStopBackground) {
+      setConfirmStopOpen(false)
+    }
+  }, [hasActiveRun, onStopBackground])
+
   if (!shouldShow) return null
+
+  const canStopBackground = !hasActiveRun && Boolean(onStopBackground)
 
   const displayCount = Math.max(subagentCount, items.length)
   const grandchildCount = items.filter(it => (it.depth ?? 1) > 1).length
@@ -155,6 +179,19 @@ export function AntiSubagentStrip({
           </span>
         </span>
         <div className="flex shrink-0 items-center gap-1">
+          {canStopBackground && !confirmStopOpen && (
+            <button
+              type="button"
+              data-anti-stop-bg-subagents
+              disabled={stopPending}
+              onClick={() => setConfirmStopOpen(true)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-status-danger-line/70 bg-status-danger-soft/55 px-2 py-0.5 text-[11px] font-medium text-status-danger transition-colors hover:bg-status-danger-soft disabled:opacity-50"
+              title="停止后台子代理并重置会话进程（保留上下文）"
+            >
+              <Square size={10} className="fill-current" aria-hidden="true" />
+              <span>{stopPending ? '停止中…' : '停止后台'}</span>
+            </button>
+          )}
           {!onMinimize && items.length > 0 && (
             <button
               type="button"
@@ -185,6 +222,40 @@ export function AntiSubagentStrip({
           )}
         </div>
       </div>
+
+      {canStopBackground && confirmStopOpen && (
+        <div
+          data-anti-stop-bg-confirm
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-status-warning-line/60 bg-status-warning-soft/55 px-3 py-1.5 text-[11px] text-ink"
+        >
+          <span className="min-w-0 flex-1 text-status-warning">
+            停止后台子代理将重置当前 ACP 进程并清空待审批项（保留会话上下文），确认停止？
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-anti-stop-bg-confirm-btn
+              disabled={stopPending}
+              className="ga-btn-sm-danger"
+              onClick={() => {
+                setConfirmStopOpen(false)
+                onStopBackground?.()
+              }}
+            >
+              {stopPending ? '停止中…' : '确认停止'}
+            </button>
+            <button
+              type="button"
+              className="ga-btn-sm"
+              disabled={stopPending}
+              onClick={() => setConfirmStopOpen(false)}
+            >
+              继续等待
+            </button>
+          </div>
+        </div>
+      )}
 
       {showDetails && (
         <div
