@@ -668,7 +668,7 @@ async def session_events(ws: WebSocket, session_id: str):
 
     compact = ws.query_params.get("view") == "compact"
 
-    async def send_snapshot() -> None:
+    async def build_snapshot() -> dict[str, Any]:
         state, active_message = lifecycle.coordinator().session_snapshot(session_id)
         runtime_payload = _state_payload(state)
         snapshot = {
@@ -682,7 +682,10 @@ async def session_events(ws: WebSocket, session_id: str):
         }
         if compact:
             snapshot = await presentation_of(ws.app).progress(snapshot, session_id)
-        await ws.send_json(snapshot)
+        return snapshot
+
+    async def send_snapshot() -> None:
+        await ws.send_json(await build_snapshot())
 
     try:
         if subscription.resync_reason is not None:
@@ -724,12 +727,27 @@ async def session_events(ws: WebSocket, session_id: str):
 
         async def forward_events() -> None:
             compact_flush_task: asyncio.Task[None] | None = None
+            compact_dirty = False
+            compact_sending = False
 
             async def _flush_compact_later() -> None:
-                nonlocal compact_flush_task
+                nonlocal compact_flush_task, compact_dirty, compact_sending
                 try:
-                    await asyncio.sleep(0.06)
-                    await send_snapshot()
+                    while True:
+                        await asyncio.sleep(0.06)
+                        # Clear right before capturing so chat:next events that
+                        # arrived during the debounce sleep fold into this frame,
+                        # while any arriving during off-loop compact projection
+                        # schedule one more coalesced pass instead of dropping.
+                        compact_dirty = False
+                        snapshot = await build_snapshot()
+                        compact_sending = True
+                        try:
+                            await ws.send_json(snapshot)
+                        finally:
+                            compact_sending = False
+                        if not compact_dirty:
+                            break
                 finally:
                     compact_flush_task = None
 
@@ -739,11 +757,14 @@ async def session_events(ws: WebSocket, session_id: str):
                     if frame is not None:
                         if compact:
                             if event.topic == "chat:next":
+                                compact_dirty = True
                                 if compact_flush_task is None:
                                     compact_flush_task = asyncio.create_task(_flush_compact_later())
                             else:
+                                compact_dirty = False
                                 if compact_flush_task is not None:
-                                    compact_flush_task.cancel()
+                                    if not compact_sending:
+                                        compact_flush_task.cancel()
                                     try:
                                         await compact_flush_task
                                     except asyncio.CancelledError:

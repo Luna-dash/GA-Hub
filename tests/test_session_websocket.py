@@ -360,3 +360,109 @@ def test_hub_presentation_rejects_cross_session_snapshot():
             await presenter.close()
 
     asyncio.run(check())
+
+
+def test_compact_websocket_coalesces_chat_next_during_in_flight_projection(
+    tmp_path, monkeypatch
+):
+    import threading
+    from server.services.message_presentation import MessagePresentation
+
+    app, sid = _app(tmp_path, monkeypatch)
+    event_bus = app.state.test_bus
+
+    current = {
+        "status": "running",
+        "content": "initial",
+        "done": False,
+        "completed_run_id": None,
+        "outcome": None,
+    }
+
+    class DynamicCoordinator:
+        def session_snapshot(self, session_id: str):
+            if current["status"] == "idle":
+                return RuntimeState(
+                    session_id,
+                    completed_run_id=current["completed_run_id"],
+                    outcome=current["outcome"],
+                ), None
+            part = {
+                "stream_id": "stream-a",
+                "run_id": "run-a",
+                "content": current["content"],
+                "done": current["done"],
+            }
+            return RuntimeState(session_id, "running", "run-a", "stream-a"), {
+                **part,
+                "streams": [part],
+            }
+
+    app.state.session_lifecycle.attach_coordinator(DynamicCoordinator())
+
+    first_live_entered = threading.Event()
+    release_first_live = threading.Event()
+    call_count = 0
+
+    class GatedPresentation(MessagePresentation):
+        async def progress(self, frame, session_id):
+            nonlocal call_count
+            call_count += 1
+            # Call #1 is the initial baseline snapshot on connect;
+            # Call #2 is the first debounced chat:next projection.
+            if call_count == 2:
+                first_live_entered.set()
+                await asyncio.to_thread(release_first_live.wait, 2.0)
+            return await super().progress(frame, session_id)
+
+    presenter = GatedPresentation()
+    app.state.message_presentation = presenter
+
+    with TestClient(app) as client:
+        try:
+            with client.websocket_connect(f"/ws/sessions/{sid}?view=compact") as ws:
+                baseline = ws.receive_json()
+                assert baseline["type"] == "progress"
+                assert ws.receive_json()["type"] == "replay_done"
+
+                current["content"] = "chunk-1"
+                event_bus.publish("chat:next", {
+                    "session_id": sid, "run_id": "run-a",
+                    "stream_id": "stream-a", "content": "chunk-1",
+                })
+                assert first_live_entered.wait(timeout=2.0)
+
+                # Publish a second chat:next while call #2 is still in flight;
+                # dirty-flag coalescing must schedule one follow-up snapshot.
+                current["content"] = "chunk-2"
+                event_bus.publish("chat:next", {
+                    "session_id": sid, "run_id": "run-a",
+                    "stream_id": "stream-a", "content": "chunk-2",
+                })
+                # Give the event loop a moment to process the live event before releasing.
+                time.sleep(0.03)
+                release_first_live.set()
+
+                frame_1 = ws.receive_json()
+                assert frame_1["type"] == "progress"
+                assert frame_1["items"][0]["content"] == "chunk-1"
+
+                frame_2 = ws.receive_json()
+                assert frame_2["type"] == "progress"
+                assert frame_2["items"][0]["content"] == "chunk-2"
+
+                # Terminal non-chat:next event cancels any pending debounce and delivers immediately.
+                current["status"] = "idle"
+                current["completed_run_id"] = "run-a"
+                current["outcome"] = "completed"
+                event_bus.publish("chat:done", {
+                    "session_id": sid, "run_id": "run-a", "stream_id": "stream-a",
+                })
+                terminal = ws.receive_json()
+                assert terminal["type"] == "progress"
+                assert terminal["runtime"]["status"] == "idle"
+                assert terminal["runtime"]["completed_run_id"] == "run-a"
+                assert terminal["runtime"]["outcome"] == "completed"
+        finally:
+            release_first_live.set()
+            client.portal.call(presenter.close)

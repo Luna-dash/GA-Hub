@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -103,9 +105,81 @@ def test_observability_never_logs_message_body(caplog: pytest.LogCaptureFixture)
 
     async def _run() -> None:
         service = MessagePresentation()
-        with caplog.at_level("DEBUG", logger="server.services.message_presentation"):
-            page = await service.page({"items": [{"id": "m1", "role": "user", "content": secret}]})
-            assert page["items"][0]["content"] == secret
+        try:
+            with caplog.at_level("DEBUG", logger="server.services.message_presentation"):
+                page = await service.page({"items": [{"id": "m1", "role": "user", "content": secret}]})
+                assert page["items"][0]["content"] == secret
+        finally:
+            await service.close()
 
     asyncio.run(_run())
     assert secret not in caplog.text
+
+
+def test_presentation_runs_off_event_loop_on_dedicated_executor() -> None:
+    from server.services import message_presentation as mp_module
+
+    recorded: list[tuple[int, str]] = []
+
+    def slow_page(data: dict[str, object]) -> dict[str, object]:
+        cur = threading.current_thread()
+        recorded.append((cur.ident or 0, cur.name))
+        time.sleep(0.05)
+        return remote_message_page(data)
+
+    async def _run() -> None:
+        loop_ident = threading.current_thread().ident
+        ticks = 0
+        done = asyncio.Event()
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not done.is_set():
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        service = MessagePresentation(max_workers=2)
+        ticker_task = asyncio.create_task(ticker())
+        try:
+            with patch.object(mp_module, "remote_message_page", side_effect=slow_page):
+                result = await service.page({"items": [{"id": "m1", "role": "user", "content": "hi"}]})
+            assert result["presentation_version"] == 1
+            assert len(recorded) == 1
+            worker_ident, worker_name = recorded[0]
+            assert worker_ident != loop_ident
+            assert worker_name.startswith("gahub-present")
+            assert ticks >= 2
+        finally:
+            done.set()
+            await ticker_task
+            await service.close()
+        assert service._executor is None
+
+    asyncio.run(_run())
+
+
+def test_presentation_timeout_increments_metrics_and_raises() -> None:
+    from server.services import message_presentation as mp_module
+
+    release = threading.Event()
+
+    def blocked_page(data: dict[str, object]) -> dict[str, object]:
+        release.wait(timeout=2.0)
+        return remote_message_page(data)
+
+    async def _run() -> None:
+        service = MessagePresentation(timeout_seconds=0.05, max_workers=1)
+        try:
+            with patch.object(mp_module, "remote_message_page", side_effect=blocked_page):
+                with pytest.raises(RuntimeError, match="Message presentation timed out"):
+                    await service.page({"items": []})
+            stats = service.metrics()
+            assert stats["requests"] == 1
+            assert stats["timeouts"] == 1
+            assert stats["errors"] == 1
+            assert stats["last_error"] == "TimeoutError"
+        finally:
+            release.set()
+            await service.close()
+
+    asyncio.run(_run())
