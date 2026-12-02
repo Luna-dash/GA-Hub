@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AntiDockTray } from './AntiDockTray'
-import type { AntiApprovalPrompt, AntiQueuedPromptItem, AntiSubagentItem } from '@/api/client'
+import type { AntiApprovalPrompt, AntiQueuedPromptItem } from '@/api/client'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -26,17 +26,6 @@ const queueFixture: AntiQueuedPromptItem[] = [
     mode: 'accept-edits',
     permission_mode: 'auto-accept-edits',
     created_at: '2026-12-01T10:00:00Z',
-  },
-]
-
-const subagentFixture: AntiSubagentItem[] = [
-  {
-    conversation_id: 'sub-1',
-    role: 'Researcher',
-    type_name: 'research',
-    state: 'working',
-    depth: 1,
-    latest_activity: '检索代码',
   },
 ]
 
@@ -90,10 +79,6 @@ describe('AntiDockTray collapsible widget architecture', () => {
           onConfirmEditStashDraft={noop}
           onConfirmEditOverwriteDraft={noop}
           onCancelPendingEdit={noop}
-          backgroundWatching={false}
-          subagentState="working"
-          subagentCount={1}
-          subagentItems={subagentFixture}
         />,
       )
     })
@@ -101,13 +86,14 @@ describe('AntiDockTray collapsible widget architecture', () => {
     // Highest priority (approval) is expanded; command is rendered inside approval body.
     expect(host.querySelector('[data-anti-approval-dock]')).not.toBeNull()
     expect(host.querySelector('[data-anti-approval-command]')?.textContent).toContain('npm test -- --run')
-    // All other widgets are minimized into the compact chip strip instead of stacking vertically; artifacts & checklists live per reply bubble now.
+    // Queue is minimized into the compact chip strip; subagents, artifacts & checklists live in reply bubbles now.
     expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
     expect(host.querySelector('[data-anti-subagent-details]')).toBeNull()
     const chipBar = host.querySelector('[data-anti-dock-tray-chips]')!
     expect(chipBar).not.toBeNull()
     expect(chipBar.querySelector('[data-anti-dock-chip="queue"]')?.textContent).toContain('队列 1')
-    expect(chipBar.querySelector('[data-anti-dock-chip="subagents"]')?.textContent).toContain('子代理 1')
+    expect(chipBar.querySelector('[data-anti-queue-subagent-badge="working"]')?.textContent).toContain('等待子代理 · 1')
+    expect(chipBar.querySelector('[data-anti-dock-chip="subagents"]')).toBeNull()
     expect(chipBar.querySelector('[data-anti-dock-chip="checklist"]')).toBeNull()
     expect(chipBar.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
     expect(host.querySelector('[data-anti-task-checklist]')).toBeNull()
@@ -131,66 +117,5 @@ describe('AntiDockTray collapsible widget architecture', () => {
     act(() => { host!.querySelector<HTMLButtonElement>('[data-anti-dock-chip="approval"]')!.click() })
     expect(host.querySelector('[data-anti-approval-dock]')).not.toBeNull()
     expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
-  })
-
-  it('exposes a two-step background subagent stop control when idle in BACKGROUND_WATCH', () => {
-    const onStopBg = vi.fn()
-    host = document.createElement('div')
-    document.body.appendChild(host)
-    root = createRoot(host)
-
-    act(() => {
-      root!.render(
-        <AntiDockTray
-          sessionId="s2"
-          hasActiveRun={false}
-          approval={approvalFixture}
-          approvalQueueCount={1}
-          approvalQueueIndex={0}
-          onSelectApprovalIndex={vi.fn()}
-          approvalPending={false}
-          approvalCollapsed={false}
-          onToggleApprovalCollapsed={vi.fn()}
-          onDecideApproval={vi.fn()}
-          queueItems={[]}
-          queuePaused={false}
-          queuePauseReason={null}
-          canNativeSteer={false}
-          queueSubagentWaiting={null}
-          queueBusy={false}
-          steerPending={false}
-          dispatchPending={false}
-          pendingEditItem={null}
-          onClearQueue={vi.fn()}
-          onMoveQueueItem={vi.fn()}
-          onSteerQueueItem={vi.fn()}
-          onDispatchQueueItem={vi.fn()}
-          onEditQueueItem={vi.fn()}
-          onRemoveQueueItem={vi.fn()}
-          onConfirmEditStashDraft={vi.fn()}
-          onConfirmEditOverwriteDraft={vi.fn()}
-          onCancelPendingEdit={vi.fn()}
-          backgroundWatching
-          subagentState="blocked"
-          subagentCount={1}
-          subagentItems={subagentFixture}
-          onStopBackgroundSubagents={onStopBg}
-        />,
-      )
-    })
-
-    // While approval is expanded, minimized subagents chip shows a quick-stop button
-    const chipStop = host.querySelector<HTMLButtonElement>('[data-anti-dock-chip-stop-subagents]')!
-    expect(chipStop).not.toBeNull()
-
-    // Clicking quick-stop expands the subagent strip with inline confirmation ready (not immediate nuke)
-    act(() => { chipStop.click() })
-    expect(onStopBg).not.toHaveBeenCalled()
-    expect(host.querySelector('[data-anti-stop-bg-confirm]')).not.toBeNull()
-
-    // Confirming invokes onStopBackgroundSubagents
-    const confirmBtn = host.querySelector<HTMLButtonElement>('[data-anti-stop-bg-confirm-btn]')!
-    act(() => { confirmBtn.click() })
-    expect(onStopBg).toHaveBeenCalledTimes(1)
   })
 })

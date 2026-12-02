@@ -4968,18 +4968,34 @@ it('renders all-phase subagent strip with blocked guidance, queue subagent badge
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const strip = host.querySelector('[data-anti-subagent-strip="blocked"]')
+      const header = host.querySelector('[data-anti-turn="0"] [data-chat-box-chrome]')
+      expect(header).not.toBeNull()
+      const strip = header?.querySelector('[data-anti-subagent-strip="blocked"]')
       expect(strip).not.toBeNull()
-      expect(strip?.textContent).toContain('子代理等待处理 (2)')
-      expect(strip?.textContent).toContain('DeepTester')
-      expect(strip?.textContent).toContain('等待命令审批')
-      expect(strip?.textContent).toContain('Indexer')
+      expect(host.querySelector('[data-anti-dock-tray] [data-anti-subagent-strip]')).toBeNull()
+      expect(host.querySelector('[data-anti-dock-chip="subagents"]')).toBeNull()
+      const pill = strip?.querySelector<HTMLButtonElement>('[data-anti-subagent-pill]')
+      expect(pill).not.toBeNull()
+      expect(pill?.textContent).toContain('子代理 2')
+      expect(pill?.textContent).toContain('阻塞')
+      expect(host.querySelector('[data-anti-subagent-popover]')).toBeNull()
       const badge = host.querySelector('[data-anti-queue-subagent-badge="blocked"]')
       expect(badge).not.toBeNull()
       expect(badge?.textContent).toContain('子代理阻塞 · 2')
     })
 
-    // Click one-click guidance on blocked subagent -> prefills composer
+    // Click subagent capsule in bubble header -> opens bounded dropdown popover with subagent list
+    const pill = host.querySelector<HTMLButtonElement>('[data-anti-turn="0"] [data-chat-box-chrome] [data-anti-subagent-pill]')!
+    await act(async () => { pill.click() })
+    await flush()
+    const popover = host.querySelector('[data-anti-subagent-popover]')
+    expect(popover).not.toBeNull()
+    expect(popover?.textContent).toContain('子代理等待处理 (2)')
+    expect(popover?.textContent).toContain('DeepTester')
+    expect(popover?.textContent).toContain('等待命令审批')
+    expect(popover?.textContent).toContain('Indexer')
+
+    // Click one-click guidance on blocked subagent -> prefills composer and closes popover
     const guideBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-subagent-details] button')]
       .find(b => b.textContent?.includes('引导处理'))!
     await act(async () => { guideBtn.click() })
@@ -5216,18 +5232,20 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       expect(ctxRing?.title).toContain('上下文 80%')
       expect(ctxRing?.title).toContain('410k / 512k')
       expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410k / 512k')
-      expect(host.querySelector('[data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
+      expect(host.querySelector('[data-anti-turn="0"] [data-anti-subagent-strip]')).toBeNull()
+      expect(host.querySelector('[data-anti-turn="1"] [data-chat-box-chrome] [data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
+      expect(host.querySelector('[data-anti-dock-tray]')).toBeNull()
       expect(host.querySelector('[data-anti-dock-tray] [data-anti-artifact-bar]')).toBeNull()
       expect(host.querySelector('[data-anti-dock-chip="artifacts"]')).toBeNull()
       expect(host.querySelector('[data-anti-turn="0"] [data-anti-artifact-bar]')).toBeNull()
       expect(host.querySelector('[data-anti-turn="1"] [data-chat-box] [data-anti-artifact-pill="plan.md"]')).not.toBeNull()
     })
 
-    // Expand subagent strip -> verify grandchild badge + latest activity status
-    const expandBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-subagent-strip] button')]
-      .find(b => b.textContent?.includes('展开详情'))!
-    await act(async () => { expandBtn.click() })
+    // Expand subagent capsule dropdown -> verify grandchild badge + latest activity status
+    const subagentPill = host.querySelector<HTMLButtonElement>('[data-anti-turn="1"] [data-chat-box-chrome] [data-anti-subagent-pill]')!
+    await act(async () => { subagentPill.click() })
     await flush()
+    expect(host.querySelector('[data-anti-subagent-popover]')).not.toBeNull()
     expect(host.querySelector('[data-anti-grandchild-badge]')?.textContent).toContain('孙代理')
     expect(host.querySelector('[data-subagent-depth="2"] [data-anti-subagent-activity]')?.textContent).toContain('执行命令')
 

@@ -1,24 +1,19 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import {
-  AlertTriangle,
   CircleHelp,
   Clock,
   PauseCircle,
   ShieldAlert,
-  Square,
-  Users,
 } from 'lucide-react'
 import clsx from 'clsx'
 import type {
   AntiApprovalPrompt,
   AntiQueuedPromptItem,
-  AntiSubagentItem,
 } from '@/api/client'
 import { AntiApprovalDock } from '@/components/AntiApprovalDock'
 import { AntiQueuedDock } from '@/components/AntiQueuedDock'
-import { AntiSubagentStrip } from '@/components/AntiSubagentStrip'
 
-export type AntiDockWidgetId = 'approval' | 'queue' | 'subagents'
+export type AntiDockWidgetId = 'approval' | 'queue'
 
 export interface AntiDockTrayProps {
   sessionId: string
@@ -62,15 +57,6 @@ export interface AntiDockTrayProps {
   onConfirmEditStashDraft: () => void
   onConfirmEditOverwriteDraft: () => void
   onCancelPendingEdit: () => void
-
-  // 3. Subagents
-  backgroundWatching: boolean
-  subagentState: 'none' | 'working' | 'standby' | 'blocked' | null | undefined
-  subagentCount: number
-  subagentItems: AntiSubagentItem[]
-  onGuideBlockedSubagent?: (item: AntiSubagentItem) => void
-  onStopBackgroundSubagents?: () => void
-  stopBackgroundPending?: boolean
 }
 
 export function AntiDockTray({
@@ -106,45 +92,25 @@ export function AntiDockTray({
   onConfirmEditStashDraft,
   onConfirmEditOverwriteDraft,
   onCancelPendingEdit,
-  backgroundWatching,
-  subagentState,
-  subagentCount,
-  subagentItems,
-  onGuideBlockedSubagent,
-  onStopBackgroundSubagents,
-  stopBackgroundPending = false,
 }: AntiDockTrayProps) {
-  const effectiveSubagentState = subagentState && subagentState !== 'none'
-    ? subagentState
-    : (backgroundWatching ? 'working' : 'none')
   const showApproval = Boolean(approval)
   const showQueue = queueItems.length > 0
-  const showSubagents = backgroundWatching
-    || effectiveSubagentState === 'working'
-    || effectiveSubagentState === 'blocked'
-    || (hasActiveRun && subagentItems.length > 0)
-
-  const subagentsBlocked = effectiveSubagentState === 'blocked'
 
   const visibleWidgets: AntiDockWidgetId[] = []
   if (showApproval) visibleWidgets.push('approval')
   if (showQueue) visibleWidgets.push('queue')
-  if (showSubagents) visibleWidgets.push('subagents')
 
   const pickDefaultExpanded = (): AntiDockWidgetId | null => {
     if (showApproval) return 'approval'
-    if (showSubagents && subagentsBlocked) return 'subagents'
     if (showQueue) return 'queue'
     return null
   }
 
   const [expandedWidget, setExpandedWidget] = useState<AntiDockWidgetId | null>(() => pickDefaultExpanded())
   const [userMinimized, setUserMinimized] = useState(false)
-  const [openSubagentStopConfirm, setOpenSubagentStopConfirm] = useState(false)
 
   const prevSessionRef = useRef(sessionId)
   const prevApprovalIdRef = useRef<string | null>(approval?.id ?? null)
-  const prevSubagentsBlockedRef = useRef(subagentsBlocked)
   const prevHadQueueRef = useRef(showQueue)
   const prevFocusNonceRef = useRef(focusApprovalNonce)
   const trayRef = useRef<HTMLDivElement | null>(null)
@@ -158,7 +124,6 @@ export function AntiDockTray({
       setUserMinimized(false)
       setExpandedWidget(pickDefaultExpanded())
       prevApprovalIdRef.current = approval?.id ?? null
-      prevSubagentsBlockedRef.current = subagentsBlocked
       prevHadQueueRef.current = showQueue
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -170,7 +135,7 @@ export function AntiDockTray({
       setExpandedWidget(userMinimized ? null : pickDefaultExpanded())
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expandedWidget, showApproval, showQueue, showSubagents])
+  }, [expandedWidget, showApproval, showQueue])
 
   // Auto-expand when a brand-new approval arrives.
   useEffect(() => {
@@ -198,22 +163,11 @@ export function AntiDockTray({
     if (pendingEditItem) {
       setExpandedWidget('queue')
       setUserMinimized(false)
-    } else if (!prevHadQueueRef.current && showQueue && !showApproval && !subagentsBlocked && !userMinimized) {
+    } else if (!prevHadQueueRef.current && showQueue && !showApproval && !userMinimized) {
       setExpandedWidget('queue')
     }
     prevHadQueueRef.current = showQueue
-  }, [pendingEditItem, showQueue, showApproval, subagentsBlocked, userMinimized])
-
-  // Auto-expand subagents when blocked (if no approval is open); auto-minimize once unblocked.
-  useEffect(() => {
-    if (subagentsBlocked && !prevSubagentsBlockedRef.current && !showApproval) {
-      setExpandedWidget('subagents')
-      setUserMinimized(false)
-    } else if (!subagentsBlocked && prevSubagentsBlockedRef.current && expandedWidget === 'subagents') {
-      setExpandedWidget(null)
-    }
-    prevSubagentsBlockedRef.current = subagentsBlocked
-  }, [subagentsBlocked, showApproval, expandedWidget])
+  }, [pendingEditItem, showQueue, showApproval, userMinimized])
 
   // Single ResizeObserver keeps transcript pinned to bottom whenever any dock widget opens/resizes.
   useEffect(() => {
@@ -252,8 +206,6 @@ export function AntiDockTray({
   }
 
   const minimizedWidgets = visibleWidgets.filter(id => id !== activeExpanded)
-  const displaySubagentCount = Math.max(subagentCount, subagentItems.length)
-  const grandchildCount = subagentItems.filter(it => (it.depth ?? 1) > 1).length
 
   return (
     <div
@@ -303,23 +255,6 @@ export function AntiDockTray({
           onConfirmEditStashDraft={onConfirmEditStashDraft}
           onConfirmEditOverwriteDraft={onConfirmEditOverwriteDraft}
           onCancelPendingEdit={onCancelPendingEdit}
-        />
-      )}
-
-      {activeExpanded === 'subagents' && showSubagents && (
-        <AntiSubagentStrip
-          backgroundWatching={backgroundWatching}
-          hasActiveRun={hasActiveRun}
-          subagentState={subagentState}
-          subagentCount={subagentCount}
-          items={subagentItems}
-          embedded
-          onMinimize={minimizeActive}
-          onGuideBlocked={onGuideBlockedSubagent}
-          onStopBackground={onStopBackgroundSubagents}
-          stopPending={stopBackgroundPending}
-          initialConfirmStop={openSubagentStopConfirm}
-          onConfirmStopHandled={() => setOpenSubagentStopConfirm(false)}
         />
       )}
 
@@ -397,72 +332,6 @@ export function AntiDockTray({
                     </span>
                   )}
                 </button>
-              )
-            }
-
-            if (id === 'subagents' && showSubagents) {
-              return (
-                <div
-                  key="subagents"
-                  data-anti-dock-chip="subagents"
-                  data-anti-bg-watch-bar={effectiveSubagentState}
-                  data-anti-subagent-strip={effectiveSubagentState}
-                  className={clsx(
-                    'inline-flex max-w-[300px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium',
-                    subagentsBlocked
-                      ? 'border-status-warning-line bg-status-warning-soft/75 text-status-warning'
-                      : 'border-accent/30 bg-bg-card text-ink',
-                  )}
-                >
-                  <button
-                    type="button"
-                    aria-expanded={false}
-                    onClick={() => toggleWidget('subagents')}
-                    className="inline-flex min-w-0 items-center gap-1.5 text-left hover:opacity-85"
-                    title="点击展开子代理详情"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={clsx(
-                        'h-1.5 w-1.5 shrink-0 animate-pulse rounded-full',
-                        subagentsBlocked ? 'bg-status-warning' : 'bg-accent',
-                      )}
-                    />
-                    {subagentsBlocked
-                      ? <AlertTriangle size={12} className="shrink-0 text-status-warning" aria-hidden="true" />
-                      : <Users size={12} className="shrink-0 text-accent" aria-hidden="true" />}
-                    <span className="shrink-0">
-                      子代理{displaySubagentCount > 0 ? ` ${displaySubagentCount}` : ''}
-                      {subagentsBlocked ? ' · 阻塞' : ''}
-                    </span>
-                    {grandchildCount > 0 && (
-                      <span
-                        data-anti-grandchild-summary
-                        className="shrink-0 rounded-full border border-accent/30 bg-accent-soft/60 px-1.5 py-0.5 text-[10px] leading-none text-accent"
-                      >
-                        含 {grandchildCount} 个孙代理
-                      </span>
-                    )}
-                    <span className="sr-only">展开详情</span>
-                  </button>
-                  {!hasActiveRun && onStopBackgroundSubagents && (
-                    <button
-                      type="button"
-                      data-anti-dock-chip-stop-subagents
-                      disabled={stopBackgroundPending}
-                      onClick={() => {
-                        setOpenSubagentStopConfirm(true)
-                        setExpandedWidget('subagents')
-                        setUserMinimized(false)
-                      }}
-                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-status-danger-line/60 bg-status-danger-soft/55 text-status-danger transition-colors hover:bg-status-danger-soft disabled:opacity-50"
-                      title="停止后台子代理（点击确认）"
-                      aria-label="停止后台子代理"
-                    >
-                      <Square size={9} className="fill-current" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
               )
             }
 

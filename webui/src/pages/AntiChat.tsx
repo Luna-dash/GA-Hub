@@ -21,6 +21,7 @@ import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiDockTray } from '@/components/AntiDockTray'
+import { AntiSubagentStrip, type AntiSubagentStripProps } from '@/components/AntiSubagentStrip'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -68,7 +69,7 @@ import {
   antiApi, api, HttpError,
   type AgyProfiles, type AntiApprovalPrompt, type AntiArtifactItem, type AntiAttachmentRef, type AntiMode,
   type AntiPermissionMode, type AntiQueuedPromptItem, type AntiQueueEnqueueSubmission,
-  type AntiQueueState, type AntiRun, type AntiSession, type AntiSteerSubmission, type AntiSubmission,
+  type AntiQueueState, type AntiRun, type AntiSession, type AntiSteerSubmission, type AntiSubagentItem, type AntiSubmission,
 } from '@/api/client'
 
 type Session = AntiSession
@@ -85,6 +86,7 @@ interface PendingSubmission {
 }
 const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
 const EMPTY_ARTIFACTS: AntiArtifactItem[] = []
+const EMPTY_SUBAGENTS: AntiSubagentItem[] = []
 
 type AntiEffort = NonNullable<AntiSession['effort']>
 
@@ -848,6 +850,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
   antiFileLinkContext,
   antiTransferContext,
   fallbackChecklist,
+  subagentPill,
   canRetryTurn,
   onRetryTurn,
   onEventsChanged,
@@ -868,6 +871,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
   antiFileLinkContext: { sessionId: string; projectPath: string; project: string; engine: 'anti' }
   antiTransferContext: { engine: 'anti'; sessionId: string; project: string }
   fallbackChecklist: AntiTaskChecklistState | null
+  subagentPill?: AntiSubagentStripProps | null
   canRetryTurn: boolean
   onRetryTurn: (displayRun: Run) => void
   onEventsChanged: () => void
@@ -927,7 +931,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
 
   return (
     <article
-      className={clsx('space-y-2', !isRunActive && '[content-visibility:auto] [contain-intrinsic-size:auto_220px]')}
+      className={clsx('space-y-2', !isRunActive && !subagentPill && '[content-visibility:auto] [contain-intrinsic-size:auto_220px]')}
       data-anti-turn={runIndex}
       data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}
     >
@@ -961,19 +965,22 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 bubbleTone('assistant').surfaceClass,
               )}
             >
-              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none items-center justify-between gap-3 text-[11px] font-medium text-ink-muted">
-                <span className="inline-flex shrink-0 items-center gap-2">
-                  <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-                  Agy Agent
-                  {isSubagentWakeup && (
-                    <span
-                      data-anti-subagent-wakeup-badge
-                      className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
-                    >
-                      子代理自动汇总
-                    </span>
-                  )}
-                </span>
+              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-ink-muted">
+                <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="inline-flex shrink-0 items-center gap-2">
+                    <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                    Agy Agent
+                    {isSubagentWakeup && (
+                      <span
+                        data-anti-subagent-wakeup-badge
+                        className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                      >
+                        子代理自动汇总
+                      </span>
+                    )}
+                  </span>
+                  {subagentPill && <AntiSubagentStrip {...subagentPill} />}
+                </div>
                 {!isRunActive && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
                   <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
@@ -2063,7 +2070,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     },
   })
   const activeRunId = current?.id ?? null
-  const activeSubagents = session.active_subagents ?? []
+  const activeSubagents = session.active_subagents ?? EMPTY_SUBAGENTS
   const hasLiveSubagents = Boolean(
     session.subagent_state === 'working'
     || session.subagent_state === 'blocked'
@@ -2851,6 +2858,58 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       : null),
     [session.task_steps, session.task_focus],
   )
+  const resetAcpMutate = resetAcp.mutate
+  const handleGuideBlockedSubagent = useCallback((item: AntiSubagentItem) => {
+    const label = item.role || item.type_name || item.conversation_id.slice(0, 8)
+    const hint = item.blocked_reason
+      ? `请检查并处理子代理「${label}」的阻塞状态（${item.blocked_reason}），协助其继续推进任务。`
+      : `请检查并处理子代理「${label}」的等待状态，协助其继续推进任务。`
+    const existing = useDraftStore.getState().texts[draftKey] ?? ''
+    const nextText = existing.trim() && !existing.includes(hint)
+      ? `${existing.trimEnd()}\n${hint}`
+      : hint
+    setPrompt(nextText)
+    composerWrapRef.current?.querySelector('textarea')?.focus()
+  }, [draftKey, setPrompt])
+  const handleStopBackgroundSubagents = useCallback(() => {
+    resetAcpMutate(true)
+  }, [resetAcpMutate])
+  const backgroundWatching = Boolean(session.background_watching)
+  const hasActiveRun = Boolean(current)
+  const showSubagentPill = Boolean(
+    backgroundWatching
+    || session.subagent_state === 'working'
+    || session.subagent_state === 'blocked'
+    || (hasActiveRun && activeSubagents.length > 0),
+  )
+  const canStopBackgroundSubagents = !hasActiveRun && (backgroundWatching || hasLiveSubagents)
+  const turnSubagentProps = useMemo<AntiSubagentStripProps | null>(() => {
+    if (!showSubagentPill) return null
+    return {
+      backgroundWatching,
+      hasActiveRun,
+      subagentState: session.subagent_state,
+      subagentCount: session.subagent_count ?? 0,
+      items: activeSubagents,
+      onGuideBlocked: handleGuideBlockedSubagent,
+      onStopBackground: canStopBackgroundSubagents ? handleStopBackgroundSubagents : undefined,
+      stopPending: resetAcp.isPending,
+    }
+  }, [
+    showSubagentPill,
+    backgroundWatching,
+    hasActiveRun,
+    session.subagent_state,
+    session.subagent_count,
+    activeSubagents,
+    handleGuideBlockedSubagent,
+    canStopBackgroundSubagents,
+    handleStopBackgroundSubagents,
+    resetAcp.isPending,
+  ])
+  const subagentHostRunId = showSubagentPill
+    ? (current?.id ?? history.data?.[history.data.length - 1]?.id ?? null)
+    : null
   const canRetryTurn = Boolean(!current && !pending && !send.isPending)
   // Keep retry handler referentially stable so React.memo(AntiTurnCard) stays intact
   // across polling/state renders (useMutation result objects change reference per render).
@@ -3391,6 +3450,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 antiFileLinkContext={antiFileLinkContext}
                 antiTransferContext={antiTransferContext}
                 fallbackChecklist={isLastRun ? lastRunFallbackChecklist : null}
+                subagentPill={run.id === subagentHostRunId ? turnSubagentProps : null}
                 canRetryTurn={canRetryTurn}
                 onRetryTurn={handleRetryTurn}
                 onEventsChanged={handleEventsChanged}
@@ -3510,28 +3570,6 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, false).catch(() => undefined)
       }}
       onCancelPendingEdit={() => setPendingEditItem(null)}
-      backgroundWatching={Boolean(session.background_watching)}
-      subagentState={session.subagent_state}
-      subagentCount={session.subagent_count ?? 0}
-      subagentItems={activeSubagents}
-      onGuideBlockedSubagent={(item) => {
-        const label = item.role || item.type_name || item.conversation_id.slice(0, 8)
-        const hint = item.blocked_reason
-          ? `请检查并处理子代理「${label}」的阻塞状态（${item.blocked_reason}），协助其继续推进任务。`
-          : `请检查并处理子代理「${label}」的等待状态，协助其继续推进任务。`
-        const existing = useDraftStore.getState().texts[draftKey] ?? ''
-        const nextText = existing.trim() && !existing.includes(hint)
-          ? `${existing.trimEnd()}\n${hint}`
-          : hint
-        setPrompt(nextText)
-        composerWrapRef.current?.querySelector('textarea')?.focus()
-      }}
-      onStopBackgroundSubagents={
-        !current && (Boolean(session.background_watching) || hasLiveSubagents)
-          ? () => resetAcp.mutate(true)
-          : undefined
-      }
-      stopBackgroundPending={resetAcp.isPending}
     />
     <div ref={composerWrapRef}>
       <ChatComposerFrame className="sm:pr-[76px]">
