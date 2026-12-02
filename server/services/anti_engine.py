@@ -188,7 +188,8 @@ class AntiSessions:
                 title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
                 queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT,
                 task_steps_json TEXT, task_focus TEXT, context_used INTEGER, context_size INTEGER,
-                title_manual INTEGER NOT NULL DEFAULT 0
+                title_manual INTEGER NOT NULL DEFAULT 0,
+                title_source TEXT NOT NULL DEFAULT 'empty'
             );
             CREATE TABLE IF NOT EXISTS profile_conversations (
                 session_id TEXT NOT NULL, profile_id TEXT NOT NULL, conversation TEXT NOT NULL,
@@ -258,6 +259,7 @@ class AntiSessions:
             "context_used",
             "context_size",
             "title_manual",
+            "title_source",
         )
         added_pref_cols = False
         if not set(expected_session_cols).issubset(session_columns):
@@ -291,6 +293,14 @@ class AntiSessions:
                         FROM sessions s WHERE s.title='Anti'
                     """).fetchall():
                         conn.execute("UPDATE sessions SET title=? WHERE id=?", (_prompt_title(first_prompt or ""), sid))
+                if "title_source" not in session_columns:
+                    conn.execute("ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'empty'")
+                    # Lock every pre-existing titled session so semantic auto-title never overwrites
+                    # sessions that were already named prior to one-shot title_source tracking.
+                    conn.execute(
+                        "UPDATE sessions SET title_manual=1, title_source='manual' "
+                        "WHERE TRIM(COALESCE(title, '')) != ''"
+                    )
         if added_pref_cols or conn.execute(
             "SELECT 1 FROM sessions WHERE model IS NULL AND effort IS NULL AND mode IS NULL AND permission_mode IS NULL LIMIT 1"
         ).fetchone():
@@ -770,20 +780,37 @@ class AntiSessions:
         sid = uuid4().hex
         initial_title = (title or "").strip()
         title_manual = 1 if initial_title else 0
+        title_source = "manual" if initial_title else "empty"
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute(
-                    "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode,title_manual) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (sid, name, str(root), initial_title, _now(), resolved_model, resolved_effort, mode, resolved_permission, title_manual),
+                    "INSERT INTO sessions (id,project,workspace,title,updated_at,model,effort,mode,permission_mode,title_manual,title_source) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        sid,
+                        name,
+                        str(root),
+                        initial_title,
+                        _now(),
+                        resolved_model,
+                        resolved_effort,
+                        mode,
+                        resolved_permission,
+                        title_manual,
+                        title_source,
+                    ),
                 )
                 created_row = self._public_sessions(db, sid)[0]
         # Enrich outside _local_lock so lock ordering stays strictly runtime._lock -> _local_lock.
         return self._enrich_session(created_row)
 
     def rename(self, sid: str, title: str) -> dict:
+        cleaned = (title or "").strip()
         with self.connect() as db, db:
-            if not db.execute("UPDATE sessions SET title=?, title_manual=1 WHERE id=?", (title, sid)).rowcount:
+            if not db.execute(
+                "UPDATE sessions SET title=?, title_manual=1, title_source='manual' WHERE id=?",
+                (cleaned, sid),
+            ).rowcount:
                 raise AntiError(404, "Anti session not found")
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
@@ -2056,17 +2083,44 @@ class AntiSessions:
         if not cleaned:
             return False
         bounded = cleaned[:120]
+        changed = False
         try:
             with self.connect() as db, db:
+                row = db.execute(
+                    "SELECT title, COALESCE(title_manual, 0) AS title_manual, "
+                    "COALESCE(title_source, 'empty') AS title_source, "
+                    "(SELECT COUNT(*) FROM runs r WHERE r.session_id=sessions.id "
+                    " AND COALESCE(r.operation, '') NOT LIKE 'subagent_wakeup:%') AS user_run_count "
+                    "FROM sessions WHERE id=?",
+                    (sid,),
+                ).fetchone()
+                if row is None:
+                    return False
+                if int(row["title_manual"] or 0) != 0:
+                    return False
+                source = str(row["title_source"] or "empty")
+                current_title = str(row["title"] or "").strip()
+                # Only auto-title an unnamed session (empty or first-turn prompt placeholder)
+                # on its initial user turn, then lock title_source='auto' so subsequent turns,
+                # reconnect/session-load replays, or topic shifts never overwrite the title.
+                if source == "empty":
+                    if current_title:
+                        return False
+                elif source != "prompt":
+                    return False
+                if int(row["user_run_count"] or 0) > 1:
+                    return False
                 cur = db.execute(
-                    "UPDATE sessions SET title=? WHERE id=? AND COALESCE(title_manual, 0)=0 AND title != ?",
-                    (bounded, sid, bounded),
+                    "UPDATE sessions SET title=?, title_source='auto' "
+                    "WHERE id=? AND COALESCE(title_manual, 0)=0 "
+                    "AND COALESCE(title_source, 'empty') IN ('empty', 'prompt')",
+                    (bounded, sid),
                 )
-                updated = cur.rowcount > 0
+                changed = cur.rowcount > 0 and bounded != current_title
         except sqlite3.Error:
             log.debug("Failed updating auto session title for %s", sid, exc_info=True)
             return False
-        if updated:
+        if changed:
             self._publish_anti_runtime({
                 "session_id": sid,
                 "event_kind": "patch",
@@ -2074,7 +2128,7 @@ class AntiSessions:
                 "status": status,
                 "run_id": run_id,
             })
-        return updated
+        return changed
 
     def _handle_worker_session_title(self, worker: Any, title: str) -> None:
         sid = str(getattr(worker, "session_id", "") or "")
@@ -2373,12 +2427,12 @@ class AntiSessions:
                     effective_title = _prompt_title(title_source)
                     if clear_finished_checklist:
                         db.execute(
-                            "UPDATE sessions SET title=?, updated_at=?, queue_pause_reason=NULL, task_steps_json=NULL, task_focus=NULL WHERE id=?",
+                            "UPDATE sessions SET title=?, title_source='prompt', updated_at=?, queue_pause_reason=NULL, task_steps_json=NULL, task_focus=NULL WHERE id=?",
                             (effective_title, now, sid),
                         )
                     else:
                         db.execute(
-                            "UPDATE sessions SET title=?, updated_at=?, queue_pause_reason=NULL WHERE id=?",
+                            "UPDATE sessions SET title=?, title_source='prompt', updated_at=?, queue_pause_reason=NULL WHERE id=?",
                             (effective_title, now, sid),
                         )
                 else:

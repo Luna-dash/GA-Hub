@@ -2432,3 +2432,92 @@ def test_update_preferences_hot_upgrades_live_worker_policy(tmp_path, monkeypatc
     assert updated["permission_mode"] == "full-access"
     assert updated["pending_approvals"] == []
     assert policy_sync_calls == [(str(svc._db_key), sess["id"], "accept-edits", "full-access")]
+
+
+def test_auto_title_respects_existing_and_is_one_shot_on_initial_turn(tmp_path, monkeypatch):
+    import sqlite3
+    from server.services import anti_engine as engine
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (root, tmp_path / "artifacts"))
+
+    # 1. Simulate a pre-fix DB (post-f460f76) that already had title_manual=0 on existing titled sessions
+    #    and had no title_source column yet.
+    db_path = tmp_path / "legacy_anti.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, project TEXT NOT NULL, workspace TEXT NOT NULL,
+                title TEXT NOT NULL, conversation TEXT, updated_at TEXT, profile_id TEXT,
+                queue_pause_reason TEXT, model TEXT, effort TEXT, mode TEXT, permission_mode TEXT,
+                task_steps_json TEXT, task_focus TEXT, context_used INTEGER, context_size INTEGER,
+                title_manual INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, operation TEXT NOT NULL,
+                prompt TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(session_id, operation)
+            );
+            INSERT INTO sessions (id, project, workspace, title, title_manual)
+            VALUES ('legacy-named', 'proj', '/w', '我的老会话标题', 0);
+            INSERT INTO sessions (id, project, workspace, title, title_manual)
+            VALUES ('legacy-empty', 'proj', '/w', '', 0);
+            """
+        )
+
+    svc = engine.AntiSessions(db_path, runtime=FakeRuntime())
+    # Pre-existing titled session must be locked and never overwritten by auto-title.
+    assert svc._apply_auto_title("legacy-named", "Hijacked English Title", status="running", run_id="r1") is False
+    assert svc.session("legacy-named")["title"] == "我的老会话标题"
+    # Pre-existing untitled session can still accept a one-shot auto-title, then locks.
+    assert svc._apply_auto_title("legacy-empty", "First Auto Title", status="running", run_id="r2") is True
+    assert svc.session("legacy-empty")["title"] == "First Auto Title"
+    assert svc._apply_auto_title("legacy-empty", "Second Auto Title", status="running", run_id="r3") is False
+    assert svc.session("legacy-empty")["title"] == "First Auto Title"
+
+    # 2. Brand-new session created with explicit title is locked immediately.
+    named = svc.create("proj", "明确命名会话")
+    assert svc._apply_auto_title(named["id"], "Should Not Replace", status="running", run_id="r4") is False
+    assert svc.session(named["id"])["title"] == "明确命名会话"
+
+    # 3. Brand-new unnamed session: Turn 1 prompt placeholder upgrades ONCE to semantic auto-title,
+    #    even if a subagent_wakeup continuation run exists, and never changes again afterward.
+    s_auto = svc.create("proj")
+    with svc.connect() as db, db:
+        db.execute("UPDATE sessions SET title=?, title_source='prompt' WHERE id=?", ("初始提问占位", s_auto["id"]))
+        db.execute(
+            "INSERT INTO runs (id, session_id, operation, prompt, status) VALUES (?,?,?,?,?)",
+            ("run-1", s_auto["id"], "op-1", "初始提问占位", "running"),
+        )
+        db.execute(
+            "INSERT INTO runs (id, session_id, operation, prompt, status) VALUES (?,?,?,?,?)",
+            ("run-wake", s_auto["id"], "subagent_wakeup:abc123", "", "running"),
+        )
+    assert svc._apply_auto_title(s_auto["id"], "Semantic First Title", status="running", run_id="run-1") is True
+    assert svc.session(s_auto["id"])["title"] == "Semantic First Title"
+    # Subsequent title updates (later in turn, idle, or next turn) must NOT overwrite.
+    assert svc._apply_auto_title(s_auto["id"], "Later Topic Shift Title", status="idle", run_id=None) is False
+    assert svc.session(s_auto["id"])["title"] == "Semantic First Title"
+
+    # 4. Unnamed session whose Turn 1 kept prompt title without semantic update must NOT
+    #    suddenly get renamed on Turn 2+.
+    s_multi = svc.create("proj")
+    with svc.connect() as db, db:
+        db.execute("UPDATE sessions SET title=?, title_source='prompt' WHERE id=?", ("第一轮问题", s_multi["id"]))
+        db.execute(
+            "INSERT INTO runs (id, session_id, operation, prompt, status) VALUES (?,?,?,?,?)",
+            ("m-run-1", s_multi["id"], "op-m1", "第一轮问题", "success"),
+        )
+        db.execute(
+            "INSERT INTO runs (id, session_id, operation, prompt, status) VALUES (?,?,?,?,?)",
+            ("m-run-2", s_multi["id"], "op-m2", "第二轮追问", "running"),
+        )
+    assert svc._apply_auto_title(s_multi["id"], "Late Turn 2 Title", status="running", run_id="m-run-2") is False
+    assert svc.session(s_multi["id"])["title"] == "第一轮问题"
+
+    # 5. Manual rename locks title_source='manual' and strips surrounding whitespace.
+    renamed = svc.rename(s_multi["id"], "  手动固定标题  ")
+    assert renamed["title"] == "手动固定标题"
+    assert svc._apply_auto_title(s_multi["id"], "Never Overwrite Manual", status="running", run_id="m-run-2") is False
+    assert svc.session(s_multi["id"])["title"] == "手动固定标题"
