@@ -336,3 +336,84 @@ def test_goalhive_service_event_driven_change_notifications() -> None:
         unsub()
 
     asyncio.run(scenario())
+
+
+def test_goalhive_reap_idle_tears_down_agent_and_keeps_messages() -> None:
+    from server.services.goalhive_service import GoalHiveService, HiveMessage
+
+    stopped = []
+
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.inc_out = False
+            self.history = []
+
+        def run(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            stopped.append(True)
+
+    svc = GoalHiveService(agent_factory=_FakeAgent)
+    svc.agent = _FakeAgent()
+    svc.messages.append(HiveMessage(id="m1", role="assistant", content="hello", ts=1.0))
+    svc._last_used_at = 100.0
+
+    # Not expired yet
+    assert svc.reap_idle(idle_ttl=600.0, now=500.0) is False
+    assert svc.agent is not None
+
+    # Expired -> tears down agent, preserves messages
+    assert svc.reap_idle(idle_ttl=600.0, now=800.0) is True
+    assert svc.agent is None
+    assert stopped == [True]
+    assert len(svc.get_messages()) == 1
+
+
+def test_network_proxy_tcp_probe_ttl_cache_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.services import network_proxy
+
+    connects = 0
+
+    class _DummySock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_create_connection(addr, timeout=None):
+        nonlocal connects
+        connects += 1
+        return _DummySock()
+
+    network_proxy.clear_proxy_probe_cache()
+    monkeypatch.setattr(network_proxy.socket, "create_connection", fake_create_connection)
+    ok1, _ = network_proxy.probe_proxy_tcp("http://127.0.0.1:17890")
+    ok2, _ = network_proxy.probe_proxy_tcp("http://127.0.0.1:17890")
+    assert ok1 is True and ok2 is True
+    assert connects == 1
+
+    network_proxy.clear_proxy_probe_cache()
+    ok3, _ = network_proxy.probe_proxy_tcp("http://127.0.0.1:17890")
+    assert ok3 is True
+    assert connects == 2
+
+
+def test_normalizer_throttles_tool_call_content_chunks() -> None:
+    from server.services.agy_protocol import SessionUpdateNormalizer
+
+    clock = [10.0]
+    norm = SessionUpdateNormalizer(clock=lambda: clock[0])
+    # First chunk emits immediately
+    e1 = norm.normalize({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t1", "text": "part1"})
+    assert len(e1) == 1
+    # Rapid subsequent chunks within 0.25s are coalesced (buffered in snapshot, not emitted)
+    clock[0] = 10.05
+    e2 = norm.normalize({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t1", "text": "part2"})
+    assert len(e2) == 0
+    # After 0.25s elapsed, emits combined output
+    clock[0] = 10.35
+    e3 = norm.normalize({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t1", "text": "part3"})
+    assert len(e3) == 1
+    assert "part1part2part3" in e3[0]["step"]["output"]

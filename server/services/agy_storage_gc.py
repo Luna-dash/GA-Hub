@@ -1208,12 +1208,14 @@ def run_cleanup(
         if summary_cids_to_prune and report.active_turns == 0:
             _prune_summaries_db(report.cli_dir, summary_cids_to_prune)
 
-        if "l3" in wanted:
-            l3_cutoff = (now_dt - timedelta(days=report.policy["l3_run_events_retention_days"])).isoformat()
+        if "l3" in wanted or "l1" in wanted:
+            # Prune old terminal `run_events` + checkpoint WAL during default L1 maintenance as well,
+            # while only detaching cold root sessions when opt-in L3 is explicitly enabled.
+            ev_cutoff = (now_dt - timedelta(days=report.policy["l3_run_events_retention_days"])).isoformat()
             db_reclaimed, db_removed = _compact_hub_db(
                 report.hub_db,
-                cold_root_sids=report.l3.cold_root_sids,
-                run_events_cutoff_iso=l3_cutoff,
+                cold_root_sids=report.l3.cold_root_sids if "l3" in wanted else set(),
+                run_events_cutoff_iso=ev_cutoff,
                 allow_vacuum=(report.active_turns == 0),
             )
             reclaimed += db_reclaimed

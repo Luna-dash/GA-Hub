@@ -232,6 +232,13 @@ class SessionCoordinator:
                 self.reap_idle_runtimes()
             except Exception:
                 log.debug("ga-runtime-reaper iteration failed", exc_info=True)
+            try:
+                from .goalhive_service import peek_goalhive_service
+                gh = peek_goalhive_service()
+                if gh is not None:
+                    gh.reap_idle(self._idle_runtime_ttl)
+            except Exception:
+                log.debug("goalhive idle reap skipped", exc_info=True)
 
     @property
     def capacity(self) -> int:

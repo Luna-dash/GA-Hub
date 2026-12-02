@@ -40,6 +40,30 @@ export interface UserPromptContentProps {
  * requests stay scannable in chat transcripts, with a smooth fade-out and
  * an inline expand/collapse toggle.
  */
+const promptResizeCallbacks = new Map<Element, () => void>()
+let sharedPromptResizeObserver: ResizeObserver | null = null
+
+function observePromptResize(el: Element, cb: () => void): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {}
+  if (!sharedPromptResizeObserver) {
+    sharedPromptResizeObserver = new ResizeObserver((entries) => {
+      if (Array.isArray(entries) && entries.length > 0) {
+        for (const entry of entries) {
+          promptResizeCallbacks.get(entry.target)?.()
+        }
+        return
+      }
+      for (const fn of promptResizeCallbacks.values()) fn()
+    })
+  }
+  promptResizeCallbacks.set(el, cb)
+  sharedPromptResizeObserver.observe(el)
+  return () => {
+    promptResizeCallbacks.delete(el)
+    sharedPromptResizeObserver?.unobserve?.(el)
+  }
+}
+
 export function UserPromptContent({
   content,
   compact = false,
@@ -68,10 +92,7 @@ export function UserPromptContent({
     }
 
     measure()
-    if (typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(measure)
-    ro.observe(el)
-    return () => ro.disconnect()
+    return observePromptResize(el, measure)
   }, [content, compact, maxHeightPx])
 
   const clamped = overflowing && !expanded

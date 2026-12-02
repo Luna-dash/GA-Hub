@@ -131,8 +131,26 @@ function appendActivity(
   event: ConductorActivityEvent,
 ): Partial<ConductorState> | typeof state {
   // Duplicate SSE delivery / late snapshot replays must not stack rows.
-  if (state.activity.some((existing) => existing.id === event.id)) return state
-  const activity = [...state.activity, event].sort((a, b) => a.atMs - b.atMs).slice(-ACTIVITY_LIMIT)
+  const current = state.activity
+  for (let i = current.length - 1; i >= 0; i -= 1) {
+    if (current[i].id === event.id) return state
+  }
+  // Fast path O(1) append when monotonic (99%+ of live events); binary insert only on out-of-order replay.
+  if (current.length === 0 || current[current.length - 1].atMs <= event.atMs) {
+    const activity = current.length >= ACTIVITY_LIMIT
+      ? [...current.slice(current.length - ACTIVITY_LIMIT + 1), event]
+      : [...current, event]
+    return { activity }
+  }
+  let lo = 0
+  let hi = current.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (current[mid].atMs <= event.atMs) lo = mid + 1
+    else hi = mid
+  }
+  const inserted = [...current.slice(0, lo), event, ...current.slice(lo)]
+  const activity = inserted.length > ACTIVITY_LIMIT ? inserted.slice(-ACTIVITY_LIMIT) : inserted
   return { activity }
 }
 

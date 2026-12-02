@@ -11,7 +11,7 @@
 //   • Fold / tool-trace segments render MarkdownView mode=plain (no math/hljs).
 //   • Hover-revealed "复制" button on assistant messages.
 
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import clsx from 'clsx'
 import { messagePresentation } from '@/utils/messagePresentation'
 import {
@@ -153,6 +153,37 @@ function formatDuration(milliseconds: number): string {
     : `${minutes}:${String(rest).padStart(2, '0')}`
 }
 
+const fontScaleListeners = new Set<() => void>()
+let cachedFontScale = getChatFontScale()
+let fontScaleEventsBound = false
+
+function notifyFontScaleListeners(next?: number) {
+  cachedFontScale = next || getChatFontScale()
+  for (const listener of fontScaleListeners) listener()
+}
+
+function subscribeFontScale(listener: () => void): () => void {
+  fontScaleListeners.add(listener)
+  if (!fontScaleEventsBound && typeof window !== 'undefined') {
+    fontScaleEventsBound = true
+    window.addEventListener(CHAT_FONT_SCALE_EVENT, (event: Event) => {
+      notifyFontScaleListeners((event as CustomEvent<number>).detail)
+    })
+    window.addEventListener(UI_SETTINGS_HYDRATED_EVENT, () => {
+      notifyFontScaleListeners()
+    })
+  }
+  return () => {
+    fontScaleListeners.delete(listener)
+  }
+}
+
+function getFontScaleSnapshot(): number {
+  const current = getChatFontScale()
+  if (current !== cachedFontScale) cachedFontScale = current
+  return cachedFontScale
+}
+
 const MessageDuration = memo(function MessageDuration({
   streaming,
   startedAt,
@@ -168,9 +199,28 @@ const MessageDuration = memo(function MessageDuration({
 
   useEffect(() => {
     if (!streaming) return
-    setClock(Date.now())
-    const timer = window.setInterval(() => setClock(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    let timer: number | null = null
+    const start = () => {
+      if (timer !== null) return
+      setClock(Date.now())
+      timer = window.setInterval(() => setClock(Date.now()), 1000)
+    }
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop()
+      else start()
+    }
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') start()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      stop()
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [streaming, startedAt])
 
   return (
@@ -182,19 +232,8 @@ const MessageDuration = memo(function MessageDuration({
 
 export const MessageBubble = memo(function MessageBubble({ role, content, turnSegments, streaming, stopped, recoveryNotice, recoveryOffset, tagLabel, timestamp, startedAt, finishedAt, attachments, streamId, onRewind, compact, askUserDraftKey, askUserInteractive = true }: Props) {
   const { project } = useContext(FileLinkContext)
-  const [fontScale, setFontScale] = useState(getChatFontScale)
+  const fontScale = useSyncExternalStore(subscribeFontScale, getFontScaleSnapshot, getFontScaleSnapshot)
   const [longFinalExpanded, setLongFinalExpanded] = useState(false)
-
-  useEffect(() => {
-    const sync = (event: Event) => setFontScale((event as CustomEvent<number>).detail || getChatFontScale())
-    const syncHydrated = () => setFontScale(getChatFontScale())
-    window.addEventListener(CHAT_FONT_SCALE_EVENT, sync)
-    window.addEventListener(UI_SETTINGS_HYDRATED_EVENT, syncHydrated)
-    return () => {
-      window.removeEventListener(CHAT_FONT_SCALE_EVENT, sync)
-      window.removeEventListener(UI_SETTINGS_HYDRATED_EVENT, syncHydrated)
-    }
-  }, [])
 
   // fontSize 缩放普通文本；--chat-scale 供 CSS 里 rem 字号规则（标题/表格/
   // 代码块/折叠头）做 calc 同步缩放，见 index.css 的 prose-chat 区块注释。

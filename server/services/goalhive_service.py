@@ -102,8 +102,35 @@ class GoalHiveService:
         self._shutdown_abort_sent = False
         self._closed = False
         self._active_stream_id: str | None = None
+        self._last_used_at: float = time.monotonic()
         self._version: int = 0
         self._listeners: set[tuple[Any, Any]] = set()
+
+    def reap_idle(self, idle_ttl: float = 1800.0, *, now: float | None = None) -> bool:
+        """Tear down idle standalone GoalHive GeneraticAgent + thread while preserving UI message history."""
+        current = time.monotonic() if now is None else now
+        with self._lifecycle_lock:
+            if self._closed or self.agent is None:
+                return False
+            with self._lock:
+                if self._active_stream_id is not None or self._stream_queues:
+                    return False
+                if (current - self._last_used_at) < max(0.0, float(idle_ttl)):
+                    return False
+            agent = self.agent
+            runner = self._runner_thread
+            self.agent = None
+            self._runner_thread = None
+        try:
+            stop_fn = getattr(agent, "stop", None) or getattr(agent, "abort", None)
+            if callable(stop_fn):
+                stop_fn()
+        except Exception:
+            log.debug("GoalHive idle agent stop raised", exc_info=True)
+        if runner is not None and runner.is_alive() and runner is not threading.current_thread():
+            runner.join(timeout=1.0)
+        log.info("reaped idle GoalHive agent runtime")
+        return True
 
     def subscribe_changes(self, loop: Any, event: Any) -> Callable[[], None]:
         """Register an asyncio `(loop, asyncio.Event)` notified whenever `messages` changes."""
@@ -122,6 +149,7 @@ class GoalHiveService:
             return self._version
 
     def _notify_changed_locked(self) -> None:
+        self._last_used_at = time.monotonic()
         self._version += 1
         listeners = tuple(self._listeners)
         for loop, evt in listeners:

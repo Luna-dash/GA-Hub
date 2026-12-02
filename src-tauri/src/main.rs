@@ -928,11 +928,15 @@ fn spawn_sidecar(port: u16, token: &str) -> Result<OwnedProcess, String> {
             .unwrap_or_else(|error| format!("<{error}>"))
     ));
     let process = OwnedProcess::spawn(command)?;
-    // Reclaim onefile bundle directories left by earlier sidecars on a
-    // background thread so cold-disk directory scans never delay sidecar launch.
-    let _ = std::thread::Builder::new()
-        .name("mei-cleanup".into())
-        .spawn(|| mei_cleanup::sweep_stale_bundles(&record_startup_diagnostic));
+    // Reclaim legacy onefile bundle directories at most once per desktop boot on a
+    // background thread so cold-disk directory scans never delay sidecar launch or repeat on restarts.
+    static MEI_CLEANUP_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !MEI_CLEANUP_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("mei-cleanup".into())
+            .spawn(|| mei_cleanup::sweep_stale_bundles(&record_startup_diagnostic));
+    }
     Ok(process)
 }
 

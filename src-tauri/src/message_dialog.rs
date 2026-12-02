@@ -9,6 +9,7 @@ struct Request {
     config: Value,
     reply: mpsc::Sender<Result<Value, String>>,
     ready: bool,
+    cancel_timer: Option<mpsc::Sender<()>>,
 }
 #[derive(Default)]
 struct Lane {
@@ -139,15 +140,23 @@ fn start_next(app: &AppHandle, notification: bool) {
     };
     if let Err(error) = create() { complete(app, &label, Some(Err(error))); return; }
     // A load failure must never strand the parent in a disabled state.
+    let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+    {
+        let mut queue = state.0.lock().unwrap();
+        if let Some(req) = queue.find_active_mut(&label) {
+            req.cancel_timer = Some(cancel_tx);
+        }
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(15));
-        let timer_app = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            let timed_out = timer_app.state::<MessageDialogs>().0.lock().unwrap()
-                .find_active(&label).is_some_and(|r| !r.ready);
-            if timed_out { complete(&timer_app, &label, Some(Err("Message window did not load".into()))); }
-        });
+        if matches!(cancel_rx.recv_timeout(Duration::from_secs(15)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            let timer_app = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                let timed_out = timer_app.state::<MessageDialogs>().0.lock().unwrap()
+                    .find_active(&label).is_some_and(|r| !r.ready);
+                if timed_out { complete(&timer_app, &label, Some(Err("Message window did not load".into()))); }
+            });
+        }
     });
 }
 
@@ -157,7 +166,7 @@ pub async fn show_message_dialog(window: WebviewWindow, app: AppHandle, config: 
     validate(&config)?;
     let notification = config["kind"] == "notification";
     let (tx, rx) = mpsc::channel();
-    let request = Request { label: format!("message-{}", uuid::Uuid::new_v4()), config, reply: tx, ready: false };
+    let request = Request { label: format!("message-{}", uuid::Uuid::new_v4()), config, reply: tx, ready: false, cancel_timer: None };
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let state = handle.state::<MessageDialogs>();
@@ -191,6 +200,8 @@ pub async fn message_dialog_ready(window: WebviewWindow, app: AppHandle, height:
             let Some(request) = queue.find_active_mut(&label) else { return; };
             if request.ready { return; }
             request.ready = true;
+            // Cancel the 15s load-timeout thread immediately now that the dialog is ready.
+            request.cancel_timer = None;
             request.config["kind"] == "notification"
         };
         let reveal = || -> Result<(), String> {
@@ -206,11 +217,19 @@ pub async fn message_dialog_ready(window: WebviewWindow, app: AppHandle, height:
         };
         if let Err(error) = reveal() { complete(&handle, &label, Some(Err(error))); }
         else if notification {
+            let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+            {
+                let mut queue = state.0.lock().unwrap();
+                if let Some(req) = queue.find_active_mut(&label) {
+                    req.cancel_timer = Some(cancel_tx);
+                }
+            }
             let timeout_handle = handle.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(12));
-                let owner = timeout_handle.clone();
-                let _ = timeout_handle.run_on_main_thread(move || complete(&owner, &label, None));
+                if matches!(cancel_rx.recv_timeout(Duration::from_secs(12)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    let owner = timeout_handle.clone();
+                    let _ = timeout_handle.run_on_main_thread(move || complete(&owner, &label, None));
+                }
             });
         }
     }).map_err(|e| e.to_string())
@@ -294,10 +313,10 @@ mod tests {
         let (tx_notif, _rx_notif) = mpsc::channel();
         let (tx_modal, _rx_modal) = mpsc::channel();
         queue.lane_mut(true).active = Some(Request {
-            label: "notif-1".into(), config: json!({"kind":"notification","title":"n"}), reply: tx_notif, ready: true,
+            label: "notif-1".into(), config: json!({"kind":"notification","title":"n"}), reply: tx_notif, ready: true, cancel_timer: None,
         });
         queue.lane_mut(false).pending.push_back(Request {
-            label: "modal-1".into(), config: json!({"kind":"confirm","title":"m"}), reply: tx_modal, ready: false,
+            label: "modal-1".into(), config: json!({"kind":"confirm","title":"m"}), reply: tx_modal, ready: false, cancel_timer: None,
         });
         assert!(queue.lane_mut(false).active.is_none());
         let next_modal = queue.lane_mut(false).pending.pop_front().unwrap();

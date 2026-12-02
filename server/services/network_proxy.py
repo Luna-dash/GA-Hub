@@ -17,6 +17,8 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
 import urllib.request as proxy_settings
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -335,7 +337,22 @@ def read_env_proxies(env: dict[str, str] | None = None) -> dict[str, str]:
     return out
 
 
-def probe_proxy_tcp(proxy_url: str, *, timeout: float = 1.5) -> tuple[bool, str | None]:
+_TCP_PROBE_CACHE_TTL = 10.0
+_TCP_PROBE_CACHE_LOCK = threading.Lock()
+_TCP_PROBE_CACHE: dict[tuple[str, int], tuple[float, bool, str | None]] = {}
+
+
+def clear_proxy_probe_cache() -> None:
+    with _TCP_PROBE_CACHE_LOCK:
+        _TCP_PROBE_CACHE.clear()
+
+
+def probe_proxy_tcp(
+    proxy_url: str,
+    *,
+    timeout: float = 1.5,
+    use_cache: bool = True,
+) -> tuple[bool, str | None]:
     """Check whether the configured proxy host:port is accepting TCP connections."""
     try:
         parts = urlsplit(normalize_proxy_url(proxy_url))
@@ -345,11 +362,23 @@ def probe_proxy_tcp(proxy_url: str, *, timeout: float = 1.5) -> tuple[bool, str 
     port = parts.port or _DEFAULT_SCHEME_PORTS.get(parts.scheme.lower())
     if not host or not port:
         return False, "代理地址缺少有效主机或端口"
+    cache_key = (host.lower(), int(port))
+    now = time.monotonic()
+    if use_cache:
+        with _TCP_PROBE_CACHE_LOCK:
+            cached = _TCP_PROBE_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _TCP_PROBE_CACHE_TTL:
+                return cached[1], cached[2]
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
-            return True, None
+            result: tuple[bool, str | None] = (True, None)
     except OSError as exc:
-        return False, f"无法连接代理 {host}:{port}（{exc.strerror or type(exc).__name__}）"
+        result = (False, f"无法连接代理 {host}:{port}（{exc.strerror or type(exc).__name__}）")
+    with _TCP_PROBE_CACHE_LOCK:
+        if len(_TCP_PROBE_CACHE) > 32:
+            _TCP_PROBE_CACHE.clear()
+        _TCP_PROBE_CACHE[cache_key] = (time.monotonic(), result[0], result[1])
+    return result
 
 
 def _policy_dict() -> dict[str, Any]:
@@ -696,4 +725,5 @@ def save_network_governance_config(
 
         _paths.update_config(_mutate_policy)
 
+    clear_proxy_probe_cache()
     return get_network_governance_config(check_agy_tcp=check_agy_tcp)

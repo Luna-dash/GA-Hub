@@ -32,8 +32,8 @@ export class GoalHiveSocket {
   constructor(options: GoalHiveSocketOptions = {}) {
     this.transport = new ManagedJsonSocket({
       path: '/ws/goalhive',
-      // Preserve GoalHive's existing fixed two-second reconnect cadence.
-      reconnectDelayMs: () => 2_000,
+      // Bounded exponential backoff (2s -> 4s -> 8s -> 15s) instead of hammering reconnects forever.
+      reconnectDelayMs: (attempt = 0) => Math.min(15_000, 2_000 * (2 ** Math.min(attempt, 3))),
       createWebSocket: options.createWebSocket,
     })
     this.transport.onMessage = (message) => this.handleMessage(message)

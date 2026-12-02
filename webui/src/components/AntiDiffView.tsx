@@ -1,4 +1,7 @@
+import { useMemo, useState } from 'react'
 import clsx from 'clsx'
+
+const INITIAL_DIFF_LINES = 300
 
 export interface AntiDiffViewProps {
   diff: string
@@ -11,7 +14,10 @@ export function AntiDiffView({
   className,
   maxHeightClass = 'max-h-60',
 }: AntiDiffViewProps) {
-  const lines = diff.replace(/\r\n/g, '\n').split('\n')
+  const [expanded, setExpanded] = useState(false)
+  const allLines = useMemo(() => diff.replace(/\r\n/g, '\n').split('\n'), [diff])
+  const truncated = !expanded && allLines.length > INITIAL_DIFF_LINES
+  const lines = truncated ? allLines.slice(0, INITIAL_DIFF_LINES) : allLines
   return (
     <pre
       data-anti-diff-view
@@ -42,6 +48,17 @@ export function AntiDiffView({
           </div>
         )
       })}
+      {truncated && (
+        <div className="mt-1.5 border-t border-line/50 pt-1.5 font-sans">
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            className="ga-btn-link text-[11px] text-accent"
+          >
+            展开剩余 {allLines.length - INITIAL_DIFF_LINES} 行差异（共 {allLines.length} 行）
+          </button>
+        </div>
+      )}
     </pre>
   )
 }

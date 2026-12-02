@@ -1286,6 +1286,8 @@ class SessionUpdateNormalizer:
         self._terminals: dict[str, dict[str, Any]] = {}
         self._terminal_to_tools: dict[str, list[str]] = {}
         self._last_terminal_emit: dict[str, float] = {}
+        self._last_tool_chunk_emit: dict[str, float] = {}
+        self._last_compaction_emit: float | None = None
         self._clock = clock or time.monotonic
         self._thought_idx: int | None = None
         self._reply_idx: int | None = None
@@ -1882,23 +1884,34 @@ class SessionUpdateNormalizer:
             mapped_state = _map_tool_status(raw_status) if raw_status is not None else "ACTIVE"
             if kind == "compaction_summary_chunk" and raw_status is None:
                 mapped_state = "ACTIVE"
-            summary_text = "".join(self._compaction_summary_chunks).strip()
-            detail_val = (
-                str(update.get("detail") or update.get("message") or "").strip()
-                or ("上下文压缩完成" if mapped_state == "DONE" else "正在压缩上下文")
+            now_ts = float(self._clock())
+            should_emit_compaction = (
+                kind == "compaction_update"
+                or mapped_state != "ACTIVE"
+                or len(self._compaction_summary_chunks) <= 1
+                or self._last_compaction_emit is None
+                or (now_ts - self._last_compaction_emit) >= _TERMINAL_EMIT_INTERVAL
             )
-            step: dict[str, Any] = {
-                "index": self._compaction_idx,
-                "kind": "tool_call",
-                "state": mapped_state,
-                "tool": "compact",
-                "detail": _bound_text(detail_val, 512),
-            }
-            if summary_text:
-                step["output"] = _bound_text(summary_text, _TOOL_TEXT_LIMIT, tail=True)
-            events.append(self._emit("step.update", step=step))
+            if should_emit_compaction:
+                self._last_compaction_emit = now_ts
+                summary_text = "".join(self._compaction_summary_chunks).strip()
+                detail_val = (
+                    str(update.get("detail") or update.get("message") or "").strip()
+                    or ("上下文压缩完成" if mapped_state == "DONE" else "正在压缩上下文")
+                )
+                step: dict[str, Any] = {
+                    "index": self._compaction_idx,
+                    "kind": "tool_call",
+                    "state": mapped_state,
+                    "tool": "compact",
+                    "detail": _bound_text(detail_val, 512),
+                }
+                if summary_text:
+                    step["output"] = _bound_text(summary_text, _TOOL_TEXT_LIMIT, tail=True)
+                events.append(self._emit("step.update", step=step))
             if mapped_state != "ACTIVE":
                 self._compaction_idx = None
+                self._last_compaction_emit = None
                 self._compaction_summary_chunks.clear()
             return events
 
@@ -1916,17 +1929,24 @@ class SessionUpdateNormalizer:
                 return events
             if self.prompt_settled:
                 self.reply_open = True
-            if tid not in self._tool_indices:
+            first_chunk = tid not in self._tool_indices
+            if first_chunk:
                 self._close_thought(events)
                 self._flush_reply_as_progress(events)
                 self._tool_indices[tid] = self._alloc_idx()
                 self._tool_snapshots[tid] = {"toolCallId": tid, "kind": "other", "status": "in_progress"}
             idx = self._tool_indices[tid]
             snap = self._tool_snapshots[tid]
+            had_chunk = bool(snap.get("_chunk_output"))
             snap["_chunk_output"] = _trim_utf8_tail(
                 str(snap.get("_chunk_output") or "") + chunk,
                 _MAX_TERMINAL_OUTPUT_BYTES,
             )
+            now_ts = float(self._clock())
+            last_emit = self._last_tool_chunk_emit.get(tid)
+            if not first_chunk and had_chunk and last_emit is not None and (now_ts - last_emit) < _TERMINAL_EMIT_INTERVAL:
+                return events
+            self._last_tool_chunk_emit[tid] = now_ts
             raw_input = snap.get("rawInput") if isinstance(snap.get("rawInput"), dict) else {}
             raw_output = snap.get("rawOutput") if isinstance(snap.get("rawOutput"), dict) else {}
             title = str(snap.get("title") or "").strip()

@@ -755,7 +755,7 @@ class GaConductorClient:
     # -- SSE ----------------------------------------------------------------------
     def stream_events(self, on_event: Callable[[dict], None],
                       should_stop: Callable[[], bool],
-                      idle_reconnect_after: float = 60.0,
+                      idle_reconnect_after: float = 300.0,
                       on_reconnect: Optional[Callable[[], None]] = None) -> None:
         """Blocking SSE reader with reconnect-until-stopped semantics.
 

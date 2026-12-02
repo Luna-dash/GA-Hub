@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import OrderedDict
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -208,9 +209,10 @@ class AntiSessions:
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
     _artifact_cache_lock = threading.Lock()
-    _artifact_list_cache: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
+    _artifact_list_cache: OrderedDict[str, tuple[float, int, list[dict[str, Any]]]] = OrderedDict()
     _ARTIFACT_CACHE_TTL = 5.0
-    _ARTIFACT_CACHE_MAX = 256
+    _ARTIFACT_CACHE_MAX = 512
+    _SESSION_CACHE_MAX = 256
     _EVENT_FLUSH_INTERVAL = 0.10
     _EVENT_FLUSH_BATCH_SIZE = 64
 
@@ -681,6 +683,7 @@ class AntiSessions:
             with cls._artifact_cache_lock:
                 cached = cls._artifact_list_cache.get(cache_key)
                 if cached is not None and cached[1] == dir_mtime_ns and (now - cached[0]) < cls._ARTIFACT_CACHE_TTL:
+                    cls._artifact_list_cache.move_to_end(cache_key)
                     return [dict(row) for row in cached[2]]
             resolved_dir = brain_dir.resolve()
             items: list[tuple[float, dict[str, Any]]] = []
@@ -708,10 +711,10 @@ class AntiSessions:
             items.sort(key=lambda pair: pair[0], reverse=True)
             result = [row for _, row in items[:20]]
             with cls._artifact_cache_lock:
-                if len(cls._artifact_list_cache) >= cls._ARTIFACT_CACHE_MAX and cache_key not in cls._artifact_list_cache:
-                    oldest_key = next(iter(cls._artifact_list_cache), None)
-                    if oldest_key is not None:
-                        cls._artifact_list_cache.pop(oldest_key, None)
+                if cache_key in cls._artifact_list_cache:
+                    cls._artifact_list_cache.move_to_end(cache_key)
+                elif len(cls._artifact_list_cache) >= cls._ARTIFACT_CACHE_MAX:
+                    cls._artifact_list_cache.popitem(last=False)
                 cls._artifact_list_cache[cache_key] = (time.monotonic(), dir_mtime_ns, result)
             return [dict(row) for row in result]
         except OSError:
