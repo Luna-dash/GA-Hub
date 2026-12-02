@@ -77,6 +77,12 @@ const active = (run: Run) => ['submitting', 'queued', 'running', 'unknown'].incl
 const isCancelledStatus = (status?: string | null) => status === 'cancelled' || status === 'canceled'
 const sessionsKey = queryKeys.antiSessions
 type Submission = AntiSubmission
+interface PendingSubmission {
+  body: Submission
+  rawPrompt: string
+  rawAttachments: PasteAttachment[]
+  fromDraft: boolean
+}
 const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
 const EMPTY_ARTIFACTS: AntiArtifactItem[] = []
 
@@ -1550,10 +1556,9 @@ function AntiComposerInput({
               ? '任务运行中：Enter 加入排队，Ctrl+Enter 插话纠偏…'
               : '任务运行中，输入内容后按 Enter 加入排队，本轮结束后自动发送…')
           : '发给 Agy，输入 / 查看原生命令，可粘贴/拖放图片或文件…')}
-      readOnly={hasPending}
       maxLength={24000}
       onSubmit={onSubmit}
-      submitDisabled={hasCurrent || sendIsPending || replyingQuestion || !historyIsSuccess}
+      submitDisabled={hasCurrent || hasPending || sendIsPending || replyingQuestion || !historyIsSuccess}
       activeSubmit={hasCurrent && !hasPending ? (
         isActiveQuestion
           ? {
@@ -1638,7 +1643,18 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   )
   const setPrompt = useCallback((value: string) => useDraftStore.getState().setText(draftKey, value), [draftKey])
   const setAttachments = useCallback((value: PasteAttachment[]) => useDraftStore.getState().setAttachments(draftKey, value), [draftKey])
-  const [pending, setPending] = useState<Submission>()
+  const restoreDraftIfEmpty = useCallback((rawPrompt: string, rawAttachments: PasteAttachment[]) => {
+    const store = useDraftStore.getState()
+    const curText = store.texts[draftKey] ?? ''
+    const curAtts = store.attachments[draftKey] ?? EMPTY_ATTACHMENTS
+    if (curText === '' && curAtts.length === 0) {
+      if (rawPrompt) store.setText(draftKey, rawPrompt)
+      if (rawAttachments.length > 0) store.setAttachments(draftKey, rawAttachments)
+    }
+  }, [draftKey])
+  const [pending, setPending] = useState<PendingSubmission>()
+  const pendingRef = useRef<PendingSubmission | undefined>(undefined)
+  pendingRef.current = pending
   const [pendingCancelling, setPendingCancelling] = useState(false)
   const pendingCancelRequestedRef = useRef(false)
   const [lastRateLimitedInput, setLastRateLimitedInput] = useState<Submission | null>(null)
@@ -1921,7 +1937,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const queueKey = ['anti-queue', sid]
   const history = useQuery({
     queryKey: key, queryFn: ({ signal }) => antiApi.runs(sid, signal),
-    refetchInterval: query => query.state.data?.some(active) || pending ? 2500 : false,
+    refetchInterval: query => {
+      if (pending) return 2500
+      return query.state.data?.some(active) ? 15_000 : false
+    },
     refetchIntervalInBackground: false,
   })
   const current = history.data?.find(active)
@@ -1961,11 +1980,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   })
   useEffect(() => {
     if (!pending) return
-    const matched = history.data?.find(run => run.operation === pending.operation)
+    const matched = history.data?.find(run => run.operation === pending.body.operation)
     if (!matched) return
     setPending(undefined)
     send.reset()
-    useDraftStore.getState().clearDraft(draftKey)
     if (pendingCancelRequestedRef.current) {
       pendingCancelRequestedRef.current = false
       setPendingCancelling(false)
@@ -1973,7 +1991,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         cancel.mutate({ rid: matched.id, force: false })
       }
     }
-  }, [draftKey, history.data, pending])
+  }, [history.data, pending])
   const send = useMutation({
     mutationFn: (body: Submission) => antiApi.submitRun(sid, body),
     onSuccess: run => {
@@ -1981,7 +1999,6 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       setRateLimitDismissed(false)
       cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
       setPending(undefined)
-      useDraftStore.getState().clearDraft(draftKey)
       if (pendingCancelRequestedRef.current) {
         pendingCancelRequestedRef.current = false
         setPendingCancelling(false)
@@ -1999,7 +2016,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       }
       // Only keep `pending` (uncertain delivery retry bar) for transport failures or gateway
       // timeouts where we cannot tell whether the backend accepted the request. Deterministic
-      // HTTP responses (4xx/500/503) release the composer immediately and show the real error.
+      // HTTP responses (4xx/500/503) release the composer immediately and restore the draft if empty.
       const isUncertainDelivery =
         !(error instanceof HttpError)
         || error.status === 0
@@ -2007,7 +2024,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         || error.status === 502
         || error.status === 504
       if (!isUncertainDelivery) {
+        const failedPending = pendingRef.current
         setPending(undefined)
+        if (failedPending?.fromDraft && failedPending.body.operation === variables.operation) {
+          restoreDraftIfEmpty(failedPending.rawPrompt, failedPending.rawAttachments)
+        }
         if (error instanceof HttpError && error.status !== 429) {
           toast.error(extractErrorMessage(error, '发送失败，请稍后重试'))
           send.reset()
@@ -2399,16 +2420,28 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   const fallbackProfile = isRateLimited ? pickBestFallbackProfile(profilesData, effectiveProfileId) : null
   const grants = session.grants ?? []
   const submit = () => {
+    const isRetryingPending = Boolean(pending && send.isError)
     const draftState = useDraftStore.getState()
     const currentPrompt = draftState.texts[draftKey] ?? ''
     const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
     const trimmedPrompt = currentPrompt.trim()
-    if (current || send.isPending || replyingQuestion || !history.isSuccess || (!trimmedPrompt && !currentAttachments.length)) return
-    if (isActiveQuestion) {
+    if (current || send.isPending || replyingQuestion || !history.isSuccess) return
+    if (!isRetryingPending && !trimmedPrompt && !currentAttachments.length) return
+    if (!isRetryingPending && isActiveQuestion) {
       void replyToQuestionFromComposer()
       return
     }
-    const body = pending ?? createSubmission(currentPrompt, currentAttachments)
+    const nextPending: PendingSubmission = isRetryingPending && pending
+      ? pending
+      : {
+          body: createSubmission(currentPrompt, currentAttachments),
+          rawPrompt: currentPrompt,
+          rawAttachments: currentAttachments,
+          fromDraft: true,
+        }
+    if (!isRetryingPending) {
+      useDraftStore.getState().clearDraftIfMatch(draftKey, currentPrompt, currentAttachments)
+    }
     pendingCancelRequestedRef.current = false
     setPendingCancelling(false)
     setRateLimitDismissed(false)
@@ -2416,29 +2449,62 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     cancel.reset()
     resetAcp.reset()
     followTail()
-    setPending(body)
-    send.mutate(body)
+    setPending(nextPending)
+    send.mutate(nextPending.body)
   }
   const buildQueuePayload = useCallback((rawPrompt: string, itemAttachments: PasteAttachment[]): AntiQueueEnqueueSubmission => {
     const { operation: _ignored, ...rest } = createSubmission(rawPrompt, itemAttachments)
     return rest
   }, [createSubmission])
+  const appendOptimisticQueueItem = useCallback((optimisticId: string, payload: AntiQueueEnqueueSubmission) => {
+    const optimisticItem: AntiQueuedPromptItem = {
+      id: optimisticId,
+      session_id: sid,
+      position: 0,
+      prompt: payload.prompt,
+      model: payload.model ?? null,
+      effort: payload.effort ?? null,
+      mode: payload.mode ?? 'accept-edits',
+      permission_mode: payload.permission_mode ?? 'auto-accept-edits',
+      references: payload.references ?? [],
+      attachments: payload.attachments ?? [],
+      created_at: new Date().toISOString(),
+    }
+    cache.setQueryData<AntiQueueState>(queueKey, old => {
+      const prevItems = Array.isArray(old?.items) ? old.items : []
+      return {
+        items: [...prevItems, { ...optimisticItem, position: prevItems.length }],
+        paused: old?.paused ?? false,
+        pause_reason: old?.pause_reason ?? null,
+      }
+    })
+  }, [cache, sid])
   const enqueue = useMutation({
     mutationFn: ({ payload }: {
       payload: AntiQueueEnqueueSubmission
       rawPrompt: string
       rawAttachments: PasteAttachment[]
+      optimisticId?: string
+      restoreOnError?: boolean
       silent?: boolean
     }) => antiApi.enqueuePrompt(sid, payload),
     onSuccess: (updated, vars) => {
       cache.setQueryData<AntiQueueState>(queueKey, updated)
-      useDraftStore.getState().clearDraftIfMatch(draftKey, vars.rawPrompt, vars.rawAttachments)
       void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
       if (!vars.silent) {
         toast.info('已加入待发队列，本轮完成后自动发送')
       }
     },
-    onError: error => {
+    onError: (error, vars) => {
+      if (vars.optimisticId) {
+        cache.setQueryData<AntiQueueState>(queueKey, old => {
+          if (!old || !Array.isArray(old.items)) return old
+          return { ...old, items: old.items.filter(item => item.id !== vars.optimisticId) }
+        })
+      }
+      if (vars.restoreOnError !== false) {
+        restoreDraftIfEmpty(vars.rawPrompt, vars.rawAttachments)
+      }
       toast.error(extractErrorMessage(error, '加入待发队列失败'))
       enqueue.reset()
     },
@@ -2535,8 +2601,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       rawAttachments: PasteAttachment[]
       successMessage?: string
     }) => antiApi.steerRun(sid, rid, body),
-    onSuccess: (updated, { rid, rawPrompt, rawAttachments, successMessage }) => {
-      useDraftStore.getState().clearDraftIfMatch(draftKey, rawPrompt, rawAttachments)
+    onSuccess: (updated, { rid, successMessage }) => {
       cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === updated.id ? updated : row))
       void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
       void cache.invalidateQueries({ queryKey: key })
@@ -2545,11 +2610,15 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     onError: (error, vars) => {
       if (error instanceof HttpError && error.status === 409) {
         if (vars.rawPrompt.trim() || vars.rawAttachments.length > 0) {
+          const payload = buildQueuePayload(vars.rawPrompt, vars.rawAttachments)
+          const optimisticId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          appendOptimisticQueueItem(optimisticId, payload)
           enqueue.mutate(
             {
-              payload: buildQueuePayload(vars.rawPrompt, vars.rawAttachments),
+              payload,
               rawPrompt: vars.rawPrompt,
               rawAttachments: vars.rawAttachments,
+              optimisticId,
               silent: true,
             },
             {
@@ -2562,6 +2631,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
           toast.info('当前任务暂无法实时插话，已加入待发队列')
         }
       } else {
+        restoreDraftIfEmpty(vars.rawPrompt, vars.rawAttachments)
         toast.error(extractErrorMessage(error, '插话纠偏失败'))
       }
       steer.reset()
@@ -2574,10 +2644,15 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
     const trimmed = currentPrompt.trim()
     if (!trimmed && !currentAttachments.length) return
+    const payload = buildQueuePayload(currentPrompt, currentAttachments)
+    const optimisticId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    useDraftStore.getState().clearDraftIfMatch(draftKey, currentPrompt, currentAttachments)
+    appendOptimisticQueueItem(optimisticId, payload)
     enqueue.mutate({
-      payload: buildQueuePayload(currentPrompt, currentAttachments),
+      payload,
       rawPrompt: currentPrompt,
       rawAttachments: currentAttachments,
+      optimisticId,
     })
   }
   const steerCurrentInput = () => {
@@ -2587,9 +2662,11 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
     const trimmed = currentPrompt.trim()
     if (!trimmed && !currentAttachments.length) return
+    const body = buildRunInputs(currentPrompt, currentAttachments)
+    useDraftStore.getState().clearDraftIfMatch(draftKey, currentPrompt, currentAttachments)
     steer.mutate({
       rid: current.id,
-      body: buildRunInputs(currentPrompt, currentAttachments),
+      body,
       rawPrompt: currentPrompt,
       rawAttachments: currentAttachments,
     })
@@ -2612,6 +2689,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     if (!trimmed && !rawAttachments.length) return
     const targetApprovalId = activeApproval.id
     const targetRunId = current?.id ?? null
+    useDraftStore.getState().clearDraftIfMatch(draftKey, rawPrompt, rawAttachments)
     setReplyingQuestion(true)
     try {
       let runStillActive = Boolean(targetRunId)
@@ -2626,6 +2704,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         }
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 409)) {
+          restoreDraftIfEmpty(rawPrompt, rawAttachments)
           return
         }
         // Re-check whether the run is still active after 409 (the turn may have already ended).
@@ -2646,10 +2725,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
             successMessage: '已跳过预设选项并发送自定义回答',
           })
         } else {
+          const payload = buildQueuePayload(rawPrompt, rawAttachments)
+          const optimisticId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          appendOptimisticQueueItem(optimisticId, payload)
           enqueue.mutate({
-            payload: buildQueuePayload(rawPrompt, rawAttachments),
+            payload,
             rawPrompt,
             rawAttachments,
+            optimisticId,
           })
         }
       } else {
@@ -2661,7 +2744,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         cancel.reset()
         resetAcp.reset()
         followTail()
-        setPending(body)
+        setPending({ body, rawPrompt, rawAttachments, fromDraft: true })
         send.mutate(body)
       }
     } finally {
@@ -2674,10 +2757,13 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     const currentPrompt = draftState.texts[draftKey] ?? ''
     const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
     if (stashCurrentDraft && (currentPrompt.trim() || currentAttachments.length > 0)) {
+      const payload = buildQueuePayload(currentPrompt, currentAttachments)
+      useDraftStore.getState().clearDraftIfMatch(draftKey, currentPrompt, currentAttachments)
       await enqueue.mutateAsync({
-        payload: buildQueuePayload(currentPrompt, currentAttachments),
+        payload,
         rawPrompt: currentPrompt,
         rawAttachments: currentAttachments,
+        restoreOnError: true,
         silent: true,
       })
     }
@@ -2745,9 +2831,10 @@ function Conversation({ session, headerActions, profileId, profilesData, support
   )
   const canRetryTurn = Boolean(!current && !pending && !send.isPending)
   const handleRetryTurn = useCallback((displayRun: Run) => {
+    const retryAttachments = toUserAttachments(displayRun.id, displayRun.attachments)
     const base = createSubmission(
       displayRun.prompt,
-      toUserAttachments(displayRun.id, displayRun.attachments),
+      retryAttachments,
     )
     const body: Submission = {
       ...base,
@@ -2762,9 +2849,16 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     cancel.reset()
     resetAcp.reset()
     followTail()
-    setPending(body)
+    setPending({ body, rawPrompt: displayRun.prompt, rawAttachments: retryAttachments, fromDraft: false })
     send.mutate(body)
   }, [cancel, createSubmission, followTail, resetAcp, send])
+  const showOptimisticPending = Boolean(
+    pending && !runs.some(run => run.operation === pending.body.operation),
+  )
+  const pendingOperation = showOptimisticPending ? pending?.body.operation : undefined
+  useLayoutEffect(() => {
+    if (pendingOperation) pinScrollToBottom()
+  }, [pendingOperation, pinScrollToBottom])
   const handleTurnApprovalRequested = useCallback((rid: string) => {
     void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
   }, [cache, sid])
@@ -2859,7 +2953,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
       </ChatUtilityDock>
       <ConversationCollapseControl />
       <div ref={transcript} tabIndex={-1} className={chatTranscriptClass} data-anti-chat-scroll data-chat-scope>
-        {!history.data?.length && !history.error && <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-sm text-ink-faint">
+        {!history.data?.length && !showOptimisticPending && !history.error && <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-sm text-ink-faint">
           <AntiIcon className="h-11 w-11 text-accent" />
           {history.isPending ? '正在加载 Agy 会话…' : '想让 Agy 为这个项目做什么？'}
         </div>}
@@ -2897,6 +2991,58 @@ function Conversation({ session, headerActions, profileId, profilesData, support
               />
             )
           })}
+          {showOptimisticPending && pending && (
+            <article
+              className="space-y-2"
+              key={`pending-${pending.body.operation}`}
+              data-anti-turn={runs.length}
+              data-anti-pending-turn="true"
+            >
+              {(pending.rawPrompt || pending.rawAttachments.length > 0) && (
+                <div className="flex justify-start">
+                  <div className="max-w-[80%] flex items-end gap-1.5">
+                    <div className="min-w-0 flex flex-col items-start gap-2">
+                      {pending.rawAttachments.length > 0 && <UserAttachments atts={pending.rawAttachments} />}
+                      {pending.rawPrompt && (
+                        <div
+                          data-chat-box
+                          className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`}
+                          style={messageFontStyle}
+                        >
+                          <UserPromptContent content={pending.rawPrompt} fontScalePercent={chatFontPercent(fontScale)} />
+                        </div>
+                      )}
+                    </div>
+                    <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
+                      {send.isError ? '发送状态未确认' : '发送中…'}
+                    </span>
+                  </div>
+                </div>
+              )}
+              {!send.isError && (
+                <div className="flex justify-start">
+                  <div className="max-w-full min-w-0 w-full flex flex-col items-start gap-1.5">
+                    <div
+                      data-chat-box
+                      className={clsx(
+                        'w-full min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
+                        bubbleTone('assistant').surfaceClass,
+                      )}
+                    >
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-accent">
+                        <AntiIcon className="h-3.5 w-3.5 shrink-0" />
+                        <span>Agy</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs text-ink-muted">
+                        <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
+                        <span>{pendingCancelling ? '正在取消本次发送…' : '正在提交并启动任务…'}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </article>
+          )}
         </div>
       </div>
       </ConversationCollapseProvider>
@@ -3006,7 +3152,14 @@ function Conversation({ session, headerActions, profileId, profilesData, support
           }}
           onCancelStopSubagents={() => setCancelSubagentConfirmOpen(false)}
           onRetryUncertain={submit}
-          onAbandonUncertain={() => { setPending(undefined); send.reset() }}
+          onAbandonUncertain={() => {
+            const abandoned = pendingRef.current
+            setPending(undefined)
+            send.reset()
+            if (abandoned?.fromDraft) {
+              restoreDraftIfEmpty(abandoned.rawPrompt, abandoned.rawAttachments)
+            }
+          }}
           onForceCancel={() => { if (current) cancel.mutate({ rid: current.id, force: true }) }}
           onForceResetAcp={() => resetAcp.mutate(true)}
           onDismissRecovery={() => setRecoveryDismissed(true)}

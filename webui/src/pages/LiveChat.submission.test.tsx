@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import LiveChat from './LiveChat'
 import { api } from '@/api/client'
+import { referenceAttachments } from '@/utils/desktop'
 import { applyEvent, useChatStore } from '@/stores/chatStore'
 import { useDraftStore } from '@/stores/draftStore'
 import { storageKeys } from '@/config/storageKeys'
@@ -19,6 +20,11 @@ vi.mock('@/api/client', () => ({ api: {
   sessions: vi.fn(), llms: vi.fn(), projects: vi.fn(), sessionRuntimes: vi.fn(), sessionRuntime: vi.fn(),
   scheduledChats: vi.fn(), createSession: vi.fn(), sessionRun: vi.fn(), abortSession: vi.fn(),
 } }))
+vi.mock('@/utils/desktop', () => ({
+  isTauriDesktop: () => false,
+  selectDirectory: vi.fn(),
+  referenceAttachments: vi.fn(),
+}))
 vi.mock('@/hooks/useHubEvent', () => ({ useHubEvent: vi.fn() }))
 vi.mock('@/components/PageShell', () => ({ PageShell: ({ children }: { children: ReactNode }) => <div>{children}</div> }))
 vi.mock('@/components/SessionRail', () => ({ SessionRail: ({ onCreate }: { onCreate: () => void }) => <button data-create onClick={onCreate}>Create</button> }))
@@ -27,13 +33,23 @@ vi.mock('@/components/LiveChatTranscript', () => ({ LiveChatTranscript: forwardR
 vi.mock('@/components/LiveChatComposer', () => ({
   LiveChatComposer: ({ draftKey, onSubmit, onStop, stopActive, stopDisabled, onSlashCommand }: {
     draftKey: string
-    onSubmit: (draft: { draftKey: string; text: string; attachments: [] }) => void
+    onSubmit: (draft: { draftKey: string; text: string; attachments: any[] }) => void
     onStop?: () => void
     stopActive?: boolean
     stopDisabled?: boolean
     onSlashCommand: (command: '/new', draft: { draftKey: string; text: string; attachments: [] }) => void
   }) => <>
-    <button data-submit onClick={() => onSubmit({ draftKey, text: 'hello', attachments: [] })}>Send</button>
+    <button
+      data-submit
+      onClick={() => {
+        const state = useDraftStore.getState()
+        onSubmit({
+          draftKey,
+          text: state.texts[draftKey] ?? 'hello',
+          attachments: state.attachments[draftKey] ?? [],
+        })
+      }}
+    >Send</button>
     <button data-stop data-active={String(Boolean(stopActive))} disabled={Boolean(stopDisabled)} onClick={onStop}>Stop</button>
     <button data-slash onClick={() => onSlashCommand('/new', { draftKey, text: '/new', attachments: [] })}>New</button>
   </>,
@@ -204,6 +220,33 @@ describe('LiveChat draft submissions', () => {
     await act(async () => resolveRun({} as Awaited<ReturnType<typeof api.sessionRun>>))
     act(() => useChatStore.setState({ streaming: true }))
     expect(host.querySelector('[data-stop]')?.getAttribute('data-active')).toBe('true')
+  })
+
+  it('optimistically clears input and stages bubble before local_ref re-stat completes, rolling back on failure', async () => {
+    let rejectRef!: (error: Error) => void
+    vi.mocked(referenceAttachments).mockImplementation(() => new Promise((_, fail) => { rejectRef = fail }))
+    const localAtt = { file_id: 'f-1', path: 'D:/demo/report.pdf', name: 'report.pdf', size: 120, mime: 'application/pdf', url: '', source: 'local_ref' as const }
+    await mount()
+    act(() => {
+      useDraftStore.getState().setText('liveChat:old', '看看附件')
+      useDraftStore.getState().setAttachments('liveChat:old', [localAtt])
+    })
+
+    await click('[data-submit]')
+
+    // Immediately cleared, staged optimistically, and stop activated even before referenceAttachments resolves
+    expect(useDraftStore.getState().texts['liveChat:old'] ?? '').toBe('')
+    expect(useDraftStore.getState().attachments['liveChat:old'] ?? []).toEqual([])
+    expect(useChatStore.getState().msgs.some((m) => m.pendingWebui && m.content.includes('看看附件'))).toBe(true)
+    expect(host.querySelector('[data-stop]')?.getAttribute('data-active')).toBe('true')
+    expect(api.sessionRun).not.toHaveBeenCalled()
+
+    // Failing referenceAttachments cleanly rolls back optimistic bubble, restores draft, and releases stop
+    await act(async () => rejectRef(new Error('文件不存在')))
+    expect(useChatStore.getState().msgs.some((m) => m.pendingWebui)).toBe(false)
+    expect(useDraftStore.getState().texts['liveChat:old']).toBe('看看附件')
+    expect(useDraftStore.getState().attachments['liveChat:old']).toHaveLength(1)
+    expect(host.querySelector('[data-stop]')?.getAttribute('data-active')).toBe('false')
   })
 
 })

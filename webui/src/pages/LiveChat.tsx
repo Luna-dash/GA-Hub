@@ -351,121 +351,148 @@ export default function LiveChat() {
     const sourceAtts = draft.attachments
     const transaction = useDraftStore.getState().beginSubmission(sourceKey, sourceText, sourceAtts)
     if (!transaction) return
+    const initialSid = session?.id
+    let preStagedId: string | null = null
+    if (initialSid) {
+      // Optimistically show the user message and pin to bottom on the exact submit tick,
+      // before any local file re-stat or model-repair HTTP calls run.
+      preStagedId = stageWebui(t, sourceAtts)
+      useDraftStore.getState().bindSubmissionStage(transaction.id, preStagedId)
+      transcriptRef.current?.pinToBottom()
+      markSessionUsed(queryClient, initialSid)
+      setSubmittingSid(initialSid)
+    }
     void (async () => {
-      // Re-stat local references; never read/copy their contents on send.
-      const localPaths = sourceAtts.filter((a) => a.source === 'local_ref').map((a) => a.path)
-      if (localPaths.length) await referenceAttachments(localPaths)
-      let sid = session?.id
-      if (!sid) {
-        creatingSessionRef.current = true
-        setCreatingSession(true)
-        const switchSeq = ++sessionSwitchSeqRef.current
-        const canSelect = captureSelection()
-        try {
-          const resolvedDefaultKey = defaultLlmKey ?? defaultSessionLlmKey(
-            (await queryClient.fetchQuery({ queryKey: queryKeys.llms, queryFn: api.llms })).llms,
-          )
-          if (!resolvedDefaultKey) throw new Error('当前没有可用模型，请先配置模型')
-          const created = await api.createSession({ title: '', llm_key: resolvedDefaultKey })
-          if (!canSelect() || sessionSwitchSeqRef.current !== switchSeq || sessionIdRef.current) {
+      let sid = initialSid
+      let stageId = preStagedId
+      let enteredRunTry = false
+      try {
+        // Re-stat local references; never read/copy their contents on send.
+        const localPaths = sourceAtts.filter((a) => a.source === 'local_ref').map((a) => a.path)
+        if (localPaths.length) await referenceAttachments(localPaths)
+        if (!sid) {
+          creatingSessionRef.current = true
+          setCreatingSession(true)
+          const switchSeq = ++sessionSwitchSeqRef.current
+          const canSelect = captureSelection()
+          try {
+            const resolvedDefaultKey = defaultLlmKey ?? defaultSessionLlmKey(
+              (await queryClient.fetchQuery({ queryKey: queryKeys.llms, queryFn: api.llms })).llms,
+            )
+            if (!resolvedDefaultKey) throw new Error('当前没有可用模型，请先配置模型')
+            const created = await api.createSession({ title: '', llm_key: resolvedDefaultKey })
+            if (!canSelect() || sessionSwitchSeqRef.current !== switchSeq || sessionIdRef.current) {
+              useDraftStore.getState().failSubmission(transaction.id)
+              return
+            }
+            sid = created.id
+            useDraftStore.getState().moveSubmission(transaction.id, `liveChat:${created.id}`)
+            queryClient.setQueryData<SessionListData>(queryKeys.sessions, (cached) => upsertSessionInList(cached, created))
+            sessionIdRef.current = created.id
+            setSelectedSessionId(created.id)
+            setSessionError('')
+            localStorage.setItem(storageKeys.currentSessionId, created.id)
+            nav(sessionChatHref(created.id), { replace: true })
+            startChat(created.id)
+          } finally {
+            creatingSessionRef.current = false
+            setCreatingSession(false)
+          }
+        } else if (sessionIdRef.current !== sid) {
+          if (stageId) rollbackWebui(stageId)
+          useDraftStore.getState().failSubmission(transaction.id)
+          return
+        } else if (sessionLlmNeedsRepair && selectedLlmKey) {
+          const changeSeq = ++llmChangeSeqRef.current
+          setLlmSaving(true)
+          try {
+            const repaired = await api.updateSessionModel(sid, selectedLlmKey)
+            queryClient.setQueryData<SessionListData>(queryKeys.sessions, (cached) => upsertSessionInList(cached, repaired))
+            llmRepairAttemptedRef.current.delete(sid)
+            setLlmRepairFailedSid((prev) => (prev === sid ? null : prev))
+          } catch (e: any) {
+            if (stageId) rollbackWebui(stageId)
+            useDraftStore.getState().failSubmission(transaction.id)
+            if (sessionIdRef.current === sid) {
+              pushSystem(`_保存会话模型失败:${errorMessageFromError(e)}_`, noticeKeys.llmSwitchFail)
+            }
+            return
+          } finally {
+            if (llmChangeSeqRef.current === changeSeq) setLlmSaving(false)
+          }
+          if (sessionIdRef.current !== sid) {
+            if (stageId) rollbackWebui(stageId)
             useDraftStore.getState().failSubmission(transaction.id)
             return
           }
-          sid = created.id
-          useDraftStore.getState().moveSubmission(transaction.id, `liveChat:${created.id}`)
-          queryClient.setQueryData<SessionListData>(queryKeys.sessions, (cached) => upsertSessionInList(cached, created))
-          sessionIdRef.current = created.id
-          setSelectedSessionId(created.id)
-          setSessionError('')
-          localStorage.setItem(storageKeys.currentSessionId, created.id)
-          nav(sessionChatHref(created.id), { replace: true })
-          startChat(created.id)
-        } finally {
-          creatingSessionRef.current = false
-          setCreatingSession(false)
         }
-      } else if (sessionIdRef.current !== sid) {
-        useDraftStore.getState().failSubmission(transaction.id)
-        return
-      } else if (sessionLlmNeedsRepair && selectedLlmKey) {
-        const changeSeq = ++llmChangeSeqRef.current
-        setLlmSaving(true)
-        try {
-          const repaired = await api.updateSessionModel(sid, selectedLlmKey)
-          queryClient.setQueryData<SessionListData>(queryKeys.sessions, (cached) => upsertSessionInList(cached, repaired))
-          llmRepairAttemptedRef.current.delete(sid)
-          setLlmRepairFailedSid((prev) => (prev === sid ? null : prev))
-        } catch (e: any) {
-          useDraftStore.getState().failSubmission(transaction.id)
-          if (sessionIdRef.current === sid) {
-            pushSystem(`_保存会话模型失败:${errorMessageFromError(e)}_`, noticeKeys.llmSwitchFail)
-          }
-          return
-        } finally {
-          if (llmChangeSeqRef.current === changeSeq) setLlmSaving(false)
-        }
-        if (sessionIdRef.current !== sid) {
-          useDraftStore.getState().failSubmission(transaction.id)
-          return
-        }
-      }
 
-      const promptText = buildSessionPromptText(t, sourceAtts)
-      const stageId = stageWebui(t, sourceAtts)
-      useDraftStore.getState().bindSubmissionStage(transaction.id, stageId)
-      transcriptRef.current?.pinToBottom()
-      // Lift the row the moment the user sends. A cold-start submit holds its
-      // HTTP response until the runtime is admitted, so waiting for the
-      // response left the rail showing the old order for seconds.
-      markSessionUsed(queryClient, sid)
-      setSubmittingSid(sid)
-      try {
-        await api.sessionRun(sid, promptText, [], sourceAtts.map(({ path, name, source, size }) => ({ path, name, source, size })))
-        useDraftStore.getState().finishSubmission(transaction.id)
-        if (sessionIdRef.current === sid) void refreshRuntime(sid).catch(() => undefined)
-      } catch (e: any) {
-        if (!useDraftStore.getState().submissions[transaction.id]) return // WS receipt outranks a lost HTTP response.
-        const conflict = capacityConflictFromError(e)
-        const definiteFailure = !!conflict || startAbortedFromError(e)
-          || (typeof e?.status === 'number' && e.status >= 400 && e.status < 500)
-        const restored = useDraftStore.getState().failSubmission(transaction.id, !definiteFailure)
-        if (definiteFailure) rollbackWebui(stageId)
-        if (sessionIdRef.current !== sid) return
-        if (!definiteFailure) {
-          pushSystem(`_发送状态未确认：${errorMessageFromError(e)}。请先核对对话，避免重复发送；内容已保留，可在输入栏恢复。_`, noticeKeys.sendBlocked)
-          refreshRuntime(sid)
-          return
+        const promptText = buildSessionPromptText(t, sourceAtts)
+        if (!stageId) {
+          stageId = stageWebui(t, sourceAtts)
+          useDraftStore.getState().bindSubmissionStage(transaction.id, stageId)
+          transcriptRef.current?.pinToBottom()
+          // Lift the row the moment the user sends. A cold-start submit holds its
+          // HTTP response until the runtime is admitted, so waiting for the
+          // response left the rail showing the old order for seconds.
+          markSessionUsed(queryClient, sid)
+          setSubmittingSid(sid)
         }
-        const recoveryHint = restored ? '草稿已恢复，可直接重试。' : '内容已保留，可在输入栏恢复；新草稿未被覆盖。'
-        if (startAbortedFromError(e)) {
-          // The user pressed stop while the runtime was still cold-starting:
-          // nothing was sent, so this is a stop, not a send failure.
-          pushSystem(`_本次运行在启动完成前已停止，消息未发出。${recoveryHint}_`, noticeKeys.sendBlocked)
-        } else if (conflict) {
-          if (conflict.reason === 'session_active') {
-            pushSystem(`_当前会话仍有任务运行中（或正在停止中），请等待结束后重试。${recoveryHint}_`, noticeKeys.sendBlocked)
-          } else {
-            const usage = conflict.activeCount != null && conflict.capacity != null
-              ? `（${conflict.activeCount}/${conflict.capacity}）`
-              : ''
-            pushSystem(`_会话运行容量已满${usage}，请先在左侧会话栏选择一个运行中的会话并停止任务。${recoveryHint}_`, noticeKeys.sendBlocked)
+        enteredRunTry = true
+        try {
+          await api.sessionRun(sid, promptText, [], sourceAtts.map(({ path, name, source, size }) => ({ path, name, source, size })))
+          useDraftStore.getState().finishSubmission(transaction.id)
+          if (sessionIdRef.current === sid) void refreshRuntime(sid).catch(() => undefined)
+        } catch (e: any) {
+          if (!useDraftStore.getState().submissions[transaction.id]) return // WS receipt outranks a lost HTTP response.
+          const conflict = capacityConflictFromError(e)
+          const definiteFailure = !!conflict || startAbortedFromError(e)
+            || (typeof e?.status === 'number' && e.status >= 400 && e.status < 500)
+          const restored = useDraftStore.getState().failSubmission(transaction.id, !definiteFailure)
+          if (definiteFailure) rollbackWebui(stageId)
+          if (sessionIdRef.current !== sid) return
+          if (!definiteFailure) {
+            pushSystem(`_发送状态未确认：${errorMessageFromError(e)}。请先核对对话，避免重复发送；内容已保留，可在输入栏恢复。_`, noticeKeys.sendBlocked)
+            refreshRuntime(sid)
+            return
           }
-        } else {
-          pushSystem(`_发送失败：${errorMessageFromError(e)}。${recoveryHint}_`, noticeKeys.sendBlocked)
+          const recoveryHint = restored ? '草稿已恢复，可直接重试。' : '内容已保留，可在输入栏恢复；新草稿未被覆盖。'
+          if (startAbortedFromError(e)) {
+            // The user pressed stop while the runtime was still cold-starting:
+            // nothing was sent, so this is a stop, not a send failure.
+            pushSystem(`_本次运行在启动完成前已停止，消息未发出。${recoveryHint}_`, noticeKeys.sendBlocked)
+          } else if (conflict) {
+            if (conflict.reason === 'session_active') {
+              pushSystem(`_当前会话仍有任务运行中（或正在停止中），请等待结束后重试。${recoveryHint}_`, noticeKeys.sendBlocked)
+            } else {
+              const usage = conflict.activeCount != null && conflict.capacity != null
+                ? `（${conflict.activeCount}/${conflict.capacity}）`
+                : ''
+              pushSystem(`_会话运行容量已满${usage}，请先在左侧会话栏选择一个运行中的会话并停止任务。${recoveryHint}_`, noticeKeys.sendBlocked)
+            }
+          } else {
+            pushSystem(`_发送失败：${errorMessageFromError(e)}。${recoveryHint}_`, noticeKeys.sendBlocked)
+          }
+        } finally {
+          setSubmittingSid((currentSid) => (currentSid === sid ? null : currentSid))
+          // The optimistic bump above is only a guess: the sidecar stamps its own
+          // `updated_at` on submit, and a refused submit never stamps at all.
+          // Revalidate so the rail converges on the sidecar's order either way.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+        }
+      } catch (e: any) {
+        if (stageId) rollbackWebui(stageId)
+        useDraftStore.getState().failSubmission(transaction.id)
+        if (draftKeyRef.current === sourceKey) {
+          const prefix = initialSid ? '发送失败' : '创建会话失败'
+          pushSystem(`_${prefix}：${errorMessageFromError(e)}。内容已保留，新草稿未被覆盖。_`, initialSid ? noticeKeys.sendBlocked : noticeKeys.sessionCreateFail)
         }
       } finally {
-        setSubmittingSid((currentSid) => (currentSid === sid ? null : currentSid))
-        // The optimistic bump above is only a guess: the sidecar stamps its own
-        // `updated_at` on submit, and a refused submit never stamps at all.
-        // Revalidate so the rail converges on the sidecar's order either way.
-        void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+        if (!enteredRunTry && sid) {
+          setSubmittingSid((currentSid) => (currentSid === sid ? null : currentSid))
+        }
       }
-    })().catch((e: any) => {
-      useDraftStore.getState().failSubmission(transaction.id)
-      if (draftKeyRef.current === sourceKey) {
-        pushSystem(`_创建会话失败：${errorMessageFromError(e)}。内容已保留，新草稿未被覆盖。_`, noticeKeys.sessionCreateFail)
-      }
-    })
+    })()
   }
 
   const openSchedule = () => {

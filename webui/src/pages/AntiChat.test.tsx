@@ -5627,3 +5627,174 @@ it('keeps right utility rail spanning the full conversation column beside approv
     cache.clear()
   }
 })
+
+it('immediately clears input and renders optimistic turn/queue items on submit & enqueue, rolling back cleanly on failure', async () => {
+  localStorage.clear()
+  const session = {
+    id: 's-opt-send',
+    project: 'demo',
+    title: 'Optimistic Send',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-01T10:00:00Z',
+    active_run_id: null,
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits' as const,
+    permission_mode: 'auto-accept-edits' as const,
+    engine: 'anti' as const,
+  }
+  let resolveSubmit!: (val: unknown) => void
+  let rejectSecondSubmit!: (val: unknown) => void
+  let resolveQueue!: (val: unknown) => void
+  let submitCount = 0
+  let runsList: Array<Record<string, unknown>> = []
+  let queueItems: Array<Record<string, unknown>> = []
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated', supports_steering: true })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-opt-send/runs' && method === 'GET') return reply(runsList)
+    if (path === '/api/anti/sessions/s-opt-send/runs' && method === 'POST') {
+      submitCount += 1
+      const body = JSON.parse(String(init?.body ?? '{}')) as { operation: string; prompt: string }
+      if (submitCount === 1) {
+        return await new Promise((resolve) => {
+          resolveSubmit = () => {
+            const created = {
+              id: 'r-opt-1',
+              session_id: 's-opt-1',
+              operation: body.operation,
+              prompt: body.prompt,
+              status: 'running',
+              mode: 'accept-edits',
+              permission_mode: 'auto-accept-edits',
+              started_at: '2026-12-01T10:00:00Z',
+            }
+            runsList = [created]
+            resolve(reply(created))
+          }
+        })
+      }
+      return await new Promise((resolve) => {
+        rejectSecondSubmit = () => resolve(reply({ detail: '后端拒绝提交' }, 500))
+      })
+    }
+    if (path === '/api/anti/sessions/s-opt-send/runs/r-opt-1') return reply(runsList[0] ?? {})
+    if (path.endsWith('/events')) return reply([])
+    if (path === '/api/anti/sessions/s-opt-send/queue' && method === 'GET') {
+      return reply({ items: queueItems, paused: false, pause_reason: null })
+    }
+    if (path === '/api/anti/sessions/s-opt-send/queue' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { prompt: string }
+      return await new Promise((resolve) => {
+        resolveQueue = () => {
+          queueItems = [{
+            id: 'q-opt-1',
+            session_id: 's-opt-send',
+            position: 0,
+            prompt: body.prompt,
+            mode: 'accept-edits',
+            permission_mode: 'auto-accept-edits',
+            created_at: '2026-12-01T10:01:00Z',
+          }]
+          resolve(reply({ items: queueItems, paused: false, pause_reason: null }))
+        }
+      })
+    }
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('textarea')).not.toBeNull()
+    })
+
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '帮我检查构建脚本')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+
+    // 1. Before POST /runs resolves: input box is cleared immediately & optimistic turn renders in transcript
+    expect(textarea.value).toBe('')
+    expect(textarea.readOnly).toBe(false)
+    const pendingTurn = host.querySelector('[data-anti-pending-turn="true"]')
+    expect(pendingTurn).not.toBeNull()
+    expect(pendingTurn?.textContent).toContain('帮我检查构建脚本')
+    expect(pendingTurn?.textContent).toContain('发送中…')
+
+    // User can already type a follow-up draft while POST /runs is still in flight; onSuccess must NOT clobber it
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '顺便跑一下测试')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => { resolveSubmit(undefined) })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-pending-turn="true"]')).toBeNull()
+      expect(host.querySelector('[data-anti-turn="0"]')?.textContent).toContain('帮我检查构建脚本')
+    })
+    expect(textarea.value).toBe('顺便跑一下测试')
+
+    // 2. Enqueue while running: immediately clears input & shows optimistic queue item before POST /queue resolves
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(textarea.value).toBe('')
+    expect(host.querySelector('[data-anti-queued-dock]')?.textContent).toContain('顺便跑一下测试')
+    await act(async () => { resolveQueue(undefined) })
+    await flush()
+    expect(host.querySelector('[data-anti-queued-item="q-opt-1"]')).not.toBeNull()
+
+    // 3. Deterministic submit error (500): removes optimistic turn and restores draft into empty composer
+    runsList = [{ ...runsList[0], status: 'success', answer: 'ok' }]
+    await act(async () => { await cache.invalidateQueries({ queryKey: ['anti-runs', 's-opt-send'] }) })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('button[aria-label="发送"]')).not.toBeNull()
+    })
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '会失败的消息')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(textarea.value).toBe('')
+    expect(host.querySelector('[data-anti-pending-turn="true"]')?.textContent).toContain('会失败的消息')
+    await act(async () => { rejectSecondSubmit(undefined) })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-pending-turn="true"]')).toBeNull()
+      expect(textarea.value).toBe('会失败的消息')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+  }
+})
