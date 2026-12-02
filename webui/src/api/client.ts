@@ -24,11 +24,13 @@ import type {
   ConversationImportResponse,
   ConversationListResponse,
   ConversationSource,
+  ConversationSummaryDetail,
   ConversationUpdateResponse,
   LLMInfo,
   MemoryTextResponse,
   MemoryWriteRequest,
   MemoryWriteResponse,
+  MessageProcessResponse,
   MyKeyBackupListResponse,
   MyKeyData,
   MyKeyMutation,
@@ -73,12 +75,24 @@ import { getRuntimeConfig, resolveApiUrl } from '@/runtime/runtimeConfig'
 export { ChatSocket } from '@/runtime/chatSocket'
 
 export interface SessionMessagePageOptions {
-  view?: 'desktop'
+  view?: 'desktop' | 'summary'
   before?: number
+  start?: number
   limit?: number
   maxChars?: number
   /** Real human↔assistant turns per page (takes precedence over limit). */
   turns?: number
+  includeOutline?: boolean
+  signal?: AbortSignal
+}
+
+export interface ConversationSummaryPageOptions {
+  mode?: 'round' | 'flat'
+  start?: number
+  before?: number
+  limit?: number
+  turns?: number
+  includeOutline?: boolean
   signal?: AbortSignal
 }
 
@@ -365,6 +379,30 @@ export const api = {
       'GET', `/api/conversations?${sp}`)
   },
   conversation: (id: string) => http<Conversation>('GET', `/api/conversations/${encodeURIComponent(id)}`),
+  conversationSummary: (id: string, options: ConversationSummaryPageOptions = {}) => {
+    const query = new URLSearchParams()
+    if (options.mode !== undefined) query.set('mode', options.mode)
+    if (options.start !== undefined) query.set('start', String(options.start))
+    if (options.before !== undefined) query.set('before', String(options.before))
+    if (options.limit !== undefined) query.set('limit', String(options.limit))
+    if (options.turns !== undefined) query.set('turns', String(options.turns))
+    if (options.includeOutline !== undefined) query.set('include_outline', String(options.includeOutline))
+    return http<ConversationSummaryDetail>(
+      'GET',
+      `/api/conversations/${encodeURIComponent(id)}/summary`,
+      undefined,
+      { signal: options.signal, query },
+    )
+  },
+  conversationProcess: (id: string, ordinal: number, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ ordinal: String(ordinal) })
+    return http<MessageProcessResponse>(
+      'GET',
+      `/api/conversations/${encodeURIComponent(id)}/process`,
+      undefined,
+      { signal, query },
+    )
+  },
   updateConversation: (id: string, title: string) =>
     http<ConversationUpdateResponse>('PATCH', `/api/conversations/${encodeURIComponent(id)}`, { title }),
   deleteConversation: (id: string) =>
@@ -552,9 +590,11 @@ export const api = {
     const query = new URLSearchParams()
     if (options.view !== undefined) query.set('view', options.view)
     if (options.before !== undefined) query.set('before', String(options.before))
+    if (options.start !== undefined) query.set('start', String(options.start))
     if (options.limit !== undefined) query.set('limit', String(options.limit))
     if (options.maxChars !== undefined) query.set('max_chars', String(options.maxChars))
     if (options.turns !== undefined) query.set('turns', String(options.turns))
+    if (options.includeOutline !== undefined) query.set('include_outline', String(options.includeOutline))
     return http<SessionMessagesResponse>(
       'GET',
       `/api/sessions/${encodeURIComponent(id)}/messages`,
@@ -562,6 +602,13 @@ export const api = {
       { signal: options.signal, query },
     )
   },
+  getSessionMessageProcess: (id: string, ordinal: number, signal?: AbortSignal) =>
+    http<MessageProcessResponse>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(id)}/messages/${ordinal}/process`,
+      undefined,
+      { signal },
+    ),
   sessionBtw: (id: string, text: string) =>
     http<BtwResp>('POST', `/api/sessions/${encodeURIComponent(id)}/btw`, { text }),
   rewindSession: (id: string, req: { sid?: string; n?: number }) =>
@@ -673,6 +720,8 @@ export type AgyAcpConfig = ApiComponents['schemas']['AgyAcpConfigResp']
 export type AgyAcpDiscoverResponse = ApiComponents['schemas']['AgyAcpDiscoverResp']
 export type AntiSession = ApiComponents['schemas']['AntiSessionResp']
 export type AntiRun = ApiComponents['schemas']['AntiRunResp']
+export type AntiRunOutlineItem = ApiComponents['schemas']['AntiRunOutlineItem']
+export type AntiRunsWindow = ApiComponents['schemas']['AntiRunsWindowResp']
 export type AntiApprovalPrompt = ApiComponents['schemas']['AntiApprovalPrompt']
 export type AntiStep = ApiComponents['schemas']['AntiStep']
 export type AntiModels = ApiComponents['schemas']['AntiModelList']
@@ -928,6 +977,22 @@ export const antiApi = {
     antiHttp<void>('DELETE', `/api/anti/sessions/${id}`),
   runs: (sessionId: string, signal?: AbortSignal) =>
     antiHttp<AntiRun[]>('GET', `/api/anti/sessions/${sessionId}/runs`, undefined, { signal }),
+  runsWindow: (
+    sessionId: string,
+    options: { before?: number; start?: number; limit?: number; includeOutline?: boolean; signal?: AbortSignal } = {},
+  ) => {
+    const query = new URLSearchParams()
+    if (options.before !== undefined) query.set('before', String(options.before))
+    if (options.start !== undefined) query.set('start', String(options.start))
+    if (options.limit !== undefined) query.set('limit', String(options.limit))
+    if (options.includeOutline !== undefined) query.set('include_outline', String(options.includeOutline))
+    return antiHttp<AntiRunsWindow>(
+      'GET',
+      `/api/anti/sessions/${sessionId}/runs/window`,
+      undefined,
+      { signal: options.signal, query },
+    )
+  },
   run: (sessionId: string, runId: string, signal?: AbortSignal) =>
     antiHttp<AntiRun>('GET', `/api/anti/sessions/${sessionId}/runs/${runId}`, undefined, { signal }),
   runEvents: <T = unknown[]>(sessionId: string, runId: string, signal?: AbortSignal) =>

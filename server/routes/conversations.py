@@ -31,6 +31,7 @@ from ..schemas import (
     ConversationUpdate,
     ConversationListResp,
     ConversationDetailResp,
+    ConversationSummaryDetailResp,
     ConversationMutationResp,
     ConversationUpdateResp,
     ConversationRestoreReq,
@@ -38,6 +39,7 @@ from ..schemas import (
     ConversationImportResp,
     ArchiveZipListResp,
     ArchiveZipEntryListResp,
+    MessageProcessResp,
 )
 from ..services.archive_import import (
     ArchiveNotImportableError,
@@ -52,6 +54,8 @@ from ..services.archive_messages import (
     invalidate_archive_catalogue,
     list_archive_sessions,
     peek_archive_counts,
+    read_archive_message_process,
+    read_archive_messages,
     read_ui_messages,
     read_archive_counts,
     record_archive_counts,
@@ -340,6 +344,75 @@ async def get_conversation(cid: str, request: Request = None):  # type: ignore[a
         "bound_session_id": bound_id,
         "source": source,
     }
+
+
+@router.get("/api/conversations/{cid}/summary", response_model=ConversationSummaryDetailResp)
+async def get_conversation_summary(
+    cid: str,
+    mode: str = Query(default="round", pattern="^(round|flat)$"),
+    start: int | None = Query(default=None, ge=0),
+    before: int | None = Query(default=None, ge=0),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    turns: int | None = Query(default=None, ge=1, le=200),
+    include_outline: bool = Query(default=False),
+    request: Request = None,  # type: ignore[assignment]
+):
+    store = _metadata_for(request)
+    s = await asyncio.to_thread(archive_session_by_id, cid)
+    if s is None:
+        raise HTTPException(404, "conversation not found")
+    path = s[0]
+    try:
+        projection = await asyncio.to_thread(
+            read_archive_messages,
+            path,
+            start=start,
+            before=before,
+            limit=limit if mode == "round" else (limit or 40),
+            turns=turns if turns is not None else (50 if mode == "round" and limit is None else None),
+            include_outline=include_outline,
+            summary=(mode == "round"),
+            desktop=(mode == "flat"),
+        )
+    except HistoryUnavailableError as exc:
+        raise HTTPException(409, "历史消息暂时不可用，请稍后重试。") from exc
+    title = await asyncio.to_thread(store.title_for_archive, path)
+    token = _scoped_metadata.set(store)
+    try:
+        bound_id = await asyncio.to_thread(_bound_session_id, path)
+        source = await asyncio.to_thread(_conversation_source, path)
+    finally:
+        _scoped_metadata.reset(token)
+    return {
+        "id": cid,
+        "title": title,
+        "bound_session_id": bound_id,
+        "source": source,
+        "revision": projection.get("revision"),
+        "items": projection.get("items") or [],
+        "total": projection.get("total") or 0,
+        "has_more": bool(projection.get("has_more")),
+        "next_before": projection.get("next_before"),
+        "next_after": projection.get("next_after"),
+        "outline": projection.get("outline"),
+    }
+
+
+@router.get("/api/conversations/{cid}/process", response_model=MessageProcessResp)
+async def get_conversation_process(
+    cid: str,
+    ordinal: int = Query(ge=0),
+):
+    s = await asyncio.to_thread(archive_session_by_id, cid)
+    if s is None:
+        raise HTTPException(404, "conversation not found")
+    try:
+        detail = await asyncio.to_thread(read_archive_message_process, s[0], ordinal)
+    except HistoryUnavailableError as exc:
+        raise HTTPException(409, "历史消息暂时不可用，请稍后重试。") from exc
+    if detail is None:
+        raise HTTPException(404, "process record not found")
+    return MessageProcessResp(**detail)
 
 
 @router.patch(

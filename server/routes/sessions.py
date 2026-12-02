@@ -53,9 +53,14 @@ from ..schemas import (
     SessionRuntimeResp,
     SessionRuntimePayload,
     SessionMessagesResp,
+    MessageProcessResp,
 )
 from ..services.attachment_refs import validate_attachments
-from ..services.archive_messages import HistoryUnavailableError, read_archive_messages
+from ..services.archive_messages import (
+    HistoryUnavailableError,
+    read_archive_message_process,
+    read_archive_messages,
+)
 from ..services.event_bus import Event, bus
 from ..services.event_cursor import parse_event_cursor, subscribe_with_cursor
 from ..services.llm_registry import (
@@ -291,15 +296,17 @@ async def get_session_messages(
     lifecycle: SessionDomain,
     session_id: str,
     request: Request,
-    view: str = Query(default="full", pattern="^(full|compact|desktop)$"),
+    view: str = Query(default="full", pattern="^(full|compact|desktop|summary)$"),
     before: int | None = Query(default=None, ge=0),
+    start: int | None = Query(default=None, ge=0),
     limit: int | None = Query(default=None, ge=1, le=200),
     max_chars: int | None = Query(default=None, ge=10_000, le=8_000_000),
     turns: int | None = Query(default=None, ge=1, le=500),
+    include_outline: bool = Query(default=False),
 ) -> SessionMessagesResp:
     row = await asyncio.to_thread(_session, lifecycle, session_id)
     archive_path = row.get("archive_path")
-    validator_args = (session_id, archive_path, (before, limit, max_chars, turns))
+    validator_args = (session_id, archive_path, (before, start, limit, max_chars, turns, include_outline))
     etag = None
     if view == "compact":
         etag = await asyncio.to_thread(_compact_history_etag, *validator_args)
@@ -310,10 +317,16 @@ async def get_session_messages(
             read_archive_messages,
             row.get("archive_path"),
             before=before,
+            start=start,
             limit=limit,
             max_chars=max_chars,
             turns=turns,
-            **({"desktop": True} if view == "desktop" else {}),
+            include_outline=include_outline,
+            **(
+                {"summary": True}
+                if view == "summary"
+                else ({"desktop": True} if view == "desktop" else {})
+            ),
         )
     except HistoryUnavailableError:
         log.warning(
@@ -326,8 +339,16 @@ async def get_session_messages(
             "历史消息暂时不可用，请稍后重试。",
         )
     page = SessionMessagesResp(session_id=session_id, **projection)
+    data = page.model_dump(mode="json")
+    if page.next_after is None:
+        data.pop("next_after", None)
+    if page.outline is None:
+        data.pop("outline", None)
+    if view != "summary":
+        for item in data["items"]:
+            for key in ("summary_mode", "final_ask_user", "stopped", "process_turns", "process_turn_count"):
+                item.pop(key, None)
     if view == "compact":
-        data = page.model_dump(mode="json")
         for item in data["items"]:
             item["session_id"] = session_id
         result = await presentation_of(request.app).page(data)
@@ -335,7 +356,24 @@ async def get_session_messages(
         if etag is not None and etag == await asyncio.to_thread(_compact_history_etag, *validator_args):
             headers["ETag"] = etag
         return JSONResponse(result, headers=headers)
-    return page
+    return JSONResponse(data)
+
+
+@router.get("/api/sessions/{session_id}/messages/{ordinal}/process", response_model=MessageProcessResp)
+async def get_session_message_process(
+    lifecycle: SessionDomain,
+    session_id: str,
+    ordinal: int,
+) -> MessageProcessResp:
+    row = await asyncio.to_thread(_session, lifecycle, session_id)
+    archive_path = row.get("archive_path")
+    try:
+        detail = await asyncio.to_thread(read_archive_message_process, archive_path, ordinal)
+    except HistoryUnavailableError:
+        raise _api_error(409, "history_unavailable", "历史消息暂时不可用，请稍后重试。")
+    if detail is None:
+        raise _not_found("未找到该消息的执行过程记录。")
+    return MessageProcessResp(**detail)
 
 
 @router.patch("/api/sessions/{session_id}")

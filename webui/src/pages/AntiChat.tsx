@@ -69,11 +69,11 @@ import {
   antiApi, api, HttpError,
   type AgyProfiles, type AntiApprovalPrompt, type AntiArtifactItem, type AntiAttachmentRef, type AntiMode,
   type AntiPermissionMode, type AntiQueuedPromptItem, type AntiQueueEnqueueSubmission,
-  type AntiQueueState, type AntiRun, type AntiSession, type AntiSteerSubmission, type AntiSubagentItem, type AntiSubmission,
+  type AntiQueueState, type AntiRun, type AntiRunOutlineItem, type AntiSession, type AntiSteerSubmission, type AntiSubagentItem, type AntiSubmission,
 } from '@/api/client'
 
 type Session = AntiSession
-type Run = AntiRun
+type Run = AntiRun & { __placeholder?: boolean }
 const active = (run: Run) => ['submitting', 'queued', 'running', 'unknown'].includes(run.status)
 const isCancelledStatus = (status?: string | null) => status === 'cancelled' || status === 'canceled'
 const sessionsKey = queryKeys.antiSessions
@@ -91,10 +91,11 @@ const EMPTY_RUNS: Run[] = []
 const RECENT_EXPANDED_PROGRESS_TURNS = 2
 
 function antiRunKey(run: Run): string {
-  return run.id
+  return run.__placeholder ? `${run.id}:placeholder` : run.id
 }
 
 function estimateAntiTurnSize(run: Run): number {
+  if (run.__placeholder) return 118
   const promptLen = run.prompt?.length ?? 0
   const promptHeight = promptLen > 0
     ? Math.min(200, 48 + Math.ceil(promptLen / 80) * 24)
@@ -2073,8 +2074,31 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [family, familyKey, isOrchestratorSelected, persistSessionPreferences, resolvedFamilyKey, setEffort])
   const key = ['anti-runs', sid]
   const queueKey = ['anti-queue', sid]
+  const [outlineMeta, setOutlineMeta] = useState<{ sid: string; outline: AntiRunOutlineItem[]; total: number } | null>(null)
+  const [extraRunsState, setExtraRunsState] = useState<{ sid: string; byId: Record<string, Run> }>({ sid, byId: {} })
+  const inFlightAntiWindowsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    inFlightAntiWindowsRef.current.clear()
+    setOutlineMeta((prev) => (prev?.sid === sid ? prev : null))
+    setExtraRunsState((prev) => (prev.sid === sid ? prev : { sid, byId: {} }))
+  }, [sid])
   const history = useQuery({
-    queryKey: key, queryFn: ({ signal }) => antiApi.runs(sid, signal),
+    queryKey: key,
+    queryFn: async ({ signal }) => {
+      if (typeof antiApi.runsWindow === 'function') {
+        try {
+          const win = await antiApi.runsWindow(sid, { limit: 80, includeOutline: true, signal })
+          if (typeof win?.total === 'number' && Array.isArray(win?.runs)) {
+            setOutlineMeta({ sid, outline: win.outline ?? [], total: win.total })
+            return win.runs
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err
+          // Fallback to legacy /runs for older backends or partial test fetch mocks.
+        }
+      }
+      return antiApi.runs(sid, signal)
+    },
     refetchInterval: query => {
       if (pending) return 2500
       return query.state.data?.some(active) ? 15_000 : false
@@ -2338,7 +2362,78 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     },
   })
 
-  const runs = history.data ?? EMPTY_RUNS
+  const tailRuns = history.data ?? EMPTY_RUNS
+  const runs = useMemo(() => {
+    const meta = outlineMeta?.sid === sid ? outlineMeta : null
+    if (!meta || meta.outline.length === 0) return tailRuns
+    const loadedById = new Map<string, Run>()
+    if (extraRunsState.sid === sid) {
+      for (const item of Object.values(extraRunsState.byId)) loadedById.set(item.id, item)
+    }
+    for (const item of tailRuns) loadedById.set(item.id, item)
+
+    const outlineIds = new Set<string>()
+    const slots: Run[] = meta.outline.map((item) => {
+      outlineIds.add(item.id)
+      const loaded = loadedById.get(item.id)
+      if (loaded) return loaded
+      return {
+        id: item.id,
+        operation: item.id,
+        prompt: item.prompt_snippet,
+        status: item.status,
+        started_at: item.started_at ?? null,
+        mode: 'accept-edits',
+        permission_mode: 'auto-accept-edits',
+        attachments: [],
+        progress_messages: [],
+        artifacts: [],
+        __placeholder: true,
+      }
+    })
+    for (const tailItem of tailRuns) {
+      if (!outlineIds.has(tailItem.id)) slots.push(tailItem)
+    }
+    return slots
+  }, [outlineMeta, extraRunsState, sid, tailRuns])
+
+  const ensureAntiRangeLoaded = useCallback((startIdx: number, endIdx: number) => {
+    if (typeof antiApi.runsWindow !== 'function') return
+    const meta = outlineMeta?.sid === sid ? outlineMeta : null
+    if (!meta || meta.outline.length === 0) return
+    const lo = Math.max(0, startIdx - 6)
+    const hi = Math.min(runs.length - 1, endIdx + 6)
+    let firstMissing = -1
+    for (let i = lo; i <= hi; i += 1) {
+      if (runs[i]?.__placeholder) {
+        firstMissing = i
+        break
+      }
+    }
+    if (firstMissing < 0 || firstMissing >= meta.outline.length) return
+    const startIndex = Math.max(0, firstMissing - 15)
+    const reqKey = `${sid}:${startIndex}`
+    if (inFlightAntiWindowsRef.current.has(reqKey)) return
+    inFlightAntiWindowsRef.current.add(reqKey)
+    const targetSid = sid
+    void antiApi.runsWindow(targetSid, {
+      start: startIndex,
+      limit: 80,
+      includeOutline: false,
+    }).then((win) => {
+      setExtraRunsState((prev) => {
+        const base = prev.sid === targetSid ? prev.byId : {}
+        const next = { ...base }
+        for (const r of (win.runs ?? [])) next[r.id] = r
+        return { sid: targetSid, byId: next }
+      })
+    }).catch(() => {
+      // Ignore transient range failures; scrolling retries naturally.
+    }).finally(() => {
+      inFlightAntiWindowsRef.current.delete(reqKey)
+    })
+  }, [outlineMeta, runs, sid])
+
   const virtualListRef = useRef<VirtualMessageListHandle>(null)
   const pinnedRunKeys = useMemo(
     () => (current?.id ? new Set([current.id]) : undefined),
@@ -3467,6 +3562,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   ])
   const runsCount = runs.length
   const renderAntiTurn = useCallback((run: Run, runIndex: number, meta: { isLast: boolean }) => {
+    if (run.__placeholder) {
+      return (
+        <article className="space-y-2 rounded-lg border border-dashed border-line/65 bg-bg-soft/50 p-3 opacity-85" data-anti-turn={runIndex} data-anti-placeholder="true">
+          {run.prompt && (
+            <div className="line-clamp-2 text-xs leading-relaxed text-ink">{run.prompt}</div>
+          )}
+          <div className="text-[11px] text-ink-faint">正在加载该轮执行记录…</div>
+        </article>
+      )
+    }
     const liveRun = current?.id === run.id ? live.data : undefined
     const displayRun = liveRun ?? run
     const rawRunModel = displayRun.effective_model || displayRun.model
@@ -3575,7 +3680,10 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               <ConversationTurnMinimap
                 items={minimapTurns}
                 activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, runs.length - 1) : 0)}
-                onSelect={jumpToTurnIndex}
+                onSelect={(index) => {
+                  jumpToTurnIndex(index)
+                  ensureAntiRangeLoaded(index, index)
+                }}
               />
             ) : null}
             navDock={(
@@ -3613,6 +3721,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             itemKey={antiRunKey}
             estimateSize={estimateAntiTurnSize}
             renderItem={renderAntiTurn}
+            onVisibleRangeChange={(range) => ensureAntiRangeLoaded(range.start, range.end)}
           />
         )}
         {showOptimisticPending && pending && (

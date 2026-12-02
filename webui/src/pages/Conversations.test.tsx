@@ -542,4 +542,98 @@ describe('conversation route selection', () => {
     await waitFor(() => expect(pane.scrollTop).toBe(420))
     expect(readPageState<Record<string, number>>('conversations.detailScroll', {})['thread-scroll']).toBe(420)
   })
+
+  it('uses summary outline with sparse placeholders and lazy process fetch when summary endpoint is active', async () => {
+    const convMock = apiMock as typeof apiMock & {
+      conversationSummary?: ReturnType<typeof vi.fn>
+      conversationProcess?: ReturnType<typeof vi.fn>
+    }
+    const outline = Array.from({ length: 20 }, (_, i) => ({
+      index: i,
+      ordinal: i * 2,
+      label: i === 0 ? 'early question' : (i === 19 ? 'latest question' : `middle question ${i}`),
+    }))
+    convMock.conversationSummary = vi.fn(async (_id: string, opts: { start?: number } = {}) => {
+      if (typeof opts.start === 'number') {
+        return {
+          id: 'prog-thread',
+          title: 'Progressive Thread',
+          source: 'local',
+          revision: 'rev-1',
+          total: 40,
+          has_more: opts.start > 0,
+          next_before: opts.start > 0 ? opts.start : null,
+          outline: null,
+          items: [
+            { id: '0:u', role: 'user', content: 'early question', ordinal: 0 },
+            {
+              id: '1:a',
+              role: 'assistant',
+              content: 'early conclusion',
+              ordinal: 1,
+              summary_mode: true,
+              process_turn_count: 1,
+              process_turns: [{ turn: 1, summary: 'early step' }],
+            },
+          ],
+        }
+      }
+      return {
+        id: 'prog-thread',
+        title: 'Progressive Thread',
+        source: 'local',
+        revision: 'rev-1',
+        total: 40,
+        has_more: true,
+        next_before: 38,
+        outline,
+        items: [
+          { id: '38:u', role: 'user', content: 'latest question', ordinal: 38 },
+          {
+            id: '39:a',
+            role: 'assistant',
+            content: 'latest conclusion',
+            ordinal: 39,
+            summary_mode: true,
+            process_turn_count: 1,
+            process_turns: [{ turn: 1, summary: 'latest step' }],
+          },
+        ],
+      }
+    })
+    convMock.conversationProcess = vi.fn().mockResolvedValue({
+      ordinal: 39,
+      turns: [{ turn: 1, summary: 'latest step', content: 'trace', rawContent: 'detailed trace body' }],
+    })
+
+    try {
+      await renderAt('/conversations/prog-thread')
+      await waitFor(() => expect(host.textContent).toContain('40 条 · 20 轮'))
+
+      expect(convMock.conversation).not.toHaveBeenCalled()
+      expect(host.textContent).toContain('正在加载本轮回复')
+
+      // Jumping to the last round mounts & lets us expand its lazy process
+      const minimapBtns = host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')
+      expect(minimapBtns.length).toBeGreaterThan(2)
+      await act(async () => { minimapBtns[minimapBtns.length - 1].click() })
+      await waitFor(() => expect(host.textContent).toContain('latest conclusion'))
+
+      const expandBtns = [...host.querySelectorAll<HTMLButtonElement>('button')].filter(b => b.textContent?.trim() === '展开过程')
+      expect(expandBtns.length).toBeGreaterThanOrEqual(1)
+      await act(async () => {
+        expandBtns.at(-1)!.click()
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(convMock.conversationProcess).toHaveBeenCalledWith('prog-thread', 39))
+      await waitFor(() => expect(host.textContent).toContain('latest step'))
+
+      // Jumping to round 1 via minimap fetches missing window start=0
+      await act(async () => { minimapBtns[0].click() })
+      await waitFor(() => expect(host.textContent).toContain('early conclusion'))
+    } finally {
+      delete convMock.conversationSummary
+      delete convMock.conversationProcess
+    }
+  })
 })

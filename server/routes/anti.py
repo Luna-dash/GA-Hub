@@ -387,6 +387,24 @@ class AntiRunResp(BaseModel):
     artifacts: list[AntiArtifactItem] = Field(default_factory=list)
 
 
+class AntiRunOutlineItem(BaseModel):
+    index: int
+    id: str
+    prompt_snippet: str = ""
+    status: str
+    started_at: str | None = None
+
+
+class AntiRunsWindowResp(BaseModel):
+    total: int
+    start: int
+    end: int
+    has_more_before: bool = False
+    has_more_after: bool = False
+    runs: list[AntiRunResp] = Field(default_factory=list)
+    outline: list[AntiRunOutlineItem] | None = None
+
+
 class AntiSessionCreate(BaseModel):
     project: Annotated[str, StringConstraints(min_length=1, max_length=160)]
     title: AntiSessionTitle | None = None
@@ -1141,6 +1159,24 @@ def delete_session(sid: str):
 @router.get("/sessions/{sid}/runs", response_model=list[AntiRunResp])
 def runs(sid: str):
     return _call("history", sid)
+
+
+@router.get("/sessions/{sid}/runs/window", response_model=AntiRunsWindowResp)
+def runs_window(
+    sid: str,
+    before: int | None = Query(default=None, ge=0),
+    start: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=80, ge=1, le=500),
+    include_outline: bool = Query(default=True),
+):
+    return _call(
+        "history_window",
+        sid,
+        before_index=before,
+        start_index=start,
+        limit=limit,
+        include_outline=include_outline,
+    )
 
 
 @router.get("/sessions/{sid}/artifacts/{filename}", response_model=AntiArtifactContentResp)

@@ -4,6 +4,13 @@ import { validTurnSegments } from './archiveTurnSegments'
 import { replySegmentsTurns, replySegmentsContent, updateReplySegments, type ReplySegment } from './replySegments'
 export type ChatMsgRole = 'user' | 'assistant' | 'system'
 
+export interface ChatProcessTurn {
+  turn: number
+  summary: string
+  content: string
+  rawContent?: string | null
+}
+
 export interface ChatMsg {
   role: ChatMsgRole
   content: string
@@ -11,6 +18,11 @@ export interface ChatMsg {
   turnSegments?: string[]
   /** Archive message ordinal when hydrated from paginated history; used to preserve `historyBefore` when windowing. */
   ordinal?: number
+  /** Lightweight summary projection returned by view=summary (execution turns deferred to on-demand endpoint). */
+  summaryMode?: boolean
+  finalAskUser?: { question: string; candidates?: string[] } | null
+  processTurns?: ChatProcessTurn[]
+  processTurnCount?: number
   /** Hub recovery streams share one logical answer; GA turns remain untouched. */
   logicalId?: string
   runId?: string
@@ -160,13 +172,24 @@ export function historyToMessages(items: SessionMessageProjection[]): ChatMsg[] 
       role: item.role,
       content: item.content,
       ordinal: item.ordinal,
+      summaryMode: item.summary_mode === true ? true : undefined,
+      finalAskUser: item.final_ask_user && typeof item.final_ask_user.question === 'string'
+        ? {
+            question: item.final_ask_user.question,
+            candidates: Array.isArray(item.final_ask_user.candidates)
+              ? item.final_ask_user.candidates.map((c) => String(c))
+              : undefined,
+          }
+        : undefined,
+      processTurns: item.process_turns ?? undefined,
+      processTurnCount: item.process_turn_count,
       turnSegments: item.role === 'assistant' ? validTurnSegments(item.turn_segs, item.content) : undefined,
       // The archive id is the stable identity for deduplication on rehydrate.
       streamId: `history:${item.id}`,
       source: 'history',
       logicalId: item.logical_id ?? undefined, runId: item.run_id ?? undefined,
-      outcome: item.outcome, stopped: item.outcome === 'cancelled',
-      segments: item.run_id && item.role === 'assistant'
+      outcome: item.outcome, stopped: item.outcome === 'cancelled' || item.stopped === true,
+      segments: item.run_id && item.role === 'assistant' && !item.summary_mode
         ? [{ streamId: item.stream_id || `history:${item.id}`, content: item.content, done: true, archived: true, turnSegments: validTurnSegments(item.turn_segs, item.content) }] : undefined,
       timestamp: parseArchiveTime(item.timestamp),
     }))
@@ -193,7 +216,18 @@ export function coalesceArchiveRuns(projected: ChatMsg[]): ChatMsg[] {
         const ordinal = previous.ordinal !== undefined && msg.ordinal !== undefined
           ? Math.min(previous.ordinal, msg.ordinal)
           : (previous.ordinal ?? msg.ordinal)
-        out[index] = { ...previous, ordinal, segments, content: replySegmentsContent(segments), turnSegments: replySegmentsTurns(segments) }
+        if (previous.summaryMode && msg.summaryMode) {
+          out[index] = {
+            ...previous,
+            ordinal,
+            content: msg.content || previous.content,
+            finalAskUser: msg.finalAskUser ?? previous.finalAskUser,
+            processTurns: [...(previous.processTurns ?? []), ...(msg.processTurns ?? [])],
+            processTurnCount: (previous.processTurnCount ?? 0) + (msg.processTurnCount ?? 0),
+          }
+        } else {
+          out[index] = { ...previous, ordinal, segments, content: replySegmentsContent(segments), turnSegments: replySegmentsTurns(segments) }
+        }
       }
       // Continuation prompts belong to the same run, not a new user question.
       continue

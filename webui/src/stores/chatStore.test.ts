@@ -508,9 +508,10 @@ describe('chatStore lifecycle', () => {
     await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
 
     expect(getHistory).toHaveBeenCalledWith('session-a', expect.objectContaining({
-      view: 'desktop',
-      limit: 40,
+      view: 'summary',
+      turns: 60,
       maxChars: 1_600_000,
+      includeOutline: true,
       signal: expect.any(AbortSignal),
     }))
   })
@@ -539,7 +540,7 @@ describe('chatStore lifecycle', () => {
     await useChatStore.getState().loadOlderHistory()
 
     expect(getHistory).toHaveBeenLastCalledWith('session-a', expect.objectContaining({
-      view: 'desktop', before: 2, turns: 20, maxChars: 1_600_000,
+      view: 'summary', before: 2, turns: 60, maxChars: 1_600_000,
     }))
     expect(useChatStore.getState().msgs.map((message) => message.content)).toEqual([
       'older question', 'older answer', 'newer question', 'newer answer',
@@ -585,7 +586,7 @@ describe('chatStore lifecycle', () => {
 
     expect(getHistory).toHaveBeenCalledTimes(3)
     expect(getHistory).toHaveBeenLastCalledWith('session-a', expect.objectContaining({
-      turns: 20,
+      turns: 60,
       signal: expect.any(AbortSignal),
     }))
     expect(useChatStore.getState().msgs.map((message) => message.content)).toEqual([
@@ -719,6 +720,80 @@ describe('chatStore lifecycle', () => {
 
     expect(useChatStore.getState().olderHistoryStatus).toBe('error')
     expect(useChatStore.getState().olderHistoryError).toBe('分页服务忙')
+  })
+
+  it('preserves summary fields, outline, tail-append stability, and random range jump', async () => {
+    const getHistory = vi.spyOn(api, 'getSessionMessages')
+      .mockResolvedValueOnce({
+        session_id: 'session-prog',
+        archive_bound: true,
+        revision: 'rev-10',
+        total: 10,
+        has_more: true,
+        next_before: 8,
+        outline: [
+          { index: 0, ordinal: 0, label: 'q0' },
+          { index: 1, ordinal: 2, label: 'q1' },
+          { index: 4, ordinal: 8, label: 'q4' },
+        ],
+        items: [
+          { id: 'q4', role: 'user', content: 'q4', ordinal: 8 },
+          {
+            id: 'a4',
+            role: 'assistant',
+            content: 'conclusion 4',
+            ordinal: 9,
+            summary_mode: true,
+            process_turn_count: 3,
+            process_turns: [],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        session_id: 'session-prog',
+        archive_bound: true,
+        revision: 'rev-12',
+        total: 12,
+        has_more: true,
+        next_before: 4,
+        items: [
+          { id: 'q2', role: 'user', content: 'q2', ordinal: 4 },
+          { id: 'a2', role: 'assistant', content: 'a2', ordinal: 5, summary_mode: true, process_turn_count: 1 },
+        ],
+      })
+      .mockResolvedValueOnce({
+        session_id: 'session-prog',
+        archive_bound: true,
+        revision: 'rev-12',
+        total: 12,
+        has_more: false,
+        next_before: null,
+        items: [
+          { id: 'q0', role: 'user', content: 'q0', ordinal: 0 },
+          { id: 'a0', role: 'assistant', content: 'a0', ordinal: 1, summary_mode: true, process_turn_count: 2 },
+        ],
+      })
+
+    useChatStore.getState().start('session-prog')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+
+    expect(useChatStore.getState().historyOutline).toHaveLength(3)
+    expect(useChatStore.getState().msgs[1]).toMatchObject({
+      summaryMode: true,
+      processTurnCount: 3,
+      content: 'conclusion 4',
+    })
+
+    // Tail append grew total 10 -> 12 & changed revision -> keeps loaded turns non-destructively
+    await useChatStore.getState().loadOlderHistory()
+    expect(getHistory).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().msgs.map((m) => m.ordinal)).toEqual([4, 5, 8, 9])
+
+    // Random jump to ordinal 0
+    const jumped = await useChatStore.getState().loadHistoryRange(0)
+    expect(jumped).toBe(true)
+    expect(useChatStore.getState().msgs.map((m) => m.ordinal)).toEqual([0, 1, 4, 5, 8, 9])
+    expect(useChatStore.getState().historyHasMore).toBe(false)
   })
 })
 

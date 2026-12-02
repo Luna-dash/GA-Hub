@@ -1860,6 +1860,185 @@
         }
       }
     },
+    "/api/conversations/{cid}/summary": {
+      "get": {
+        "summary": "Get Conversation Summary",
+        "operationId": "get_conversation_summary_api_conversations__cid__summary_get",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(round|flat)$",
+              "default": "round",
+              "title": "Mode"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 200,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "turns",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 200,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Turns"
+            }
+          },
+          {
+            "name": "include_outline",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Outline"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationSummaryDetailResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/conversations/{cid}/process": {
+      "get": {
+        "summary": "Get Conversation Process",
+        "operationId": "get_conversation_process_api_conversations__cid__process_get",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          },
+          {
+            "name": "ordinal",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "title": "Ordinal"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageProcessResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/conversations/{cid}/restore": {
       "post": {
         "summary": "Restore Conversation",
@@ -4717,7 +4896,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "pattern": "^(full|compact|desktop)$",
+              "pattern": "^(full|compact|desktop|summary)$",
               "default": "full",
               "title": "View"
             }
@@ -4737,6 +4916,23 @@
                 }
               ],
               "title": "Before"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
             }
           },
           {
@@ -4792,6 +4988,16 @@
               ],
               "title": "Turns"
             }
+          },
+          {
+            "name": "include_outline",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Outline"
+            }
           }
         ],
         "responses": {
@@ -4801,6 +5007,54 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SessionMessagesResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sessions/{session_id}/messages/{ordinal}/process": {
+      "get": {
+        "summary": "Get Session Message Process",
+        "operationId": "get_session_message_process_api_sessions__session_id__messages__ordinal__process_get",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          },
+          {
+            "name": "ordinal",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Ordinal"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageProcessResp"
                 }
               }
             }
@@ -7170,6 +7424,104 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AntiRunResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/anti/sessions/{sid}/runs/window": {
+      "get": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Runs Window",
+        "operationId": "runs_window_api_anti_sessions__sid__runs_window_get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 80,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_outline",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Outline"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiRunsWindowResp"
                 }
               }
             }
@@ -11657,6 +12009,45 @@
         ],
         "title": "AntiRunModelUsage"
       },
+      "AntiRunOutlineItem": {
+        "properties": {
+          "index": {
+            "type": "integer",
+            "title": "Index"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "prompt_snippet": {
+            "type": "string",
+            "title": "Prompt Snippet",
+            "default": ""
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "index",
+          "id",
+          "status"
+        ],
+        "title": "AntiRunOutlineItem"
+      },
       "AntiRunResp": {
         "properties": {
           "id": {
@@ -11972,6 +12363,60 @@
         },
         "type": "object",
         "title": "AntiRunUsage"
+      },
+      "AntiRunsWindowResp": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "start": {
+            "type": "integer",
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "title": "End"
+          },
+          "has_more_before": {
+            "type": "boolean",
+            "title": "Has More Before",
+            "default": false
+          },
+          "has_more_after": {
+            "type": "boolean",
+            "title": "Has More After",
+            "default": false
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/AntiRunResp"
+            },
+            "type": "array",
+            "title": "Runs"
+          },
+          "outline": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/AntiRunOutlineItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outline"
+          }
+        },
+        "type": "object",
+        "required": [
+          "total",
+          "start",
+          "end"
+        ],
+        "title": "AntiRunsWindowResp"
       },
       "AntiSessionApprovalDecision": {
         "properties": {
@@ -15540,6 +15985,110 @@
         ],
         "title": "ConversationRestoreResp"
       },
+      "ConversationSummaryDetailResp": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "bound_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bound Session Id"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "session",
+              "im",
+              "local"
+            ],
+            "title": "Source"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "default": 0
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More",
+            "default": false
+          },
+          "next_before": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Before"
+          },
+          "next_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After"
+          },
+          "outline": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TranscriptOutlineItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outline"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "source"
+        ],
+        "title": "ConversationSummaryDetailResp"
+      },
       "ConversationSummaryResp": {
         "properties": {
           "id": {
@@ -16469,6 +17018,71 @@
           "sha256"
         ],
         "title": "MemoryWriteResp"
+      },
+      "MessageProcessResp": {
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "title": "Ordinal"
+          },
+          "turns": {
+            "items": {
+              "$ref": "#/components/schemas/MessageProcessTurnResp"
+            },
+            "type": "array",
+            "title": "Turns"
+          },
+          "final_turn_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Turn Index"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ordinal"
+        ],
+        "title": "MessageProcessResp"
+      },
+      "MessageProcessTurnResp": {
+        "properties": {
+          "turn": {
+            "type": "integer",
+            "title": "Turn"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "default": ""
+          },
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "default": ""
+          },
+          "rawContent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rawcontent"
+          }
+        },
+        "type": "object",
+        "required": [
+          "turn"
+        ],
+        "title": "MessageProcessTurnResp"
       },
       "MyKeyAutoSyncSettings": {
         "properties": {
@@ -19277,6 +19891,54 @@
               }
             ],
             "title": "Outcome"
+          },
+          "summary_mode": {
+            "type": "boolean",
+            "title": "Summary Mode",
+            "default": false
+          },
+          "final_ask_user": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Ask User"
+          },
+          "stopped": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stopped"
+          },
+          "process_turns": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Process Turns"
+          },
+          "process_turn_count": {
+            "type": "integer",
+            "title": "Process Turn Count",
+            "default": 0
           }
         },
         "type": "object",
@@ -19336,6 +19998,31 @@
               }
             ],
             "title": "Next Before"
+          },
+          "next_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After"
+          },
+          "outline": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TranscriptOutlineItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outline"
           }
         },
         "type": "object",
@@ -20851,6 +21538,40 @@
           "week_end"
         ],
         "title": "TokenWeekStatsResp"
+      },
+      "TranscriptOutlineItem": {
+        "properties": {
+          "index": {
+            "type": "integer",
+            "title": "Index"
+          },
+          "ordinal": {
+            "type": "integer",
+            "title": "Ordinal"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "timestamp": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "index",
+          "ordinal",
+          "label"
+        ],
+        "title": "TranscriptOutlineItem"
       },
       "TransferredFile": {
         "properties": {

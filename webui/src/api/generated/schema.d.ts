@@ -902,6 +902,40 @@ export interface paths {
         patch: operations["update_conversation_api_conversations__cid__patch"];
         trace?: never;
     };
+    "/api/conversations/{cid}/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Conversation Summary */
+        get: operations["get_conversation_summary_api_conversations__cid__summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/conversations/{cid}/process": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Conversation Process */
+        get: operations["get_conversation_process_api_conversations__cid__process_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/conversations/{cid}/restore": {
         parameters: {
             query?: never;
@@ -2207,6 +2241,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/sessions/{session_id}/messages/{ordinal}/process": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Session Message Process */
+        get: operations["get_session_message_process_api_sessions__session_id__messages__ordinal__process_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions/{session_id}/model": {
         parameters: {
             query?: never;
@@ -3001,6 +3052,23 @@ export interface paths {
         put?: never;
         /** Submit Run */
         post: operations["submit_run_api_anti_sessions__sid__runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/anti/sessions/{sid}/runs/window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Runs Window */
+        get: operations["runs_window_api_anti_sessions__sid__runs_window_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4484,6 +4552,22 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** AntiRunOutlineItem */
+        AntiRunOutlineItem: {
+            /** Index */
+            index: number;
+            /** Id */
+            id: string;
+            /**
+             * Prompt Snippet
+             * @default
+             */
+            prompt_snippet: string;
+            /** Status */
+            status: string;
+            /** Started At */
+            started_at?: string | null;
+        };
         /** AntiRunResp */
         AntiRunResp: {
             /** Id */
@@ -4586,6 +4670,29 @@ export interface components {
             estimated_cost_usd?: number | null;
             /** Model Breakdown */
             model_breakdown?: components["schemas"]["AntiRunModelUsage"][] | null;
+        };
+        /** AntiRunsWindowResp */
+        AntiRunsWindowResp: {
+            /** Total */
+            total: number;
+            /** Start */
+            start: number;
+            /** End */
+            end: number;
+            /**
+             * Has More Before
+             * @default false
+             */
+            has_more_before: boolean;
+            /**
+             * Has More After
+             * @default false
+             */
+            has_more_after: boolean;
+            /** Runs */
+            runs?: components["schemas"]["AntiRunResp"][];
+            /** Outline */
+            outline?: components["schemas"]["AntiRunOutlineItem"][] | null;
         };
         /** AntiSessionApprovalDecision */
         AntiSessionApprovalDecision: {
@@ -5859,6 +5966,42 @@ export interface components {
              */
             full: boolean;
         };
+        /** ConversationSummaryDetailResp */
+        ConversationSummaryDetailResp: {
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+            /** Bound Session Id */
+            bound_session_id?: string | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "session" | "im" | "local";
+            /** Revision */
+            revision?: string | null;
+            /** Items */
+            items?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
+            /** Next Before */
+            next_before?: number | null;
+            /** Next After */
+            next_after?: number | null;
+            /** Outline */
+            outline?: components["schemas"]["TranscriptOutlineItem"][] | null;
+        };
         /** ConversationSummaryResp */
         ConversationSummaryResp: {
             /** Id */
@@ -6232,6 +6375,32 @@ export interface components {
             mtime_ns: string;
             /** Sha256 */
             sha256: string;
+        };
+        /** MessageProcessResp */
+        MessageProcessResp: {
+            /** Ordinal */
+            ordinal: number;
+            /** Turns */
+            turns?: components["schemas"]["MessageProcessTurnResp"][];
+            /** Final Turn Index */
+            final_turn_index?: number | null;
+        };
+        /** MessageProcessTurnResp */
+        MessageProcessTurnResp: {
+            /** Turn */
+            turn: number;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Content
+             * @default
+             */
+            content: string;
+            /** Rawcontent */
+            rawContent?: string | null;
         };
         /** MyKeyAutoSyncSettings */
         MyKeyAutoSyncSettings: {
@@ -7305,6 +7474,26 @@ export interface components {
             archive_generation?: string | null;
             /** Outcome */
             outcome?: ("completed" | "cancelled" | "failed") | null;
+            /**
+             * Summary Mode
+             * @default false
+             */
+            summary_mode: boolean;
+            /** Final Ask User */
+            final_ask_user?: {
+                [key: string]: unknown;
+            } | null;
+            /** Stopped */
+            stopped?: boolean | null;
+            /** Process Turns */
+            process_turns?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Process Turn Count
+             * @default 0
+             */
+            process_turn_count: number;
         };
         /** SessionMessagesResp */
         SessionMessagesResp: {
@@ -7328,6 +7517,10 @@ export interface components {
             has_more: boolean;
             /** Next Before */
             next_before?: number | null;
+            /** Next After */
+            next_after?: number | null;
+            /** Outline */
+            outline?: components["schemas"]["TranscriptOutlineItem"][] | null;
         };
         /** SessionModelUpdate */
         SessionModelUpdate: {
@@ -7936,6 +8129,17 @@ export interface components {
             week_start: string;
             /** Week End */
             week_end: string;
+        };
+        /** TranscriptOutlineItem */
+        TranscriptOutlineItem: {
+            /** Index */
+            index: number;
+            /** Ordinal */
+            ordinal: number;
+            /** Label */
+            label: string;
+            /** Timestamp */
+            timestamp?: string | null;
         };
         /** TransferredFile */
         TransferredFile: {
@@ -9614,6 +9818,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConversationUpdateResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_conversation_summary_api_conversations__cid__summary_get: {
+        parameters: {
+            query?: {
+                mode?: string;
+                start?: number | null;
+                before?: number | null;
+                limit?: number | null;
+                turns?: number | null;
+                include_outline?: boolean;
+            };
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationSummaryDetailResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_conversation_process_api_conversations__cid__process_get: {
+        parameters: {
+            query: {
+                ordinal: number;
+            };
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageProcessResp"];
                 };
             };
             /** @description Validation Error */
@@ -11927,9 +12202,11 @@ export interface operations {
             query?: {
                 view?: string;
                 before?: number | null;
+                start?: number | null;
                 limit?: number | null;
                 max_chars?: number | null;
                 turns?: number | null;
+                include_outline?: boolean;
             };
             header?: never;
             path: {
@@ -11946,6 +12223,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionMessagesResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_session_message_process_api_sessions__session_id__messages__ordinal__process_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+                ordinal: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageProcessResp"];
                 };
             };
             /** @description Validation Error */
@@ -13692,6 +14001,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiRunResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    runs_window_api_anti_sessions__sid__runs_window_get: {
+        parameters: {
+            query?: {
+                before?: number | null;
+                start?: number | null;
+                limit?: number;
+                include_outline?: boolean;
+            };
+            header?: never;
+            path: {
+                sid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiRunsWindowResp"];
                 };
             };
             /** @description Validation Error */

@@ -10,8 +10,10 @@ import {
   useState,
 } from 'react'
 import { ScheduleClockFace, scheduleClockButtonClass } from './ScheduleClockFace'
+import { api } from '@/api/client'
 import type { ScheduledChat } from '@/api/types'
 import { useChatStore, type ChatMsg } from '@/stores/chatStore'
+import type { AssistantTranscriptTurn } from '@/utils/assistantTranscript'
 import { formatDateTime } from '@/utils/formatTime'
 import { useTranscriptViewport } from '@/hooks/useTranscriptViewport'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
@@ -28,6 +30,31 @@ import { Z_LAYERS } from '@/config/zLayers'
 // declare the barrier failed after this grace period and land with the
 // cached view instead of stranding the reader at the top.
 const PROJECTION_FAILURE_GRACE_MS = 4000
+const PROCESS_CACHE_LIMIT = 200
+const sessionProcessCache = new Map<string, Promise<AssistantTranscriptTurn[]>>()
+
+function loadSessionProcess(sessionId: string, ordinal: number): Promise<AssistantTranscriptTurn[]> {
+  const key = `${sessionId}:${ordinal}`
+  const existing = sessionProcessCache.get(key)
+  if (existing) return existing
+  const pending = api.getSessionMessageProcess(sessionId, ordinal)
+    .then((res) => (res.turns ?? []).map((t) => ({
+      turn: t.turn,
+      summary: t.summary ?? '',
+      content: t.content ?? '',
+      rawContent: t.rawContent ?? undefined,
+    })))
+    .catch((err) => {
+      sessionProcessCache.delete(key)
+      throw err
+    })
+  if (sessionProcessCache.size >= PROCESS_CACHE_LIMIT) {
+    const oldest = sessionProcessCache.keys().next().value
+    if (oldest !== undefined) sessionProcessCache.delete(oldest)
+  }
+  sessionProcessCache.set(key, pending)
+  return pending
+}
 
 export interface LiveChatTranscriptHandle {
   /** Preserve the existing send behavior: a local submission follows the tail. */
@@ -65,10 +92,14 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     const historyStatus = useChatStore((state) => state.historyStatus)
     const historyError = useChatStore((state) => state.historyError)
     const historyHasMore = useChatStore((state) => state.historyHasMore)
+    const historyBefore = useChatStore((state) => state.historyBefore)
+    const historyOutline = useChatStore((state) => state.historyOutline)
     const olderHistoryStatus = useChatStore((state) => state.olderHistoryStatus)
     const olderHistoryError = useChatStore((state) => state.olderHistoryError)
+    const loadingRange = useChatStore((state) => state.loadingRange)
     const retryHistory = useChatStore((state) => state.retryHistory)
     const loadOlderHistory = useChatStore((state) => state.loadOlderHistory)
+    const loadHistoryRange = useChatStore((state) => state.loadHistoryRange)
     const loadingAllHistory = useChatStore((state) => state.loadingAllHistory)
     const allHistoryLoadedItems = useChatStore((state) => state.allHistoryLoadedItems)
     const allHistoryNotice = useChatStore((state) => state.allHistoryNotice)
@@ -84,28 +115,72 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       right: number
     } | null>(null)
     const prependingHistoryRef = useRef(false)
+    const autoPrefetchCursorRef = useRef<number | null>(null)
+    const pendingJumpOrdinalRef = useRef<number | null>(null)
     const virtualListRef = useRef<VirtualMessageListHandle>(null)
 
-    const turnCount = useMemo(
-      () => msgs.reduce((count, message) => count + (message.role === 'user' ? 1 : 0), 0),
-      [msgs],
-    )
+    useEffect(() => {
+      autoPrefetchCursorRef.current = null
+      pendingJumpOrdinalRef.current = null
+    }, [sessionId])
+
     const turnMessageIndexes = useMemo(
       () => msgs.flatMap((message, index) => message.role === 'user' ? [index] : []),
       [msgs],
     )
-    const minimapTurns = useMemo(
-      () => turnMessageIndexes.map((msgIdx, idx) => {
+    const navEntries = useMemo(() => {
+      const msgIdxByOrdinal = new Map<number, number>()
+      const turnIdxByMsgIdx = new Map<number, number>()
+      turnMessageIndexes.forEach((msgIdx, tIdx) => {
+        turnIdxByMsgIdx.set(msgIdx, tIdx)
+        const ord = msgs[msgIdx]?.ordinal
+        if (typeof ord === 'number') msgIdxByOrdinal.set(ord, msgIdx)
+      })
+      const entries: {
+        id: string
+        index: number
+        label: string
+        ordinal?: number
+        loadedMsgIndex: number
+        loadedTurnIndex: number
+      }[] = []
+      const maxOutlineOrd = historyOutline.length > 0 ? historyOutline[historyOutline.length - 1].ordinal : -1
+      for (let i = 0; i < historyOutline.length; i += 1) {
+        const item = historyOutline[i]
+        const loadedMsgIndex = msgIdxByOrdinal.get(item.ordinal) ?? -1
+        const loadedTurnIndex = loadedMsgIndex >= 0 ? (turnIdxByMsgIdx.get(loadedMsgIndex) ?? -1) : -1
+        entries.push({
+          id: `outline:${item.ordinal}`,
+          index: i + 1,
+          label: item.label || `第 ${i + 1} 轮`,
+          ordinal: item.ordinal,
+          loadedMsgIndex,
+          loadedTurnIndex,
+        })
+      }
+      turnMessageIndexes.forEach((msgIdx, tIdx) => {
         const msg = msgs[msgIdx]
+        if (historyOutline.length > 0 && typeof msg?.ordinal === 'number' && msg.ordinal <= maxOutlineOrd) {
+          return
+        }
         const raw = (msg?.content || '').replace(/\s+/g, ' ').trim()
         const snippet = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
-        return {
+        const idx = entries.length + 1
+        entries.push({
           id: msg ? chatMessageKey(msg) : `turn-${idx}`,
-          index: idx + 1,
-          label: snippet || (msg?.attachments?.length ? '（图片或附件消息）' : `第 ${idx + 1} 轮`),
-        }
-      }),
-      [msgs, turnMessageIndexes],
+          index: idx,
+          label: snippet || (msg?.attachments?.length ? '（图片或附件消息）' : `第 ${idx} 轮`),
+          ordinal: msg?.ordinal,
+          loadedMsgIndex: msgIdx,
+          loadedTurnIndex: tIdx,
+        })
+      })
+      return entries
+    }, [historyOutline, msgs, turnMessageIndexes])
+    const turnCount = navEntries.length
+    const minimapTurns = useMemo(
+      () => navEntries.map(({ id, index, label }) => ({ id, index, label })),
+      [navEntries],
     )
 
     useChatPerformanceProbe({
@@ -188,8 +263,81 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       }
     }, [invalidateLanding])
 
-    const handleLoadOlderHistory = () => loadOlderHistory(captureHistoryAnchor)
-    const handleLoadAllHistory = () => loadAllHistory(captureHistoryAnchor)
+    const handleLoadOlderHistory = useCallback(() => loadOlderHistory(captureHistoryAnchor), [loadOlderHistory, captureHistoryAnchor])
+    const handleLoadAllHistory = useCallback(() => loadAllHistory(captureHistoryAnchor), [loadAllHistory, captureHistoryAnchor])
+
+    useEffect(() => {
+      const targetOrd = pendingJumpOrdinalRef.current
+      if (targetOrd === null) return
+      const loadedIdx = navEntries.findIndex((entry) => entry.ordinal === targetOrd && entry.loadedTurnIndex >= 0)
+      if (loadedIdx < 0) return
+      pendingJumpOrdinalRef.current = null
+      const loadedTurnIdx = navEntries[loadedIdx].loadedTurnIndex
+      requestAnimationFrame(() => jumpToTurnIndex(loadedTurnIdx))
+    }, [navEntries, jumpToTurnIndex])
+
+    const handleMinimapSelect = useCallback((navIdx: number) => {
+      const entry = navEntries[navIdx]
+      if (!entry) return
+      if (entry.loadedTurnIndex >= 0) {
+        pendingJumpOrdinalRef.current = null
+        jumpToTurnIndex(entry.loadedTurnIndex)
+        return
+      }
+      if (typeof entry.ordinal === 'number') {
+        pendingJumpOrdinalRef.current = entry.ordinal
+        void loadHistoryRange(Math.max(0, entry.ordinal - 4), 60, captureHistoryAnchor)
+      }
+    }, [navEntries, jumpToTurnIndex, loadHistoryRange, captureHistoryAnchor])
+
+    const activeNavIndex = useMemo(() => {
+      if (turnMessageIndexes.length === 0 || navEntries.length === 0) return -1
+      const loadedIdx = activeTurn >= 0 ? activeTurn : (stuckBottom ? turnMessageIndexes.length - 1 : 0)
+      const matched = navEntries.findIndex((entry) => entry.loadedTurnIndex === loadedIdx)
+      if (matched >= 0) return matched
+      return stuckBottom ? navEntries.length - 1 : 0
+    }, [activeTurn, stuckBottom, turnMessageIndexes.length, navEntries])
+
+    const firstLoadedNavIndex = useMemo(
+      () => navEntries.findIndex((entry) => entry.loadedTurnIndex >= 0),
+      [navEntries],
+    )
+    const lastLoadedNavIndex = useMemo(() => {
+      for (let i = navEntries.length - 1; i >= 0; i -= 1) {
+        if (navEntries[i].loadedTurnIndex >= 0) return i
+      }
+      return -1
+    }, [navEntries])
+
+    const stepNav = useCallback((delta: -1 | 1) => {
+      if (delta < 0) {
+        if (firstLoadedNavIndex <= 0 || activeNavIndex > firstLoadedNavIndex) {
+          jumpToTurn(-1)
+        } else if (activeNavIndex > 0) {
+          handleMinimapSelect(activeNavIndex - 1)
+        }
+        return
+      }
+      if (lastLoadedNavIndex < 0 || activeNavIndex < lastLoadedNavIndex) {
+        jumpToTurn(1)
+      } else if (activeNavIndex >= 0 && activeNavIndex < turnCount - 1) {
+        handleMinimapSelect(activeNavIndex + 1)
+      }
+    }, [firstLoadedNavIndex, lastLoadedNavIndex, activeNavIndex, turnCount, jumpToTurn, handleMinimapSelect])
+
+    const handleVisibleRangeChange = useCallback((range: { start: number; end: number }) => {
+      if (
+        historyStatus !== 'ready'
+        || !historyHasMore
+        || historyBefore == null
+        || olderHistoryStatus !== 'idle'
+        || loadingAllHistory
+      ) return
+      if (range.start <= 6 && autoPrefetchCursorRef.current !== historyBefore) {
+        autoPrefetchCursorRef.current = historyBefore
+        void handleLoadOlderHistory()
+      }
+    }, [historyStatus, historyHasMore, historyBefore, olderHistoryStatus, loadingAllHistory, handleLoadOlderHistory])
 
     const renderChatMessage = useCallback((message: ChatMsg, _index: number, meta: { isLast: boolean }) => {
       // system 消息（/btw 回答 role='system'；GA-Hub 通知 source='system'；
@@ -226,6 +374,18 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             onRewind={role === 'assistant' ? onRewind : undefined}
             askUserDraftKey={sessionId ? `liveChat:${sessionId}` : undefined}
             askUserInteractive={meta.isLast}
+            summaryMode={message.summaryMode}
+            finalAskUser={message.finalAskUser}
+            processTurns={message.processTurns?.map((t) => ({
+              turn: t.turn,
+              summary: t.summary,
+              content: t.content,
+              rawContent: t.rawContent ?? undefined,
+            }))}
+            processTurnCount={message.processTurnCount}
+            onLoadProcess={message.summaryMode && role === 'assistant' && sessionId && typeof message.ordinal === 'number'
+              ? () => loadSessionProcess(sessionId, message.ordinal!)
+              : undefined}
           />
         </div>
       )
@@ -247,31 +407,31 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
               <button type="button" className="ga-btn shrink-0" onClick={retryHistory}>重试</button>
             </div>
           )}
-          {historyStatus === 'ready' && (historyHasMore || olderHistoryStatus === 'error') && (
+          {historyStatus === 'ready' && (olderHistoryStatus === 'loading' || loadingRange || olderHistoryStatus === 'error' || (historyHasMore && allHistoryNotice)) && (
             <div className="flex flex-col items-center gap-1 pb-2">
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  className="ga-btn"
-                  disabled={olderHistoryStatus === 'loading' || loadingAllHistory}
-                  onClick={() => { void handleLoadOlderHistory() }}
-                >
-                  {olderHistoryStatus === 'loading' ? '正在加载更早消息…' : '加载更早消息'}
-                </button>
-                <button
-                  type="button"
-                  className="ga-btn"
-                  disabled={olderHistoryStatus === 'loading' || loadingAllHistory}
-                  onClick={() => { void handleLoadAllHistory() }}
-                  title="加载完整历史消息"
-                >
-                  {loadingAllHistory ? `正在加载全部历史…（已加载 ${allHistoryLoadedItems} 条）` : '加载全部历史'}
-                </button>
-              </div>
-              {allHistoryNotice && <span role="status" className="text-xs text-ink-muted">{allHistoryNotice}</span>}
-              {olderHistoryStatus === 'error' && (
-                <span className="text-xs text-status-danger">{olderHistoryError || '加载失败，请重试'}</span>
+              {(olderHistoryStatus === 'loading' || loadingRange) && (
+                <div className="flex items-center gap-2 rounded-full border border-line bg-bg-soft px-3 py-1 text-xs text-ink-muted">
+                  <div className="h-3 w-3 animate-spin rounded-full border-2 border-line border-t-accent" />
+                  <span>{loadingRange ? '正在跳转到指定轮次…' : '正在自动加载更早历史…'}</span>
+                </div>
               )}
+              {olderHistoryStatus === 'error' && (
+                <div className="flex items-center gap-2 text-xs text-status-danger">
+                  <span>{olderHistoryError || '加载失败，请重试'}</span>
+                  <button type="button" className="ga-btn px-2 py-0.5 text-[11px]" onClick={() => { void handleLoadOlderHistory() }}>
+                    重试
+                  </button>
+                  <button
+                    type="button"
+                    className="ga-btn px-2 py-0.5 text-[11px]"
+                    disabled={loadingAllHistory}
+                    onClick={() => { void handleLoadAllHistory() }}
+                  >
+                    {loadingAllHistory ? `加载中 (${allHistoryLoadedItems})` : '加载全部'}
+                  </button>
+                </div>
+              )}
+              {allHistoryNotice && <span role="status" className="text-xs text-ink-muted">{allHistoryNotice}</span>}
             </div>
           )}
           {sessionError && msgs.length === 0 && (
@@ -298,6 +458,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             itemKey={chatMessageKey}
             estimateSize={estimateChatMessageSize}
             renderItem={renderChatMessage}
+            onVisibleRangeChange={handleVisibleRangeChange}
           />
         </div>
 
@@ -342,19 +503,19 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
               minimap={turnCount > 1 ? (
                 <ConversationTurnMinimap
                   items={minimapTurns}
-                  activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, turnCount - 1) : 0)}
-                  onSelect={jumpToTurnIndex}
+                  activeIndex={activeNavIndex >= 0 ? activeNavIndex : (stuckBottom ? Math.max(0, turnCount - 1) : 0)}
+                  onSelect={handleMinimapSelect}
                 />
               ) : null}
               navDock={turnCount > 0 ? (
                 <TranscriptNavDock
                   stuckBottom={stuckBottom}
-                  canPrev={activeTurn > 0}
-                  canNext={activeTurn >= 0 && activeTurn < turnCount - 1}
+                  canPrev={activeNavIndex > 0}
+                  canNext={activeNavIndex >= 0 && activeNavIndex < turnCount - 1}
                   unread={unread}
                   onJumpToBottom={jumpToBottom}
-                  onPrev={() => jumpToTurn(-1)}
-                  onNext={() => jumpToTurn(1)}
+                  onPrev={() => stepNav(-1)}
+                  onNext={() => stepNav(1)}
                 />
               ) : null}
             />
@@ -399,6 +560,12 @@ function chatMessageKey(message: ChatMsg): string {
 }
 
 function estimateChatMessageSize(message: ChatMsg): number {
+  if (message.role === 'assistant' && message.summaryMode) {
+    const sample = message.content.length > 4000 ? message.content.slice(-4000) : message.content
+    const lineCount = sample.split('\n').length + Math.ceil(sample.length / 90)
+    const processHeaderExtra = (message.processTurnCount ?? 0) > 0 ? 44 : 0
+    return Math.min(640, 94 + processHeaderExtra + Math.min(22, lineCount) * 22 + 8)
+  }
   const hasCollapsedTurns = message.role === 'assistant'
     && Array.isArray(message.turnSegments)
     && message.turnSegments.length > 1

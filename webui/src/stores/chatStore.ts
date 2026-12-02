@@ -27,6 +27,7 @@ import type {
   ChatWSOut,
   ConversationMessage,
   SessionMessageProjection,
+  TranscriptOutlineItem,
 } from '@/api/types'
 import { api, ChatSocket } from '@/api/client'
 import type { PasteAttachment } from '@/api/types'
@@ -46,6 +47,8 @@ interface SessionView {
   historyRevision: string | null
   historyHasMore: boolean
   historyBefore: number | null
+  historyOutline?: TranscriptOutlineItem[]
+  historyTotal?: number
   olderHistoryStatus: ChatState['olderHistoryStatus']
   olderHistoryError: string | null
   lastAccessedAt: number
@@ -65,8 +68,11 @@ interface ChatState {
   historyRevision: string | null
   historyHasMore: boolean
   historyBefore: number | null
+  historyOutline: TranscriptOutlineItem[]
+  historyTotal: number
   olderHistoryStatus: 'idle' | 'loading' | 'error'
   olderHistoryError: string | null
+  loadingRange: boolean
   /** True while 「加载全部历史」 sweeps every remaining page in the background. */
   loadingAllHistory: boolean
   /** Approximate count of messages added by the full-history sweep. */
@@ -82,6 +88,7 @@ interface ChatState {
   start: (sessionId: string, options?: { forceHistory?: boolean }) => void
   retryHistory: () => void
   loadOlderHistory: (beforePrepend?: () => void) => Promise<void>
+  loadHistoryRange: (startOrdinal: number, turns?: number, beforePrepend?: () => void) => Promise<boolean>
   /** Page back from the newest edge until the whole archive is loaded. */
   loadAllHistory: (beforePrepend?: () => void) => Promise<void>
   dropSessionView: (sessionId: string) => void
@@ -147,6 +154,7 @@ const runtime = {
   historyGeneration: 0,
   historyAbort: null as AbortController | null,
   olderHistoryAbort: null as AbortController | null,
+  rangeHistoryAbort: null as AbortController | null,
   allHistoryOwner: null as symbol | null,
   /** 当前连接的节流清理器（flush 尾巴 + 定时器），start 切换时先结算 */
   liveCleanup: null as (() => void) | null,
@@ -183,9 +191,8 @@ function sessionSocketPath(sessionId: string): string {
 export function applyEvent(prev: ChatMsg[], evt: ChatWSOut): ChatMsg[] {
   return applyMessageEvent(prev, evt, runtime.abortedStreams)
 }
-const HISTORY_PAGE_LIMIT = 40
 const HISTORY_PAGE_MAX_CHARS = 1_600_000
-const HISTORY_PAGE_TURNS = 20
+const HISTORY_SUMMARY_PAGE_TURNS = 60
 const MAX_CACHED_SESSION_VIEWS = 2
 const MAX_CACHED_SESSION_CHARS = 3_200_000
 export const MAX_ACTIVE_SESSION_MSGS = 300
@@ -315,6 +322,27 @@ export function prependUniqueHistory(older: ChatMsg[], current: ChatMsg[]): Chat
   return mergeLive(coalesceArchiveRuns(archive), current.filter((m) => m.source !== 'history'))
 }
 
+function mergeHistoryWindow(fetched: ChatMsg[], current: ChatMsg[]): ChatMsg[] {
+  const byIdentity = new Map<string, ChatMsg>()
+  for (const msg of [...current.filter((m) => m.source === 'history'), ...fetched]) {
+    const key = msg.ordinal !== undefined
+      ? `ord:${msg.ordinal}:${msg.role}:${msg.streamId ?? ''}`
+      : (msg.streamId ? `sid:${msg.streamId}:${msg.role}` : `raw:${byIdentity.size}`)
+    if (!byIdentity.has(key)) byIdentity.set(key, msg)
+  }
+  const archive = Array.from(byIdentity.values()).sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0))
+  return mergeLive(coalesceArchiveRuns(archive), current.filter((m) => m.source !== 'history'))
+}
+
+function earliestLoadedOrdinal(msgs: ChatMsg[]): number | null {
+  let earliest: number | null = null
+  for (const msg of msgs) {
+    if (msg.source !== 'history' || typeof msg.ordinal !== 'number') continue
+    if (earliest === null || msg.ordinal < earliest) earliest = msg.ordinal
+  }
+  return earliest
+}
+
 function windowAfterLiveUpdate(state: ChatState, msgs: ChatMsg[]) {
   if (state.readingOlderHistory || state.loadingAllHistory || state.olderHistoryStatus === 'loading') {
     return { msgs, historyHasMore: state.historyHasMore, historyBefore: state.historyBefore }
@@ -338,8 +366,11 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
   historyRevision: null,
   historyHasMore: false,
   historyBefore: null,
+  historyOutline: [],
+  historyTotal: 0,
   olderHistoryStatus: 'idle',
   olderHistoryError: null,
+  loadingRange: false,
   loadingAllHistory: false,
   allHistoryLoadedItems: 0,
   allHistoryNotice: null,
@@ -364,6 +395,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     current.sock?.close()
     runtime.olderHistoryAbort?.abort()
     runtime.olderHistoryAbort = null
+    runtime.rangeHistoryAbort?.abort()
+    runtime.rangeHistoryAbort = null
 
     const switching = current.sessionId !== sessionId
     if (switching) {
@@ -382,6 +415,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         historyRevision: current.historyRevision,
         historyHasMore: current.historyHasMore,
         historyBefore: current.historyBefore,
+        historyOutline: current.historyOutline,
+        historyTotal: current.historyTotal,
         olderHistoryStatus: current.olderHistoryStatus === 'loading' ? 'idle' : current.olderHistoryStatus,
         olderHistoryError: current.olderHistoryError,
         lastAccessedAt: Date.now(),
@@ -404,8 +439,11 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       historyRevision: resumeCachedView ? cached.historyRevision : null,
       historyHasMore: resumeCachedView ? cached.historyHasMore : false,
       historyBefore: resumeCachedView ? cached.historyBefore : null,
+      historyOutline: resumeCachedView ? (cached.historyOutline ?? []) : [],
+      historyTotal: resumeCachedView ? (cached.historyTotal ?? 0) : 0,
       olderHistoryStatus: resumeCachedView ? cached.olderHistoryStatus : 'idle',
       olderHistoryError: resumeCachedView ? cached.olderHistoryError : null,
+      loadingRange: false,
       loadingAllHistory: runtime.allHistoryOwner !== null,
       allHistoryLoadedItems: switching || forceHistory ? 0 : current.allHistoryLoadedItems,
       allHistoryNotice: switching || forceHistory ? null : current.allHistoryNotice,
@@ -606,9 +644,10 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     set({ sock, sessionId, conn: 'connecting' })
 
     if (!resumeCachedView) void api.getSessionMessages(sessionId, {
-      view: 'desktop',
-      limit: HISTORY_PAGE_LIMIT,
+      view: 'summary',
+      turns: HISTORY_SUMMARY_PAGE_TURNS,
       maxChars: HISTORY_PAGE_MAX_CHARS,
+      includeOutline: true,
       signal: abort.signal,
     }).then((history) => {
       if (generation !== runtime.historyGeneration || get().sessionId !== sessionId) return
@@ -623,6 +662,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           historyStatus: 'ready',
           historyError: null,
           historyRevision: history.revision ?? null,
+          historyOutline: history.outline ?? st.historyOutline,
+          historyTotal: history.total ?? 0,
           olderHistoryStatus: 'idle',
           olderHistoryError: null,
         }
@@ -640,6 +681,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         historyRevision: null,
         historyHasMore: false,
         historyBefore: null,
+        historyOutline: [],
+        historyTotal: 0,
         olderHistoryStatus: 'idle',
         olderHistoryError: null,
       }))
@@ -674,15 +717,17 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     try {
       const history = await api.getSessionMessages(sessionId, {
         before,
-        view: 'desktop',
+        view: 'summary',
         maxChars: HISTORY_PAGE_MAX_CHARS,
-        turns: HISTORY_PAGE_TURNS,
+        turns: HISTORY_SUMMARY_PAGE_TURNS,
         signal: abort.signal,
       })
       if (abort.signal.aborted || get().sessionId !== sessionId) return
 
       const revision = history.revision ?? null
-      if (get().historyRevision !== revision) {
+      const nextTotal = history.total ?? get().historyTotal
+      const tailOnlyAppend = get().historyRevision !== revision && nextTotal >= get().historyTotal
+      if (get().historyRevision !== revision && !tailOnlyAppend) {
         set({ olderHistoryStatus: 'idle', olderHistoryError: null })
         queueMicrotask(() => {
           if (!abort.signal.aborted && get().sessionId === sessionId) get().start(sessionId, { forceHistory: true })
@@ -698,6 +743,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         beforePrepend?.()
         return {
           msgs,
+          historyRevision: revision,
+          historyTotal: nextTotal,
           historyHasMore: history.has_more ?? false,
           historyBefore: history.next_before ?? null,
           olderHistoryStatus: 'idle',
@@ -712,6 +759,52 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       })
     } finally {
       if (runtime.olderHistoryAbort === abort) runtime.olderHistoryAbort = null
+    }
+  },
+
+  loadHistoryRange: async (startOrdinal, turns = HISTORY_SUMMARY_PAGE_TURNS, beforePrepend) => {
+    const current = get()
+    if (!current.sessionId || current.historyStatus !== 'ready') return false
+    if (current.msgs.some((msg) => msg.source === 'history' && msg.ordinal === startOrdinal)) return false
+
+    const sessionId = current.sessionId
+    runtime.rangeHistoryAbort?.abort()
+    const abort = new AbortController()
+    runtime.rangeHistoryAbort = abort
+    set({ loadingRange: true, olderHistoryError: null })
+
+    try {
+      const history = await api.getSessionMessages(sessionId, {
+        start: Math.max(0, startOrdinal),
+        view: 'summary',
+        turns,
+        maxChars: HISTORY_PAGE_MAX_CHARS,
+        signal: abort.signal,
+      })
+      if (abort.signal.aborted || get().sessionId !== sessionId) return false
+      const fetched = historyToMessages(history.items)
+      set((state) => {
+        if (state.sessionId !== sessionId) return state
+        const msgs = mergeHistoryWindow(fetched, state.msgs)
+        const earliest = earliestLoadedOrdinal(msgs)
+        beforePrepend?.()
+        return {
+          msgs,
+          historyRevision: history.revision ?? state.historyRevision,
+          historyTotal: history.total ?? state.historyTotal,
+          historyBefore: earliest,
+          historyHasMore: earliest !== null && earliest > 0,
+          loadingRange: false,
+        }
+      })
+      return true
+    } catch {
+      if (!abort.signal.aborted && get().sessionId === sessionId) {
+        set({ loadingRange: false })
+      }
+      return false
+    } finally {
+      if (runtime.rangeHistoryAbort === abort) runtime.rangeHistoryAbort = null
     }
   },
 
@@ -776,7 +869,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           await delay(750)
           continue
         }
-        if (after.historyRevision !== revisionBefore) {
+        if (after.historyRevision !== revisionBefore && after.msgs.length <= beforeCount) {
           stalled += 1
           if (stalled >= 3) { reportPartial(); return }
           await delay(900)
@@ -819,6 +912,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     runtime.historyAbort?.abort()
     runtime.olderHistoryAbort?.abort()
     runtime.olderHistoryAbort = null
+    runtime.rangeHistoryAbort?.abort()
+    runtime.rangeHistoryAbort = null
     runtime.allHistoryOwner = null
     runtime.liveCleanup?.()
     runtime.liveCleanup = null
@@ -833,8 +928,11 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       historyRevision: null,
       historyHasMore: false,
       historyBefore: null,
+      historyOutline: [],
+      historyTotal: 0,
       olderHistoryStatus: 'idle',
       olderHistoryError: null,
+      loadingRange: false,
       loadingAllHistory: false,
       allHistoryLoadedItems: 0,
       allHistoryNotice: null,
@@ -886,6 +984,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     runtime.historyAbort?.abort()
     runtime.olderHistoryAbort?.abort()
     runtime.olderHistoryAbort = null
+    runtime.rangeHistoryAbort?.abort()
+    runtime.rangeHistoryAbort = null
     runtime.allHistoryOwner = null
     runtime.liveCleanup?.()
     runtime.liveCleanup = null
@@ -900,8 +1000,11 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       historyRevision: null,
       historyHasMore: false,
       historyBefore: null,
+      historyOutline: [],
+      historyTotal: 0,
       olderHistoryStatus: 'idle',
       olderHistoryError: null,
+      loadingRange: false,
       loadingAllHistory: false,
       allHistoryLoadedItems: 0,
       allHistoryNotice: null,

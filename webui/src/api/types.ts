@@ -11,6 +11,10 @@ export type SetupStatus = ApiSchemas['SetupStatusResp']
 export type AgentStatus = ApiSchemas['GlobalAgentStatus']
 export type ConversationSummary = ApiSchemas['ConversationSummaryResp']
 export type Conversation = ApiSchemas['ConversationDetailResp']
+export type ConversationSummaryDetail = ApiSchemas['ConversationSummaryDetailResp']
+export type TranscriptOutlineItem = ApiSchemas['TranscriptOutlineItem']
+export type MessageProcessTurn = ApiSchemas['MessageProcessTurnResp']
+export type MessageProcessResponse = ApiSchemas['MessageProcessResp']
 /** Where an archive came from — the history listing's source badge + filter.
  *  Archives record no frontend identity, so `im` is the finest grain there is. */
 export type ConversationSource = ConversationSummary['source']
@@ -51,7 +55,14 @@ export type ProjectItem = Omit<ApiSchemas['ProjectItem'], 'last_used' | 'mem_lin
 }
 
 export type SessionRuntime = ApiSchemas['SessionRuntimeResp']
-export type SessionMessageProjection = ApiSchemas['SessionMessageProjection'] & {
+type GeneratedSessionMessageProjection = ApiSchemas['SessionMessageProjection']
+export type SessionMessageProjection = Omit<
+  GeneratedSessionMessageProjection,
+  'summary_mode' | 'process_turn_count' | 'process_turns'
+> & {
+  summary_mode?: boolean
+  process_turn_count?: number
+  process_turns?: MessageProcessTurn[] | null
   session_id?: string | null
   run_id?: string | null
   logical_id?: string | null

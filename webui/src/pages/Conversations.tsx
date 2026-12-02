@@ -5,9 +5,17 @@ import { useGuardedNavigate } from '@/hooks/useGuardedNavigate'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 import { readPageState, usePageState, writePageState } from '@/utils/pageState'
-import type { ConversationMessage, ConversationSource, ConversationSummary, HubSession } from '@/api/types'
+import type {
+  ConversationMessage,
+  ConversationSource,
+  ConversationSummary,
+  HubSession,
+  MessageProcessTurn,
+  TranscriptOutlineItem,
+} from '@/api/types'
 import { PageShell } from '@/components/PageShell'
 import { MessageContent } from '@/components/MessageContent'
+import { TranscriptRecordContent } from '@/components/TranscriptRecordContent'
 import { ReplyActions } from '@/components/ReplyActions'
 import { bubbleTone } from '@/components/bubbleTone'
 import { ConversationIndexRail } from '@/components/ConversationIndexRail'
@@ -55,7 +63,13 @@ import {
 import { LoaderCircle, MessageSquare } from 'lucide-react'
 
 type ViewMode = 'round' | 'flat'
-type Msg = ConversationMessage
+type Msg = ConversationMessage & {
+  ordinal?: number
+  summary_mode?: boolean
+  stopped?: boolean | null
+  process_turns?: MessageProcessTurn[] | null
+  process_turn_count?: number
+}
 type SourceFilter = 'all' | ConversationSource
 type TurnSummary = {
   turn: number
@@ -70,6 +84,44 @@ type Round = {
   conclusion: string
   detail: string
   preview: string
+  assistantOrdinal?: number
+  processTurnCount?: number
+  summaryMode?: boolean
+  loadingPlaceholder?: boolean
+}
+type NormalizedConversationDetail = {
+  id: string
+  title: string
+  bound_session_id?: string | null
+  source?: ConversationSource
+  revision?: string | null
+  total: number
+  has_more: boolean
+  next_before: number | null
+  outline: TranscriptOutlineItem[]
+  items: Msg[]
+}
+
+const CONV_PROCESS_CACHE_LIMIT = 200
+const convProcessCache = new Map<string, Promise<MessageProcessTurn[]>>()
+
+function loadConversationProcess(convId: string, ordinal: number): Promise<MessageProcessTurn[]> {
+  const key = `${convId}:${ordinal}`
+  const existing = convProcessCache.get(key)
+  if (existing) return existing
+  const fetcher = typeof api.conversationProcess === 'function'
+    ? api.conversationProcess(convId, ordinal).then((res) => res.turns ?? [])
+    : Promise.resolve([] as MessageProcessTurn[])
+  const wrapped = fetcher.catch((err) => {
+    convProcessCache.delete(key)
+    throw err
+  })
+  if (convProcessCache.size >= CONV_PROCESS_CACHE_LIMIT) {
+    const oldest = convProcessCache.keys().next().value
+    if (oldest !== undefined) convProcessCache.delete(oldest)
+  }
+  convProcessCache.set(key, wrapped)
+  return wrapped
 }
 
 // Source vocabulary, shared by the row badge and the filter chips. Only the
@@ -155,17 +207,105 @@ export default function Conversations() {
   })
   const { data, isLoading: listLoading } = listQuery
 
+  const canUseSummaryApi = typeof api.conversationSummary === 'function'
+  const detailQueryKey = useMemo(
+    () => (canUseSummaryApi ? [...conversationKeys.detail(active || ''), viewMode] : conversationKeys.detail(active || '')),
+    [canUseSummaryApi, active, viewMode],
+  )
   const {
-    data: detail,
+    data: rawDetail,
     isLoading: detailLoading,
     isError: detailError,
     error: detailErr,
     refetch: refetchDetail,
   } = useQuery({
-    queryKey: conversationKeys.detail(active || ''),
-    queryFn: () => api.conversation(active!),
+    queryKey: detailQueryKey,
+    queryFn: async (): Promise<NormalizedConversationDetail> => {
+      if (canUseSummaryApi) {
+        const res = await api.conversationSummary(active!, {
+          mode: viewMode,
+          turns: viewMode === 'round' ? 40 : undefined,
+          limit: viewMode === 'flat' ? 60 : undefined,
+          includeOutline: true,
+        })
+        return {
+          id: res.id,
+          title: res.title,
+          bound_session_id: res.bound_session_id,
+          source: res.source,
+          revision: res.revision,
+          total: res.total ?? (res.items?.length ?? 0),
+          has_more: Boolean(res.has_more),
+          next_before: res.next_before ?? null,
+          outline: res.outline ?? [],
+          items: (res.items ?? []) as Msg[],
+        }
+      }
+      const legacy = await api.conversation(active!)
+      const legacyMsgs = (legacy.messages || []).map((m, idx) => ({ ...m, ordinal: idx }))
+      return {
+        id: legacy.id,
+        title: legacy.title,
+        bound_session_id: legacy.bound_session_id,
+        source: legacy.source,
+        revision: null,
+        total: legacyMsgs.length,
+        has_more: false,
+        next_before: null,
+        outline: [],
+        items: legacyMsgs,
+      }
+    },
     enabled: !!active,
   })
+  const detail = rawDetail
+  const detailScope = detail ? `${detail.id}:${viewMode}:${detail.revision ?? ''}` : ''
+  const [extraWindowState, setExtraWindowState] = useState<{ scope: string; byOrdinal: Record<number, Msg> }>({
+    scope: '',
+    byOrdinal: {},
+  })
+  const inFlightRangesRef = useRef<Set<string>>(new Set())
+  const pendingFlatJumpRef = useRef<number | null>(null)
+  useEffect(() => {
+    inFlightRangesRef.current.clear()
+    pendingFlatJumpRef.current = null
+    setExtraWindowState({ scope: detailScope, byOrdinal: {} })
+  }, [detailScope])
+
+  const loadedByOrdinal = useMemo(() => {
+    const map = new Map<number, Msg>()
+    if (!detail) return map
+    detail.items.forEach((m, idx) => {
+      const ord = typeof m.ordinal === 'number' ? m.ordinal : idx
+      map.set(ord, { ...m, ordinal: ord })
+    })
+    if (extraWindowState.scope === detailScope) {
+      for (const item of Object.values(extraWindowState.byOrdinal)) {
+        if (typeof item.ordinal === 'number') map.set(item.ordinal, item)
+      }
+    }
+    return map
+  }, [detail, extraWindowState, detailScope])
+
+  const loadedMessages = useMemo(
+    () => Array.from(loadedByOrdinal.entries()).sort((a, b) => a[0] - b[0]).map(([, m]) => m),
+    [loadedByOrdinal],
+  )
+  const earliestLoadedOrdinal = useMemo(
+    () => (loadedMessages.length > 0 && typeof loadedMessages[0].ordinal === 'number' ? loadedMessages[0].ordinal : 0),
+    [loadedMessages],
+  )
+
+  const mergeFetchedItems = useCallback((scope: string, items: Msg[]) => {
+    setExtraWindowState((prev) => {
+      const base = prev.scope === scope ? prev.byOrdinal : {}
+      const next = { ...base }
+      items.forEach((item) => {
+        if (typeof item.ordinal === 'number') next[item.ordinal] = item
+      })
+      return { scope, byOrdinal: next }
+    })
+  }, [])
 
   const total = data?.total ?? 0
   const items = data?.items ?? []
@@ -221,10 +361,74 @@ export default function Conversations() {
     setDetailActiveTurn((previous) => previous === next ? previous : next)
   }, [])
 
-  const rounds = useMemo(() => buildRounds(detail?.messages || []), [detail])
+  const rounds = useMemo(() => {
+    if (!detail) return [] as Round[]
+    if (detail.outline.length > 0) {
+      return buildSparseRounds(detail.outline, loadedByOrdinal, detail.total)
+    }
+    return buildRounds(loadedMessages)
+  }, [detail, loadedByOrdinal, loadedMessages])
   // Non-empty only for a real chat session: the backend excludes title-only
   // archive rows from `bound_session_id`, so this drives the primary action.
   const boundSessionId = detail?.bound_session_id || null
+
+  const ensureRoundRangeLoaded = useCallback((startIdx: number, endIdx: number) => {
+    if (!active || !detail || !canUseSummaryApi || viewMode !== 'round' || detail.outline.length === 0) return
+    const outline = detail.outline
+    const lo = Math.max(0, startIdx - 6)
+    const hi = Math.min(outline.length - 1, endIdx + 6)
+    let firstMissing = -1
+    for (let i = lo; i <= hi; i += 1) {
+      if (!loadedByOrdinal.has(outline[i].ordinal)) {
+        firstMissing = i
+        break
+      }
+    }
+    if (firstMissing < 0) return
+    const fetchStartIdx = Math.max(0, firstMissing - 10)
+    const startOrdinal = outline[fetchStartIdx].ordinal
+    const reqKey = `round:${detailScope}:${startOrdinal}`
+    if (inFlightRangesRef.current.has(reqKey)) return
+    inFlightRangesRef.current.add(reqKey)
+    const expectedScope = detailScope
+    void api.conversationSummary(active, {
+      mode: 'round',
+      start: startOrdinal,
+      turns: 40,
+      includeOutline: false,
+    }).then((res) => {
+      mergeFetchedItems(expectedScope, (res.items ?? []) as Msg[])
+    }).finally(() => {
+      inFlightRangesRef.current.delete(reqKey)
+    })
+  }, [active, detail, canUseSummaryApi, viewMode, loadedByOrdinal, detailScope, mergeFetchedItems])
+
+  const loadFlatWindow = useCallback((opts: { before?: number; start?: number; prepend?: boolean }) => {
+    if (!active || !detail || !canUseSummaryApi || viewMode !== 'flat') return
+    const key = `flat:${detailScope}:${opts.before ?? ''}:${opts.start ?? ''}`
+    if (inFlightRangesRef.current.has(key)) return
+    inFlightRangesRef.current.add(key)
+    const expectedScope = detailScope
+    void api.conversationSummary(active, {
+      mode: 'flat',
+      before: opts.before,
+      start: opts.start,
+      limit: 60,
+      includeOutline: false,
+    }).then((res) => {
+      if (opts.prepend) detailListRef.current?.prepareForPrepend()
+      mergeFetchedItems(expectedScope, (res.items ?? []) as Msg[])
+    }).finally(() => {
+      inFlightRangesRef.current.delete(key)
+    })
+  }, [active, detail, canUseSummaryApi, viewMode, detailScope, mergeFetchedItems])
+
+  const handleFlatVisibleRangeChange = useCallback((range: { start: number; end: number }) => {
+    if (!canUseSummaryApi || viewMode !== 'flat') return
+    if (range.start <= 6 && earliestLoadedOrdinal > 0) {
+      loadFlatWindow({ before: earliestLoadedOrdinal, prepend: true })
+    }
+  }, [canUseSummaryApi, viewMode, earliestLoadedOrdinal, loadFlatWindow])
 
   const navTargets = useMemo(() => {
     if (!detail) return []
@@ -233,10 +437,24 @@ export default function Conversations() {
         id: `round:${r.index}`,
         index: r.index,
         scrollIndex: idx,
+        ordinal: detail.outline[idx]?.ordinal,
         label: r.preview || `第 ${r.index} 轮`,
       }))
     }
-    const msgs = detail.messages || []
+    if (detail.outline.length > 0) {
+      const idxByOrdinal = new Map<number, number>()
+      loadedMessages.forEach((m, idx) => {
+        if (typeof m.ordinal === 'number') idxByOrdinal.set(m.ordinal, idx)
+      })
+      return detail.outline.map((item, turnIdx) => ({
+        id: `flat-ord:${item.ordinal}`,
+        index: turnIdx + 1,
+        scrollIndex: idxByOrdinal.get(item.ordinal) ?? -1,
+        ordinal: item.ordinal,
+        label: previewText(cleanArchiveUserText(item.label || ''), 120) || `第 ${turnIdx + 1} 轮`,
+      }))
+    }
+    const msgs = loadedMessages
     const userStarts = msgs
       .map((m, idx) => ({ m, idx }))
       .filter(({ m }) => (m.role || '').toLowerCase() === 'user')
@@ -245,6 +463,7 @@ export default function Conversations() {
         id: `flat:${idx}`,
         index: turnIdx + 1,
         scrollIndex: idx,
+        ordinal: m.ordinal,
         label: previewText(cleanArchiveUserText(m.content || ''), 120) || `第 ${turnIdx + 1} 轮`,
       }))
     }
@@ -252,9 +471,10 @@ export default function Conversations() {
       id: `flat:${idx}`,
       index: idx + 1,
       scrollIndex: idx,
+      ordinal: m.ordinal,
       label: previewText(m.content || '', 120) || `第 ${idx + 1} 条`,
     }))
-  }, [detail, rounds, viewMode])
+  }, [detail, rounds, viewMode, loadedMessages])
 
   const syncDetailNav = useCallback(() => {
     const el = detailScrollRef.current
@@ -284,8 +504,8 @@ export default function Conversations() {
     if (!atBottom) {
       const firstVisible = detailListRef.current?.getFirstVisibleIndex(48) ?? 0
       for (let i = 0; i < navTargets.length; i += 1) {
-        if (navTargets[i].scrollIndex <= firstVisible) currentTurn = i
-        else break
+        if (navTargets[i].scrollIndex >= 0 && navTargets[i].scrollIndex <= firstVisible) currentTurn = i
+        else if (navTargets[i].scrollIndex > firstVisible) break
       }
     }
     updateDetailActiveTurn(currentTurn)
@@ -297,8 +517,20 @@ export default function Conversations() {
     if (!detail) return -1
     return viewMode === 'round'
       ? Math.max(-1, rounds.length - 1)
-      : Math.max(-1, (detail.messages?.length ?? 0) - 1)
-  }, [detail, rounds.length, viewMode])
+      : Math.max(-1, loadedMessages.length - 1)
+  }, [detail, rounds.length, viewMode, loadedMessages.length])
+
+  useEffect(() => {
+    const targetOrd = pendingFlatJumpRef.current
+    if (targetOrd === null || viewMode !== 'flat') return
+    const idx = navTargets.findIndex((t) => t.ordinal === targetOrd && t.scrollIndex >= 0)
+    if (idx < 0) return
+    pendingFlatJumpRef.current = null
+    const scrollIdx = navTargets[idx].scrollIndex
+    requestAnimationFrame(() => {
+      detailListRef.current?.scrollToIndex(scrollIdx, { behavior: 'auto', align: 'start' })
+    })
+  }, [navTargets, viewMode])
 
   const jumpToDetailBottom = useCallback(() => {
     const el = detailScrollRef.current
@@ -329,12 +561,19 @@ export default function Conversations() {
     detailJumpingBottomUntilRef.current = 0
     updateDetailActiveTurn(clamped)
     setDetailStuckBottom(false)
-    if (detailListRef.current) {
+    if (viewMode === 'round') {
+      ensureRoundRangeLoaded(clamped, clamped)
+    } else if (target.scrollIndex < 0 && typeof target.ordinal === 'number') {
+      pendingFlatJumpRef.current = target.ordinal
+      loadFlatWindow({ start: Math.max(0, target.ordinal - 4) })
+      return
+    }
+    if (detailListRef.current && target.scrollIndex >= 0) {
       detailListRef.current.scrollToIndex(target.scrollIndex, { behavior: 'smooth', align: 'start' })
     } else if (detailScrollRef.current) {
       detailScrollRef.current.scrollTop = 0
     }
-  }, [navTargets, updateDetailActiveTurn])
+  }, [navTargets, updateDetailActiveTurn, viewMode, ensureRoundRangeLoaded, loadFlatWindow])
 
   const stepDetailTurn = useCallback((delta: -1 | 1) => {
     jumpToDetailTurn(detailActiveTurnRef.current + delta)
@@ -735,15 +974,15 @@ export default function Conversations() {
               <div className="mx-auto max-w-4xl pb-8">
                 <header className="ga-paper-card mb-4 px-4 py-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                    <h2 className="min-w-0 flex-1 truncate text-sm font-semibold leading-snug text-ink" title={conversationDisplayTitle(detail)}>
-                      {conversationDisplayTitle(detail)}
+                    <h2 className="min-w-0 flex-1 truncate text-sm font-semibold leading-snug text-ink" title={conversationDisplayTitle({ title: detail.title, messages: loadedMessages })}>
+                      {conversationDisplayTitle({ title: detail.title, messages: loadedMessages })}
                     </h2>
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[11px]">
                       <span className={`rounded-md border px-1.5 py-0.5 font-medium leading-none ${detailMeta.chipClass}`}>
                         {detailMeta.label}
                       </span>
                       <span className="rounded-md border border-line/55 bg-bg-soft/85 px-1.5 py-0.5 tabular-nums leading-none text-ink-muted">
-                        {detail.messages?.length || 0} 条 · {rounds.length} 轮
+                        {detail.total || loadedMessages.length || 0} 条 · {rounds.length} 轮
                       </span>
                       {lastActivityText && (
                         <span className="inline-flex items-center gap-1 rounded-md border border-line/55 bg-bg-soft/85 px-1.5 py-0.5 tabular-nums leading-none text-ink-faint">
@@ -829,15 +1068,17 @@ export default function Conversations() {
                         openConclusion={openConclusion}
                         setOpenConclusion={setOpenConclusion}
                         messageFontStyle={messageFontStyle}
+                        onVisibleRangeChange={(range) => ensureRoundRangeLoaded(range.start, range.end)}
                       />
                     )
                     : (
                       <FlatView
                         key={`flat:${detail.id}`}
-                        messages={detail.messages || []}
+                        messages={loadedMessages}
                         scrollRef={detailScrollRef}
                         listRef={detailListRef}
                         messageFontStyle={messageFontStyle}
+                        onVisibleRangeChange={handleFlatVisibleRangeChange}
                       />
                     )}
                 </div>
@@ -891,6 +1132,7 @@ function RoundView({
   openConclusion,
   setOpenConclusion,
   messageFontStyle,
+  onVisibleRangeChange,
 }: {
   convId: string
   rounds: Round[]
@@ -899,13 +1141,46 @@ function RoundView({
   openConclusion: Record<string, boolean>
   setOpenConclusion: React.Dispatch<React.SetStateAction<Record<string, boolean>>>
   messageFontStyle?: CSSProperties
+  onVisibleRangeChange?: (range: { start: number; end: number }) => void
 }) {
   const renderRound = useCallback((r: Round) => {
     const roundKey = `${convId}:${r.index}`
     const isProcessOpen = !!openConclusion[roundKey]
     const summaryText = r.conclusion || r.turnSummaries[r.turnSummaries.length - 1]?.summary || '（无结论）'
     const detailText = r.detail && r.detail !== '（暂无最终正文）' ? r.detail : summaryText
-    const hasTurnSummaries = r.turnSummaries.length > 0
+    const processStepCount = Math.max(r.turnSummaries.length, r.processTurnCount ?? 0)
+    const hasProcessSection = processStepCount > 0 || (r.summaryMode && r.assistantOrdinal !== undefined && processStepCount > 0)
+
+    if (r.loadingPlaceholder) {
+      return (
+        <div className="pb-6">
+          <div className="mb-3.5 flex items-center gap-3">
+            <div className="h-px flex-1 bg-line/55" />
+            <span className="inline-flex items-center rounded-full border border-line/70 bg-bg-card/90 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-ink-muted shadow-[0_1px_2px_rgba(45,34,22,0.04)]">
+              第 {r.index} 轮
+            </span>
+            <div className="h-px flex-1 bg-line/55" />
+          </div>
+          <div className="space-y-3.5">
+            {r.preview && (
+              <div className="flex justify-start">
+                <div
+                  data-chat-box
+                  className={`max-w-[88%] rounded-lg px-3.5 py-2.5 leading-7 opacity-85 shadow-[0_2px_6px_rgba(45,34,22,0.12)] ${bubbleTone('user').surfaceClass}`}
+                  style={messageFontStyle}
+                >
+                  <MessageContent content={cleanArchiveUserText(r.preview)} format="text" />
+                </div>
+              </div>
+            )}
+            <div className="flex items-center gap-2 rounded-lg border border-dashed border-line/70 bg-bg-soft/60 px-4 py-3 text-xs text-ink-faint">
+              <LoaderCircle size={13} className="animate-spin text-accent" aria-hidden="true" />
+              <span>正在加载本轮回复…</span>
+            </div>
+          </div>
+        </div>
+      )
+    }
 
     return (
       <div className="pb-6">
@@ -946,7 +1221,7 @@ function RoundView({
                 </div>
               </div>
 
-              {hasTurnSummaries && (
+              {hasProcessSection && (
                 <div className="mb-2.5 flex items-center gap-2">
                   <button
                     type="button"
@@ -958,30 +1233,23 @@ function RoundView({
                     <span>{isProcessOpen ? '收起过程' : '展开过程'}</span>
                   </button>
                   <span className="text-[11px] tabular-nums text-ink-faint">
-                    {r.turnSummaries.length} 步
+                    {processStepCount} 步
                   </span>
                 </div>
               )}
 
-              {isProcessOpen && hasTurnSummaries && (
-                <div className="mb-3.5 rounded-lg border border-line/60 bg-bg-soft/75 px-3 py-2.5">
-                  <div className="mb-2 text-xs font-medium text-ink-faint">过程摘要</div>
-                  <div className="space-y-2 border-l-2 border-accent/25 pl-3">
-                    {r.turnSummaries.map((ts, idx) => (
-                      <div key={`${roundKey}-ts-${idx}`} className="text-sm leading-relaxed text-ink">
-                        <span className="mr-2 inline-block rounded bg-bg-card px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted ring-1 ring-line/60">
-                          Turn {ts.turn}
-                        </span>
-                        <span className="whitespace-pre-wrap">{ts.summary}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+              {isProcessOpen && hasProcessSection && (
+                <RoundProcessPanel
+                  convId={convId}
+                  roundKey={roundKey}
+                  turnSummaries={r.turnSummaries}
+                  assistantOrdinal={r.summaryMode ? r.assistantOrdinal : undefined}
+                />
               )}
 
               {detailText && (
-                <div className={isProcessOpen && hasTurnSummaries ? 'border-t border-line/45 pt-3' : ''}>
-                  {isProcessOpen && hasTurnSummaries && (
+                <div className={isProcessOpen && hasProcessSection ? 'border-t border-line/45 pt-3' : ''}>
+                  {isProcessOpen && hasProcessSection && (
                     <div className="mb-2 text-xs font-medium text-ink-faint">最终回答</div>
                   )}
                   <MessageContent content={detailText} format="markdown" />
@@ -1026,7 +1294,97 @@ function RoundView({
       itemKey={roundItemKey}
       estimateSize={estimateRoundSize}
       renderItem={renderRound}
+      onVisibleRangeChange={onVisibleRangeChange}
     />
+  )
+}
+
+function RoundProcessPanel({
+  convId,
+  roundKey,
+  turnSummaries,
+  assistantOrdinal,
+}: {
+  convId: string
+  roundKey: string
+  turnSummaries: TurnSummary[]
+  assistantOrdinal?: number
+}) {
+  const [loadedTurns, setLoadedTurns] = useState<MessageProcessTurn[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const fetchTurns = useCallback(() => {
+    if (assistantOrdinal === undefined) return
+    setLoading(true)
+    setError(null)
+    void loadConversationProcess(convId, assistantOrdinal)
+      .then((turns) => {
+        setLoadedTurns(turns)
+        setLoading(false)
+      })
+      .catch((err: unknown) => {
+        setError(errorMessageFromError(err))
+        setLoading(false)
+      })
+  }, [convId, assistantOrdinal])
+
+  useEffect(() => {
+    if (assistantOrdinal !== undefined && loadedTurns === null && !loading && !error) {
+      fetchTurns()
+    }
+  }, [assistantOrdinal, loadedTurns, loading, error, fetchTurns])
+
+  const displayTurns: { turn: number; summary: string; detail?: string }[] = loadedTurns && loadedTurns.length > 0
+    ? loadedTurns.map((t) => ({
+        turn: t.turn,
+        summary: t.summary || `Turn ${t.turn}`,
+        detail: (t.rawContent ?? t.content ?? '').trim() || undefined,
+      }))
+    : turnSummaries.map((ts) => ({ turn: ts.turn, summary: ts.summary }))
+
+  return (
+    <div className="mb-3.5 rounded-lg border border-line/60 bg-bg-soft/75 px-3 py-2.5">
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-ink-faint">
+        <span>过程详情</span>
+        {loading && (
+          <span className="inline-flex items-center gap-1 text-[11px]">
+            <LoaderCircle size={11} className="animate-spin text-accent" aria-hidden="true" />
+            <span>加载中…</span>
+          </span>
+        )}
+      </div>
+      {error && (
+        <div className="mb-2 flex items-center gap-2 text-xs text-status-danger">
+          <span>过程详情加载失败：{error}</span>
+          <button type="button" className="ga-btn px-2 py-0.5 text-[11px]" onClick={fetchTurns}>重试</button>
+        </div>
+      )}
+      <div className="space-y-2 border-l-2 border-accent/25 pl-3">
+        {displayTurns.map((ts, idx) => (
+          ts.detail ? (
+            <details key={`${roundKey}-ts-${idx}`} className="text-sm leading-relaxed text-ink">
+              <summary className="cursor-pointer list-none select-none py-0.5 hover:text-accent [&::-webkit-details-marker]:hidden">
+                <span className="mr-2 inline-block rounded bg-bg-card px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted ring-1 ring-line/60">
+                  Turn {ts.turn}
+                </span>
+                <span className="whitespace-pre-wrap">{ts.summary}</span>
+              </summary>
+              <div className="mt-1.5 rounded-md border border-line/50 bg-bg-card/60 p-2.5">
+                <TranscriptRecordContent content={ts.detail} />
+              </div>
+            </details>
+          ) : (
+            <div key={`${roundKey}-ts-${idx}`} className="text-sm leading-relaxed text-ink">
+              <span className="mr-2 inline-block rounded bg-bg-card px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted ring-1 ring-line/60">
+                Turn {ts.turn}
+              </span>
+              <span className="whitespace-pre-wrap">{ts.summary}</span>
+            </div>
+          )
+        ))}
+      </div>
+    </div>
   )
 }
 
@@ -1035,11 +1393,13 @@ function FlatView({
   scrollRef,
   listRef,
   messageFontStyle,
+  onVisibleRangeChange,
 }: {
   messages: Msg[]
   scrollRef: RefObject<HTMLDivElement>
   listRef?: RefObject<VirtualMessageListHandle>
   messageFontStyle?: CSSProperties
+  onVisibleRangeChange?: (range: { start: number; end: number }) => void
 }) {
   const renderFlatMessage = useCallback((m: Msg, i: number) => {
     const isUser = m.role === 'user'
@@ -1079,6 +1439,7 @@ function FlatView({
       itemKey={flatMessageKey}
       estimateSize={estimateFlatMessageSize}
       renderItem={renderFlatMessage}
+      onVisibleRangeChange={onVisibleRangeChange}
     />
   )
 }
@@ -1138,11 +1499,13 @@ function boundedContentFingerprint(content: string): string {
 }
 
 function roundItemKey(round: Round): string {
+  if (round.loadingPlaceholder) return `round:${round.index}:placeholder`
   return `round:${round.index}:${boundedContentFingerprint(round.user?.content || '')}:${boundedContentFingerprint(round.detail)}`
 }
 
 function flatMessageKey(message: Msg, index: number): string {
-  return `${index}:${message.role || 'message'}:${boundedContentFingerprint(message.content || '')}`
+  const ord = typeof message.ordinal === 'number' ? message.ordinal : index
+  return `${ord}:${message.role || 'message'}:${boundedContentFingerprint(message.content || '')}`
 }
 
 function estimatedLines(content: string, columns = 90): number {
@@ -1168,6 +1531,102 @@ function estimateRoundSize(round: Round): number {
 
 function estimateFlatMessageSize(message: Msg): number {
   return Math.min(1_400, 92 + estimatedLines(message.content || '', 90) * 22)
+}
+
+function appendAssistantMessageToRound(box: Round, m: Msg) {
+  box.assistants.push(m)
+  if (m.summary_mode) {
+    box.summaryMode = true
+    if (typeof m.ordinal === 'number') box.assistantOrdinal = m.ordinal
+    const pt = (m.process_turns ?? []).filter((t) => t.summary).map((t) => ({ turn: t.turn, summary: t.summary }))
+    if (pt.length > 0) {
+      const summariesByTurn = new Map(box.turnSummaries.map((item) => [item.turn, item]))
+      for (const s of pt) summariesByTurn.set(s.turn, s)
+      box.turnSummaries = [...summariesByTurn.values()].sort((a, b) => a.turn - b.turn)
+    }
+    box.processTurnCount = (box.processTurnCount ?? 0) + (m.process_turn_count ?? pt.length)
+    const detail = (m.content || '').trim()
+    if (detail) {
+      box.detail = detail
+      box.conclusion = detail
+    } else if (box.turnSummaries.length > 0) {
+      box.conclusion = box.turnSummaries[box.turnSummaries.length - 1].summary
+    }
+    box.preview = previewText(box.user?.content || box.conclusion || box.detail || '', 240) || '（空）'
+    return
+  }
+
+  const transcript = parseAssistantTranscript(m.content || '', false, m.turn_segs)
+  const turnSummaries = transcript.turns
+    .filter((turn) => turn.summary)
+    .map(({ turn, summary }) => ({ turn, summary }))
+  const detail = transcript.finalBody
+  if (detail && detail !== '（暂无最终正文）') box.detail = detail
+  if (turnSummaries.length) {
+    // Archived conversations can contain more than one assistant snapshot of
+    // the same transcript. Keep one row per turn; later snapshots contain
+    // the most complete summary for that turn.
+    const summariesByTurn = new Map(box.turnSummaries.map((item) => [item.turn, item]))
+    for (const summary of turnSummaries) summariesByTurn.set(summary.turn, summary)
+    box.turnSummaries = [...summariesByTurn.values()].sort((a, b) => a.turn - b.turn)
+    const lastSummary = box.turnSummaries[box.turnSummaries.length - 1].summary
+    box.conclusion = lastSummary
+  } else {
+    const fallback = previewText(
+      detail || stripAssistantTranscriptTags(m.content || ''),
+      180,
+    )
+    if (fallback && fallback !== '（暂无结论）') {
+      box.turnSummaries.push({ turn: box.turnSummaries.length + 1, summary: fallback })
+      box.conclusion = fallback
+    }
+    if (!box.detail || box.detail === '（暂无最终正文）') box.detail = fallback || box.detail
+  }
+  box.preview = previewText(box.user?.content || box.conclusion || box.detail || '', 240) || '（空）'
+}
+
+function buildSparseRounds(
+  outline: TranscriptOutlineItem[],
+  loadedByOrdinal: Map<number, Msg>,
+  totalCount: number,
+): Round[] {
+  return outline.map((item, idx) => {
+    const startOrd = item.ordinal
+    const endOrd = idx + 1 < outline.length ? outline[idx + 1].ordinal - 1 : Math.max(startOrd, totalCount - 1)
+    const user = loadedByOrdinal.get(startOrd)
+    if (!user) {
+      const label = previewText(cleanArchiveUserText(item.label || ''), 240) || `第 ${idx + 1} 轮`
+      return {
+        index: idx + 1,
+        user: null,
+        assistants: [],
+        others: [],
+        turnSummaries: [],
+        conclusion: '',
+        detail: '',
+        preview: label,
+        loadingPlaceholder: true,
+      }
+    }
+    const round: Round = {
+      index: idx + 1,
+      user,
+      assistants: [],
+      others: [],
+      turnSummaries: [],
+      conclusion: '（该 round 暂无 Agent 结论）',
+      detail: '（暂无最终正文）',
+      preview: previewText(stripAssistantTranscriptTags(user.content || ''), 240) || previewText(item.label || '', 240) || '（空）',
+    }
+    for (let ord = startOrd + 1; ord <= endOrd; ord += 1) {
+      const msg = loadedByOrdinal.get(ord)
+      if (!msg) continue
+      const role = String(msg.role || '').toLowerCase()
+      if (role === 'assistant') appendAssistantMessageToRound(round, msg)
+      else round.others.push(msg)
+    }
+    return round
+  })
 }
 
 function buildRounds(messages: Msg[]): Round[] {
@@ -1210,34 +1669,7 @@ function buildRounds(messages: Msg[]): Round[] {
 
     const box = ensureCurrent()
     if (role === 'assistant') {
-      box.assistants.push(m)
-      const transcript = parseAssistantTranscript(m.content || '', false, m.turn_segs)
-      const turnSummaries = transcript.turns
-        .filter((turn) => turn.summary)
-        .map(({ turn, summary }) => ({ turn, summary }))
-      const detail = transcript.finalBody
-      if (detail && detail !== '（暂无最终正文）') box.detail = detail
-      if (turnSummaries.length) {
-        // Archived conversations can contain more than one assistant snapshot of
-        // the same transcript. Keep one row per turn; later snapshots contain
-        // the most complete summary for that turn.
-        const summariesByTurn = new Map(box.turnSummaries.map((item) => [item.turn, item]))
-        for (const summary of turnSummaries) summariesByTurn.set(summary.turn, summary)
-        box.turnSummaries = [...summariesByTurn.values()].sort((a, b) => a.turn - b.turn)
-        const lastSummary = box.turnSummaries[box.turnSummaries.length - 1].summary
-        box.conclusion = lastSummary
-      } else {
-        const fallback = previewText(
-          detail || stripAssistantTranscriptTags(m.content || ''),
-          180,
-        )
-        if (fallback && fallback !== '（暂无结论）') {
-          box.turnSummaries.push({ turn: box.turnSummaries.length + 1, summary: fallback })
-          box.conclusion = fallback
-        }
-        if (!box.detail || box.detail === '（暂无最终正文）') box.detail = fallback || box.detail
-      }
-      box.preview = previewText(box.user?.content || box.conclusion || box.detail || '', 240) || '（空）'
+      appendAssistantMessageToRound(box, m)
     } else {
       box.others.push(m)
     }

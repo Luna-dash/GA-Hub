@@ -23,7 +23,15 @@ import re
 import threading
 from typing import Any, NamedTuple
 
+from .archive_summary_cache import (
+    load_cached_group_summaries,
+    load_cached_index,
+    normalize_cache_path,
+    save_cached_group_summaries,
+    save_cached_index,
+)
 from .archive_turn_segments import valid_turn_segments
+from .transcript_protocol import process_turns_for_assistant, summary_projection_for_assistant
 
 from .. import _paths  # Bootstrap GA's import path for the native archive parser.
 if _paths.GA_ROOT is not None:
@@ -82,6 +90,12 @@ class _ArchiveIndex:
     total: int
     dialogue_count: int = 0
     turn_count: int = 0
+    outline: tuple[dict[str, Any], ...] = ()
+    file_size: int = 0
+    prefix_end: int = 0
+    prefix_sha256: str = ""
+    prefix_dialogue_count: int = 0
+    prefix_turn_count: int = 0
 
 
 def _parse_header_time(raw: str | None) -> str | None:
@@ -395,6 +409,47 @@ _INDEX_CACHE_HITS = 0
 _INDEX_CACHE_MISSES = 0
 
 
+def _serialize_archive_index(idx: _ArchiveIndex) -> dict[str, Any]:
+    return {
+        "revision": idx.revision,
+        "groups": [[g.start, g.end, g.item_start, g.item_count] for g in idx.groups],
+        "total": idx.total,
+        "dialogue_count": idx.dialogue_count,
+        "turn_count": idx.turn_count,
+        "outline": list(idx.outline),
+        "file_size": idx.file_size,
+        "prefix_end": idx.prefix_end,
+        "prefix_sha256": idx.prefix_sha256,
+        "prefix_dialogue_count": idx.prefix_dialogue_count,
+        "prefix_turn_count": idx.prefix_turn_count,
+    }
+
+
+def _deserialize_archive_index(path: Path, payload: dict[str, Any]) -> _ArchiveIndex | None:
+    try:
+        groups = tuple(
+            _ArchiveGroup(int(g[0]), int(g[1]), int(g[2]), int(g[3]))
+            for g in (payload.get("groups") or ())
+        )
+        outline = tuple(dict(item) for item in (payload.get("outline") or ()))
+        return _ArchiveIndex(
+            path=path,
+            revision=str(payload["revision"]),
+            groups=groups,
+            total=int(payload["total"]),
+            dialogue_count=int(payload.get("dialogue_count", 0)),
+            turn_count=int(payload.get("turn_count", 0)),
+            outline=outline,
+            file_size=int(payload.get("file_size", 0)),
+            prefix_end=int(payload.get("prefix_end", 0)),
+            prefix_sha256=str(payload.get("prefix_sha256", "")),
+            prefix_dialogue_count=int(payload.get("prefix_dialogue_count", 0)),
+            prefix_turn_count=int(payload.get("prefix_turn_count", 0)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _build_archive_index(
     path_text: str,
     device: int,
@@ -403,19 +458,40 @@ def _build_archive_index(
     ctime_ns: int,
     size: int,
 ) -> _ArchiveIndex:
-    """Build a compact group-offset index, overwriting stale versions in place per file."""
+    """Build a compact group-offset index, reusing immutable prefix state across appends."""
     global _INDEX_CACHE_HITS, _INDEX_CACHE_MISSES
     sig = (device, inode, mtime_ns, ctime_ns, size)
-    cache_key = os.path.normcase(path_text)
+    cache_key = normalize_cache_path(path_text)
+    prev_mem_idx: _ArchiveIndex | None = None
     with _INDEX_CACHE_LOCK:
         cached = _INDEX_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
-            _INDEX_CACHE_HITS += 1
-            _INDEX_CACHE.pop(cache_key)
-            _INDEX_CACHE[cache_key] = cached
-            return cached[1]
+        if cached is not None:
+            if cached[0] == sig:
+                _INDEX_CACHE_HITS += 1
+                _INDEX_CACHE.pop(cache_key)
+                _INDEX_CACHE[cache_key] = cached
+                return cached[1]
+            prev_mem_idx = cached[1]
         _INDEX_CACHE_MISSES += 1
-    idx = _compute_archive_index(path_text)
+
+    path_obj = Path(path_text)
+    disk_exact, disk_prev = load_cached_index(cache_key, sig)
+    if disk_exact is not None:
+        restored = _deserialize_archive_index(path_obj, disk_exact)
+        if restored is not None:
+            with _INDEX_CACHE_LOCK:
+                _INDEX_CACHE.pop(cache_key, None)
+                while len(_INDEX_CACHE) >= _INDEX_CACHE_LIMIT:
+                    _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+                _INDEX_CACHE[cache_key] = (sig, restored)
+            return restored
+
+    prev_idx = prev_mem_idx
+    if prev_idx is None and disk_prev is not None:
+        prev_idx = _deserialize_archive_index(path_obj, disk_prev)
+
+    idx = _compute_archive_index(path_text, prev_idx=prev_idx)
+    save_cached_index(cache_key, sig, _serialize_archive_index(idx))
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE.pop(cache_key, None)
         while len(_INDEX_CACHE) >= _INDEX_CACHE_LIMIT:
@@ -441,7 +517,111 @@ _build_archive_index.cache_clear = _index_cache_clear  # type: ignore[attr-defin
 _build_archive_index.cache_info = _index_cache_info  # type: ignore[attr-defined]
 
 
-def _compute_archive_index(path_text: str) -> _ArchiveIndex:
+def _scan_pairs_and_group(
+    data: mmap.mmap,
+    scan_start: int,
+    *,
+    initial_item_start: int = 0,
+    initial_dialogue_count: int = 0,
+    initial_turn_count: int = 0,
+) -> tuple[list[_ArchiveGroup], list[dict[str, Any]], int, int, int, int, int]:
+    """Scan Prompt/Response pairs from ``scan_start`` to EOF and group them."""
+    headers = list(_NATIVE_HEADER_BYTES_RE.finditer(data, scan_start))
+    pairs: list[tuple[int, int, int, bool, str, str | None, int]] = []
+    pending: tuple[int, int, bool, str, str | None, int] | None = None
+    for index, header in enumerate(headers):
+        body_end = headers[index + 1].start() if index + 1 < len(headers) else len(data)
+        label = header.group(1)
+        if label == b"Prompt":
+            users = _prompt_user_items(data, header.end(), body_end)
+            real_users = 0
+            snippet = ""
+            if users:
+                for u in users:
+                    if _is_real_user_item(u):
+                        real_users += 1
+                        if not snippet:
+                            snippet = " ".join(str(u.get("content") or "").split())[:120]
+                if not snippet:
+                    snippet = " ".join(str(users[0].get("content") or "").split())[:120]
+            raw_time = header.group(2).decode("ascii", errors="ignore") if header.group(2) else None
+            pending = (
+                header.start(),
+                header.end(),
+                bool(users),
+                snippet,
+                _parse_header_time(raw_time),
+                real_users,
+            )
+        elif pending is not None:
+            prompt_start, prompt_body_start, is_user, snippet, ts, real_users = pending
+            pairs.append((prompt_start, body_end, prompt_body_start, is_user, snippet, ts, real_users))
+            pending = None
+
+    groups: list[_ArchiveGroup] = []
+    outline: list[dict[str, Any]] = []
+    item_start = initial_item_start
+    dialogue_count = initial_dialogue_count
+    turn_count = initial_turn_count
+    prefix_dialogue_count = initial_dialogue_count
+    prefix_turn_count = initial_turn_count
+
+    current_start: int | None = None
+    current_count = 0
+    current_end = 0
+    current_is_user = False
+    current_snippet = ""
+    current_ts: str | None = None
+    current_real_users = 0
+    current_pairs = 0
+
+    def _flush_group() -> None:
+        nonlocal item_start, dialogue_count, turn_count, prefix_dialogue_count, prefix_turn_count
+        assert current_start is not None
+        prefix_dialogue_count = dialogue_count
+        prefix_turn_count = turn_count
+        groups.append(_ArchiveGroup(current_start, current_end, item_start, current_count))
+        if current_is_user:
+            outline.append({
+                "ordinal": item_start,
+                "label": current_snippet,
+                "timestamp": current_ts,
+            })
+        item_start += current_count
+        dialogue_count += current_real_users
+        turn_count += current_pairs
+
+    for pair_start, pair_end, _prompt_body_start, is_user, snippet, ts, real_users in pairs:
+        if is_user and current_start is not None:
+            _flush_group()
+            current_start = None
+        if current_start is None:
+            current_start = pair_start
+            current_count = 2 if is_user else 1
+            current_is_user = is_user
+            current_snippet = snippet
+            current_ts = ts
+            current_real_users = real_users
+            current_pairs = 1
+        else:
+            current_real_users += real_users
+            current_pairs += 1
+        current_end = pair_end
+    if current_start is not None:
+        _flush_group()
+
+    return (
+        groups,
+        outline,
+        item_start,
+        dialogue_count,
+        turn_count,
+        prefix_dialogue_count,
+        prefix_turn_count,
+    )
+
+
+def _compute_archive_index(path_text: str, prev_idx: _ArchiveIndex | None = None) -> _ArchiveIndex:
     path = Path(path_text)
     try:
         with path.open("rb") as handle:
@@ -449,50 +629,87 @@ def _compute_archive_index(path_text: str) -> _ArchiveIndex:
             if stat.st_size == 0:
                 return _ArchiveIndex(path, hashlib.sha256(b"").hexdigest(), (), 0)
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                revision = hashlib.sha256(data).hexdigest()
-                headers = list(_NATIVE_HEADER_BYTES_RE.finditer(data))
-                pairs: list[tuple[int, int, int, bool]] = []
-                pending: tuple[int, int, bool] | None = None
-                dialogue_count = 0
-                for index, header in enumerate(headers):
-                    body_end = headers[index + 1].start() if index + 1 < len(headers) else len(data)
-                    label = header.group(1)
-                    if label == b"Prompt":
-                        users = _prompt_user_items(data, header.end(), body_end)
-                        dialogue_count += sum(_is_real_user_item(item) for item in users)
-                        pending = (header.start(), header.end(), bool(users))
-                    elif pending is not None:
-                        prompt_start, prompt_body_start, is_user = pending
-                        pairs.append((
-                            prompt_start,
-                            body_end,
-                            prompt_body_start,
-                            is_user,
-                        ))
-                        pending = None
+                if (
+                    prev_idx is not None
+                    and len(prev_idx.groups) >= 2
+                    and prev_idx.prefix_end > 0
+                    and prev_idx.prefix_end <= stat.st_size
+                ):
+                    hasher = hashlib.sha256(data[:prev_idx.prefix_end])
+                    if hasher.hexdigest() == prev_idx.prefix_sha256:
+                        tail_anchor = prev_idx.groups[-1]
+                        tail_groups, tail_outline, total_items, dialogue_count, turn_count, last_pref_dlg, last_pref_turn = (
+                            _scan_pairs_and_group(
+                                data,
+                                prev_idx.prefix_end,
+                                initial_item_start=tail_anchor.item_start,
+                                initial_dialogue_count=prev_idx.prefix_dialogue_count,
+                                initial_turn_count=prev_idx.prefix_turn_count,
+                            )
+                        )
+                        if tail_groups:
+                            prefix_groups = prev_idx.groups[:-1]
+                            groups = (*prefix_groups, *tail_groups)
+                            prefix_outline = tuple(
+                                entry for entry in prev_idx.outline if int(entry["ordinal"]) < tail_anchor.item_start
+                            )
+                            outline = (*prefix_outline, *tail_outline)
+                            new_prefix_end = groups[-1].start if len(groups) >= 2 else 0
+                            if new_prefix_end > prev_idx.prefix_end:
+                                hasher.update(data[prev_idx.prefix_end:new_prefix_end])
+                                new_prefix_sha = hasher.hexdigest()
+                                hasher.update(data[new_prefix_end:])
+                            elif new_prefix_end == prev_idx.prefix_end:
+                                new_prefix_sha = prev_idx.prefix_sha256
+                                hasher.update(data[new_prefix_end:])
+                            else:
+                                new_prefix_sha = ""
+                                hasher.update(data[prev_idx.prefix_end:])
+                            revision = hasher.hexdigest()
+                            record_archive_counts(path, dialogue_count, turn_count)
+                            return _ArchiveIndex(
+                                path=path,
+                                revision=revision,
+                                groups=groups,
+                                total=total_items,
+                                dialogue_count=dialogue_count,
+                                turn_count=turn_count,
+                                outline=outline,
+                                file_size=stat.st_size,
+                                prefix_end=new_prefix_end,
+                                prefix_sha256=new_prefix_sha,
+                                prefix_dialogue_count=last_pref_dlg,
+                                prefix_turn_count=last_pref_turn,
+                            )
 
-                raw_groups: list[tuple[int, int, int]] = []
-                current_start: int | None = None
-                current_count = 0
-                current_end = 0
-                for pair_start, pair_end, _prompt_body_start, is_user in pairs:
-                    if is_user and current_start is not None:
-                        raw_groups.append((current_start, pair_start, current_count))
-                        current_start = None
-                    if current_start is None:
-                        current_start = pair_start
-                        current_count = 2 if is_user else 1
-                    current_end = pair_end
-                if current_start is not None:
-                    raw_groups.append((current_start, current_end, current_count))
-
-                groups: list[_ArchiveGroup] = []
-                item_start = 0
-                for start, end, item_count in raw_groups:
-                    groups.append(_ArchiveGroup(start, end, item_start, item_count))
-                    item_start += item_count
-                record_archive_counts(path, dialogue_count, len(pairs))
-                return _ArchiveIndex(path, revision, tuple(groups), item_start, dialogue_count, len(pairs))
+                groups_list, outline_list, total_items, dialogue_count, turn_count, pref_dlg, pref_turn = (
+                    _scan_pairs_and_group(data, 0)
+                )
+                groups_tuple = tuple(groups_list)
+                prefix_end = groups_tuple[-1].start if len(groups_tuple) >= 2 else 0
+                if prefix_end > 0:
+                    hasher = hashlib.sha256(data[:prefix_end])
+                    prefix_sha256 = hasher.hexdigest()
+                    hasher.update(data[prefix_end:])
+                    revision = hasher.hexdigest()
+                else:
+                    prefix_sha256 = ""
+                    revision = hashlib.sha256(data).hexdigest()
+                record_archive_counts(path, dialogue_count, turn_count)
+                return _ArchiveIndex(
+                    path=path,
+                    revision=revision,
+                    groups=groups_tuple,
+                    total=total_items,
+                    dialogue_count=dialogue_count,
+                    turn_count=turn_count,
+                    outline=tuple(outline_list),
+                    file_size=stat.st_size,
+                    prefix_end=prefix_end,
+                    prefix_sha256=prefix_sha256,
+                    prefix_dialogue_count=pref_dlg,
+                    prefix_turn_count=pref_turn,
+                )
     except (OSError, ValueError) as exc:
         raise HistoryUnavailableError from exc
 
@@ -619,12 +836,37 @@ def _read_indexed_window(
 # archived tool output can be much bigger than its visible projection.
 _DESKTOP_PAGE_SOURCE_BYTES = 4 * 1024 * 1024
 _DESKTOP_PAGE_MAX_CHARS = 1_600_000
+_SUMMARY_PAGE_MAX_CHARS = 400_000
+_SUMMARY_PAGE_DEFAULT_TURNS = 60
+_SUMMARY_MEM_LOCK = threading.Lock()
+_SUMMARY_MEM_LIMIT = 4096
+_SUMMARY_MEM_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def _extract_tool_tail_from_mmap(data: mmap.mmap, after_offset: int) -> str:
+    headers = _NATIVE_HEADER_BYTES_RE.finditer(data, after_offset)
+    prompt_header = next(headers, None)
+    response_header = next(headers, None)
+    if (prompt_header and response_header
+            and prompt_header.group(1) == b"Prompt"
+            and response_header.group(1) == b"Response"):
+        try:
+            payload = json.loads(data[prompt_header.end():response_header.start()])
+            blocks = payload.get("content", []) if isinstance(payload, dict) else []
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if results:
+                return ("\n=== Prompt ===\n" + json.dumps({"content": results})
+                        + "\n=== Response ===\n[]\n")
+        except (ValueError, TypeError):
+            pass
+    return ""
 
 
 def _read_desktop_window(
     index: _ArchiveIndex,
     *,
     before: int | None,
+    start: int | None = None,
     limit: int | None,
     max_chars: int,
     turns: int | None,
@@ -639,6 +881,40 @@ def _read_desktop_window(
         return [], False, None
     chunks: list[list[dict[str, Any]]] = []
     source_bytes = selected_chars = selected_items = real_turns = 0
+    if start is not None and start >= 0:
+        for group in index.groups:
+            if group.item_start + group.item_count <= start or group.item_start >= end:
+                continue
+            visible_count = min(group.item_count, end - group.item_start)
+            group_bytes = group.end - group.start
+            if chunks and (
+                source_bytes + group_bytes > _DESKTOP_PAGE_SOURCE_BYTES
+                or (turns is not None and real_turns >= turns)
+                or (turns is None and limit is not None and selected_items + visible_count > limit)
+            ):
+                break
+            project = (_project_indexed_groups if group_bytes <= _DESKTOP_PAGE_SOURCE_BYTES
+                       else _project_indexed_groups.__wrapped__)
+            items = project(index.path, index.revision, group, group)
+            if items is None:
+                return None
+            items = items[:visible_count]
+            chars = sum(len(str(item.get("content", ""))) for item in items)
+            if chunks and selected_chars + chars > max_chars:
+                break
+            chunks.append(items)
+            source_bytes += group_bytes
+            selected_chars += chars
+            selected_items += visible_count
+            real_turns += sum(_is_real_user_item(item) for item in items)
+            if selected_chars >= max_chars:
+                break
+        if not chunks:
+            return None
+        window = [item for chunk in chunks for item in chunk]
+        cursor = int(window[0]["ordinal"])
+        return deepcopy(window), cursor > 0, cursor or None
+
     for group in reversed(index.groups):
         if group.item_start >= end:
             continue
@@ -673,6 +949,209 @@ def _read_desktop_window(
     return deepcopy(window), cursor > 0, cursor or None
 
 
+def _summarize_group_items(raw_items: list[dict[str, Any]], base_ordinal: int) -> list[dict[str, Any]]:
+    summarized: list[dict[str, Any]] = []
+    for item in raw_items:
+        raw_id = str(item.get("id") or "")
+        id_suffix = raw_id.split(":", 1)[1] if ":" in raw_id else raw_id
+        entry: dict[str, Any] = {
+            "offset": int(item["ordinal"]) - base_ordinal,
+            "id_suffix": id_suffix,
+            "role": item.get("role", "assistant"),
+            "timestamp": item.get("timestamp"),
+        }
+        if entry["role"] == "assistant":
+            proj = summary_projection_for_assistant(str(item.get("content") or ""), item.get("turn_segs"))
+            entry.update(proj)
+        else:
+            entry["content"] = str(item.get("content") or "")
+        summarized.append(entry)
+    return summarized
+
+
+def _materialize_summary_group(
+    template: list[dict[str, Any]],
+    group: _ArchiveGroup,
+    visible_count: int,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for entry in template[:visible_count]:
+        ordinal = group.item_start + int(entry["offset"])
+        item: dict[str, Any] = {
+            "id": f"{ordinal}:{entry['id_suffix']}",
+            "role": entry["role"],
+            "content": entry["content"],
+            "ordinal": ordinal,
+            "timestamp": entry.get("timestamp"),
+        }
+        if entry["role"] == "assistant":
+            item["summary_mode"] = True
+            item["final_ask_user"] = entry.get("final_ask_user")
+            item["stopped"] = entry.get("stopped")
+            item["process_turns"] = deepcopy(entry.get("process_turns") or [])
+            item["process_turn_count"] = int(entry.get("process_turn_count") or 0)
+        out.append(item)
+    return out
+
+
+def _project_groups_summary(
+    index: _ArchiveIndex,
+    selected: list[tuple[_ArchiveGroup, int]],
+) -> list[list[dict[str, Any]]] | None:
+    if not selected:
+        return []
+    group_bytes_and_hashes: list[tuple[_ArchiveGroup, int, str, bytes, str]] = []
+    try:
+        with index.path.open("rb") as handle:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                for group, visible_count in selected:
+                    raw_bytes = data[group.start:group.end]
+                    tool_tail = _extract_tool_tail_from_mmap(data, group.end)
+                    digest = hashlib.blake2b(
+                        raw_bytes + b"\0" + tool_tail.encode("utf-8"),
+                        digest_size=16,
+                    ).hexdigest()
+                    group_bytes_and_hashes.append((group, visible_count, digest, raw_bytes, tool_tail))
+    except OSError as exc:
+        raise HistoryUnavailableError from exc
+
+    resolved_by_hash: dict[str, list[dict[str, Any]]] = {}
+    missing_hashes: list[str] = []
+    with _SUMMARY_MEM_LOCK:
+        for _, _, digest, _, _ in group_bytes_and_hashes:
+            hit = _SUMMARY_MEM_CACHE.get(digest)
+            if hit is not None:
+                _SUMMARY_MEM_CACHE.pop(digest)
+                _SUMMARY_MEM_CACHE[digest] = hit
+                resolved_by_hash[digest] = hit
+            elif digest not in resolved_by_hash:
+                missing_hashes.append(digest)
+
+    if missing_hashes:
+        disk_hits = load_cached_group_summaries(missing_hashes)
+        if disk_hits:
+            with _SUMMARY_MEM_LOCK:
+                for digest, items in disk_hits.items():
+                    resolved_by_hash[digest] = items
+                    _SUMMARY_MEM_CACHE.pop(digest, None)
+                    while len(_SUMMARY_MEM_CACHE) >= _SUMMARY_MEM_LIMIT:
+                        _SUMMARY_MEM_CACHE.pop(next(iter(_SUMMARY_MEM_CACHE)))
+                    _SUMMARY_MEM_CACHE[digest] = items
+
+    newly_computed: list[tuple[str, list[dict[str, Any]]]] = []
+    for group, _, digest, raw_bytes, tool_tail in group_bytes_and_hashes:
+        if digest in resolved_by_hash:
+            continue
+        raw_items = _items_from_text(raw_bytes.decode("utf-8", errors="replace"), group.item_start, tool_tail)
+        if len(raw_items) != group.item_count:
+            return None
+        template = _summarize_group_items(raw_items, group.item_start)
+        resolved_by_hash[digest] = template
+        newly_computed.append((digest, template))
+
+    if newly_computed:
+        with _SUMMARY_MEM_LOCK:
+            for digest, template in newly_computed:
+                _SUMMARY_MEM_CACHE.pop(digest, None)
+                while len(_SUMMARY_MEM_CACHE) >= _SUMMARY_MEM_LIMIT:
+                    _SUMMARY_MEM_CACHE.pop(next(iter(_SUMMARY_MEM_CACHE)))
+                _SUMMARY_MEM_CACHE[digest] = template
+        save_cached_group_summaries(newly_computed)
+
+    return [
+        _materialize_summary_group(resolved_by_hash[digest], group, visible_count)
+        for group, visible_count, digest, _, _ in group_bytes_and_hashes
+    ]
+
+
+def _read_summary_window(
+    index: _ArchiveIndex,
+    *,
+    before: int | None,
+    start: int | None = None,
+    limit: int | None,
+    max_chars: int,
+    turns: int | None,
+) -> tuple[list[dict[str, Any]], bool, int | None, int | None] | None:
+    """Read summary-first message window from index with immutable group caching."""
+    end = index.total if before is None else min(before, index.total)
+    if end <= 0:
+        return [], False, None, None
+
+    eff_turns = turns if turns is not None else (_SUMMARY_PAGE_DEFAULT_TURNS if limit is None else None)
+    candidates: list[tuple[_ArchiveGroup, int]] = []
+    if start is not None and start >= 0:
+        selected_items = 0
+        real_turns = 0
+        for group in index.groups:
+            if group.item_start + group.item_count <= start or group.item_start >= end:
+                continue
+            visible_count = min(group.item_count, end - group.item_start)
+            if candidates and (
+                (eff_turns is not None and real_turns >= eff_turns)
+                or (eff_turns is None and limit is not None and selected_items + visible_count > limit)
+            ):
+                break
+            candidates.append((group, visible_count))
+            selected_items += visible_count
+            real_turns += 1
+        ordered_candidates = candidates
+    else:
+        selected_items = 0
+        real_turns = 0
+        for group in reversed(index.groups):
+            if group.item_start >= end:
+                continue
+            visible_count = min(group.item_count, end - group.item_start)
+            if candidates and (
+                (eff_turns is not None and real_turns >= eff_turns)
+                or (eff_turns is None and limit is not None and selected_items + visible_count > limit)
+            ):
+                break
+            candidates.append((group, visible_count))
+            selected_items += visible_count
+            real_turns += 1
+        ordered_candidates = list(reversed(candidates))
+
+    if not ordered_candidates:
+        return [], False, None, None
+
+    chunks = _project_groups_summary(index, ordered_candidates)
+    if chunks is None:
+        return None
+
+    # Enforce soft max_chars across materialized summary items, always keeping at least one group.
+    if start is None:
+        kept_chunks: list[list[dict[str, Any]]] = []
+        total_chars = 0
+        for chunk in reversed(chunks):
+            c = sum(len(str(it.get("content") or "")) for it in chunk)
+            if kept_chunks and total_chars + c > max_chars:
+                break
+            kept_chunks.append(chunk)
+            total_chars += c
+        window = [item for chunk in reversed(kept_chunks) for item in chunk]
+    else:
+        kept_chunks = []
+        total_chars = 0
+        for chunk in chunks:
+            c = sum(len(str(it.get("content") or "")) for it in chunk)
+            if kept_chunks and total_chars + c > max_chars:
+                break
+            kept_chunks.append(chunk)
+            total_chars += c
+        window = [item for chunk in kept_chunks for item in chunk]
+
+    if not window:
+        return [], False, None, None
+    first_ord = int(window[0]["ordinal"])
+    last_ord = int(window[-1]["ordinal"])
+    has_more = first_ord > 0
+    next_before = first_ord if has_more else None
+    next_after = (last_ord + 1) if (last_ord + 1) < index.total else None
+    return window, has_more, next_before, next_after
+
+
 @lru_cache(maxsize=128)
 def _project_indexed_groups(path: Path, revision: str, first: _ArchiveGroup,
                             last: _ArchiveGroup) -> list[dict[str, Any]] | None:
@@ -685,22 +1164,7 @@ def _project_indexed_groups(path: Path, revision: str, first: _ArchiveGroup,
             # Results for the final call live in the next Prompt. Read only that
             # prompt through mmap; never load the next group's response body.
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                headers = _NATIVE_HEADER_BYTES_RE.finditer(data, last.end)
-                prompt_header = next(headers, None)
-                response_header = next(headers, None)
-                if (prompt_header and response_header
-                        and prompt_header.group(1) == b"Prompt"
-                        and response_header.group(1) == b"Response"):
-                    try:
-                        payload = json.loads(data[prompt_header.end():response_header.start()])
-                        blocks = payload.get("content", []) if isinstance(payload, dict) else []
-                        results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
-                        if results:
-                            tool_tail = ("\n=== Prompt ===\n" + json.dumps({"content": results})
-                                         + "\n=== Response ===\n[]\n")
-                    except (ValueError, TypeError):
-                        pass
-                del headers, prompt_header, response_header
+                tool_tail = _extract_tool_tail_from_mmap(data, last.end)
     except OSError as exc:
         raise HistoryUnavailableError from exc
 
@@ -837,20 +1301,36 @@ def _window_items(
     return items[start:end], has_more, start if has_more else None
 
 
+def _format_outline(index: _ArchiveIndex) -> list[dict[str, Any]]:
+    return [
+        {
+            "index": i + 1,
+            "ordinal": int(entry["ordinal"]),
+            "label": str(entry.get("label") or f"第 {i + 1} 轮"),
+            "timestamp": entry.get("timestamp"),
+        }
+        for i, entry in enumerate(index.outline)
+    ]
+
+
 def _read_archive_messages(
     archive_path: str | Path | None,
     *,
     before: int | None = None,
+    start: int | None = None,
     limit: int | None = None,
     max_chars: int | None = None,
     turns: int | None = None,
     desktop: bool = False,
+    summary: bool = False,
+    include_outline: bool = False,
 ) -> dict[str, Any]:
     """Apply the same failure contract to full and indexed archive reads."""
     try:
         return _read_archive_messages_impl(
-            archive_path, before=before, limit=limit,
+            archive_path, before=before, start=start, limit=limit,
             max_chars=max_chars, turns=turns, desktop=desktop,
+            summary=summary, include_outline=include_outline,
         )
     except HistoryUnavailableError:
         raise
@@ -863,14 +1343,17 @@ def _read_archive_messages_impl(
     archive_path: str | Path | None,
     *,
     before: int | None = None,
+    start: int | None = None,
     limit: int | None = None,
     max_chars: int | None = None,
     turns: int | None = None,
     desktop: bool = False,
+    summary: bool = False,
+    include_outline: bool = False,
 ) -> dict[str, Any]:
     """Return UI messages from one bound GA archive, never persisting content."""
     if not archive_path:
-        return {
+        out: dict[str, Any] = {
             "archive_bound": False,
             "revision": None,
             "items": [],
@@ -878,7 +1361,31 @@ def _read_archive_messages_impl(
             "has_more": False,
             "next_before": None,
         }
+        if include_outline:
+            out["outline"] = []
+        return out
     path = Path(archive_path).resolve()
+    if summary:
+        max_chars = max_chars if max_chars is not None else _SUMMARY_PAGE_MAX_CHARS
+        index = _archive_index(path)
+        indexed_sum = _read_summary_window(
+            index, before=before, start=start, limit=limit, max_chars=max_chars, turns=turns,
+        )
+        if indexed_sum is not None:
+            window, has_more, next_before, next_after = indexed_sum
+            out = {
+                "archive_bound": True,
+                "revision": index.revision,
+                "items": window,
+                "total": index.total,
+                "has_more": has_more,
+                "next_before": next_before,
+            }
+            if next_after is not None:
+                out["next_after"] = next_after
+            if include_outline:
+                out["outline"] = _format_outline(index)
+            return out
     if desktop:
         max_chars = max_chars if max_chars is not None else _DESKTOP_PAGE_MAX_CHARS
         if limit is None and turns is None:
@@ -888,7 +1395,7 @@ def _read_archive_messages_impl(
         if desktop:
             assert max_chars is not None
             indexed = _read_desktop_window(
-                index, before=before, limit=limit, max_chars=max_chars, turns=turns,
+                index, before=before, start=start, limit=limit, max_chars=max_chars, turns=turns,
             )
         else:
             indexed = _read_indexed_window(
@@ -896,7 +1403,7 @@ def _read_archive_messages_impl(
             )
         if indexed is not None:
             window, has_more, next_before = indexed
-            return {
+            out = {
                 "archive_bound": True,
                 "revision": index.revision,
                 "items": window,
@@ -904,6 +1411,9 @@ def _read_archive_messages_impl(
                 "has_more": has_more,
                 "next_before": next_before,
             }
+            if include_outline:
+                out["outline"] = _format_outline(index)
+            return out
 
     try:
         data = path.read_bytes()
@@ -912,6 +1422,27 @@ def _read_archive_messages_impl(
         raise HistoryUnavailableError from exc
     timestamps = _message_timestamps(data.decode("utf-8", errors="replace"))
     items = _items_from_messages(messages, timestamps)
+    if summary:
+        summarized: list[dict[str, Any]] = []
+        for item in items:
+            if item.get("role") == "assistant":
+                proj = summary_projection_for_assistant(str(item.get("content") or ""), item.get("turn_segs"))
+                summarized.append({
+                    "id": item["id"],
+                    "role": "assistant",
+                    "ordinal": item["ordinal"],
+                    "timestamp": item.get("timestamp"),
+                    **proj,
+                })
+            else:
+                summarized.append({
+                    "id": item["id"],
+                    "role": item.get("role", "user"),
+                    "content": item.get("content", ""),
+                    "ordinal": item["ordinal"],
+                    "timestamp": item.get("timestamp"),
+                })
+        items = summarized
     window, has_more, next_before = _window_items(
         items,
         before=before,
@@ -919,13 +1450,66 @@ def _read_archive_messages_impl(
         max_chars=max_chars,
         turns=turns,
     )
-    return {
+    out = {
         "archive_bound": True,
         "revision": hashlib.sha256(data).hexdigest(),
         "items": window,
         "total": len(items),
         "has_more": has_more,
         "next_before": next_before,
+    }
+    if include_outline:
+        out["outline"] = [
+            {
+                "index": idx + 1,
+                "ordinal": int(m["ordinal"]),
+                "label": " ".join(str(m.get("content") or "").split())[:120] or f"第 {idx + 1} 轮",
+                "timestamp": m.get("timestamp"),
+            }
+            for idx, m in enumerate(m for m in items if m.get("role") == "user")
+        ]
+    return out
+
+
+def read_archive_message_process(archive_path: str | Path | None, ordinal: int) -> dict[str, Any] | None:
+    """Load the full execution process turns for a single assistant message ordinal."""
+    if not archive_path or ordinal < 0:
+        return None
+    path = Path(archive_path).resolve()
+    index = _archive_index(path)
+    target_group: _ArchiveGroup | None = None
+    for group in index.groups:
+        if group.item_start <= ordinal < group.item_start + group.item_count:
+            target_group = group
+            break
+    target_item: dict[str, Any] | None = None
+    if target_group is not None:
+        group_bytes = target_group.end - target_group.start
+        project = (_project_indexed_groups if group_bytes <= _DESKTOP_PAGE_SOURCE_BYTES
+                   else _project_indexed_groups.__wrapped__)
+        items = project(index.path, index.revision, target_group, target_group)
+        if items is not None:
+            for item in items:
+                if int(item["ordinal"]) == ordinal:
+                    target_item = item
+                    break
+    if target_item is None:
+        # Unindexable fallback: scan full projection for this ordinal.
+        full = _read_archive_messages_impl(path)
+        for item in full.get("items") or ():
+            if int(item["ordinal"]) == ordinal:
+                target_item = item
+                break
+    if target_item is None:
+        return None
+    result = process_turns_for_assistant(
+        str(target_item.get("content") or ""),
+        target_item.get("turn_segs"),
+    )
+    return {
+        "ordinal": ordinal,
+        "turns": result["turns"],
+        "final_turn_index": result["final_turn_index"],
     }
 
 

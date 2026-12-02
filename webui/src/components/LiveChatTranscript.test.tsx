@@ -392,4 +392,42 @@ describe('LiveChatTranscript reading intent', () => {
     expect(host.querySelector('[aria-label="对话位置导航"]')).toBeNull()
     expect(saved().A.stuck).toBe(true)
   })
+
+  it('renders full outline minimap turns and triggers loadHistoryRange when selecting an unloaded turn', async () => {
+    const loadHistoryRange = vi.fn().mockResolvedValue(true)
+    act(() => {
+      useChatStore.setState({
+        sessionId: 'A',
+        msgs: [
+          { role: 'user', content: 'turn 3 q', ordinal: 4, streamId: 'u4' },
+          { role: 'assistant', content: 'turn 3 a', ordinal: 5, streamId: 'a5' },
+        ],
+        historyStatus: 'ready',
+        historyHasMore: true,
+        historyBefore: 4,
+        historyOutline: [
+          { index: 0, ordinal: 0, label: 'turn 1 q' },
+          { index: 1, ordinal: 2, label: 'turn 2 q' },
+          { index: 2, ordinal: 4, label: 'turn 3 q' },
+        ],
+        historyTotal: 6,
+        olderHistoryStatus: 'idle',
+        loadHistoryRange,
+      })
+      root.render(<LiveChatTranscript key="A" ref={handle} sessionId="A"
+        sessionError="" scheduledChats={[]} scheduleNow={0}
+        onCancelSchedule={() => {}} onRewind={() => {}} />)
+    })
+
+    const minimapButtons = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')]
+    expect(minimapButtons).toHaveLength(3)
+    expect(minimapButtons[0].getAttribute('title') || minimapButtons[0].getAttribute('aria-label') || '').toContain('turn 1 q')
+
+    await act(async () => {
+      minimapButtons[0].click()
+      await Promise.resolve()
+    })
+
+    expect(loadHistoryRange).toHaveBeenCalledWith(0, 60, expect.any(Function))
+  })
 })

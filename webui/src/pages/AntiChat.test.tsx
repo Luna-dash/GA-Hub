@@ -6014,3 +6014,79 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
     vi.unstubAllGlobals()
   }
 })
+
+it('uses /runs/window with full outline placeholders and fetches older windows on minimap jump', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = { id: 's-win', title: 'Windowed Agy', project: 'demo', workspace: 'D:/demo', status: 'idle', engine: 'anti' }
+  const allRuns = Array.from({ length: 12 }, (_, idx) => ({
+    id: `run-${idx}`,
+    operation: `op-${idx}`,
+    prompt: `Window prompt ${idx}`,
+    status: 'success',
+    answer: `Window answer ${idx}`,
+    started_at: '2026-08-05T09:00:00Z',
+    finished_at: '2026-08-05T09:00:05Z',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    attachments: [],
+    progress_messages: [],
+    artifacts: [],
+  }))
+  const outline = allRuns.map((r, idx) => ({
+    index: idx,
+    id: r.id,
+    prompt_snippet: r.prompt,
+    status: r.status,
+    started_at: r.started_at,
+  }))
+  const windowUrls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+    if (url === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (url === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (url === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (url === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (url === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (url === '/api/anti/sessions') return reply([session])
+    if (url.startsWith('/api/anti/sessions/s-win/runs/window')) {
+      windowUrls.push(url)
+      if (url.includes('start=')) {
+        return reply({ total: 12, start: 0, end: 10, has_more_before: false, has_more_after: true, runs: allRuns.slice(0, 10), outline: null })
+      }
+      return reply({ total: 12, start: 10, end: 12, has_more_before: true, has_more_after: false, runs: allRuns.slice(10), outline })
+    }
+    if (url === '/api/anti/sessions/s-win/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (url.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.textContent).toContain('Window answer 11')
+    })
+
+    const minimapBtns = host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')
+    expect(minimapBtns).toHaveLength(11)
+    expect(minimapBtns[0].getAttribute('title') || '').toContain('Window prompt 0')
+    expect(minimapBtns[minimapBtns.length - 1].getAttribute('title') || '').toContain('Window prompt 11')
+
+    await act(async () => { minimapBtns[0].click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(windowUrls.some(u => u.includes('start=0'))).toBe(true)
+      expect(host.textContent).toContain('Window answer 0')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

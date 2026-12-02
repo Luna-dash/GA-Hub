@@ -210,6 +210,40 @@ class ConversationMessageResp(ArchiveTurnsMixin):
     role: Literal["user", "assistant"]
     content: str
 
+class TranscriptOutlineItem(BaseModel):
+    index: int
+    ordinal: int
+    label: str
+    timestamp: str | None = None
+
+
+class MessageProcessTurnResp(BaseModel):
+    turn: int
+    summary: str = ""
+    content: str = ""
+    rawContent: str | None = None
+
+
+class MessageProcessResp(BaseModel):
+    ordinal: int
+    turns: list[MessageProcessTurnResp] = Field(default_factory=list)
+    final_turn_index: int | None = None
+
+
+class ConversationSummaryDetailResp(BaseModel):
+    id: str
+    title: str
+    bound_session_id: str | None = None
+    source: Literal["session", "im", "local"]
+    revision: str | None = None
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    total: int = 0
+    has_more: bool = False
+    next_before: int | None = None
+    next_after: int | None = None
+    outline: list[TranscriptOutlineItem] | None = None
+
+
 class ConversationDetailResp(BaseModel):
     id: str
     title: str
@@ -630,6 +664,11 @@ class SessionMessageProjection(ArchiveTurnsMixin):
     stream_id: str | None = None
     archive_generation: str | None = None
     outcome: Literal["completed", "cancelled", "failed"] | None = None
+    summary_mode: bool = False
+    final_ask_user: dict[str, Any] | None = None
+    stopped: bool | None = None
+    process_turns: list[dict[str, Any]] | None = None
+    process_turn_count: int = 0
 
 class SessionMessagesResp(BaseModel):
     session_id: str
@@ -639,6 +678,8 @@ class SessionMessagesResp(BaseModel):
     total: int = 0
     has_more: bool = False
     next_before: int | None = None
+    next_after: int | None = None
+    outline: list[TranscriptOutlineItem] | None = None
 
 # ── scheduled tasks ──────────────────────────────────────────────
 class TaskAgentExecution(BaseModel):

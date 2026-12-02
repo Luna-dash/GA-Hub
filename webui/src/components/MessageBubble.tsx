@@ -72,6 +72,12 @@ interface Props {
   askUserDraftKey?: string
   /** false = 该消息不是会话末条：卡片降级为归档展示（不可点选）。 */
   askUserInteractive?: boolean
+  /** Summary-first projection fields (view=summary): render conclusion directly and load turns lazily. */
+  summaryMode?: boolean
+  finalAskUser?: { question: string; candidates?: string[] } | null
+  processTurns?: AssistantTranscriptTurn[]
+  processTurnCount?: number
+  onLoadProcess?: () => Promise<AssistantTranscriptTurn[]>
 }
 
 const LONG_HISTORY_THRESHOLD = 60_000
@@ -230,7 +236,30 @@ const MessageDuration = memo(function MessageDuration({
   )
 })
 
-export const MessageBubble = memo(function MessageBubble({ role, content, turnSegments, streaming, stopped, recoveryNotice, recoveryOffset, tagLabel, timestamp, startedAt, finishedAt, attachments, streamId, onRewind, compact, askUserDraftKey, askUserInteractive = true }: Props) {
+export const MessageBubble = memo(function MessageBubble({
+  role,
+  content,
+  turnSegments,
+  streaming,
+  stopped,
+  recoveryNotice,
+  recoveryOffset,
+  tagLabel,
+  timestamp,
+  startedAt,
+  finishedAt,
+  attachments,
+  streamId,
+  onRewind,
+  compact,
+  askUserDraftKey,
+  askUserInteractive = true,
+  summaryMode,
+  finalAskUser,
+  processTurns,
+  processTurnCount,
+  onLoadProcess,
+}: Props) {
   const { project } = useContext(FileLinkContext)
   const fontScale = useSyncExternalStore(subscribeFontScale, getFontScaleSnapshot, getFontScaleSnapshot)
   const [longFinalExpanded, setLongFinalExpanded] = useState(false)
@@ -247,19 +276,39 @@ export const MessageBubble = memo(function MessageBubble({ role, content, turnSe
   const runningTranscript = useMemo(() => role === 'assistant' && !compact && streaming && !stopped
     ? messagePresentation(content, true, turnSegments) : null, [role, compact, streaming, stopped, content, turnSegments])
   const runningTask = Boolean(runningTranscript && (runningTranscript.turns.length > 0 || hasAssistantExecutionTrace(content)))
+  const summaryTranscript = useMemo<AssistantTranscript | null>(() => {
+    if (!summaryMode || role !== 'assistant' || compact || streaming || recoveryNotice) return null
+    return {
+      leading: '',
+      turns: (processTurns ?? []).map((t) => ({
+        turn: t.turn,
+        summary: t.summary,
+        content: t.content,
+        rawContent: t.rawContent,
+      })),
+      finalBody: content,
+      finalAskUser: finalAskUser
+        ? { question: finalAskUser.question, candidates: finalAskUser.candidates ?? [] }
+        : null,
+      finalTurnIndex: null,
+      stopped: Boolean(stopped),
+    }
+  }, [summaryMode, role, compact, streaming, recoveryNotice, processTurns, content, finalAskUser, stopped])
   const shouldProjectTranscript = Boolean(
     role === 'assistant'
     && !compact
     && !streaming
-    && !recoveryNotice,
+    && !recoveryNotice
+    && !summaryMode,
   )
-  const historyTranscript = useMemo(
+  const parsedHistoryTranscript = useMemo(
     () => shouldProjectTranscript ? messagePresentation(content, false, turnSegments) : null,
     [content, turnSegments, shouldProjectTranscript],
   )
+  const historyTranscript = summaryTranscript ?? parsedHistoryTranscript
   const useHistoryProjection = Boolean(
     historyTranscript
-    && (content.length > LONG_HISTORY_THRESHOLD || historyTranscript.turns.length > 0),
+    && (summaryMode || content.length > LONG_HISTORY_THRESHOLD || historyTranscript.turns.length > 0),
   )
   // 复制按钮只带结论段：正常任务=最终结论；中断任务=最后一条有效摘要（结论缺失时的兜底）。
   // 两者都取不到 → 空串（chip 自隐），绝不回退原始转储/带摘要标记的全文。
@@ -356,6 +405,8 @@ export const MessageBubble = memo(function MessageBubble({ role, content, turnSe
           onExpandFinal={() => setLongFinalExpanded(true)}
           askUserDraftKey={askUserDraftKey}
           askUserInteractive={askUserInteractive}
+          processTurnCount={summaryMode ? processTurnCount : undefined}
+          onLoadProcess={summaryMode ? onLoadProcess : undefined}
         />
       ) : <>
         {segs.map((seg, i) => <div key={i}>
@@ -452,6 +503,8 @@ function HistoryTranscriptReply({
   onExpandFinal,
   askUserDraftKey,
   askUserInteractive,
+  processTurnCount,
+  onLoadProcess,
 }: {
   transcript: AssistantTranscript
   rawContent: string
@@ -460,6 +513,8 @@ function HistoryTranscriptReply({
   onExpandFinal: () => void
   askUserDraftKey?: string
   askUserInteractive: boolean
+  processTurnCount?: number
+  onLoadProcess?: () => Promise<AssistantTranscriptTurn[]>
 }) {
   const { project } = useContext(FileLinkContext)
   const [collapseVersion, setCollapseVersion] = useState(0)
@@ -485,18 +540,27 @@ function HistoryTranscriptReply({
     .filter((_, index) => index !== transcript.finalTurnIndex)
   const visibleProcessTurns = processTurns.length > 0
     ? processTurns
-    : finalBody || transcript.finalAskUser
+    : finalBody || transcript.finalAskUser || (processTurnCount ?? 0) > 0
       ? []
       : [{ turn: 1, summary: '原始执行记录', content: rawContent }]
   // 停止的两个来源——manualStop（abort 事实）与 transcript.stopped（悬空尾启发式）——
   // 共用同一条提示行；呈现与"是否还能拿到停止事实"无关，当场与事后一致。
 
-  const hasProcessFold = visibleProcessTurns.length > 0
+  const effectiveTurnCount = Math.max(visibleProcessTurns.length, processTurnCount ?? 0)
+  const hasProcessFold = effectiveTurnCount > 0
   const showFinalDivider = hasProcessFold && !stoppedState
 
   return (
     <>
-      {hasProcessFold && <LazyProcessFold key={collapseVersion} turns={visibleProcessTurns} onDetailsChange={setDetailsExpanded} />}
+      {hasProcessFold && (
+        <LazyProcessFold
+          key={collapseVersion}
+          turns={visibleProcessTurns}
+          turnCount={effectiveTurnCount}
+          onLoadProcess={onLoadProcess}
+          onDetailsChange={setDetailsExpanded}
+        />
+      )}
       {visibleFinal ? (
         <div data-chat-final-answer className={clsx(hasProcessFold && 'pt-0.5')}>
           {showFinalDivider && <FinalConclusionDivider />}
@@ -537,13 +601,47 @@ function HistoryTranscriptReply({
   )
 }
 
-function LazyProcessFold({ turns, onDetailsChange }: { turns: AssistantTranscriptTurn[]; onDetailsChange: (open: boolean) => void }) {
+export function LazyProcessFold({
+  turns,
+  turnCount,
+  onLoadProcess,
+  onDetailsChange,
+}: {
+  turns: AssistantTranscriptTurn[]
+  turnCount?: number
+  onLoadProcess?: () => Promise<AssistantTranscriptTurn[]>
+  onDetailsChange: (open: boolean) => void
+}) {
   const [open, setOpen] = useState(false)
+  const [loadedTurns, setLoadedTurns] = useState<AssistantTranscriptTurn[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const expandedTurns = useRef(new Set<number>())
   const onTurnOpenChange = (index: number, expanded: boolean) => {
     if (expanded) expandedTurns.current.add(index)
     else expandedTurns.current.delete(index)
     onDetailsChange(expandedTurns.current.size > 0)
+  }
+  const activeTurns = loadedTurns ?? turns
+  const displayCount = Math.max(activeTurns.length, turnCount ?? 0)
+  const needsRemoteLoad = Boolean(
+    onLoadProcess
+    && loadedTurns === null
+    && (activeTurns.length === 0 || activeTurns.some((t) => !(t.rawContent ?? t.content).trim())),
+  )
+  const fetchProcess = () => {
+    if (!onLoadProcess || loading) return
+    setLoading(true)
+    setLoadError(null)
+    void onLoadProcess()
+      .then((resolved) => {
+        setLoadedTurns(resolved)
+        setLoading(false)
+      })
+      .catch((error: unknown) => {
+        setLoadError(errorMessageFromError(error, '执行过程加载失败'))
+        setLoading(false)
+      })
   }
   return (
     <div className="mb-2.5">
@@ -551,8 +649,11 @@ function LazyProcessFold({ turns, onDetailsChange }: { turns: AssistantTranscrip
         type="button"
         aria-expanded={open}
         onClick={() => {
-          setOpen(!open)
-          if (open) {
+          const next = !open
+          setOpen(next)
+          if (next) {
+            if (needsRemoteLoad) fetchProcess()
+          } else {
             expandedTurns.current.clear()
             onDetailsChange(false)
           }
@@ -561,11 +662,22 @@ function LazyProcessFold({ turns, onDetailsChange }: { turns: AssistantTranscrip
       >
         <ChevronDisclosureIcon open={open} size={13} />
         <span>{open ? '收起执行过程' : '查看执行过程'}</span>
-        <span className="ml-auto shrink-0 tabular-nums text-ink-faint">共 {turns.length} 个 Turn</span>
+        <span className="ml-auto shrink-0 tabular-nums text-ink-faint">共 {displayCount} 个 Turn</span>
       </button>
       {open && (
         <div className="mt-1 divide-y divide-line/70 border-t border-line/70">
-          {turns.map((turn, index) => (
+          {loading && activeTurns.length === 0 && (
+            <div className="py-2.5 text-xs text-ink-faint">正在加载执行过程…</div>
+          )}
+          {loadError && (
+            <div className="flex items-center gap-2 py-2 text-xs text-status-danger">
+              <span>{loadError}</span>
+              <button type="button" className="ga-btn px-2 py-0.5 text-[11px]" onClick={fetchProcess}>
+                重试
+              </button>
+            </div>
+          )}
+          {activeTurns.map((turn, index) => (
             <LazyTranscriptTurn key={`${turn.turn}:${index}`} turn={turn} onOpenChange={expanded => onTurnOpenChange(index, expanded)} />
           ))}
         </div>

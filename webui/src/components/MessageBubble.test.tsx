@@ -929,4 +929,36 @@ describe('MessageBubble render isolation', () => {
       vi.useRealTimers()
     }
   })
+
+  it('renders summaryMode directly and fetches execution turns lazily via onLoadProcess', async () => {
+    const onLoadProcess = vi.fn().mockResolvedValue([
+      { turn: 1, summary: '检索日志', content: 'detailed log trace', rawContent: 'raw log body' },
+    ])
+
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="最终简洁结论。"
+        streaming={false}
+        summaryMode
+        processTurnCount={3}
+        onLoadProcess={onLoadProcess}
+      />,
+    ))
+
+    expect(markdownRender).toHaveBeenCalledTimes(1)
+    expect(markdownRender.mock.calls[0][0].children).toBe('最终简洁结论。')
+    expect(host.textContent).toContain('查看执行过程')
+    expect(host.textContent).toContain('共 3 个 Turn')
+    expect(onLoadProcess).not.toHaveBeenCalled()
+
+    const foldBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('查看执行过程'))!
+    await act(async () => {
+      foldBtn.click()
+      await Promise.resolve()
+    })
+
+    expect(onLoadProcess).toHaveBeenCalledTimes(1)
+    expect(host.textContent).toContain('检索日志')
+  })
 })

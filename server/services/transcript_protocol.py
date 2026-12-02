@@ -1682,3 +1682,66 @@ def remote_progress(frame: dict[str, Any]) -> dict[str, Any]:
     if "epoch" in frame:
         result["epoch"] = frame["epoch"]
     return result
+
+
+def summary_projection_for_assistant(
+    content: str,
+    turn_segments: Any = None,
+) -> dict[str, Any]:
+    """Extract lightweight conclusion + turn-summary metadata without inline tool logs."""
+    parsed = parse_assistant_transcript(content, False, turn_segments)
+    turns = parsed["turns"]
+    final_turn_index = parsed["finalTurnIndex"]
+    final_ask_user = parsed["finalAskUser"]
+    last_valid_summary = next(
+        (str(t.get("summary") or "").strip() for t in reversed(turns) if str(t.get("summary") or "").strip()),
+        "",
+    )
+    summary_body = "" if final_ask_user else last_valid_summary
+    visible_final = summary_body if parsed["stopped"] else (parsed["finalBody"] or summary_body)
+    process_turns = [t for idx, t in enumerate(turns) if idx != final_turn_index]
+    if process_turns:
+        process_meta = [
+            {
+                "turn": int(t["turn"]),
+                "summary": str(t.get("summary") or ""),
+                "has_content": bool(str(t.get("rawContent") or t.get("content") or "").strip()),
+            }
+            for t in process_turns
+        ]
+    elif not visible_final and not final_ask_user and content.strip():
+        process_meta = [{"turn": 1, "summary": "原始执行记录", "has_content": True}]
+    else:
+        process_meta = []
+    return {
+        "content": visible_final,
+        "summary_mode": True,
+        "final_ask_user": final_ask_user,
+        "stopped": bool(parsed["stopped"]),
+        "process_turns": process_meta,
+        "process_turn_count": len(process_meta),
+    }
+
+
+def process_turns_for_assistant(
+    content: str,
+    turn_segments: Any = None,
+) -> dict[str, Any]:
+    """Extract full per-turn execution records for one assistant message on demand."""
+    parsed = parse_assistant_transcript(content, False, turn_segments)
+    turns = parsed["turns"]
+    final_turn_index = parsed["finalTurnIndex"]
+    final_ask_user = parsed["finalAskUser"]
+    last_valid_summary = next(
+        (str(t.get("summary") or "").strip() for t in reversed(turns) if str(t.get("summary") or "").strip()),
+        "",
+    )
+    summary_body = "" if final_ask_user else last_valid_summary
+    visible_final = summary_body if parsed["stopped"] else (parsed["finalBody"] or summary_body)
+    process_turns = [t for idx, t in enumerate(turns) if idx != final_turn_index]
+    if not process_turns and not visible_final and not final_ask_user and content.strip():
+        process_turns = [{"turn": 1, "summary": "原始执行记录", "content": content}]
+    return {
+        "turns": process_turns,
+        "final_turn_index": final_turn_index,
+    }

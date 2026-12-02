@@ -1298,10 +1298,7 @@ class AntiSessions:
             if live_arts:
                 run["artifacts"] = live_arts
 
-    def history(self, sid: str) -> list[dict]:
-        self.session(sid)
-        with self.connect() as db:
-            runs = [self._decode_run(row) for row in db.execute("SELECT * FROM runs WHERE session_id=? ORDER BY rowid", (sid,))]
+    def _finalize_run_rows(self, runs: list[dict]) -> list[dict]:
         for run in runs:
             self._overlay_active_run_artifacts(run)
             if run["status"] in ACTIVE:
@@ -1309,6 +1306,72 @@ class AntiSessions:
                 if approval:
                     run["approval"] = approval
         return runs
+
+    def history(self, sid: str) -> list[dict]:
+        self.session(sid)
+        with self.connect() as db:
+            runs = [self._decode_run(row) for row in db.execute("SELECT * FROM runs WHERE session_id=? ORDER BY rowid", (sid,))]
+        return self._finalize_run_rows(runs)
+
+    def history_window(
+        self,
+        sid: str,
+        *,
+        before_index: int | None = None,
+        start_index: int | None = None,
+        limit: int = 80,
+        include_outline: bool = True,
+    ) -> dict[str, Any]:
+        """Return a windowed slice of runs plus an optional full lightweight outline."""
+        self.session(sid)
+        safe_limit = max(1, min(int(limit), 500))
+        with self.connect() as db:
+            outline: list[dict[str, Any]] | None = None
+            if include_outline:
+                outline_rows = db.execute(
+                    "SELECT id, substr(prompt, 1, 240) AS prompt_head, status, started_at "
+                    "FROM runs WHERE session_id=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+                total = len(outline_rows)
+                outline = [
+                    {
+                        "index": idx,
+                        "id": row["id"],
+                        "prompt_snippet": " ".join((row["prompt_head"] or "").split())[:120],
+                        "status": row["status"],
+                        "started_at": row["started_at"],
+                    }
+                    for idx, row in enumerate(outline_rows)
+                ]
+            else:
+                total = int(
+                    db.execute("SELECT COUNT(*) FROM runs WHERE session_id=?", (sid,)).fetchone()[0]
+                )
+
+            if start_index is not None:
+                start = max(0, min(int(start_index), total))
+                end = min(total, start + safe_limit)
+            else:
+                end = total if before_index is None else max(0, min(int(before_index), total))
+                start = max(0, end - safe_limit)
+
+            runs = [
+                self._decode_run(row)
+                for row in db.execute(
+                    "SELECT * FROM runs WHERE session_id=? ORDER BY rowid LIMIT ? OFFSET ?",
+                    (sid, max(0, end - start), start),
+                )
+            ]
+        return {
+            "total": total,
+            "start": start,
+            "end": end,
+            "has_more_before": start > 0,
+            "has_more_after": end < total,
+            "runs": self._finalize_run_rows(runs),
+            "outline": outline,
+        }
 
     @staticmethod
     def _build_cli_prompt(prompt: str, attachments: list[dict], staged: list[Path], workspace: Path) -> str:
