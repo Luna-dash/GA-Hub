@@ -5790,7 +5790,13 @@ it('immediately clears input and renders optimistic turn/queue items on submit &
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     })
     expect(textarea.value).toBe('')
-    expect(host.querySelector('[data-anti-queued-dock]')?.textContent).toContain('顺便跑一下测试')
+    expect(cache.getQueryData<{ items: { id: string; prompt: string }[] }>(['anti-queue', 's-opt-send'])?.items)
+      .toEqual([expect.objectContaining({ id: expect.stringMatching(/^optimistic-/), prompt: '顺便跑一下测试' })])
+    // React Query batches observer notifications; keep POST pending until the optimistic row renders.
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-queued-dock]')?.textContent).toContain('顺便跑一下测试')
+    })
     await act(async () => { resolveQueue(undefined) })
     await flush()
     expect(host.querySelector('[data-anti-queued-item="q-opt-1"]')).not.toBeNull()

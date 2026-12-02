@@ -1788,15 +1788,19 @@ def test_mid_run_usage_snapshots_persist_and_survive_exception_cancel_race_and_o
     proceed_to_error.set()
     deadline = time.monotonic() + 3.0
     after_err = None
+    err_stats = None
     while time.monotonic() < deadline:
         after_err = svc.run(sid, rid)
         if after_err["status"] == "cli_error":
-            break
+            # The terminal run row commits before the usage ledger is finalized.
+            err_stats = svc.ledger.stats(window_hours=0, profile_id="default")
+            if err_stats["failed_runs"] == 1:
+                break
         time.sleep(0.02)
     assert after_err is not None and after_err["status"] == "cli_error"
     assert after_err["usage"]["input_tokens"] == 5_000
     assert after_err["usage"]["model_calls"] == 2
-    err_stats = svc.ledger.stats(window_hours=0, profile_id="default")
+    assert err_stats is not None
     assert err_stats["active_runs"] == 0
     assert err_stats["failed_runs"] == 1
     assert err_stats["total_tokens"] == 5_250
