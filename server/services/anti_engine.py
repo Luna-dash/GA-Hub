@@ -82,6 +82,7 @@ class _RunEventBus:
         self._ephemeral: dict[tuple[Path, str], list[tuple[int, dict[str, Any]]]] = {}
         self._next_seq: dict[tuple[Path, str], int] = {}
         self._versions: dict[tuple[Path, str], int] = {}
+        self._finished_keys: set[tuple[Path, str]] = set()
         self._async_waiters: dict[
             tuple[Path, str],
             set[tuple[asyncio.AbstractEventLoop, asyncio.Event]],
@@ -114,9 +115,22 @@ class _RunEventBus:
             if finished:
                 self._ephemeral.pop(key, None)
                 self._next_seq.pop(key, None)
-                # Keep version bumped briefly or pop on next prune; cap table size safely.
+                self._finished_keys.add(key)
+                # Evict only finished, inactive keys so active waiters never lose monotonic versions.
                 if len(self._versions) > 1024:
-                    self._versions.clear()
+                    for candidate in list(self._versions.keys()):
+                        if len(self._versions) <= 512:
+                            break
+                        if (
+                            candidate != key
+                            and candidate in self._finished_keys
+                            and candidate not in self._async_waiters
+                            and candidate not in self._ephemeral
+                        ):
+                            self._versions.pop(candidate, None)
+                            self._finished_keys.discard(candidate)
+            else:
+                self._finished_keys.discard(key)
             registered = self._async_waiters.pop(key, None)
             if registered:
                 waiters = list(registered)

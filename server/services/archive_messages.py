@@ -1000,25 +1000,27 @@ def _project_groups_summary(
 ) -> list[list[dict[str, Any]]] | None:
     if not selected:
         return []
-    group_bytes_and_hashes: list[tuple[_ArchiveGroup, int, str, bytes, str]] = []
+    group_meta: list[tuple[_ArchiveGroup, int, str, str]] = []
     try:
         with index.path.open("rb") as handle:
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                for group, visible_count in selected:
-                    raw_bytes = data[group.start:group.end]
-                    tool_tail = _extract_tool_tail_from_mmap(data, group.end)
-                    digest = hashlib.blake2b(
-                        raw_bytes + b"\0" + tool_tail.encode("utf-8"),
-                        digest_size=16,
-                    ).hexdigest()
-                    group_bytes_and_hashes.append((group, visible_count, digest, raw_bytes, tool_tail))
+                with memoryview(data) as mv:
+                    for group, visible_count in selected:
+                        tool_tail = _extract_tool_tail_from_mmap(data, group.end)
+                        hasher = hashlib.blake2b(digest_size=16)
+                        with mv[group.start:group.end] as span:
+                            hasher.update(span)
+                        hasher.update(b"\0")
+                        hasher.update(tool_tail.encode("utf-8"))
+                        digest = hasher.hexdigest()
+                        group_meta.append((group, visible_count, digest, tool_tail))
     except OSError as exc:
         raise HistoryUnavailableError from exc
 
     resolved_by_hash: dict[str, list[dict[str, Any]]] = {}
     missing_hashes: list[str] = []
     with _SUMMARY_MEM_LOCK:
-        for _, _, digest, _, _ in group_bytes_and_hashes:
+        for _, _, digest, _ in group_meta:
             hit = _SUMMARY_MEM_CACHE.get(digest)
             if hit is not None:
                 _SUMMARY_MEM_CACHE.pop(digest)
@@ -1038,16 +1040,28 @@ def _project_groups_summary(
                         _SUMMARY_MEM_CACHE.pop(next(iter(_SUMMARY_MEM_CACHE)))
                     _SUMMARY_MEM_CACHE[digest] = items
 
+    uncached = [
+        (group, digest, tool_tail)
+        for group, _, digest, tool_tail in group_meta
+        if digest not in resolved_by_hash
+    ]
     newly_computed: list[tuple[str, list[dict[str, Any]]]] = []
-    for group, _, digest, raw_bytes, tool_tail in group_bytes_and_hashes:
-        if digest in resolved_by_hash:
-            continue
-        raw_items = _items_from_text(raw_bytes.decode("utf-8", errors="replace"), group.item_start, tool_tail)
-        if len(raw_items) != group.item_count:
-            return None
-        template = _summarize_group_items(raw_items, group.item_start)
-        resolved_by_hash[digest] = template
-        newly_computed.append((digest, template))
+    if uncached:
+        try:
+            with index.path.open("rb") as handle:
+                with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    for group, digest, tool_tail in uncached:
+                        if digest in resolved_by_hash:
+                            continue
+                        raw_text = data[group.start:group.end].decode("utf-8", errors="replace")
+                        raw_items = _items_from_text(raw_text, group.item_start, tool_tail)
+                        if len(raw_items) != group.item_count:
+                            return None
+                        template = _summarize_group_items(raw_items, group.item_start)
+                        resolved_by_hash[digest] = template
+                        newly_computed.append((digest, template))
+        except OSError as exc:
+            raise HistoryUnavailableError from exc
 
     if newly_computed:
         with _SUMMARY_MEM_LOCK:
@@ -1060,7 +1074,7 @@ def _project_groups_summary(
 
     return [
         _materialize_summary_group(resolved_by_hash[digest], group, visible_count)
-        for group, visible_count, digest, _, _ in group_bytes_and_hashes
+        for group, visible_count, digest, _ in group_meta
     ]
 
 

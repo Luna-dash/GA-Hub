@@ -660,5 +660,37 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
         run_after_c = svc.submit("s-just-compacted", "op-after-c", "继续任务", "gemini-4-neon-high", "high")
         assert run_after_c["operation"] == "op-after-c"
         assert run_after_c["prompt"] == "继续任务"
+
+        # 6. Cancelled auto pre-compact keeps original q_ac_* message paused in queue for manual resume
+        _seed_session("s-cancel-ac", context_used=200_000)
+        run_cancel_ac = svc.submit("s-cancel-ac", "op-cancel-1", "取消压缩后需保留原提问", "gemini-4-neon-high", "high")
+        assert run_cancel_ac["operation"] == "auto_compact_op-cancel-1"
+        with svc.connect() as db, db:
+            db.execute(
+                "UPDATE runs SET status='cancelled', finished_at=? WHERE id=?",
+                (stale_iso, run_cancel_ac["id"]),
+            )
+        launched_before_cancel = len(launched)
+        svc._handle_queue_after_run(
+            "s-cancel-ac",
+            status="cancelled",
+            error=None,
+            fallback_profile_id="default",
+            is_auto_compact=True,
+        )
+        assert len(launched) == launched_before_cancel
+        paused_queue = svc.queue_state("s-cancel-ac")
+        assert paused_queue["paused"] is True
+        assert paused_queue["pause_reason"]
+        assert len(paused_queue["items"]) == 1
+        assert paused_queue["items"][0]["id"].startswith("q_ac_")
+        assert paused_queue["items"][0]["prompt"] == "取消压缩后需保留原提问"
+
+        # Manual resume via dispatch_queued dispatches the preserved prompt on its original model
+        resumed = svc.dispatch_queued("s-cancel-ac")
+        assert resumed["queue"]["items"] == []
+        assert len(launched) == launched_before_cancel + 1
+        assert launched[-1]["prompt_text"] == "取消压缩后需保留原提问"
+        assert launched[-1]["model"] == "gemini-4-neon-high"
     finally:
         agy_profile._paths.reset_config_cache()

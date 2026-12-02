@@ -293,3 +293,67 @@ def test_anti_runs_window_and_outline(tmp_path: Path, monkeypatch) -> None:
         )
         assert prev.status_code == 200
         assert [r["id"] for r in prev.json()["runs"]] == ["run-2", "run-3"]
+
+
+def test_run_event_bus_pruning_preserves_active_waiters_and_monotonic_versions() -> None:
+    import asyncio
+
+    bus = anti_engine._RunEventBus()
+    db_path = Path("fake.sqlite")
+    active_key = (db_path, "run-active")
+
+    for _ in range(5):
+        bus.notify(active_key)
+    seen_version = bus.version(active_key)
+    assert seen_version == 5
+
+    # Finish >1024 unrelated runs to trigger pruning
+    for idx in range(1100):
+        cold_key = (db_path, f"run-cold-{idx}")
+        bus.notify(cold_key, finished=True)
+
+    # Cold finished entries were pruned, but the active run kept its monotonic version
+    assert len(bus._versions) <= 600
+    assert bus.version(active_key) == 5
+
+    # Next update on active run must advance past seen_version and wake async waiters immediately
+    bus.notify(active_key)
+    assert bus.version(active_key) == 6
+    assert asyncio.run(bus.wait_async(active_key, timeout=0.05, after_version=seen_version)) is True
+
+
+def test_project_groups_summary_cache_hit_avoids_redecoding(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(_paths, "ADMIN_DATA", tmp_path / "admin_zero_copy")
+    archive_messages._build_archive_index.cache_clear()
+    with archive_messages._SUMMARY_MEM_LOCK:
+        archive_messages._SUMMARY_MEM_CACHE.clear()
+
+    archive = tmp_path / "zero_copy.txt"
+    archive.write_text("".join(_archive_turn(i) for i in range(4)), encoding="utf-8")
+
+    # Cold read populates both memory and SQLite summary caches
+    first = archive_messages.read_archive_messages(archive, summary=True, turns=2, include_outline=True)
+    assert len(first["items"]) == 4
+
+    # Spy on _items_from_text: neither memory hit nor SQLite hit should decode raw group bytes again
+    decode_calls = 0
+    orig_items_from_text = archive_messages._items_from_text
+
+    def _counted_decode(*args, **kwargs):
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_items_from_text(*args, **kwargs)
+
+    monkeypatch.setattr(archive_messages, "_items_from_text", _counted_decode)
+
+    # 1. Warm memory cache hit
+    mem_hit = archive_messages.read_archive_messages(archive, summary=True, turns=2)
+    assert decode_calls == 0
+    assert mem_hit["items"] == first["items"]
+
+    # 2. Disk SQLite cache hit (simulate restart by clearing in-memory summary cache)
+    with archive_messages._SUMMARY_MEM_LOCK:
+        archive_messages._SUMMARY_MEM_CACHE.clear()
+    disk_hit = archive_messages.read_archive_messages(archive, summary=True, turns=2)
+    assert decode_calls == 0
+    assert disk_hit["items"] == first["items"]
