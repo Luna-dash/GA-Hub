@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -687,6 +688,41 @@ class _ActiveTurn:
         self.wake_event.set()
 
 
+_RPC_EXECUTOR_LOCK = threading.Lock()
+_RPC_IO_EXECUTOR: ThreadPoolExecutor | None = None
+_RPC_APPROVAL_EXECUTOR: ThreadPoolExecutor | None = None
+_RPC_IO_MAX_WORKERS = 12
+_RPC_APPROVAL_MAX_WORKERS = 16
+
+
+def _get_rpc_executor(method: Any) -> ThreadPoolExecutor:
+    """Return a shared bounded executor split between fast I/O RPCs and blocking approvals."""
+    global _RPC_IO_EXECUTOR, _RPC_APPROVAL_EXECUTOR
+    is_approval = method == "session/request_permission"
+    with _RPC_EXECUTOR_LOCK:
+        if is_approval:
+            if _RPC_APPROVAL_EXECUTOR is None:
+                _RPC_APPROVAL_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=_RPC_APPROVAL_MAX_WORKERS,
+                    thread_name_prefix="agy-rpc-perm",
+                )
+            return _RPC_APPROVAL_EXECUTOR
+        if _RPC_IO_EXECUTOR is None:
+            _RPC_IO_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_RPC_IO_MAX_WORKERS,
+                thread_name_prefix="agy-rpc-io",
+            )
+        return _RPC_IO_EXECUTOR
+
+
+def _submit_rpc_task(method: Any, fn: Callable[..., Any], *args: Any) -> None:
+    try:
+        _get_rpc_executor(method).submit(fn, *args)
+    except RuntimeError:
+        # Interpreter teardown or closed pool: ignore late incoming RPC frames cleanly.
+        log.debug("Skipping Agy RPC %s during executor shutdown", method)
+
+
 class AgySessionWorker:
     """Long-lived JSON-RPC over stdio worker bound to one `(profile_id, session_id)`."""
 
@@ -1023,12 +1059,10 @@ class AgySessionWorker:
                 method = frame.get("method")
                 params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
                 if "id" in frame:
-                    # Handle incoming requests in daemon threads so stdout never blocks on approvals.
-                    threading.Thread(
-                        target=self._handle_incoming_request,
-                        args=(frame["id"], method, params),
-                        daemon=True,
-                    ).start()
+                    # Dispatch incoming requests onto bounded executors split between
+                    # fast I/O RPCs and blocking approvals so stdout never blocks and
+                    # tool bursts never spawn unbounded OS threads.
+                    _submit_rpc_task(method, self._handle_incoming_request, frame["id"], method, params)
                 elif method == "session/update":
                     self._handle_session_update(params)
         except OSError:

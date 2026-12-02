@@ -239,6 +239,13 @@ class SessionCoordinator:
                     gh.reap_idle(self._idle_runtime_ttl)
             except Exception:
                 log.debug("goalhive idle reap skipped", exc_info=True)
+            try:
+                from .conductor_service import ConductorService
+                cs = ConductorService.peek_instance()
+                if cs is not None:
+                    cs.reap_idle()
+            except Exception:
+                log.debug("conductor idle reap skipped", exc_info=True)
 
     @property
     def capacity(self) -> int:

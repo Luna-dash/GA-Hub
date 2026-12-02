@@ -122,6 +122,12 @@ class SchedulerDomainBase:
     def _start_idle(self) -> None:
         """Hook: subclass-owned polling thread (autonomous idle ticker)."""
 
+    def _on_schedules_changed(self) -> None:
+        """Hook: notified after a schedule is upserted or deleted."""
+
+    def _on_stop_requested(self) -> None:
+        """Hook: notified immediately when shutdown sets _stop_event."""
+
     def _before_submit(self) -> Any:
         """Hook: context captured before submit (reports snapshot)."""
         return None
@@ -239,6 +245,7 @@ class SchedulerDomainBase:
         stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None:
             stop_event.set()
+        self._on_stop_requested()
         admission_stopped = True
         admission_lock = getattr(self, "_admission_lock", None)
         if admission_lock is not None:
@@ -393,6 +400,7 @@ class SchedulerDomainBase:
             self.schedules[sid] = sch
             self._persist()
             self._install_job(sch)
+        self._on_schedules_changed()
         bus.publish(self.topic_upsert, sch.to_dict())
         return sch
 
@@ -406,6 +414,7 @@ class SchedulerDomainBase:
                 pass
             del self.schedules[sid]
             self._persist()
+        self._on_schedules_changed()
         bus.publish(self.topic_delete, {"id": sid})
         return True
 

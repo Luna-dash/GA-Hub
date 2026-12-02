@@ -30,7 +30,8 @@ export function useThemeCompletionEffects() {
     }
     const offSessions = qc.getQueryCache().subscribe(event => {
       if (event.type !== 'updated' || event.action.type !== 'success') return
-      if (JSON.stringify(event.query.queryKey) !== JSON.stringify(queryKeys.sessions)) return
+      const key = event.query.queryKey
+      if (key.length !== queryKeys.sessions.length || key[0] !== queryKeys.sessions[0]) return
       const data = event.query.state.data as Awaited<ReturnType<typeof api.sessions>> | undefined
       if (alive && Array.isArray(data?.items)) retainThemeCompletions(new Set(data.items.filter(s => s.theme_task).map(s => s.id)))
     })

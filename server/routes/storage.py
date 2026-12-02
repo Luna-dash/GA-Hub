@@ -6,6 +6,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -390,13 +392,56 @@ def _build_categories() -> list[tuple[StorageCategoryResp, list[Path]]]:
     return out
 
 
-def _collect_summary() -> StorageSummaryResp:
-    built = _build_categories()
-    cats = [item for item, _ in built]
-    return StorageSummaryResp(
-        total_bytes=sum(c.bytes for c in cats),
-        categories=cats,
-    )
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_SUMMARY_CACHE_TTL = 15.0
+_SUMMARY_CACHE: tuple[tuple[str, str], float, StorageSummaryResp] | None = None
+
+
+def invalidate_summary_cache() -> None:
+    global _SUMMARY_CACHE
+    with _SUMMARY_CACHE_LOCK:
+        _SUMMARY_CACHE = None
+
+
+def _summary_cache_key() -> tuple[str, str]:
+    return (str(_paths.ADMIN_DATA), tempfile.gettempdir())
+
+
+def _collect_summary(*, use_cache: bool = True) -> StorageSummaryResp:
+    global _SUMMARY_CACHE
+    key = _summary_cache_key()
+    with _SUMMARY_CACHE_LOCK:
+        if use_cache and _SUMMARY_CACHE is not None:
+            cached_key, cached_at, cached_summary = _SUMMARY_CACHE
+            if cached_key == key and (time.monotonic() - cached_at) < _SUMMARY_CACHE_TTL:
+                return cached_summary
+        built = _build_categories()
+        cats = [item for item, _ in built]
+        summary = StorageSummaryResp(
+            total_bytes=sum(c.bytes for c in cats),
+            categories=cats,
+        )
+        _SUMMARY_CACHE = (key, time.monotonic(), summary)
+        return summary
+
+
+def _resolve_non_agy_cleanup_targets(wanted: set[str]) -> list[tuple[str, list[Path], bool]]:
+    """Resolve only requested cleanable non-Agy paths without running a full storage summary scan."""
+    admin = _paths.ADMIN_DATA
+    targets: list[tuple[str, list[Path], bool]] = []
+    if "mei_temp" in wanted:
+        targets.append(("mei_temp", _mei_targets(), True))
+    if "agy_toolchain_cache" in wanted:
+        targets.append(("agy_toolchain_cache", _agy_toolchain_targets(), True))
+    if "agy_runtime_tmp" in wanted:
+        targets.append(("agy_runtime_tmp", _agy_runtime_tmp_targets(), False))
+    if "logs" in wanted:
+        logs_dir = admin / "logs"
+        targets.append(("logs", [logs_dir] if logs_dir.is_dir() else [], False))
+    if "uploads" in wanted:
+        uploads_dir = admin / "uploads"
+        targets.append(("uploads", [uploads_dir] if uploads_dir.is_dir() else [], False))
+    return targets
 
 
 def _remove_path_contents(path: Path, *, remove_self: bool) -> tuple[int, int, int]:
@@ -448,20 +493,18 @@ def _run_cleanup(requested: list[str]) -> StorageCleanupResp:
         removed += int(res.get("removed_entries", 0))
         failed += int(res.get("failed_entries", 0))
 
-    for item, paths in _build_categories():
-        if item.id not in wanted or not item.cleanable or item.id in _AGY_TIER_CATEGORY_MAP:
-            continue
-        remove_self = item.id in ("mei_temp", "agy_toolchain_cache")
+    for _cat_id, paths, remove_self in _resolve_non_agy_cleanup_targets(wanted):
         for target in paths:
             r_bytes, r_ok, r_err = _remove_path_contents(target, remove_self=remove_self)
             reclaimed += r_bytes
             removed += r_ok
             failed += r_err
+    invalidate_summary_cache()
     return StorageCleanupResp(
         reclaimed_bytes=reclaimed,
         removed_entries=removed,
         failed_entries=failed,
-        summary=_collect_summary(),
+        summary=_collect_summary(use_cache=False),
     )
 
 
@@ -484,4 +527,5 @@ async def get_agy_gc_policy() -> AgyGcPolicyStatusResp:
 async def update_agy_gc_policy(req: AgyGcPolicyPatchReq) -> AgyGcPolicyStatusResp:
     patch = req.model_dump(exclude_unset=True)
     await asyncio.to_thread(agy_storage_gc.save_policy, patch)
+    invalidate_summary_cache()
     return await asyncio.to_thread(agy_storage_gc.get_policy_status)

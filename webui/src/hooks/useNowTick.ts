@@ -8,17 +8,30 @@ export function useNowTick(intervalMs: number | null): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     if (intervalMs === null) return
-    const tick = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      setNow(Date.now())
+    let timer: number | null = null
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
     }
-    const timer = window.setInterval(tick, intervalMs)
+    const start = () => {
+      if (timer !== null) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      timer = window.setInterval(() => setNow(Date.now()), intervalMs)
+    }
+    start()
     const onVis = () => {
-      if (document.visibilityState !== 'hidden') setNow(Date.now())
+      if (document.visibilityState === 'hidden') {
+        stop()
+      } else {
+        setNow(Date.now())
+        start()
+      }
     }
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
     return () => {
-      window.clearInterval(timer)
+      stop()
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
     }
   }, [intervalMs])

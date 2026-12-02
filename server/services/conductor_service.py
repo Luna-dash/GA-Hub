@@ -361,6 +361,7 @@ class ConductorService:
     """Singleton GA-Hub product layer around the gahub_app engine."""
     _instance: Optional["ConductorService"] = None
     _lock = threading.Lock()
+    IDLE_ENGINE_TTL: float = 1800.0
 
     def __init__(self):
         self._init_fields(store_path=_paths.ADMIN_DATA / "conductor" / "state.sqlite3")
@@ -396,6 +397,7 @@ class ConductorService:
         self._shutdown_core_stopped = False
         self._shutdown_monitor_stopped = False
         self._closed = False
+        self._last_activity_at = time.monotonic()
         self.chat_messages: list = []
         self.workflow_tracker = WorkflowTracker()
         self._started = False
@@ -944,6 +946,7 @@ class ConductorService:
     def ensure_started(
             self,
             wake_recovery: bool = True) -> bool:
+        self._last_activity_at = time.monotonic()
         with self._shutdown_lock:
             if self._closed:
                 raise RuntimeError("Conductor service is closed")
@@ -1009,6 +1012,7 @@ class ConductorService:
         return None
 
     def stop(self, timeout: float = 5.0) -> bool:
+        self._last_activity_at = time.monotonic()
         self.commands.suspend_commands()
         try:
             result = self.client.stop(timeout=timeout)
@@ -1030,6 +1034,70 @@ class ConductorService:
                 self.publish_workflow_transition((topic, payload))
         self.lifecycle_status()
         return stopped
+
+    def reap_idle(self, idle_ttl: float | None = None, *, now: float | None = None) -> bool:
+        """Reap idle gahub_app subprocess + relay/monitor/recovery threads when stopped and idle.
+
+        Keeps the ConductorService open so the next start/chat seamlessly brings everything back.
+        """
+        ttl = self.IDLE_ENGINE_TTL if idle_ttl is None else max(0.0, float(idle_ttl))
+        current = time.monotonic() if now is None else float(now)
+        with self._shutdown_lock:
+            if self._closed or self._shutdown_in_progress:
+                return False
+        if self._started:
+            return False
+        if (current - self._last_activity_at) < ttl:
+            return False
+        try:
+            running, _ = self.pool.counts()
+            if running > 0:
+                return False
+            if self.store.has_unfinished_work():
+                return False
+        except Exception:
+            return False
+
+        with self._relay_lock:
+            if self._closed or self._started:
+                return False
+            proc = getattr(self._process_manager, "_proc", None) if self._process_manager is not None else None
+            proc_alive = proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is None
+            relay_thread = self._relay_thread
+            relay_alive = relay_thread is not None and relay_thread.is_alive()
+            mon_thread = getattr(self.timeout_monitor, "_thread", None)
+            mon_alive = mon_thread is not None and mon_thread.is_alive()
+            rec_threads = list(getattr(self.recovery, "threads", ()))
+            rec_alive = any(t.is_alive() for t in rec_threads)
+            if not (proc_alive or relay_alive or mon_alive or rec_alive):
+                return False
+
+            self._relay_stop.set()
+            try:
+                self.timeout_monitor.stop(timeout=1.0)
+            except Exception:
+                log.debug("Conductor idle reap: timeout monitor stop failed", exc_info=True)
+            pause_fn = getattr(self.recovery, "pause", None)
+            if callable(pause_fn):
+                try:
+                    pause_fn(timeout=1.0)
+                except Exception:
+                    log.debug("Conductor idle reap: recovery pause failed", exc_info=True)
+            if proc_alive and self._process_manager is not None:
+                try:
+                    self._process_manager.stop(timeout=3.0)
+                except Exception:
+                    log.debug("Conductor idle reap: gahub_app process stop failed", exc_info=True)
+            if relay_thread is not None and relay_thread.is_alive() and relay_thread is not threading.current_thread():
+                relay_thread.join(timeout=1.0)
+            if self._relay_thread is relay_thread and (relay_thread is None or not relay_thread.is_alive()):
+                self._relay_thread = None
+            try:
+                self.store.prune_history(checkpoint=True)
+            except Exception:
+                log.debug("Conductor idle reap: store prune failed", exc_info=True)
+            log.info("Reaped idle Conductor engine/relay after %.0fs idle", current - self._last_activity_at)
+            return True
 
     def lifecycle_status(self) -> dict:
         try:
@@ -1094,6 +1162,13 @@ class ConductorService:
     # ===== SSE relay dispatch =====
 
     def _on_sse_event(self, event: dict) -> bool:
+        self._last_activity_at = time.monotonic()
+        if isinstance(event, dict) and event.get("event") == "subagents":
+            items = event.get("items") or []
+            if any(isinstance(it, dict) and it.get("status") == SUBAGENT_RUNNING for it in items):
+                wake_fn = getattr(self.timeout_monitor, "wake", None)
+                if callable(wake_fn):
+                    wake_fn()
         # Live SSE frames are only a hint; the durable journal (replayed by
         # the recovery loop) is the state truth. There is no store-less
         # reconcile path anymore.
@@ -1405,6 +1480,7 @@ class ConductorService:
         anti_project: Optional[str] = None,
     ) -> dict:
         self.assert_open()
+        self._last_activity_at = time.monotonic()
         if anti_project is not None:
             if role != "user" or request_id is not None:
                 raise ValueError("Anti project can only be selected for a new user task")

@@ -455,6 +455,9 @@ class AntiSessions:
         ctime = self.db.stat().st_ctime_ns if existed else None
         conn = sqlite3.connect(self.db, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-4000")
         if not existed or self._initialized_dbs.get(self._db_key) != ctime:
             with self._schema_lock:
                 self._initialize_schema(conn)

@@ -13,6 +13,20 @@ import {
 } from '@/stores/sessionUnreadStore'
 import { antiSessionToRuntime, sessionActivity } from '@/utils/sessionUi'
 
+function isExactQueryKey(actual: readonly unknown[], expected: readonly unknown[]): boolean {
+  if (actual === expected) return true
+  if (actual.length !== expected.length) return false
+  for (let i = 0; i < expected.length; i += 1) {
+    if (actual[i] !== expected[i]) return false
+  }
+  return true
+}
+
+function sameValueOrEmptyArray(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  return Array.isArray(a) && Array.isArray(b) && a.length === 0 && b.length === 0
+}
+
 /** Global lifetime: keep Chat & Agy unread state synchronized across routes and reconnects. */
 export function useSessionUnreadEffects() {
   const qc = useQueryClient()
@@ -78,17 +92,15 @@ export function useSessionUnreadEffects() {
       void reconcileAnti()
     }
 
-    const chatKeyJson = JSON.stringify(queryKeys.sessions)
-    const antiKeyJson = JSON.stringify(queryKeys.antiSessions)
     const offCache = qc.getQueryCache().subscribe((event) => {
       if (event.type !== 'updated' || event.action.type !== 'success' || !alive) return
-      const keyJson = JSON.stringify(event.query.queryKey)
-      if (keyJson === chatKeyJson) {
+      const key = event.query.queryKey
+      if (isExactQueryKey(key, queryKeys.sessions)) {
         const data = event.query.state.data as Awaited<ReturnType<typeof api.sessions>> | undefined
         if (Array.isArray(data?.items)) {
           reconcileScopeSessions('chat', new Set(data.items.filter((s) => !s.theme_task).map((s) => s.id)))
         }
-      } else if (keyJson === antiKeyJson) {
+      } else if (isExactQueryKey(key, queryKeys.antiSessions)) {
         const data = event.query.state.data as AntiSession[] | undefined
         if (Array.isArray(data)) {
           reconcileScopeSessions('anti', new Set(data.map((s) => s.id)))
@@ -144,7 +156,8 @@ export function useSessionUnreadEffects() {
       let prevActiveRunId: string | null = null
       qc.setQueryData<AntiSession[]>(queryKeys.antiSessions, (current) => {
         if (!Array.isArray(current)) return current
-        return current.map((row) => {
+        let changed = false
+        const nextList = current.map((row) => {
           if (row.id !== sid) return row
           matched = true
           prevActiveRunId = row.active_run_id ?? null
@@ -153,8 +166,7 @@ export function useSessionUnreadEffects() {
               ? (payload.run_id ?? row.active_run_id ?? null)
               : null
           const isTerminalIdle = payload.status === 'idle' && !isPatch
-          return {
-            ...row,
+          const patch: Partial<AntiSession> = {
             ...(payload.title ? { title: payload.title } : {}),
             ...(payload.updated_at ? { updated_at: payload.updated_at } : {}),
             ...(typeof payload.acp_connected === 'boolean'
@@ -215,7 +227,18 @@ export function useSessionUnreadEffects() {
               ? (payload.error ?? row.last_error ?? null)
               : (payload.status === 'waiting_input' ? (row.last_error ?? null) : null),
           }
+          let rowChanged = false
+          for (const key of Object.keys(patch) as (keyof AntiSession)[]) {
+            if (!sameValueOrEmptyArray(row[key], patch[key])) {
+              rowChanged = true
+              break
+            }
+          }
+          if (!rowChanged) return row
+          changed = true
+          return { ...row, ...patch }
         })
+        return changed ? nextList : current
       })
       if (!matched) {
         void qc.invalidateQueries({ queryKey: queryKeys.antiSessions, exact: true })

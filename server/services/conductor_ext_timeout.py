@@ -37,7 +37,21 @@ class TimeoutMonitor:
         self.clock = clock
         self._emitted: set[tuple[str, int, str]] = set()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def wake(self) -> None:
+        """Wake the monitor immediately when a subagent becomes active."""
+        self._wake.set()
+
+    def _has_running_agents(self) -> bool:
+        try:
+            return any(
+                getattr(state, "status", None) == SUBAGENT_RUNNING
+                for state in self._states()
+            )
+        except Exception:
+            return True
 
     def _states(self) -> Iterable[Any]:
         lock = getattr(self.core, "lock", None)
@@ -89,6 +103,7 @@ class TimeoutMonitor:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(
             target=self._run, name="conductor-timeout-monitor", daemon=True
         )
@@ -103,6 +118,7 @@ class TimeoutMonitor:
         helper with the core conductor under one shutdown deadline.
         """
         self._stop.set()
+        self._wake.set()
         thread = self._thread
         if thread is None:
             return True
@@ -133,7 +149,13 @@ class TimeoutMonitor:
         return False
 
     def _run(self) -> None:
-        while not self._stop.wait(self.check_interval):
+        while not self._stop.is_set():
+            idle = self.check_interval >= 1.0 and not self._has_running_agents()
+            wait_sec = max(self.check_interval, 60.0) if idle else self.check_interval
+            self._wake.wait(wait_sec)
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             try:
                 self.check_once()
             except Exception:

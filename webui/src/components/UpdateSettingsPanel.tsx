@@ -101,8 +101,33 @@ export function UpdateSettingsPanel({ active = true }: { active?: boolean } = {}
         }
       })
     }
-    const timer = window.setInterval(refresh, 2000)
-    return () => { alive = false; window.clearInterval(timer) }
+    let timer: number | null = null
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const start = () => {
+      if (timer !== null) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      timer = window.setInterval(refresh, 2000)
+    }
+    start()
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stop()
+      } else {
+        refresh()
+        start()
+      }
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      alive = false
+      stop()
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [active, shouldPoll])
 
   async function online(download = false) {

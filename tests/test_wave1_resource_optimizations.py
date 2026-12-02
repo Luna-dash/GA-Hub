@@ -417,3 +417,172 @@ def test_normalizer_throttles_tool_call_content_chunks() -> None:
     e3 = norm.normalize({"sessionUpdate": "tool_call_content_chunk", "toolCallId": "t1", "text": "part3"})
     assert len(e3) == 1
     assert "part1part2part3" in e3[0]["step"]["output"]
+
+
+def test_conductor_store_prune_history_bounds_terminal_rows_and_preserves_active(tmp_path: Path) -> None:
+    import json
+    from server.services.conductor_store import ConductorStore
+    from server.services.conductor_workflow import WorkflowTracker
+
+    tracker = WorkflowTracker()
+    store = ConductorStore(tmp_path / "conductor.sqlite3", "eng-1", tracker)
+    try:
+        store.WORKFLOW_HISTORY_CAP = 3
+        store.COMMAND_HISTORY_CAP = 2
+        store.TOMBSTONE_TTL_SECONDS = 100
+        with store.transaction():
+            # 1 active + 5 terminal workflows
+            store.db.execute(
+                "INSERT INTO workflows VALUES(?,?,?,?)",
+                ("eng-1", "wf-active", json.dumps({"request_id": "wf-active", "created_at": 1, "terminal_event": None}), None),
+            )
+            for idx in range(5):
+                store.db.execute(
+                    "INSERT INTO workflows VALUES(?,?,?,?)",
+                    ("eng-1", f"wf-done-{idx}", json.dumps({"request_id": f"wf-done-{idx}", "created_at": 10 + idx, "terminal_event": "completed"}), None),
+                )
+            # 1 pending + 4 succeeded commands
+            store.db.execute(
+                "INSERT INTO commands VALUES(?,?,?,?,?,?,?)",
+                ("eng-1", "cmd-pending", "fp", "{}", "pending", None, 1.0),
+            )
+            for idx in range(4):
+                store.db.execute(
+                    "INSERT INTO commands VALUES(?,?,?,?,?,?,?)",
+                    ("eng-1", f"cmd-done-{idx}", "fp", "{}", "succeeded", "{}", 10.0 + idx),
+                )
+            # 1 old + 1 recent tombstone
+            store.db.execute("INSERT INTO workflow_tombstones VALUES(?,?,?)", ("eng-1", "old-t", 10.0))
+            store.db.execute("INSERT INTO workflow_tombstones VALUES(?,?,?)", ("eng-1", "new-t", 950.0))
+
+        removed = store.prune_history(now=1000.0, checkpoint=True)
+        assert removed == {"workflows": 2, "commands": 2, "tombstones": 1}
+
+        wf_ids = {r[0] for r in store.db.execute("SELECT request_id FROM workflows WHERE engine_key='eng-1'")}
+        assert "wf-active" in wf_ids
+        assert wf_ids == {"wf-active", "wf-done-2", "wf-done-3", "wf-done-4"}
+
+        cmd_ids = {r[0] for r in store.db.execute("SELECT operation_id FROM commands WHERE engine_key='eng-1'")}
+        assert cmd_ids == {"cmd-pending", "cmd-done-2", "cmd-done-3"}
+
+        tomb_ids = {r[0] for r in store.db.execute("SELECT request_id FROM workflow_tombstones WHERE engine_key='eng-1'")}
+        assert tomb_ids == {"new-t"}
+    finally:
+        store.close()
+
+
+def test_conductor_service_reap_idle_stops_process_and_keeps_service_open() -> None:
+    from server.services.conductor_service import ConductorService
+
+    svc = ConductorService.for_tests()
+    try:
+        stopped_proc = []
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        svc._process_manager._proc = _FakeProc()
+        svc._process_manager.stop = lambda timeout=5.0: stopped_proc.append(timeout) or True
+        svc._last_activity_at = 100.0
+        svc._started = False
+
+        # Before TTL: should not reap
+        assert svc.reap_idle(idle_ttl=60.0, now=130.0) is False
+        assert not stopped_proc
+
+        # While started: should not reap
+        svc._started = True
+        assert svc.reap_idle(idle_ttl=60.0, now=200.0) is False
+        assert not stopped_proc
+
+        # Stopped & past TTL: reaps subprocess while keeping service open
+        svc._started = False
+        assert svc.reap_idle(idle_ttl=60.0, now=200.0) is True
+        assert len(stopped_proc) == 1
+        assert svc._closed is False
+    finally:
+        svc.store.close()
+
+
+def test_storage_cleanup_avoids_double_scan_and_caches_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.routes import storage as storage_route
+    from server.services import agy_profile, agy_storage_gc
+
+    admin_data = tmp_path / "admin"
+    temp_dir = tmp_path / "tmp"
+    logs_dir = admin_data / "logs"
+    logs_dir.mkdir(parents=True)
+    temp_dir.mkdir(parents=True)
+    (logs_dir / "old.log").write_bytes(b"x" * 128)
+
+    monkeypatch.setattr(storage_route._paths, "ADMIN_DATA", admin_data)
+    monkeypatch.setattr(agy_storage_gc._paths, "ADMIN_DATA", admin_data)
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", admin_data)
+    monkeypatch.setattr(storage_route.tempfile, "gettempdir", lambda: str(temp_dir))
+    storage_route.invalidate_summary_cache()
+
+    calls = 0
+    real_build = storage_route._build_categories
+
+    def counting_build():
+        nonlocal calls
+        calls += 1
+        return real_build()
+
+    monkeypatch.setattr(storage_route, "_build_categories", counting_build)
+
+    s1 = storage_route._collect_summary()
+    s2 = storage_route._collect_summary()
+    assert calls == 1
+    assert s1.total_bytes == s2.total_bytes
+
+    # Cleanup should only rebuild summary ONCE after deleting (never before + after)
+    res = storage_route._run_cleanup(["logs"])
+    assert res.reclaimed_bytes >= 128
+    assert calls == 2
+    assert not (logs_dir / "old.log").exists()
+
+
+def test_agy_rpc_executors_are_bounded_and_isolated() -> None:
+    from server.services import agy_runtime
+
+    io_exec = agy_runtime._get_rpc_executor("fs/read_text_file")
+    perm_exec = agy_runtime._get_rpc_executor("session/request_permission")
+    assert io_exec is not perm_exec
+    assert io_exec._max_workers == agy_runtime._RPC_IO_MAX_WORKERS
+    assert perm_exec._max_workers == agy_runtime._RPC_APPROVAL_MAX_WORKERS
+
+
+def test_autonomous_scheduler_idle_loop_wakes_on_upsert_and_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.services import autonomous_scheduler
+    from server.services.autonomous_scheduler import AutonomousScheduler
+
+    monkeypatch.setattr(autonomous_scheduler._paths, "schedules_file", lambda: tmp_path / "sched.json")
+    monkeypatch.setattr(autonomous_scheduler._paths, "runs_file", lambda: tmp_path / "runs.jsonl")
+    monkeypatch.setattr(autonomous_scheduler._paths, "reports_dir", lambda: tmp_path / "reports")
+
+    class _FakeSched:
+        running = False
+        def start(self): self.running = True
+        def shutdown(self, wait=False): self.running = False
+        def remove_job(self, jid): pass
+        def add_job(self, *args, **kwargs): pass
+
+    sched = AutonomousScheduler(object(), scheduler_runtime=_FakeSched())
+    try:
+        sched.start()
+        # Default schedule is disabled, so idle thread sleeps event-driven
+        assert sched._idle_thread is not None and sched._idle_thread.is_alive()
+        assert not sched._has_enabled_idle_schedules()
+
+        # Enabling via upsert triggers _idle_wakeup
+        sched.upsert({"id": "default_idle_30m", "type": "idle", "enabled": True, "idle_minutes": 30})
+        assert sched._has_enabled_idle_schedules()
+
+        # Shutdown wakes and exits promptly without waiting 30s
+        t0 = time.monotonic()
+        assert sched.shutdown(timeout=2.0) is True
+        assert (time.monotonic() - t0) < 1.5
+    finally:
+        sched.shutdown(timeout=1.0)

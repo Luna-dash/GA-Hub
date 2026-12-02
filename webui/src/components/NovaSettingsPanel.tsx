@@ -33,19 +33,34 @@ export function NovaSettingsPanel({ active = true }: { active?: boolean } = {}) 
   useEffect(() => {
     aliveRef.current = true
     if (!active) return () => { aliveRef.current = false }
-    const poll = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void refreshStatus()
+    let timer: ReturnType<typeof setInterval> | null = null
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer)
+        timer = null
+      }
     }
-    poll()
-    const timer = setInterval(poll, 5000)
+    const start = () => {
+      if (timer !== null) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      timer = setInterval(() => void refreshStatus(), 5000)
+    }
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      void refreshStatus()
+      start()
+    }
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') poll()
+      if (document.visibilityState === 'hidden') {
+        stop()
+      } else {
+        void refreshStatus()
+        start()
+      }
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       aliveRef.current = false
-      clearInterval(timer)
+      stop()
       document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [active, refreshStatus])

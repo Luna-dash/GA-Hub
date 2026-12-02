@@ -108,6 +108,7 @@ class AutonomousScheduler(SchedulerDomainBase):
         # (submit + agent introspection for idle checks).
         super().__init__(channel, scheduler_runtime=scheduler_runtime)
         self._idle_thread: threading.Thread | None = None
+        self._idle_wakeup = threading.Event()
 
     # ── persistence paths ────────────────────────────────────────
     def _sched_file(self) -> str:
@@ -138,8 +139,15 @@ class AutonomousScheduler(SchedulerDomainBase):
         if self._idle_thread is not None and self._idle_thread.is_alive():
             raise RuntimeError("cannot restart while autonomous idle thread is stopping")
 
+    def _on_schedules_changed(self) -> None:
+        self._idle_wakeup.set()
+
+    def _on_stop_requested(self) -> None:
+        self._idle_wakeup.set()
+
     def _start_idle(self) -> None:
         if not self._idle_thread or not self._idle_thread.is_alive():
+            self._idle_wakeup.clear()
             self._idle_thread = threading.Thread(target=self._idle_loop, daemon=True, name="auto-idle")
             self._idle_thread.start()
 
@@ -174,8 +182,15 @@ class AutonomousScheduler(SchedulerDomainBase):
 
     def _idle_loop(self) -> None:
         while not self._stop_event.is_set():
-            wait_sec = 30.0 if self._has_enabled_idle_schedules() else 300.0
-            if self._stop_event.wait(wait_sec):
+            self._idle_wakeup.clear()
+            if not self._has_enabled_idle_schedules():
+                if self._stop_event.is_set():
+                    return
+                # Sleep indefinitely with zero periodic CPU wakeups until a schedule
+                # is upserted/deleted or shutdown is requested.
+                self._idle_wakeup.wait()
+                continue
+            if self._stop_event.wait(30.0):
                 return
             if self._has_enabled_idle_schedules():
                 self._run_idle_tick()

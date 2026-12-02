@@ -80,6 +80,29 @@ class ConductorRecovery:
                 thread.start()
             self.wake.set()
 
+    def pause(self, timeout: float = 1.0) -> bool:
+        """Stop background recovery/command threads when Conductor is idle so they can restart cleanly later."""
+        with self._start_lock:
+            threads = list(self.threads)
+            if not threads:
+                return True
+            self.stop_event.set()
+            self.wake.set()
+            self.command_wake.set()
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            for thread in threads:
+                if thread.is_alive() and thread is not threading.current_thread():
+                    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if any(thread.is_alive() for thread in threads):
+                return False
+            self.threads.clear()
+            self.stop_event.clear()
+            self.wake.clear()
+            self.command_wake.clear()
+            self.ready = False
+            self.error = None
+            return True
+
     def reconnect(self) -> None:
         with self._connection_lock:
             self._connection_generation += 1

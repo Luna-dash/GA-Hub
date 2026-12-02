@@ -100,6 +100,7 @@ class ConductorStore:
         tracker.attach(self)
         tracker.tombstones.update(self.tombstones())
         tracker.prune_terminal(committed=True)
+        self.prune_history()
         if version == 1:
             with self.transaction():
                 for row in self.db.execute("""SELECT json_extract(state_json, '$.final_item') FROM workflows
@@ -395,6 +396,57 @@ class ConductorStore:
                 (self.engine_key,),
             ).fetchone()
             return cmd is not None
+
+    WORKFLOW_HISTORY_CAP = 200
+    COMMAND_HISTORY_CAP = 500
+    TOMBSTONE_TTL_SECONDS = 30 * 86400
+
+    def prune_history(self, *, now: float | None = None, checkpoint: bool = False) -> dict[str, int]:
+        """Bound terminal workflow/command rows and expired tombstones so state.sqlite3 never grows forever."""
+        current = time.time() if now is None else float(now)
+        tombstone_cutoff = current - self.TOMBSTONE_TTL_SECONDS
+        removed = {"workflows": 0, "commands": 0, "tombstones": 0}
+        with self.lock:
+            if self.closed:
+                return removed
+        with self.transaction():
+            cur = self.db.execute(
+                """DELETE FROM workflows WHERE engine_key=?
+                   AND json_extract(state_json, '$.terminal_event') IS NOT NULL
+                   AND request_id NOT IN (
+                       SELECT request_id FROM workflows
+                       WHERE engine_key=? AND json_extract(state_json, '$.terminal_event') IS NOT NULL
+                       ORDER BY json_extract(state_json, '$.created_at') DESC, rowid DESC
+                       LIMIT ?
+                   )""",
+                (self.engine_key, self.engine_key, self.WORKFLOW_HISTORY_CAP),
+            )
+            removed["workflows"] = max(0, cur.rowcount or 0)
+            cur = self.db.execute(
+                """DELETE FROM commands WHERE engine_key=?
+                   AND state IN ('succeeded', 'rejected')
+                   AND operation_id NOT IN (
+                       SELECT operation_id FROM commands
+                       WHERE engine_key=? AND state IN ('succeeded', 'rejected')
+                       ORDER BY updated_at DESC, rowid DESC
+                       LIMIT ?
+                   )""",
+                (self.engine_key, self.engine_key, self.COMMAND_HISTORY_CAP),
+            )
+            removed["commands"] = max(0, cur.rowcount or 0)
+            cur = self.db.execute(
+                "DELETE FROM workflow_tombstones WHERE engine_key=? AND created_at < ?",
+                (self.engine_key, tombstone_cutoff),
+            )
+            removed["tombstones"] = max(0, cur.rowcount or 0)
+        if checkpoint:
+            with self.lock:
+                if not self.closed:
+                    try:
+                        self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        log.debug("Conductor WAL checkpoint skipped", exc_info=True)
+        return removed
 
     def close(self) -> None:
         with self.lock:
