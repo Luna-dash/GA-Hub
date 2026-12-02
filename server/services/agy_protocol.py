@@ -3924,6 +3924,11 @@ def _iter_live_subagent_records(
     if not _NATIVE_ID_RE.fullmatch(root_session_id):
         return []
     sub_dir = ("brain", root_session_id, ".system_generated", "subagents")
+    # Fast single-syscall short-circuit when this session has never spawned subagents.
+    try:
+        os.lstat(app_data_dir.joinpath(*sub_dir))
+    except OSError:
+        return []
     children_dir = _resolve_managed_path(app_data_dir, sub_dir, "directory")
     if children_dir is None:
         return []

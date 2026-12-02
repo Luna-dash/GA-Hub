@@ -354,3 +354,41 @@ def test_perf_phase2_nonblocking_status_lock_probe_cache_and_artifact_cache(tmp_
     third = AntiSessions._list_artifacts_for_conversation(conv_id)
     assert {a["name"] for a in third} == {"plan.md", "walkthrough.md"}
     assert iter_calls == 2
+
+
+def test_perf_phase25_readonly_settings_skip_workspace_sync_and_empty_subagent_fastpath(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from server.services import agy_protocol
+
+    app_dir = tmp_path / "app_data"
+    app_dir.mkdir()
+    (app_dir / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["run(git status)"]}, "orchestrator": {"planner": "p1", "executor": "e1"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agy_profile, "workspace_app_data_dir", lambda: app_dir)
+    monkeypatch.setattr(
+        agy_profile,
+        "ensure_workspace_ready",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ensure_workspace_ready must not run on read-only path")),
+    )
+    monkeypatch.setattr(
+        agy_profile,
+        "snapshot",
+        lambda: ("default", [SimpleNamespace(id="default", name="Default")]),
+    )
+
+    allows = agy_profile.list_workspace_permission_allows()
+    assert allows["rules"] == ["run(git status)"]
+
+    orch = agy_profile.get_orchestrator_settings("default")
+    assert orch == {"profile_id": "default", "planner": "p1", "executor": "e1"}
+
+    # Missing subagents/ directory short-circuits before _resolve_managed_path
+    conv_id = "22222222-3333-4444-5555-666666666666"
+    monkeypatch.setattr(
+        agy_protocol,
+        "_resolve_managed_path",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_resolve_managed_path must be skipped when subagents/ is absent")),
+    )
+    assert agy_protocol._iter_live_subagent_records(app_dir, conv_id) == []

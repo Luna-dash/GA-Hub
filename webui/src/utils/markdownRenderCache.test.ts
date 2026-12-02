@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { splitStreamingMarkdownBlocks } from '@/components/MessageContent'
 import {
   clearMarkdownRenderCache,
   markdownRenderCacheStats,
@@ -41,5 +42,20 @@ describe('Markdown render cache', () => {
 
     expect(second).toBe(first)
     expect(factory).toHaveBeenCalledTimes(1)
+  })
+
+  it('splits long streaming Markdown at safe top-level boundaries without breaking fences or lists', () => {
+    const p1 = 'First completed paragraph. '.repeat(15).trim()
+    const code = '```ts\nconst a = 1\n\nconst b = 2\n```'
+    const p2 = 'Trailing streaming paragraph. '.repeat(12).trim()
+    const combined = `${p1}\n\n${code}\n\n${p2}`
+
+    const blocks = splitStreamingMarkdownBlocks(combined)
+    expect(blocks).toEqual([p1, code, p2])
+
+    // Does not split inside lists
+    const listDoc = `${'Intro text. '.repeat(25).trim()}\n\n- item one\n\n- item two\n\n${'Outro text. '.repeat(25).trim()}`
+    const listBlocks = splitStreamingMarkdownBlocks(listDoc)
+    expect(listBlocks.some(b => b.includes('- item one') && b.includes('- item two'))).toBe(true)
   })
 })

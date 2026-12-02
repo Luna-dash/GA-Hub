@@ -77,73 +77,124 @@ type ReplySegment = {
   followedByActivity: boolean
 }
 
-function collectEvents(events: AntiEvent[] = []) {
-  const steps = new Map<number, TimelineStep>()
-  const replySegments: ReplySegment[] = []
-  const replyByIndex = new Map<number, ReplySegment>()
-  let checklist: AntiTaskChecklistState | null = null
-  let contextWindow: AntiContextWindowState | null = null
-  for (const event of events) {
-    if (event.type === 'steps.update') {
-      checklist = {
-        steps: Array.isArray(event.steps) ? event.steps : [],
-        focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,
-      }
-      continue
-    }
-    if (event.type === 'context.update') {
-      if (typeof event.used === 'number' && typeof event.size === 'number' && event.size > 0) {
-        contextWindow = { used: event.used, size: event.size }
-      }
-      continue
-    }
-    if (event.type === 'message.delta') {
-      const segIdx = event.step?.index ?? Number.MAX_SAFE_INTEGER
-      let seg = replyByIndex.get(segIdx)
-      if (!seg) {
-        seg = { index: segIdx, chunks: [], followedByActivity: false }
-        replyByIndex.set(segIdx, seg)
-        replySegments.push(seg)
-      }
-      seg.chunks.push(event.text)
-    }
-    if (!event.step) continue
-    if (
-      event.step.kind === 'thought'
-      || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait')
-      || event.step.kind === 'user_steer'
-    ) {
-      for (const seg of replySegments) {
-        if (seg.index < event.step.index) {
-          seg.followedByActivity = true
-        }
-      }
-    }
-    const { text_delta, ...update } = event.step
-    const previous = steps.get(update.index)
-    steps.set(update.index, {
-      ...previous,
-      ...update,
-      description: (previous?.description ?? '') + (text_delta ?? ''),
-      command: update.command ?? previous?.command,
-      cwd: update.cwd ?? previous?.cwd,
-      output: update.output ?? previous?.output,
-      exit_code: update.exit_code ?? previous?.exit_code,
-      diff: update.diff ?? previous?.diff,
-      diff_omitted: update.diff_omitted ?? previous?.diff_omitted,
-      detail: update.detail ?? previous?.detail,
-      image_path: update.image_path ?? previous?.image_path,
-    })
+type EventsAccumulator = {
+  count: number
+  firstEvent: AntiEvent | undefined
+  lastEvent: AntiEvent | undefined
+  steps: Map<number, TimelineStep>
+  replySegments: ReplySegment[]
+  replyByIndex: Map<number, ReplySegment>
+  checklist: AntiTaskChecklistState | null
+  contextWindow: AntiContextWindowState | null
+}
+
+function createEventsAccumulator(): EventsAccumulator {
+  return {
+    count: 0,
+    firstEvent: undefined,
+    lastEvent: undefined,
+    steps: new Map<number, TimelineStep>(),
+    replySegments: [],
+    replyByIndex: new Map<number, ReplySegment>(),
+    checklist: null,
+    contextWindow: null,
   }
-  const progressMessages = replySegments
+}
+
+function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
+  if (event.type === 'steps.update') {
+    acc.checklist = {
+      steps: Array.isArray(event.steps) ? event.steps : [],
+      focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,
+    }
+    return
+  }
+  if (event.type === 'context.update') {
+    if (typeof event.used === 'number' && typeof event.size === 'number' && event.size > 0) {
+      acc.contextWindow = { used: event.used, size: event.size }
+    }
+    return
+  }
+  if (event.type === 'message.delta') {
+    const segIdx = event.step?.index ?? Number.MAX_SAFE_INTEGER
+    let seg = acc.replyByIndex.get(segIdx)
+    if (!seg) {
+      seg = { index: segIdx, chunks: [], followedByActivity: false }
+      acc.replyByIndex.set(segIdx, seg)
+      acc.replySegments.push(seg)
+    }
+    seg.chunks.push(event.text)
+  }
+  if (!event.step) return
+  if (
+    event.step.kind === 'thought'
+    || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait')
+    || event.step.kind === 'user_steer'
+  ) {
+    for (const seg of acc.replySegments) {
+      if (!seg.followedByActivity && seg.index < event.step.index) {
+        seg.followedByActivity = true
+      }
+    }
+  }
+  const { text_delta, ...update } = event.step
+  const previous = acc.steps.get(update.index)
+  acc.steps.set(update.index, {
+    ...previous,
+    ...update,
+    description: (previous?.description ?? '') + (text_delta ?? ''),
+    command: update.command ?? previous?.command,
+    cwd: update.cwd ?? previous?.cwd,
+    output: update.output ?? previous?.output,
+    exit_code: update.exit_code ?? previous?.exit_code,
+    diff: update.diff ?? previous?.diff,
+    diff_omitted: update.diff_omitted ?? previous?.diff_omitted,
+    detail: update.detail ?? previous?.detail,
+    image_path: update.image_path ?? previous?.image_path,
+  })
+}
+
+function snapshotAccumulator(acc: EventsAccumulator) {
+  const progressMessages = acc.replySegments
     .filter(seg => seg.followedByActivity)
     .map(seg => seg.chunks.join('').trim())
     .filter(Boolean)
-  const partial = replySegments
+  const partial = acc.replySegments
     .filter(seg => !seg.followedByActivity)
     .map(seg => seg.chunks.join(''))
     .join('')
-  return { steps: [...steps.values()], partial, progressMessages, checklist, contextWindow }
+  return {
+    steps: [...acc.steps.values()],
+    partial,
+    progressMessages,
+    checklist: acc.checklist,
+    contextWindow: acc.contextWindow,
+  }
+}
+
+function collectEventsIncremental(acc: EventsAccumulator, events: AntiEvent[] = []) {
+  const canAppend =
+    acc.count > 0
+    && events.length >= acc.count
+    && events[0] === acc.firstEvent
+    && events[acc.count - 1] === acc.lastEvent
+  let start = 0
+  if (canAppend) {
+    start = acc.count
+  } else {
+    acc.steps.clear()
+    acc.replySegments.length = 0
+    acc.replyByIndex.clear()
+    acc.checklist = null
+    acc.contextWindow = null
+  }
+  for (let i = start; i < events.length; i += 1) {
+    applyEventToAccumulator(acc, events[i])
+  }
+  acc.count = events.length
+  acc.firstEvent = events[0]
+  acc.lastEvent = events.length > 0 ? events[events.length - 1] : undefined
+  return snapshotAccumulator(acc)
 }
 
 function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
@@ -458,6 +509,8 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     const pending: AntiEvent[] = []
     let flushTimer: number | null = null
     let lastFlushAt = 0
+    let maxStreamSeq = 0
+    let streamChars = 0
 
     const flush = () => {
       if (flushTimer !== null) {
@@ -467,12 +520,17 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       if (pending.length === 0) return
       const batch = pending.splice(0, pending.length)
       lastFlushAt = performance.now()
-      setStreamEvents((old) => {
-        if (old.length === 0) return batch
-        const maxSeq = old.reduce((acc, item) => Math.max(acc, Number(item.seq ?? 0)), 0)
-        const fresh = batch.filter(item => Number(item.seq ?? 0) === 0 || Number(item.seq ?? 0) > maxSeq)
-        return fresh.length > 0 ? [...old, ...fresh] : old
-      })
+      const fresh: AntiEvent[] = []
+      for (const item of batch) {
+        const seq = Number(item.seq ?? 0)
+        if (seq === 0 || seq > maxStreamSeq) {
+          if (seq > maxStreamSeq) maxStreamSeq = seq
+          if (item.type === 'message.delta') streamChars += item.text.length
+          fresh.push(item)
+        }
+      }
+      if (fresh.length === 0) return
+      setStreamEvents((old) => (old.length === 0 ? fresh : [...old, ...fresh]))
     }
 
     const onPayload = (raw: string) => {
@@ -481,10 +539,11 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         if (parsed && (parsed.type === 'message.delta' || parsed.type === 'step.update' || parsed.type === 'steps.update' || parsed.type === 'context.update')) {
           pending.push(parsed as AntiEvent)
           const elapsed = performance.now() - lastFlushAt
-          if (parsed.type === 'steps.update' || parsed.type === 'context.update' || (elapsed >= 80 && flushTimer === null)) {
+          const flushWindowMs = streamChars > 2400 ? 150 : 80
+          if (parsed.type === 'steps.update' || parsed.type === 'context.update' || (elapsed >= flushWindowMs && flushTimer === null)) {
             flush()
           } else if (flushTimer === null) {
-            flushTimer = window.setTimeout(flush, Math.max(16, 80 - elapsed))
+            flushTimer = window.setTimeout(flush, Math.max(16, flushWindowMs - elapsed))
           }
         }
       } catch {
@@ -561,7 +620,14 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   useEffect(() => {
     if (active) onEventsChangedRef.current()
   }, [events, active])
-  const { steps, partial, progressMessages, checklist, contextWindow } = useMemo(() => collectEvents(events), [events])
+  const eventsAccRef = useRef<EventsAccumulator | null>(null)
+  if (eventsAccRef.current === null) {
+    eventsAccRef.current = createEventsAccumulator()
+  }
+  const { steps, partial, progressMessages, checklist, contextWindow } = useMemo(
+    () => collectEventsIncremental(eventsAccRef.current!, events),
+    [events],
+  )
   useEffect(() => {
     if (!active) {
       lastEmittedChecklistRef.current = null

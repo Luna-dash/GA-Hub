@@ -2411,7 +2411,9 @@ class AgySessionWorker:
                     wall_mono_gap = cur_gap
 
                     disk_progressed = False
-                    if now_mono - last_disk_check >= 0.4:
+                    silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
+                    disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
+                    if now_mono - last_disk_check >= disk_check_interval:
                         disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                         if disk_pending_reply:
                             turn.normalizer.reply_open = True
@@ -3095,7 +3097,9 @@ class AgySessionWorker:
                 wall_mono_gap = cur_gap
 
                 disk_progressed = False
-                if now_mono - last_disk_check >= 0.4:
+                silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
+                disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
+                if now_mono - last_disk_check >= disk_check_interval:
                     disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
                     if disk_pending_reply:
                         turn.normalizer.reply_open = True

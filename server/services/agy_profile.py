@@ -2062,8 +2062,9 @@ class CodeLoginFlow:
         return True
 
 
-def _workspace_settings_file() -> Path:
-    ensure_workspace_ready()
+def _workspace_settings_file(*, ensure_ready: bool = True) -> Path:
+    if ensure_ready:
+        ensure_workspace_ready()
     app_dir = workspace_app_data_dir()
     settings_file = app_dir / "settings.json"
     if app_dir.is_symlink() or settings_file.is_symlink():
@@ -2129,7 +2130,7 @@ def append_workspace_permission_allow(rule: str) -> bool:
 def list_workspace_permission_allows() -> dict[str, Any]:
     """Read persisted `permissions.allow` rules from ACP workspace `settings.json`."""
     with _profile_metadata_lock:
-        settings_file = _workspace_settings_file()
+        settings_file = _workspace_settings_file(ensure_ready=False)
         data = _read_settings_dict(settings_file)
         raw_perms = data.get("permissions")
         perms = raw_perms if isinstance(raw_perms, dict) else {}
@@ -2177,7 +2178,7 @@ def get_orchestrator_settings(profile_id: str) -> dict[str, str | None]:
     _, profiles = snapshot()
     if not any(p.id == profile_id for p in profiles):
         raise AgyProfileError(404, "找不到 Agy 账号")
-    settings_file = _workspace_settings_file()
+    settings_file = _workspace_settings_file(ensure_ready=False)
     if not settings_file.exists():
         return {"profile_id": profile_id, "planner": None, "executor": None}
     try:

@@ -381,19 +381,21 @@ html[data-font-pack="enhanced"][data-bold-style="restrained"] .prose-chat :is(st
 
 /* Do not mix standard colors with WebKit pseudo-elements: Chromium prioritizes the former. */
 @media (forced-colors: none) {
-  * { --ga-scroll-thumb: rgb(var(--c-text-muted-rgb) / 0.25); }
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
   ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
   ::-webkit-scrollbar-thumb {
-    background: var(--ga-scroll-thumb);
+    background: rgb(var(--c-text-muted-rgb) / 0.25);
     border-radius: 9999px;
     min-width: 24px;
     min-height: 24px;
   }
   @media (hover: hover) and (pointer: fine) {
-    * { --ga-scroll-thumb: transparent; }
-    *:hover, *:focus-visible { --ga-scroll-thumb: rgb(var(--c-text-muted-rgb) / 0.25); }
+    ::-webkit-scrollbar-thumb { background: transparent; }
+    :hover::-webkit-scrollbar-thumb,
+    :focus-visible::-webkit-scrollbar-thumb {
+      background: rgb(var(--c-text-muted-rgb) / 0.25);
+    }
   }
 }
 
@@ -1311,18 +1313,19 @@ html[data-page-hidden="true"] .animate-spin {
   user-select: none;
   -webkit-user-select: none;
 }
-html[data-chat-drag-lock="true"],
-html[data-chat-drag-lock="true"] * {
+html[data-chat-drag-lock="true"] {
   user-select: none !important;
   -webkit-user-select: none !important;
 }
-html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"],
-html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] * {
+html[data-chat-drag-lock="true"] [data-chat-box]:not([data-chat-drag-active="true"]) {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] {
   user-select: text !important;
   -webkit-user-select: text !important;
 }
 html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] [data-chat-box-chrome],
-html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] [data-chat-box-chrome] *,
 html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] .md-code-copy,
 html[data-chat-drag-lock="true"] [data-chat-box][data-chat-drag-active="true"] .select-none {
   user-select: none !important;

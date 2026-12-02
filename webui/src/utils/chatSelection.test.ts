@@ -48,12 +48,19 @@ describe('chatSelection guard', () => {
     }
   }
 
-  it('scopes Ctrl+A to only the clicked single chat box and excludes chrome/buttons', () => {
+  it('scopes Ctrl+A to only the clicked single chat box and defers drag-lock until pointer moves', () => {
     const { p1, box1 } = mountFixture()
 
-    p1.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+    // Plain click does not trigger document drag-lock style invalidation
+    p1.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }))
+    expect(document.documentElement.getAttribute('data-chat-drag-lock')).toBeNull()
+    expect(box1.getAttribute('data-chat-drag-active')).toBeNull()
+
+    // Moving pointer >= 3px activates drag-lock on the anchor box
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 20, clientY: 10 }))
     expect(document.documentElement.getAttribute('data-chat-drag-lock')).toBe('true')
     expect(box1.getAttribute('data-chat-drag-active')).toBe('true')
+
     window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }))
     expect(document.documentElement.getAttribute('data-chat-drag-lock')).toBeNull()
     expect(box1.getAttribute('data-chat-drag-active')).toBeNull()

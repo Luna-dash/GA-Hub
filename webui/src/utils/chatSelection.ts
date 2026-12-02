@@ -178,15 +178,11 @@ export function installChatSelectionGuard(): () => void {
 
   let lastActiveBox: HTMLElement | null = null
   let dragActiveBox: HTMLElement | null = null
+  let pendingDragBox: HTMLElement | null = null
+  let dragOriginX = 0
+  let dragOriginY = 0
   let isClamping = false
-
-  const clearDragLock = () => {
-    if (dragActiveBox) {
-      dragActiveBox.removeAttribute('data-chat-drag-active')
-      dragActiveBox = null
-    }
-    document.documentElement.removeAttribute('data-chat-drag-lock')
-  }
+  const DRAG_LOCK_THRESHOLD_PX = 3
 
   const setDragLock = (box: HTMLElement) => {
     if (dragActiveBox && dragActiveBox !== box) {
@@ -195,6 +191,37 @@ export function installChatSelectionGuard(): () => void {
     dragActiveBox = box
     box.setAttribute('data-chat-drag-active', 'true')
     document.documentElement.setAttribute('data-chat-drag-lock', 'true')
+  }
+
+  const onPointerMove = (event: PointerEvent) => {
+    if (!pendingDragBox) {
+      window.removeEventListener('pointermove', onPointerMove, true)
+      return
+    }
+    if (
+      Math.abs(event.clientX - dragOriginX) < DRAG_LOCK_THRESHOLD_PX &&
+      Math.abs(event.clientY - dragOriginY) < DRAG_LOCK_THRESHOLD_PX
+    ) {
+      return
+    }
+    const box = pendingDragBox
+    pendingDragBox = null
+    window.removeEventListener('pointermove', onPointerMove, true)
+    if (box.isConnected) {
+      setDragLock(box)
+    }
+  }
+
+  const clearDragLock = () => {
+    if (pendingDragBox) {
+      pendingDragBox = null
+      window.removeEventListener('pointermove', onPointerMove, true)
+    }
+    if (dragActiveBox) {
+      dragActiveBox.removeAttribute('data-chat-drag-active')
+      dragActiveBox = null
+    }
+    document.documentElement.removeAttribute('data-chat-drag-lock')
   }
 
   const onPointerDown = (event: PointerEvent) => {
@@ -207,14 +234,16 @@ export function installChatSelectionGuard(): () => void {
     const el = asElement(event.target)
     const box = findChatBox(el)
     lastActiveBox = box
+    clearDragLock()
     if (
       box &&
       !el?.closest('[data-chat-box-chrome], .md-code-copy') &&
       !el?.closest('button:not(.path-link), input, textarea, select')
     ) {
-      setDragLock(box)
-    } else {
-      clearDragLock()
+      pendingDragBox = box
+      dragOriginX = event.clientX
+      dragOriginY = event.clientY
+      window.addEventListener('pointermove', onPointerMove, { capture: true, passive: true })
     }
   }
 
