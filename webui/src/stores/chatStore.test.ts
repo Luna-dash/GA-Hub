@@ -789,11 +789,76 @@ describe('chatStore lifecycle', () => {
     expect(getHistory).toHaveBeenCalledTimes(2)
     expect(useChatStore.getState().msgs.map((m) => m.ordinal)).toEqual([4, 5, 8, 9])
 
-    // Random jump to ordinal 0
+    // Disjoint jump to ordinal 0 replaces the archive window contiguously and exposes historyAfter
     const jumped = await useChatStore.getState().loadHistoryRange(0)
     expect(jumped).toBe(true)
-    expect(useChatStore.getState().msgs.map((m) => m.ordinal)).toEqual([0, 1, 4, 5, 8, 9])
+    expect(useChatStore.getState().msgs.map((m) => m.ordinal)).toEqual([0, 1])
     expect(useChatStore.getState().historyHasMore).toBe(false)
+    expect(useChatStore.getState().historyHasMoreAfter).toBe(true)
+    expect(useChatStore.getState().historyAfter).toBe(2)
+  })
+
+  it('keeps chatStore history contiguous and bounded across repeated far jumps with bidirectional paging', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockImplementation(async (_sid, opts = {}) => {
+      const turns = opts.turns ?? 60
+      const start = opts.start !== undefined ? opts.start : Math.max(0, 1000 - turns * 2)
+      const end = Math.min(1000, start + turns * 2)
+      const items = Array.from({ length: end - start }, (_, idx) => {
+        const ord = start + idx
+        return {
+          id: `m-${ord}`,
+          role: (ord % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+          content: `msg-${ord}`,
+          ordinal: ord,
+          summary_mode: ord % 2 === 1,
+          process_turn_count: 1,
+        }
+      })
+      return {
+        session_id: 'session-bounded',
+        archive_bound: true,
+        revision: 'rev-1000',
+        total: 1000,
+        has_more: start > 0,
+        next_before: start > 0 ? start : null,
+        next_after: end < 1000 ? end : null,
+        items,
+      }
+    })
+
+    useChatStore.getState().start('session-bounded')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+    expect(useChatStore.getState().msgs).toHaveLength(120)
+    expect(useChatStore.getState().historyHasMoreAfter).toBe(false)
+
+    // Jump across 6 far-apart regions: window stays strictly contiguous and bounded (<= MAX_ACTIVE_SESSION_MSGS)
+    for (const targetOrd of [0, 200, 400, 600, 100, 0]) {
+      await useChatStore.getState().loadHistoryRange(targetOrd, 60)
+      const st = useChatStore.getState()
+      expect(st.msgs.length).toBeLessThanOrEqual(300)
+      const ords = st.msgs.map((m) => m.ordinal!)
+      for (let i = 1; i < ords.length; i += 1) {
+        expect(ords[i] - ords[i - 1]).toBe(1)
+      }
+    }
+
+    // Step 5 loaded [100..219], Step 6 loaded [0..119] -> overlapping merge yields contiguous [0..219]
+    expect(useChatStore.getState().historyHasMore).toBe(false)
+    expect(useChatStore.getState().historyHasMoreAfter).toBe(true)
+    expect(useChatStore.getState().historyAfter).toBe(220)
+
+    // Forward auto-paging loads [220..339] and trims prefix to stay within MAX_ACTIVE_SESSION_MSGS (300)
+    await useChatStore.getState().loadNewerHistory()
+    expect(useChatStore.getState().msgs.length).toBeLessThanOrEqual(300)
+    expect(useChatStore.getState().msgs.at(-1)?.ordinal).toBe(339)
+    expect(useChatStore.getState().historyHasMore).toBe(true)
+    expect(useChatStore.getState().historyAfter).toBe(340)
+
+    // Jump back to latest tail restores historyHasMoreAfter=false
+    await useChatStore.getState().loadLatestHistory()
+    expect(useChatStore.getState().historyHasMoreAfter).toBe(false)
+    expect(useChatStore.getState().msgs[0].ordinal).toBe(880)
+    expect(useChatStore.getState().msgs.at(-1)?.ordinal).toBe(999)
   })
 })
 

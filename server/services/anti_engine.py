@@ -1322,8 +1322,9 @@ class AntiSessions:
         return runs
 
     def history(self, sid: str) -> list[dict]:
-        self.session(sid)
         with self.connect() as db:
+            if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+                raise AntiError(404, "Anti session not found")
             runs = [self._decode_run(row) for row in db.execute("SELECT * FROM runs WHERE session_id=? ORDER BY rowid", (sid,))]
         return self._finalize_run_rows(runs)
 
@@ -1337,9 +1338,10 @@ class AntiSessions:
         include_outline: bool = True,
     ) -> dict[str, Any]:
         """Return a windowed slice of runs plus an optional full lightweight outline."""
-        self.session(sid)
         safe_limit = max(1, min(int(limit), 500))
         with self.connect() as db:
+            if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+                raise AntiError(404, "Anti session not found")
             outline: list[dict[str, Any]] | None = None
             if include_outline:
                 outline_rows = db.execute(

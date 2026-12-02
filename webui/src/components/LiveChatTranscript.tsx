@@ -93,12 +93,17 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     const historyError = useChatStore((state) => state.historyError)
     const historyHasMore = useChatStore((state) => state.historyHasMore)
     const historyBefore = useChatStore((state) => state.historyBefore)
+    const historyHasMoreAfter = useChatStore((state) => state.historyHasMoreAfter)
+    const historyAfter = useChatStore((state) => state.historyAfter)
     const historyOutline = useChatStore((state) => state.historyOutline)
     const olderHistoryStatus = useChatStore((state) => state.olderHistoryStatus)
     const olderHistoryError = useChatStore((state) => state.olderHistoryError)
+    const newerHistoryStatus = useChatStore((state) => state.newerHistoryStatus)
     const loadingRange = useChatStore((state) => state.loadingRange)
     const retryHistory = useChatStore((state) => state.retryHistory)
     const loadOlderHistory = useChatStore((state) => state.loadOlderHistory)
+    const loadNewerHistory = useChatStore((state) => state.loadNewerHistory)
+    const loadLatestHistory = useChatStore((state) => state.loadLatestHistory)
     const loadHistoryRange = useChatStore((state) => state.loadHistoryRange)
     const loadingAllHistory = useChatStore((state) => state.loadingAllHistory)
     const allHistoryLoadedItems = useChatStore((state) => state.allHistoryLoadedItems)
@@ -116,11 +121,13 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     } | null>(null)
     const prependingHistoryRef = useRef(false)
     const autoPrefetchCursorRef = useRef<number | null>(null)
+    const autoPrefetchAfterCursorRef = useRef<number | null>(null)
     const pendingJumpOrdinalRef = useRef<number | null>(null)
     const virtualListRef = useRef<VirtualMessageListHandle>(null)
 
     useEffect(() => {
       autoPrefetchCursorRef.current = null
+      autoPrefetchAfterCursorRef.current = null
       pendingJumpOrdinalRef.current = null
     }, [sessionId])
 
@@ -252,8 +259,16 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     })
 
     useImperativeHandle(forwardedRef, () => ({
-      pinToBottom: followTail,
-    }), [followTail])
+      pinToBottom: () => {
+        if (useChatStore.getState().historyHasMoreAfter) {
+          void loadLatestHistory().then(() => {
+            requestAnimationFrame(() => followTail())
+          })
+          return
+        }
+        followTail()
+      },
+    }), [followTail, loadLatestHistory])
 
     const captureHistoryAnchor = useCallback(() => {
       prependingHistoryRef.current = true
@@ -325,19 +340,52 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       }
     }, [firstLoadedNavIndex, lastLoadedNavIndex, activeNavIndex, turnCount, jumpToTurn, handleMinimapSelect])
 
+    const handleJumpToBottom = useCallback(() => {
+      if (historyHasMoreAfter) {
+        void loadLatestHistory().then(() => {
+          requestAnimationFrame(() => jumpToBottom())
+        })
+        return
+      }
+      jumpToBottom()
+    }, [historyHasMoreAfter, loadLatestHistory, jumpToBottom])
+
     const handleVisibleRangeChange = useCallback((range: { start: number; end: number }) => {
+      if (historyStatus !== 'ready' || loadingAllHistory) return
       if (
-        historyStatus !== 'ready'
-        || !historyHasMore
-        || historyBefore == null
-        || olderHistoryStatus !== 'idle'
-        || loadingAllHistory
-      ) return
-      if (range.start <= 6 && autoPrefetchCursorRef.current !== historyBefore) {
+        historyHasMore
+        && historyBefore != null
+        && olderHistoryStatus === 'idle'
+        && range.start <= 6
+        && autoPrefetchCursorRef.current !== historyBefore
+      ) {
         autoPrefetchCursorRef.current = historyBefore
         void handleLoadOlderHistory()
       }
-    }, [historyStatus, historyHasMore, historyBefore, olderHistoryStatus, loadingAllHistory, handleLoadOlderHistory])
+      if (
+        historyHasMoreAfter
+        && historyAfter != null
+        && newerHistoryStatus === 'idle'
+        && msgs.length > 0
+        && range.end >= msgs.length - 6
+        && autoPrefetchAfterCursorRef.current !== historyAfter
+      ) {
+        autoPrefetchAfterCursorRef.current = historyAfter
+        void loadNewerHistory()
+      }
+    }, [
+      historyStatus,
+      loadingAllHistory,
+      historyHasMore,
+      historyBefore,
+      olderHistoryStatus,
+      handleLoadOlderHistory,
+      historyHasMoreAfter,
+      historyAfter,
+      newerHistoryStatus,
+      msgs.length,
+      loadNewerHistory,
+    ])
 
     const handleLoadProcess = useCallback(
       (ordinal?: number) => (sessionId && typeof ordinal === 'number'
@@ -456,13 +504,31 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             ref={virtualListRef}
             items={msgs}
             scrollRef={scrollRef}
-            pinnedToBottom={stuckBottom}
+            pinnedToBottom={stuckBottom && !historyHasMoreAfter}
             cacheScope={sessionId ? `chat:${sessionId}` : undefined}
             itemKey={chatMessageKey}
             estimateSize={estimateChatMessageSize}
             renderItem={renderChatMessage}
             onVisibleRangeChange={handleVisibleRangeChange}
           />
+          {historyStatus === 'ready' && (newerHistoryStatus === 'loading' || newerHistoryStatus === 'error') && (
+            <div className="flex flex-col items-center gap-1 pt-2">
+              {newerHistoryStatus === 'loading' && (
+                <div className="flex items-center gap-2 rounded-full border border-line bg-bg-soft px-3 py-1 text-xs text-ink-muted">
+                  <div className="h-3 w-3 animate-spin rounded-full border-2 border-line border-t-accent" />
+                  <span>正在自动加载后续历史…</span>
+                </div>
+              )}
+              {newerHistoryStatus === 'error' && (
+                <div className="flex items-center gap-2 text-xs text-status-danger">
+                  <span>后续历史加载失败</span>
+                  <button type="button" className="ga-btn px-2 py-0.5 text-[11px]" onClick={() => { void loadNewerHistory() }}>
+                    重试
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <ConversationCollapseControl />
@@ -512,11 +578,11 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
               ) : null}
               navDock={turnCount > 0 ? (
                 <TranscriptNavDock
-                  stuckBottom={stuckBottom}
+                  stuckBottom={stuckBottom && !historyHasMoreAfter}
                   canPrev={activeNavIndex > 0}
                   canNext={activeNavIndex >= 0 && activeNavIndex < turnCount - 1}
                   unread={unread}
-                  onJumpToBottom={jumpToBottom}
+                  onJumpToBottom={handleJumpToBottom}
                   onPrev={() => stepNav(-1)}
                   onNext={() => stepNav(1)}
                 />

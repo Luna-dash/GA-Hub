@@ -591,6 +591,10 @@ export default function Conversations() {
     }
     const saved = detailScrollPositionsRef.current[active] ?? 0
     const frame = requestAnimationFrame(() => {
+      if (detailNavTargetRef.current !== null || detailJumpingBottomUntilRef.current > performance.now()) {
+        detailReadyForRef.current = active
+        return
+      }
       if (detailScrollRef.current) detailScrollRef.current.scrollTop = saved
       detailReadyForRef.current = active
       syncDetailNavRef.current()

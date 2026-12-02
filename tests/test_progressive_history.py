@@ -57,12 +57,21 @@ def test_session_summary_outline_process_and_incremental_append(tmp_path: Path, 
         sid = created["id"]
         client.app.state.session_lifecycle.store.bind_archive(sid, archive)
 
-        # Layer 1 + 2: summary tail window + full outline
+        # Layer 1 + 2: summary tail window + full outline + ETag / 304
         resp = client.get(
             f"/api/sessions/{sid}/messages",
             params={"view": "summary", "turns": 2, "include_outline": "true"},
         )
         assert resp.status_code == 200
+        etag = resp.headers.get("etag")
+        assert etag and etag.startswith('W/"hub-history-')
+        not_modified = client.get(
+            f"/api/sessions/{sid}/messages",
+            params={"view": "summary", "turns": 2, "include_outline": "true"},
+            headers={"If-None-Match": etag},
+        )
+        assert not_modified.status_code == 304
+        assert not_modified.headers.get("etag") == etag
         body = resp.json()
         assert body["total"] == 12
         assert body["has_more"] is True
@@ -99,13 +108,15 @@ def test_session_summary_outline_process_and_incremental_append(tmp_path: Path, 
         assert jump_body["next_before"] == 2
         assert jump_body["next_after"] == 6
 
-        # Append one more turn -> tail increments while old outline prefix & cached groups persist
+        # Append one more turn -> tail increments while old outline prefix & cached groups persist, and ETag invalidates
         archive.write_text(archive.read_text(encoding="utf-8") + _archive_turn(6), encoding="utf-8")
         appended = client.get(
             f"/api/sessions/{sid}/messages",
             params={"view": "summary", "turns": 2, "include_outline": "true"},
+            headers={"If-None-Match": etag},
         )
         assert appended.status_code == 200
+        assert appended.headers.get("etag") != etag
         appended_body = appended.json()
         assert appended_body["total"] == 14
         assert len(appended_body["outline"]) == 7
@@ -171,6 +182,15 @@ def test_conversation_summary_round_flat_and_process(tmp_path: Path, monkeypatch
             params={"mode": "round", "turns": 2, "include_outline": "true"},
         )
         assert round_resp.status_code == 200
+        conv_etag = round_resp.headers.get("etag")
+        assert conv_etag and conv_etag.startswith('W/"hub-conv-summary-')
+        conv_304 = client.get(
+            "/api/conversations/conv_001.txt/summary",
+            params={"mode": "round", "turns": 2, "include_outline": "true"},
+            headers={"If-None-Match": conv_etag},
+        )
+        assert conv_304.status_code == 304
+        assert conv_304.headers.get("etag") == conv_etag
         round_body = round_resp.json()
         assert round_body["id"] == "conv_001.txt"
         assert round_body["total"] == 10
@@ -293,6 +313,10 @@ def test_anti_runs_window_and_outline(tmp_path: Path, monkeypatch) -> None:
         )
         assert prev.status_code == 200
         assert [r["id"] for r in prev.json()["runs"]] == ["run-2", "run-3"]
+
+        # Missing session still returns 404 under single-connection history_window
+        missing = client.get("/api/anti/sessions/does-not-exist/runs/window")
+        assert missing.status_code == 404
 
 
 def test_run_event_bus_pruning_preserves_active_waiters_and_monotonic_versions() -> None:

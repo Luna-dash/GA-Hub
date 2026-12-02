@@ -14,17 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import io
 import json
 import logging
 import os
 import threading
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from .. import _paths
 from ..schemas import (
@@ -346,6 +348,28 @@ async def get_conversation(cid: str, request: Request = None):  # type: ignore[a
     }
 
 
+_CONV_SUMMARY_ETAG_EPOCH = uuid.uuid4().hex
+
+
+def _conversation_summary_etag(
+    cid: str,
+    archive_path: str | Path,
+    meta_key: tuple[str, str | None, str],
+    page_key: tuple[Any, ...],
+) -> str | None:
+    """Compute a weak validator from archive stat metadata + title/binding/source without reading file body."""
+    try:
+        resolved = Path(archive_path).resolve()
+        info = resolved.stat()
+    except OSError:
+        return None
+    sig = (str(resolved), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    token = hashlib.sha256(
+        repr((_CONV_SUMMARY_ETAG_EPOCH, cid, sig, meta_key, page_key)).encode("utf-8")
+    ).hexdigest()
+    return f'W/"hub-conv-summary-{token}"'
+
+
 @router.get("/api/conversations/{cid}/summary", response_model=ConversationSummaryDetailResp)
 async def get_conversation_summary(
     cid: str,
@@ -362,28 +386,42 @@ async def get_conversation_summary(
     if s is None:
         raise HTTPException(404, "conversation not found")
     path = s[0]
+    title = await asyncio.to_thread(store.title_for_archive, path)
+    token = _scoped_metadata.set(store)
+    try:
+        bound_id = await asyncio.to_thread(_bound_session_id, path)
+        source = "session" if bound_id else await asyncio.to_thread(_conversation_source, path)
+    finally:
+        _scoped_metadata.reset(token)
+
+    eff_limit = limit if mode == "round" else (limit or 40)
+    eff_turns = turns if turns is not None else (50 if mode == "round" and limit is None else None)
+    validator_args = (
+        cid,
+        path,
+        (title, bound_id, source),
+        (mode, start, before, eff_limit, eff_turns, include_outline),
+    )
+    etag = await asyncio.to_thread(_conversation_summary_etag, *validator_args)
+    if request is not None and etag is not None and request.headers.get("If-None-Match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
+
     try:
         projection = await asyncio.to_thread(
             read_archive_messages,
             path,
             start=start,
             before=before,
-            limit=limit if mode == "round" else (limit or 40),
-            turns=turns if turns is not None else (50 if mode == "round" and limit is None else None),
+            limit=eff_limit,
+            turns=eff_turns,
             include_outline=include_outline,
             summary=(mode == "round"),
             desktop=(mode == "flat"),
         )
     except HistoryUnavailableError as exc:
         raise HTTPException(409, "历史消息暂时不可用，请稍后重试。") from exc
-    title = await asyncio.to_thread(store.title_for_archive, path)
-    token = _scoped_metadata.set(store)
-    try:
-        bound_id = await asyncio.to_thread(_bound_session_id, path)
-        source = await asyncio.to_thread(_conversation_source, path)
-    finally:
-        _scoped_metadata.reset(token)
-    return {
+
+    payload = {
         "id": cid,
         "title": title,
         "bound_session_id": bound_id,
@@ -396,6 +434,10 @@ async def get_conversation_summary(
         "next_after": projection.get("next_after"),
         "outline": projection.get("outline"),
     }
+    headers = {"Cache-Control": "private, no-cache"}
+    if etag is not None and etag == await asyncio.to_thread(_conversation_summary_etag, *validator_args):
+        headers["ETag"] = etag
+    return JSONResponse(payload, headers=headers)
 
 
 @router.get("/api/conversations/{cid}/process", response_model=MessageProcessResp)

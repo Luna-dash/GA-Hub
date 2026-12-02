@@ -306,9 +306,9 @@ async def get_session_messages(
 ) -> SessionMessagesResp:
     row = await asyncio.to_thread(_session, lifecycle, session_id)
     archive_path = row.get("archive_path")
-    validator_args = (session_id, archive_path, (before, start, limit, max_chars, turns, include_outline))
+    validator_args = (session_id, archive_path, (view, before, start, limit, max_chars, turns, include_outline))
     etag = None
-    if view == "compact":
+    if view in ("compact", "summary"):
         etag = await asyncio.to_thread(_compact_history_etag, *validator_args)
         if etag is not None and request.headers.get("If-None-Match") == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
@@ -356,6 +356,11 @@ async def get_session_messages(
         if etag is not None and etag == await asyncio.to_thread(_compact_history_etag, *validator_args):
             headers["ETag"] = etag
         return JSONResponse(result, headers=headers)
+    if view == "summary":
+        headers = {"Cache-Control": "private, no-cache"}
+        if etag is not None and etag == await asyncio.to_thread(_compact_history_etag, *validator_args):
+            headers["ETag"] = etag
+        return JSONResponse(data, headers=headers)
     return JSONResponse(data)
 
 
