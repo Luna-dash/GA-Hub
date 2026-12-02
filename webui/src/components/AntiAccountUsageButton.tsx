@@ -17,6 +17,7 @@ import {
   type AntiAccountUsage,
 } from '@/api/client'
 import {
+  filterDisplayQuotaRows,
   formatCompactTokens,
   formatEstimatedUsd,
   sortQuotaRows,
@@ -230,7 +231,8 @@ export function AntiAccountUsageButton({
     && liveSnapshot
     && !(cachedMs > liveSnapshot.checkedAtMs + 5_000 && cachedRows?.length),
   )
-  const rows = useLiveSnapshot ? liveSnapshot!.rows : cachedRows
+  const rawRows = useLiveSnapshot ? liveSnapshot!.rows : cachedRows
+  const rows = useMemo(() => (rawRows?.length ? filterDisplayQuotaRows(rawRows) : rawRows), [rawRows])
   const displayCheckedAt = useLiveSnapshot ? liveSnapshot!.checkedAt : cachedUsage?.checked_at
   const checkedTimeText = formatQuotaTime(displayCheckedAt)
   const statusLine = !checkedTimeText

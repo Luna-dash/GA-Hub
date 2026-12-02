@@ -3328,8 +3328,9 @@ it('renders layered account cards with Gemini 5h/weekly bars, single card settin
     expect(details.querySelector('[data-anti-quota-bars]')).not.toBeNull()
     expect(details.textContent).toContain('Claude & GPT')
     expect(details.textContent).not.toContain('(shared)')
-    expect(details.textContent).toContain('40%')
-    expect(details.querySelectorAll('[role="progressbar"]')).toHaveLength(4)
+    expect(details.textContent).not.toContain('40%')
+    expect(details.textContent).toContain('100%')
+    expect(details.querySelectorAll('[role="progressbar"]')).toHaveLength(3)
 
     // Navigate into account settings -> uniform width, no duplicated quota/add blocks, manual tier tagging works cleanly via PATCH
     await act(async () => {

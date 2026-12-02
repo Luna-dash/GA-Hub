@@ -54,4 +54,35 @@ describe('AntiQuotaProgressList', () => {
       await act(async () => root.unmount())
     }
   })
+
+  it('omits Claude 5h quota rows while preserving Claude weekly and other 5h rows', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(
+          <AntiQuotaProgressList
+            rows={[
+              { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 82, resets_at: null },
+              { model: 'Claude & GPT (shared)', limit: 'Five Hour Limit Remaining', remaining_pct: 40, resets_at: null },
+              { model: 'Claude', limit: '5h', remaining_pct: 25, resets_at: null },
+              { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 95, resets_at: '2026-12-01T00:00:00Z' },
+            ]}
+          />,
+        )
+      })
+
+      const bars = [...host.querySelectorAll<HTMLElement>('[role="progressbar"]')]
+      expect(bars).toHaveLength(2)
+      expect(host.textContent).toContain('Gemini')
+      expect(host.textContent).toContain('Claude & GPT')
+      expect(host.textContent).toContain('95%')
+      expect(host.textContent).not.toContain('40%')
+      expect(host.textContent).not.toContain('25%')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })

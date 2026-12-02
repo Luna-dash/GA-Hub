@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { formatQuotaModelName, formatQuotaPct, quotaLimitDisplayLabel, quotaWindowShortLabel } from '@/utils/antiUsage'
+import { filterDisplayQuotaRows, formatQuotaModelName, formatQuotaPct, quotaLimitDisplayLabel, quotaWindowShortLabel } from '@/utils/antiUsage'
 
 export interface QuotaProgressRowData {
   model: string
@@ -43,9 +43,11 @@ export function AntiQuotaProgressList({
   ariaPrefix?: string
   className?: string
 }) {
+  const visibleRows = filterDisplayQuotaRows(rows)
+  if (!visibleRows.length) return null
   return (
     <ul className={clsx('space-y-2.5', className)} data-anti-quota-bars>
-      {rows.map((row) => {
+      {visibleRows.map((row) => {
         const pct = Math.max(0, Math.min(100, row.remaining_pct))
         const displayModel = formatQuotaModelName(row.model)
         const winTag = quotaWindowShortLabel(row.limit) ?? quotaLimitDisplayLabel(row.limit)

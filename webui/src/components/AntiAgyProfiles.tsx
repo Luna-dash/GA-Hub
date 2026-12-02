@@ -14,6 +14,7 @@ import { extractErrorMessage } from '@/utils/errors'
 import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { resolveApiUrl } from '@/runtime/runtimeConfig'
 import {
+  filterDisplayQuotaRows,
   fiveHourRemainingPct,
   resolveAccountTier,
   sortQuotaRows,
@@ -539,7 +540,7 @@ export function AntiAgyProfiles({
     const badge = authBadge(profile, loginProfile === profile.id)
     const cooldownSec = profile.cooldown_seconds ?? 0
     const isExpanded = Boolean(expandedIds[profile.id])
-    const detailRows = sortQuotaRows(profile.usage?.rows ?? [])
+    const detailRows = filterDisplayQuotaRows(sortQuotaRows(profile.usage?.rows ?? []))
     const checkedLabel = formatQuotaTime(profile.usage?.checked_at)
     const showStatusTag = !badge.healthy || cooldownSec > 0
     const tierInfo = resolveAccountTier(profile.account_tier, profile.account_tier_name)

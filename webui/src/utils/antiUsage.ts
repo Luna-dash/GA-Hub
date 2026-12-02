@@ -52,6 +52,15 @@ export function quotaWindowShortLabel(limit?: string | null): string | null {
   return null
 }
 
+/** Claude/Claude & GPT 5h quota row is uninformative in Agy; omit from progress bar lists. */
+export function isHiddenClaudeFiveHourQuota(row: { model?: string | null; limit?: string | null }): boolean {
+  return /claude/i.test(row.model ?? '') && quotaWindowShortLabel(row.limit) === '5h'
+}
+
+export function filterDisplayQuotaRows<T extends { model?: string | null; limit?: string | null }>(rows: ReadonlyArray<T>): T[] {
+  return rows.filter(row => !isHiddenClaudeFiveHourQuota(row))
+}
+
 export function quotaLimitDisplayLabel(limit: string): string {
   if (limit === 'Five Hour Limit Remaining') return '5 小时额度'
   if (limit === 'Weekly Limit Remaining' || limit.endsWith(' Weekly Limit')) return '每周额度'
