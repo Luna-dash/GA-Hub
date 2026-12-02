@@ -26,28 +26,82 @@ export interface VirtualMessageListHandle {
   getTotalSize: () => number
 }
 
+export interface VirtualItemMeta {
+  isLast: boolean
+}
+
+export interface VirtualVisibleRange {
+  start: number
+  end: number
+  total: number
+}
+
 interface Props<T> {
   items: readonly T[]
   itemKey: (item: T, index: number) => string
   estimateSize: (item: T, index: number) => number
-  renderItem: (item: T, index: number) => ReactNode
+  renderItem: (item: T, index: number, meta: VirtualItemMeta) => ReactNode
   scrollRef: RefObject<HTMLDivElement>
   pinnedToBottom?: boolean
   overscanPx?: number
   virtualizationThreshold?: number
+  /** Minimum items required before tall-list virtualization kicks in (defaults to 12). */
+  minVirtualizeItems?: number
+  /** Spacing below non-last rows (defaults to '0.5rem'). */
+  rowGap?: string
+  /** Keys that must stay mounted even when outside the viewport overscan (e.g. active SSE run rows). */
+  pinnedKeys?: ReadonlySet<string>
+  /** Optional LRU height-cache namespace (e.g. `chat:${sid}` / `anti:${sid}`) preserved across session switches. */
+  cacheScope?: string
+  /** Fires whenever the rendered window range changes, enabling scroll-proximity progressive prefetch. */
+  onVisibleRangeChange?: (range: VirtualVisibleRange) => void
 }
 
 const DEFAULT_OVERSCAN_PX = 900
 const DEFAULT_THRESHOLD = 80
+const DEFAULT_MIN_VIRTUALIZE_ITEMS = 12
 const TALL_LIST_PX = 4800
+const MAX_HEIGHT_CACHE_SCOPES = 16
+const MAX_HEIGHT_CACHE_ENTRIES_PER_SCOPE = 400
+
+const scopedHeightCache = new Map<string, Map<string, number>>()
+
+function getScopedHeightMap(scope: string): Map<string, number> {
+  const existing = scopedHeightCache.get(scope)
+  if (existing) {
+    scopedHeightCache.delete(scope)
+    scopedHeightCache.set(scope, existing)
+    return existing
+  }
+  const created = new Map<string, number>()
+  scopedHeightCache.set(scope, created)
+  while (scopedHeightCache.size > MAX_HEIGHT_CACHE_SCOPES) {
+    const oldest = scopedHeightCache.keys().next().value as string | undefined
+    if (!oldest) break
+    scopedHeightCache.delete(oldest)
+  }
+  return created
+}
+
+function trimHeightMap(map: Map<string, number>): void {
+  while (map.size > MAX_HEIGHT_CACHE_ENTRIES_PER_SCOPE) {
+    const oldest = map.keys().next().value as string | undefined
+    if (!oldest) break
+    map.delete(oldest)
+  }
+}
+
+export function clearVirtualHeightCache(): void {
+  scopedHeightCache.clear()
+}
 
 /**
- * A dependency-free variable-height window for the chat transcript.
+ * A dependency-free variable-height window for chat & Agy transcripts.
  *
- * The outer scroll container remains owned by LiveChat so existing sticky
- * notices, utility controls and scroll anchoring keep their semantics. Rows
- * are measured when mounted; unseen rows use a conservative text-based
- * estimate until they enter the overscan window.
+ * The outer scroll container remains owned by the page so sticky notices,
+ * utility controls and scroll anchoring keep their semantics. Rows are
+ * measured via a single shared ResizeObserver when mounted; unseen rows use
+ * a conservative text-based estimate until they enter the overscan window.
  */
 export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
   {
@@ -59,17 +113,32 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     pinnedToBottom = false,
     overscanPx = DEFAULT_OVERSCAN_PX,
     virtualizationThreshold = DEFAULT_THRESHOLD,
+    minVirtualizeItems = DEFAULT_MIN_VIRTUALIZE_ITEMS,
+    rowGap = '0.5rem',
+    pinnedKeys,
+    cacheScope,
+    onVisibleRangeChange,
   }: Props<T>,
   forwardedRef: ForwardedRef<VirtualMessageListHandle>,
 ) {
   const listRef = useRef<HTMLDivElement>(null)
   const anchorSpaceRef = useRef<HTMLDivElement>(null)
-  const measuredSizesRef = useRef(new Map<string, number>())
+  const measuredSizesRef = useRef<Map<string, number>>(
+    cacheScope ? getScopedHeightMap(cacheScope) : new Map<string, number>(),
+  )
+  const activeScopeRef = useRef<string | undefined>(cacheScope)
+  if (activeScopeRef.current !== cacheScope) {
+    activeScopeRef.current = cacheScope
+    measuredSizesRef.current = cacheScope ? getScopedHeightMap(cacheScope) : new Map<string, number>()
+  }
   const offsetsRef = useRef<number[]>([0])
   const prependAnchorRef = useRef<{ key: string; y: number } | null>(null)
   const hasVirtualizedRef = useRef(false)
   const pinnedToBottomRef = useRef(pinnedToBottom)
   pinnedToBottomRef.current = pinnedToBottom
+  const onVisibleRangeChangeRef = useRef(onVisibleRangeChange)
+  onVisibleRangeChangeRef.current = onVisibleRangeChange
+  const lastReportedRangeRef = useRef<{ start: number; end: number; total: number } | null>(null)
   const lastAppliedRevisionRef = useRef(0)
   const navTargetRef = useRef<{
     index: number
@@ -97,11 +166,14 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
   }, [items, itemKey])
 
   useEffect(() => {
+    // Only prune stale keys once items are populated so an initial empty
+    // loading frame never wipes a warm scoped height cache.
+    if (items.length === 0) return
     const active = new Set(keys)
     for (const key of measuredSizesRef.current.keys()) {
       if (!active.has(key)) measuredSizesRef.current.delete(key)
     }
-  }, [keys])
+  }, [items.length, keys])
 
   const offsets = useMemo(() => {
     const next = buildVirtualOffsets(items.length, (index) => {
@@ -118,7 +190,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
   // A short page can still contain many screens of Markdown. Window it
   // before mounting all of those bubbles, and don't switch back as they measure.
   const virtualized = items.length > virtualizationThreshold
-    || (items.length >= 12 && (hasVirtualizedRef.current || offsets[items.length] > TALL_LIST_PX))
+    || (items.length >= minVirtualizeItems && (hasVirtualizedRef.current || offsets[items.length] > TALL_LIST_PX))
   const listTop = listRef.current?.offsetTop ?? viewportRef.current.listTop
   const anchor = prependAnchorRef.current
   const anchorIndex = anchor ? keys.indexOf(anchor.key) : -1
@@ -130,6 +202,18 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     ? computeVirtualRange(offsets, relativeScrollTop, viewportRef.current.height || 640, overscanPx)
     : { start: 0, end: items.length, top: 0, bottom: 0 }
   renderedRangeRef.current = { start: range.start, end: range.end }
+
+  useEffect(() => {
+    const cb = onVisibleRangeChangeRef.current
+    if (!cb) return
+    const prev = lastReportedRangeRef.current
+    if (prev && prev.start === range.start && prev.end === range.end && prev.total === items.length) {
+      return
+    }
+    const next = { start: range.start, end: range.end, total: items.length }
+    lastReportedRangeRef.current = next
+    cb(next)
+  }, [range.start, range.end, items.length])
 
   // The wrapper can be shorter than the viewport. Preserve just enough space
   // to hold the anchor at its old y, even when the browser clamps scrollTop.
@@ -343,6 +427,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     const oldOffsets = offsetsRef.current
     const delta = measured - (previous ?? oldOffsets[index + 1] - oldOffsets[index])
     measuredSizesRef.current.set(key, measured)
+    if (activeScopeRef.current) trimHeightMap(measuredSizesRef.current)
     const nextSeq = latestMeasureSeqRef.current + 1
     latestMeasureSeqRef.current = nextSeq
 
@@ -384,6 +469,48 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     }
     setLayoutRevision(nextSeq)
   }, [pinnedToBottom, scrollRef, virtualized])
+
+  // Single shared ResizeObserver across all mounted rows avoids per-row observer churn on scroll.
+  const measureRowRef = useRef(measureRow)
+  measureRowRef.current = measureRow
+  const rowMetaByElementRef = useRef(new Map<Element, { key: string; index: number }>())
+  const sharedRowObserverRef = useRef<ResizeObserver | null>(null)
+  const getSharedRowObserver = useCallback(() => {
+    if (sharedRowObserverRef.current || typeof ResizeObserver === 'undefined') {
+      return sharedRowObserverRef.current
+    }
+    sharedRowObserverRef.current = new ResizeObserver((entries) => {
+      if (Array.isArray(entries) && entries.length > 0) {
+        for (const entry of entries) {
+          const meta = rowMetaByElementRef.current.get(entry.target)
+          if (!meta) continue
+          const node = entry.target as HTMLElement
+          const measured = node.getBoundingClientRect?.().height || node.offsetHeight
+          measureRowRef.current(meta.key, meta.index, measured)
+        }
+        return
+      }
+      for (const [el, meta] of rowMetaByElementRef.current.entries()) {
+        const node = el as HTMLElement
+        const measured = node.getBoundingClientRect?.().height || node.offsetHeight
+        measureRowRef.current(meta.key, meta.index, measured)
+      }
+    })
+    return sharedRowObserverRef.current
+  }, [])
+  useEffect(() => () => {
+    sharedRowObserverRef.current?.disconnect()
+    sharedRowObserverRef.current = null
+  }, [])
+  const registerRowNode = useCallback((node: HTMLElement, key: string, index: number) => {
+    rowMetaByElementRef.current.set(node, { key, index })
+    const observer = getSharedRowObserver()
+    observer?.observe(node)
+    return () => {
+      observer?.unobserve?.(node)
+      rowMetaByElementRef.current.delete(node)
+    }
+  }, [getSharedRowObserver])
 
   useImperativeHandle(forwardedRef, () => ({
     prepareForPrepend: () => {
@@ -470,6 +597,25 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     getTotalSize: () => offsetsRef.current[offsetsRef.current.length - 1] ?? 0,
   }), [computeTargetTop, forwardedRef, getRowMetrics, items.length, overscanPx, scrollRef, virtualized])
 
+  // Compute monotonic list of rendered indices: visible window plus any pinned off-screen rows.
+  const renderedIndices = useMemo(() => {
+    const out: number[] = []
+    if (virtualized && pinnedKeys && pinnedKeys.size > 0) {
+      for (let i = 0; i < range.start; i += 1) {
+        if (pinnedKeys.has(keys[i])) out.push(i)
+      }
+    }
+    for (let i = range.start; i < range.end; i += 1) {
+      out.push(i)
+    }
+    if (virtualized && pinnedKeys && pinnedKeys.size > 0) {
+      for (let i = range.end; i < items.length; i += 1) {
+        if (pinnedKeys.has(keys[i])) out.push(i)
+      }
+    }
+    return out
+  }, [items.length, keys, pinnedKeys, range.end, range.start, virtualized])
+
   return (
     <>
       <div
@@ -477,13 +623,13 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
         data-chat-virtual-list
         data-virtualized={virtualized ? 'true' : 'false'}
         data-total-count={items.length}
-        data-rendered-count={range.end - range.start}
+        data-rendered-count={renderedIndices.length}
         data-virtual-top={range.top}
         data-virtual-bottom={range.bottom}
         style={virtualized ? { position: 'relative', height: offsets[offsets.length - 1] ?? 0 } : undefined}
       >
-        {items.slice(range.start, range.end).map((item, visibleIndex) => {
-          const index = range.start + visibleIndex
+        {renderedIndices.map((index) => {
+          const item = items[index]
           const key = keys[index]
           return (
             <MeasuredRow
@@ -492,10 +638,12 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
               item={item}
               index={index}
               isLast={index === items.length - 1}
+              rowGap={rowGap}
               top={virtualized ? offsets[index] : undefined}
               virtualized={virtualized}
               renderItem={renderItem}
               onMeasure={measureRow}
+              registerRowNode={registerRowNode}
             />
           )
         })}
@@ -510,13 +658,26 @@ interface RowProps<T> {
   item: T
   index: number
   isLast: boolean
+  rowGap: string
   top?: number
   virtualized: boolean
-  renderItem: (item: T, index: number) => ReactNode
+  renderItem: (item: T, index: number, meta: VirtualItemMeta) => ReactNode
   onMeasure: (key: string, index: number, measured: number) => void
+  registerRowNode: (node: HTMLElement, key: string, index: number) => () => void
 }
 
-function MeasuredRowInner<T>({ rowKey, item, index, isLast, top, virtualized, renderItem, onMeasure }: RowProps<T>) {
+function MeasuredRowInner<T>({
+  rowKey,
+  item,
+  index,
+  isLast,
+  rowGap,
+  top,
+  virtualized,
+  renderItem,
+  onMeasure,
+  registerRowNode,
+}: RowProps<T>) {
   const nodeRef = useRef<HTMLDivElement>(null)
   const measure = useCallback(() => {
     const node = nodeRef.current
@@ -531,11 +692,9 @@ function MeasuredRowInner<T>({ rowKey, item, index, isLast, top, virtualized, re
 
   useEffect(() => {
     const node = nodeRef.current
-    if (!node || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
-    observer.observe(node)
-    return () => observer.disconnect()
-  }, [measure])
+    if (!node) return
+    return registerRowNode(node, rowKey, index)
+  }, [index, registerRowNode, rowKey])
 
   return (
     <div
@@ -544,10 +703,10 @@ function MeasuredRowInner<T>({ rowKey, item, index, isLast, top, virtualized, re
       data-chat-key={rowKey}
       data-virtual-index={index}
       style={virtualized
-        ? { position: 'absolute', top, left: 0, right: 0, paddingBottom: isLast ? 0 : '0.5rem' }
-        : { paddingBottom: isLast ? 0 : '0.5rem' }}
+        ? { position: 'absolute', top, left: 0, right: 0, paddingBottom: isLast ? 0 : rowGap }
+        : { paddingBottom: isLast ? 0 : rowGap }}
     >
-      {renderItem(item, index)}
+      {renderItem(item, index, { isLast })}
     </div>
   )
 }

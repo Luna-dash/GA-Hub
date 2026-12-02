@@ -84,6 +84,7 @@ export function usePageState<T>(
       setValue((prev) => {
         const resolved =
           typeof next === 'function' ? (next as (p: T) => T)(prev) : next
+        if (Object.is(resolved, prev)) return prev
         writePageState(key, resolved)
         return resolved
       })

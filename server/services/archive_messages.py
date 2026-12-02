@@ -286,15 +286,19 @@ def _message_timestamps(content: str) -> list[str | None]:
     assistant_time: str | None = None
     assistant_open = False
     for round_text, prompt_time, response_time in _completed_rounds(content):
-        messages = _extract_ui_messages_from_text(round_text)
-        has_user = any(message.get("role") == "user" for message in messages)
+        headers = list(_NATIVE_HEADER_RE.finditer(round_text))
+        if len(headers) >= 2:
+            prompt_bytes = round_text[headers[0].end():headers[1].start()].encode("utf-8")
+            has_user = _prompt_is_user(prompt_bytes, 0, len(prompt_bytes))
+        else:
+            has_user = any(message.get("role") == "user" for message in _extract_ui_messages_from_text(round_text))
         if has_user:
             if assistant_open:
                 result.append(_parse_header_time(assistant_time))
             result.append(_parse_header_time(prompt_time))
             assistant_time = response_time
             assistant_open = True
-        elif messages and not assistant_open:
+        elif not assistant_open and _extract_ui_messages_from_text(round_text):
             assistant_time = response_time
             assistant_open = True
     if assistant_open:
@@ -367,6 +371,8 @@ def _prompt_user_items(data: mmap.mmap, start: int, end: int) -> list[dict[str, 
                     or (text.startswith("cwd = ") and "\n[Memory]" in text)):
                 continue
             blocks.append(block)
+        if not blocks:
+            return []
         prompt = json.dumps({**payload, "content": blocks}, ensure_ascii=False)
     probe = f"=== Prompt ===\n{prompt}\n=== Response ===\n"
     return [message for message in _normalize_projected_messages(
@@ -667,7 +673,7 @@ def _read_desktop_window(
     return deepcopy(window), cursor > 0, cursor or None
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=128)
 def _project_indexed_groups(path: Path, revision: str, first: _ArchiveGroup,
                             last: _ArchiveGroup) -> list[dict[str, Any]] | None:
     del revision  # Included in the cache key.

@@ -5981,8 +5981,22 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
       expect(Number(list?.dataset.renderedCount)).toBeLessThan(30)
     })
 
-    // Active running turn 29 stays pinned even while viewport is at turn 0.
+    // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs] ul')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="0"]')).toBeNull()
+
+    // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed old progress,
+    // while active running turn 29 stays pinned in DOM so its SSE stream never disconnects.
+    const minimapBtns = host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')
+    expect(minimapBtns.length).toBeGreaterThanOrEqual(2)
+    await act(async () => { minimapBtns[0].click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-turn="0"]')).not.toBeNull()
+    })
+    expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
+
     // Old completed turn 0 collapses its progress_messages into a compact 1-line toggle until clicked.
     const turn0Progress = host.querySelector('[data-anti-turn="0"] section[data-anti-progress-outputs]')!
     expect(turn0Progress).not.toBeNull()

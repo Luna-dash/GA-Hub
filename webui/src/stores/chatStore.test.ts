@@ -663,6 +663,20 @@ describe('chatStore lifecycle', () => {
     expect(fullyEvicted.historyBefore).toBe(4)
   })
 
+  it('does not triple-count content, turnSegments, and segments when checking active window char budget', () => {
+    const bigBody = 'x'.repeat(600_000)
+    const history = historyToMessages([
+      { id: 'h0', role: 'user', content: 'q0', ordinal: 0, run_id: 'r0' },
+      { id: 'h1', role: 'assistant', content: bigBody, turn_segs: [bigBody], ordinal: 1, run_id: 'r0' },
+      { id: 'h2', role: 'user', content: 'q1', ordinal: 2, run_id: 'r1' },
+      { id: 'h3', role: 'assistant', content: bigBody, turn_segs: [bigBody], ordinal: 3, run_id: 'r1' },
+    ])
+    // True content is ~1.2M chars (NOT 3.6M); must stay intact inside a 1.5M char budget.
+    const kept = pruneActiveMessagesWindow(history, true, 0, { maxMsgs: 50, maxChars: 1_500_000 })
+    expect(kept.msgs).toHaveLength(4)
+    expect(kept.historyBefore).toBe(0)
+  })
+
   it('drops a deleted current session before another switch can cache it again', async () => {
     vi.spyOn(api, 'getSessionMessages').mockImplementation(async (sessionId) => ({
       session_id: sessionId, archive_bound: true, revision: `${sessionId}-revision`,

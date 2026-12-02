@@ -6,8 +6,8 @@ interface CacheEntry {
   characters: number
 }
 
-const MAX_ENTRIES = 80
-const MAX_SOURCE_CHARACTERS = 350_000
+const MAX_ENTRIES = 200
+const MAX_SOURCE_CHARACTERS = 800_000
 const MAX_SINGLE_ENTRY_CHARACTERS = 180_000
 const cache = new Map<string, CacheEntry>()
 let cachedCharacters = 0

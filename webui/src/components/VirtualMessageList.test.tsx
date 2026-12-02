@@ -3,7 +3,7 @@
 import { act, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { VirtualMessageList, type VirtualMessageListHandle } from './VirtualMessageList'
+import { clearVirtualHeightCache, VirtualMessageList, type VirtualMessageListHandle } from './VirtualMessageList'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -479,5 +479,56 @@ describe('VirtualMessageList', () => {
     act(() => callbacks.forEach((cb) => cb()))
 
     expect(scroller.scrollTop).toBe(scroller.scrollHeight - 400)
+  })
+
+  it('keeps pinnedKeys mounted off-screen, reports visible range changes, and reuses cacheScope heights across remounts', () => {
+    clearVirtualHeightCache()
+    const ranges: Array<{ start: number; end: number; total: number }> = []
+    const pinned = new Set(['message-99'])
+
+    function ScopedHarness({ scope }: { scope: string }) {
+      const scrollRef = useRef<HTMLDivElement>(null)
+      return (
+        <div ref={scrollRef}>
+          <VirtualMessageList
+            ref={(value) => { handle = value }}
+            items={items}
+            scrollRef={scrollRef}
+            virtualizationThreshold={5}
+            overscanPx={0}
+            pinnedKeys={pinned}
+            cacheScope={scope}
+            onVisibleRangeChange={(r) => ranges.push(r)}
+            itemKey={(item) => item}
+            estimateSize={() => 100}
+            renderItem={(item, _idx, meta) => <div data-is-last={meta.isLast ? 'true' : undefined}>{item}</div>}
+          />
+        </div>
+      )
+    }
+
+    const getRect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.chatKey === 'message-0') {
+        return { top: 0, bottom: 260, height: 260 } as DOMRect
+      }
+      return { top: 0, bottom: 100, height: 100 } as DOMRect
+    })
+    try {
+      act(() => root.render(<ScopedHarness scope="anti:s-cache" />))
+      // Pinned off-screen tail item stays mounted even while scrolled at top.
+      expect(host.querySelector('[data-chat-key="message-99"] [data-is-last="true"]')).not.toBeNull()
+      expect(ranges.length).toBeGreaterThan(0)
+      expect(ranges[ranges.length - 1].total).toBe(100)
+      const measuredTotal = handle?.getTotalSize() ?? 0
+      expect(measuredTotal).toBe(10_160) // message-0 measured as 260 instead of 100
+
+      // Remount with the same cacheScope and verify measured height is preserved immediately.
+      act(() => root.render(<div />))
+      act(() => root.render(<ScopedHarness scope="anti:s-cache" />))
+      expect(handle?.getTotalSize()).toBe(10_160)
+    } finally {
+      getRect.mockRestore()
+      clearVirtualHeightCache()
+    }
   })
 })

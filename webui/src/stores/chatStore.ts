@@ -32,7 +32,6 @@ import { api, ChatSocket } from '@/api/client'
 import type { PasteAttachment } from '@/api/types'
 import { extractErrorMessage } from '@/utils/errors'
 import { type ViewportResumePolicy } from '@/utils/conversationViewport'
-import { clearMarkdownRenderCache } from '@/utils/markdownRenderCache'
 
 interface SessionView {
   readingOlderHistory: boolean
@@ -188,18 +187,22 @@ const HISTORY_PAGE_LIMIT = 40
 const HISTORY_PAGE_MAX_CHARS = 1_600_000
 const HISTORY_PAGE_TURNS = 20
 const MAX_CACHED_SESSION_VIEWS = 2
-const MAX_CACHED_SESSION_CHARS = 2_000_000
+const MAX_CACHED_SESSION_CHARS = 3_200_000
 export const MAX_ACTIVE_SESSION_MSGS = 300
-export const MAX_ACTIVE_SESSION_CHARS = 1_500_000
+export const MAX_ACTIVE_SESSION_CHARS = 2_400_000
 const MAX_LOAD_ALL_CHARS = 5_000_000
 
 function messageCharCount(message: ChatMsg): number {
   let chars = message.content.length
   if (message.turnSegments) {
-    for (const seg of message.turnSegments) chars += seg.length
+    let segChars = 0
+    for (const seg of message.turnSegments) segChars += seg.length
+    if (segChars > chars) chars = segChars
   }
   if (message.segments) {
-    for (const seg of message.segments) chars += seg.content.length
+    let partChars = 0
+    for (const seg of message.segments) partChars += seg.content.length
+    if (partChars > chars) chars = partChars
   }
   return chars
 }
@@ -224,6 +227,7 @@ export function pruneActiveMessagesWindow(
 
   let dropCount = 0
   let lastEvictedHistoryOrdinal: number | null = null
+  let droppedNonHistory = false
   while (
     dropCount < msgs.length
     && msgs[dropCount]?.source === 'history'
@@ -237,6 +241,22 @@ export function pruneActiveMessagesWindow(
     dropCount += 1
   }
 
+  // Also cap long single-session live conversations so Renderer RAM never grows unboundedly,
+  // while always preserving at least the latest 2 messages and any actively streaming message.
+  while (
+    (msgs.length - dropCount) > 2
+    && !msgs[dropCount]?.streaming
+    && ((msgs.length - dropCount) > maxMsgs || totalChars > maxChars)
+  ) {
+    const evicted = msgs[dropCount]
+    if (typeof evicted.ordinal === 'number') {
+      lastEvictedHistoryOrdinal = evicted.ordinal
+    }
+    totalChars -= messageCharCount(evicted)
+    dropCount += 1
+    droppedNonHistory = true
+  }
+
   if (dropCount === 0) {
     return { msgs, historyHasMore, historyBefore }
   }
@@ -244,7 +264,7 @@ export function pruneActiveMessagesWindow(
   const kept = msgs.slice(dropCount)
   const firstRemainingHistory = kept.find((message) => message.source === 'history' && typeof message.ordinal === 'number')
   let nextBefore = historyBefore
-  let nextHasMore = historyHasMore
+  let nextHasMore = historyHasMore || droppedNonHistory
   if (typeof firstRemainingHistory?.ordinal === 'number') {
     nextBefore = historyBefore == null
       ? firstRemainingHistory.ordinal
@@ -348,7 +368,6 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     const switching = current.sessionId !== sessionId
     if (switching) {
       runtime.allHistoryOwner = null
-      clearMarkdownRenderCache()
     }
     const sessionViews = { ...current.sessionViews }
     if (current.sessionId && switching) {

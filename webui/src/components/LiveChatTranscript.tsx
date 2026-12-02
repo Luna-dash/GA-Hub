@@ -191,7 +191,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     const handleLoadOlderHistory = () => loadOlderHistory(captureHistoryAnchor)
     const handleLoadAllHistory = () => loadAllHistory(captureHistoryAnchor)
 
-    const renderChatMessage = useCallback((message: ChatMsg, index: number) => {
+    const renderChatMessage = useCallback((message: ChatMsg, _index: number, meta: { isLast: boolean }) => {
       // system 消息（/btw 回答 role='system'；GA-Hub 通知 source='system'；
       // 自动重试状态 source='chat_error_retry_notice'）保留 system 角色：
       // 琥珀气泡 + "system" 头行，正文不再被塞来源前缀。
@@ -225,11 +225,11 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             streamId={role === 'assistant' ? message.streamId : undefined}
             onRewind={role === 'assistant' ? onRewind : undefined}
             askUserDraftKey={sessionId ? `liveChat:${sessionId}` : undefined}
-            askUserInteractive={index === msgs.length - 1}
+            askUserInteractive={meta.isLast}
           />
         </div>
       )
-    }, [onRewind, sessionId, msgs.length])
+    }, [onRewind, sessionId])
 
     return (
       <ConversationCollapseProvider key={sessionId} onAfterCollapse={collapseToLatest}>
@@ -294,6 +294,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             items={msgs}
             scrollRef={scrollRef}
             pinnedToBottom={stuckBottom}
+            cacheScope={sessionId ? `chat:${sessionId}` : undefined}
             itemKey={chatMessageKey}
             estimateSize={estimateChatMessageSize}
             renderItem={renderChatMessage}
@@ -398,15 +399,23 @@ function chatMessageKey(message: ChatMsg): string {
 }
 
 function estimateChatMessageSize(message: ChatMsg): number {
-  const content = message.content || ''
-  const lineCount = content.split('\n').length + Math.ceil(content.length / 90)
-  const base = message.role === 'user' ? 52 : 94
+  const hasCollapsedTurns = message.role === 'assistant'
+    && Array.isArray(message.turnSegments)
+    && message.turnSegments.length > 1
+  // Multi-turn assistant bubbles collapse earlier tool turns behind a fold bar;
+  // estimate from the trailing visible conclusion segment instead of megabytes of raw logs.
+  const visibleText = hasCollapsedTurns
+    ? (message.turnSegments![message.turnSegments!.length - 1] || '')
+    : (message.content || '')
+  const sample = visibleText.length > 4000 ? visibleText.slice(-4000) : visibleText
+  const lineCount = sample.split('\n').length + Math.ceil(sample.length / 90)
+  const base = message.role === 'user' ? 52 : (hasCollapsedTurns ? 132 : 94)
   const lineHeight = message.role === 'user' ? 24 : 22
   const attachmentExtra = message.attachments?.length ? 120 : 0
   if (message.role === 'user') {
     return Math.min(248, base + Math.min(8, lineCount) * lineHeight + attachmentExtra + 8)
   }
-  return Math.min(820, base + Math.min(28, lineCount) * lineHeight + attachmentExtra + 8)
+  return Math.min(640, base + Math.min(22, lineCount) * lineHeight + attachmentExtra + 8)
 }
 
 function formatCompactScheduleCountdown(scheduledFor: number, now: number): string {
