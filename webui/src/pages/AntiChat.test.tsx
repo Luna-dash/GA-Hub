@@ -5834,7 +5834,7 @@ it('retains control-plane query caches with gcTime Infinity under default QueryC
     if (path === '/api/anti/status') return reply({ state: 'ready', auth_state: 'authenticated', agy_available: true, active_count: 0, version: '1.5.15', supports_steering: true })
     if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '默认账号', active: true, ready: true, has_credentials: true, auth_state: 'authenticated' }] })
     if (path === '/api/anti/sessions') return reply([session])
-    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen', effort: 'high' }] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
     if (path === '/api/anti/models/config') return reply({ auto_sync: true, schedule_hours: 24, hide_legacy_models: false, default_model: 'gemini-4-hydrogen-high', default_effort: 'high', orchestrator_presets: [] })
     if (path === `/api/anti/sessions/${session.id}/runs`) return reply([])
     if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [] })
@@ -5861,6 +5861,7 @@ it('retains control-plane query caches with gcTime Infinity under default QueryC
     expect(cache.getQueryCache().find({ queryKey: ['anti-sessions'] })?.gcTime).toBe(Infinity)
     expect(cache.getQueryCache().find({ queryKey: ['anti-daemon-status'] })?.gcTime).toBe(Infinity)
     expect(cache.getQueryCache().find({ queryKey: ['anti-models', 'default'] })?.gcTime).toBe(Infinity)
+    expect(host.querySelector('[data-anti-chat-scroll]')?.className).toContain('[contain:layout_style]')
   } finally {
     await act(async () => root.unmount())
     cache.clear()

@@ -692,4 +692,69 @@ describe('ImagePasteInput attachment presentation', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('avoids forced height=auto reflows on same-line typing while still growing and shrinking on multiline changes', () => {
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+
+    const onText = vi.fn()
+    const renderWith = (text: string) => {
+      act(() => {
+        root?.render(
+          <ImagePasteInput
+            text={text}
+            onText={onText}
+            attachments={[]}
+            onAttachments={vi.fn()}
+            onSubmit={vi.fn()}
+          />,
+        )
+      })
+    }
+
+    renderWith('')
+    const ta = container.querySelector<HTMLTextAreaElement>('textarea')!
+    let mockScrollHeight = 44
+    Object.defineProperty(ta, 'clientHeight', { configurable: true, get: () => 44 })
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => mockScrollHeight })
+
+    const heightWrites: string[] = []
+    const origStyle = ta.style
+    let currentHeight = origStyle.height
+    Object.defineProperty(origStyle, 'height', {
+      configurable: true,
+      get: () => currentHeight,
+      set: (val: string) => {
+        heightWrites.push(val)
+        currentHeight = val
+      },
+    })
+
+    // Ordinary same-line keystrokes must perform ZERO style.height mutations.
+    renderWith('a')
+    renderWith('ab')
+    renderWith('abc')
+    expect(heightWrites).toEqual([])
+
+    // Wrapping onto line 2 grows directly without collapsing to 'auto'.
+    mockScrollHeight = 72
+    renderWith('abc\ndef')
+    expect(heightWrites).toEqual(['72px'])
+
+    // Typing more on line 2 performs ZERO extra mutations.
+    heightWrites.length = 0
+    renderWith('abc\ndefg')
+    expect(heightWrites).toEqual([])
+
+    // Deleting back to 1 line resets cleanly via 'auto' -> ''.
+    mockScrollHeight = 44
+    renderWith('abc')
+    expect(heightWrites).toEqual(['auto', ''])
+
+    // Clearing text resets cleanly with zero extra mutations when already single-line.
+    heightWrites.length = 0
+    renderWith('')
+    expect(heightWrites).toEqual([])
+  })
 })

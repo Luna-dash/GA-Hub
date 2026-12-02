@@ -147,8 +147,10 @@ export function ImagePasteInput({
   const menuAriaLabel = externalMenuOpen ? (slashAutocomplete?.ariaLabel ?? '快捷命令') : '快捷命令'
 
   useEffect(() => {
-    setSlashActiveIndex(0)
-  }, [text])
+    if (slashCommands.length > 0) {
+      setSlashActiveIndex((prev) => (prev === 0 ? prev : 0))
+    }
+  }, [text, slashCommands.length])
 
   useEffect(() => {
     if (!btwSessionId) setBtwOpen(false)
@@ -166,14 +168,59 @@ export function ImagePasteInput({
     }
   }
 
-  // Auto-resize the main chat textarea before paint so long input adds
-  // visual rows (growing the composer upward) instead of briefly scrolling
-  // horizontally or squeezing neighboring controls.
+  // Auto-resize the main chat textarea before paint without forcing a full-document
+  // height='auto' collapse/reflow on ordinary same-line keystrokes.
+  const prevTextShapeRef = useRef({ length: 0, newlines: 0 })
+  const appliedHeightRef = useRef<number | null>(null)
+  const minHeightRef = useRef<number | null>(null)
   useLayoutEffect(() => {
     const el = taRef.current
     if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 240)}px`
+    let newlines = 0
+    for (let i = 0; i < text.length; i += 1) {
+      if (text.charCodeAt(i) === 10) newlines += 1
+    }
+    const prev = prevTextShapeRef.current
+    prevTextShapeRef.current = { length: text.length, newlines }
+
+    if (text.length === 0) {
+      if (appliedHeightRef.current !== null || el.style.height !== '') {
+        el.style.height = ''
+        appliedHeightRef.current = null
+      }
+      return
+    }
+
+    if (minHeightRef.current === null && el.clientHeight > 0) {
+      minHeightRef.current = el.clientHeight
+    }
+    const baseHeight = minHeightRef.current ?? el.clientHeight
+    const currentApplied = appliedHeightRef.current
+    const maybeShrunk = text.length < prev.length || newlines < prev.newlines
+
+    if (maybeShrunk && currentApplied !== null && currentApplied > baseHeight) {
+      el.style.height = 'auto'
+      const nextHeight = Math.min(el.scrollHeight, 240)
+      if (nextHeight <= baseHeight && baseHeight > 0) {
+        el.style.height = ''
+        appliedHeightRef.current = null
+      } else {
+        el.style.height = `${nextHeight}px`
+        appliedHeightRef.current = nextHeight
+      }
+      return
+    }
+
+    const neededHeight = Math.min(el.scrollHeight, 240)
+    if (currentApplied === null) {
+      if (neededHeight > baseHeight) {
+        el.style.height = `${neededHeight}px`
+        appliedHeightRef.current = neededHeight
+      }
+    } else if (neededHeight > currentApplied) {
+      el.style.height = `${neededHeight}px`
+      appliedHeightRef.current = neededHeight
+    }
   }, [text])
 
   // Auto-focus on mount + every time we re-enable. Mount focus matters

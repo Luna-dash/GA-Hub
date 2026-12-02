@@ -929,7 +929,11 @@ const AntiTurnCard = memo(function AntiTurnCard({
     : EMPTY_ARTIFACTS
 
   return (
-    <article className="space-y-2" data-anti-turn={runIndex} data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}>
+    <article
+      className={clsx('space-y-2', !isRunActive && '[content-visibility:auto] [contain-intrinsic-size:auto_220px]')}
+      data-anti-turn={runIndex}
+      data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}
+    >
       {showUserRow && (
         <div className="flex justify-start">
           <div className="max-w-[80%] flex items-end gap-1.5">
@@ -1437,7 +1441,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   )
 })
 
-function AntiComposerInput({
+const AntiComposerInput = memo(function AntiComposerInput({
   draftKey,
   effectiveProfileId,
   hasConversation,
@@ -1540,8 +1544,10 @@ function AntiComposerInput({
     : 0
 
   useEffect(() => {
-    setSlashActiveIndex(0)
-  }, [prompt])
+    if (showSlashMenu) {
+      setSlashActiveIndex(prev => (prev === 0 ? prev : 0))
+    }
+  }, [prompt, showSlashMenu])
 
   const applySlashCommand = (cmdName: string) => {
     setPrompt(`/${cmdName} `)
@@ -1549,14 +1555,16 @@ function AntiComposerInput({
     requestAnimationFrame(() => composerWrapRef.current?.querySelector('textarea')?.focus())
   }
 
+  const handleTextChange = useCallback((value: string) => {
+    setDismissedSlashText(prev => (prev === null ? prev : null))
+    setPrompt(value)
+  }, [setPrompt])
+
   return (
     <ImagePasteInput
       key={draftKey}
       text={prompt}
-      onText={(value) => {
-        setDismissedSlashText(null)
-        setPrompt(value)
-      }}
+      onText={handleTextChange}
       attachments={attachments}
       onAttachments={setAttachments}
       inputLabel="发给 Agy"
@@ -1599,8 +1607,8 @@ function AntiComposerInput({
             } : {}),
           }
       ) : undefined}
-      slashAutocomplete={{
-        open: showSlashMenu,
+      slashAutocomplete={showSlashMenu ? {
+        open: true,
         ariaLabel: 'Agy 原生命令',
         items: filteredCommands.map(cmd => ({
           name: cmd.name,
@@ -1625,7 +1633,7 @@ function AntiComposerInput({
         onClose: () => {
           setDismissedSlashText(prompt)
         },
-      }}
+      } : undefined}
       submitAccessory={submitAccessory}
       submitLabel={hasPending && sendIsError ? '查询或重试同一请求' : '发送'}
       stopActive={composerStopActive}
@@ -1645,9 +1653,9 @@ function AntiComposerInput({
       onStop={onStop}
     />
   )
-}
+})
 
-function Conversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings, onPreferencesChange }: {
+const Conversation = memo(function Conversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings, onPreferencesChange }: {
   session: Session; headerActions: HTMLDivElement | null; profileId?: string; profilesData?: AgyProfiles; supportsSteering?: boolean | null; onOpenProfiles: () => void; onOpenOrchestratorSettings: () => void; onPreferencesChange?: (next: { sid: string; familyKey: string; preferences: SessionPreferenceSnapshot }) => void
 }) {
   const { id: sid, project, workspace } = session
@@ -2845,9 +2853,28 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     [session.task_steps, session.task_focus],
   )
   const canRetryTurn = Boolean(!current && !pending && !send.isPending)
+  // Keep retry handler referentially stable so React.memo(AntiTurnCard) stays intact
+  // across polling/state renders (useMutation result objects change reference per render).
+  const retryDepsRef = useRef({
+    createSubmission,
+    followTail,
+    sendReset: send.reset,
+    sendMutate: send.mutate,
+    cancelReset: cancel.reset,
+    resetAcpReset: resetAcp.reset,
+  })
+  retryDepsRef.current = {
+    createSubmission,
+    followTail,
+    sendReset: send.reset,
+    sendMutate: send.mutate,
+    cancelReset: cancel.reset,
+    resetAcpReset: resetAcp.reset,
+  }
   const handleRetryTurn = useCallback((displayRun: Run) => {
+    const deps = retryDepsRef.current
     const retryAttachments = toUserAttachments(displayRun.id, displayRun.attachments)
-    const base = createSubmission(
+    const base = deps.createSubmission(
       displayRun.prompt,
       retryAttachments,
     )
@@ -2860,13 +2887,13 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     pendingCancelRequestedRef.current = false
     setPendingCancelling(false)
     setRateLimitDismissed(false)
-    send.reset()
-    cancel.reset()
-    resetAcp.reset()
-    followTail()
+    deps.sendReset()
+    deps.cancelReset()
+    deps.resetAcpReset()
+    deps.followTail()
     setPending({ body, rawPrompt: displayRun.prompt, rawAttachments: retryAttachments, fromDraft: false })
-    send.mutate(body)
-  }, [cancel, createSubmission, followTail, resetAcp, send])
+    deps.sendMutate(body)
+  }, [])
   const showOptimisticPending = Boolean(
     pending && !runs.some(run => run.operation === pending.body.operation),
   )
@@ -2895,6 +2922,361 @@ function Conversation({ session, headerActions, profileId, profilesData, support
     setFocusApprovalNonce(n => n + 1)
     requestAnimationFrame(() => approvalDockRef.current?.focus())
   }, [])
+  const composerActionsRef = useRef({
+    submit,
+    replyToQuestionFromComposer,
+    queueCurrentInput,
+    steerCurrentInput,
+    onStop: () => {},
+  })
+  composerActionsRef.current = {
+    submit,
+    replyToQuestionFromComposer,
+    queueCurrentInput,
+    steerCurrentInput,
+    onStop: () => {
+      if (current) {
+        if (hasLiveSubagents && !canForceStop && !cancelSubagentConfirmOpen) {
+          setCancelSubagentConfirmOpen(true)
+          return
+        }
+        setCancelSubagentConfirmOpen(false)
+        cancel.mutate({ rid: current.id, force: canForceStop })
+        return
+      }
+      if (isStoppingPending && !pendingCancelRequestedRef.current) {
+        pendingCancelRequestedRef.current = true
+        setPendingCancelling(true)
+      }
+    },
+  }
+  const handleComposerSubmit = useCallback(() => composerActionsRef.current.submit(), [])
+  const handleComposerReplyToQuestion = useCallback(() => { void composerActionsRef.current.replyToQuestionFromComposer() }, [])
+  const handleComposerQueue = useCallback(() => composerActionsRef.current.queueCurrentInput(), [])
+  const handleComposerSteer = useCallback(() => composerActionsRef.current.steerCurrentInput(), [])
+  const handleComposerStop = useCallback(() => composerActionsRef.current.onStop(), [])
+  const hasActiveOrPending = Boolean(current || pending)
+  const hasCurrentRun = Boolean(current)
+  const composerSubmitAccessory = useMemo(() => (
+    <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
+      {contextWindow !== null && (() => {
+        const ratio = contextWindow.size > 0 ? Math.min(1, contextWindow.used / contextWindow.size) : 0
+        const pct = Math.min(100, Math.round(ratio * 100))
+        const isDanger = pct >= 90
+        const isWarn = pct >= 75
+        const radius = 10
+        const circumference = 2 * Math.PI * radius
+        const strokeOffset = circumference * (1 - ratio)
+        const contextSummary = `上下文 ${pct}% · ${formatCompactTokens(contextWindow.used)} / ${formatCompactTokens(contextWindow.size)}`
+        return (
+          <div ref={contextAnchorRef} className="group/ctx relative shrink-0">
+            <button
+              ref={contextTriggerRef}
+              type="button"
+              data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
+              aria-label={`上下文窗口使用率 ${pct}%`}
+              aria-haspopup="dialog"
+              aria-expanded={contextOpen}
+              title={`${contextSummary}（${contextWindow.used.toLocaleString()} / ${contextWindow.size.toLocaleString()} tokens）`}
+              onClick={() => {
+                setPolicyOpen(false)
+                setContextOpen(v => !v)
+              }}
+              className={clsx(
+                'ga-btn relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors',
+                isDanger
+                  ? 'border-status-danger-line/80 text-status-danger'
+                  : isWarn
+                    ? 'border-status-warning-line/80 text-status-warning'
+                    : 'text-ink-muted hover:text-ink',
+              )}
+            >
+              <svg viewBox="0 0 28 28" className="h-6 w-6 shrink-0" aria-hidden="true">
+                <circle
+                  cx="14"
+                  cy="14"
+                  r={radius}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.75"
+                  className="text-line/65"
+                />
+                <circle
+                  cx="14"
+                  cy="14"
+                  r={radius}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.75"
+                  strokeLinecap="round"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={strokeOffset}
+                  transform="rotate(-90 14 14)"
+                  className={clsx(
+                    'transition-all duration-300',
+                    isDanger ? 'text-status-danger' : isWarn ? 'text-status-warning' : 'text-accent',
+                  )}
+                />
+              </svg>
+              {isWarn && (
+                <span
+                  aria-hidden="true"
+                  className={clsx(
+                    'absolute top-1 right-1 h-1.5 w-1.5 rounded-full',
+                    isDanger ? 'bg-status-danger' : 'bg-status-warning',
+                  )}
+                />
+              )}
+            </button>
+            {!contextOpen && (
+              <div
+                role="tooltip"
+                style={{ zIndex: Z_LAYERS.contextMenu }}
+                className="pointer-events-none invisible absolute right-0 bottom-full mb-2 whitespace-nowrap rounded-lg border border-line bg-bg-card px-2.5 py-1 text-[11px] font-medium text-ink opacity-0 shadow-md transition-opacity group-hover/ctx:visible group-hover/ctx:opacity-100 group-focus-within/ctx:visible group-focus-within/ctx:opacity-100"
+              >
+                {contextSummary}
+              </div>
+            )}
+            {contextOpen && (
+              <div
+                ref={contextMenuRef}
+                role="dialog"
+                aria-label="上下文窗口详情"
+                style={{ zIndex: Z_LAYERS.contextMenu }}
+                className="ga-paper-popover absolute right-0 bottom-full mb-2 w-60 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">上下文窗口</span>
+                  <span
+                    className={clsx(
+                      'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
+                      isDanger
+                        ? 'bg-status-danger-soft text-status-danger'
+                        : isWarn
+                          ? 'bg-status-warning-soft text-status-warning'
+                          : 'bg-bg-soft text-ink-muted',
+                    )}
+                  >
+                    {pct}%
+                  </span>
+                </div>
+                <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
+                  <div
+                    className={clsx(
+                      'h-full rounded-full transition-all duration-300',
+                      isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
+                    )}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
+                  {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
+                </p>
+                <button
+                  type="button"
+                  data-anti-context-compact-btn
+                  disabled={hasCurrentRun || compactContext.isPending}
+                  onClick={() => {
+                    setContextOpen(false)
+                    compactContext.mutate()
+                  }}
+                  className={clsx(
+                    'mt-2.5 w-full rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-45',
+                    isDanger
+                      ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
+                      : isWarn
+                        ? 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80'
+                        : 'bg-bg-soft text-ink hover:bg-line/40',
+                  )}
+                >
+                  {compactContext.isPending ? '压缩中…' : '压缩上下文'}
+                </button>
+              </div>
+            )}
+          </div>
+        )
+      })()}
+      <div ref={policyAnchorRef} className="relative shrink-0">
+        <button
+          ref={policyTriggerRef}
+          type="button"
+          disabled={hasActiveOrPending}
+          data-anti-policy={activePolicy.id}
+          aria-label="执行与审批模式"
+          aria-haspopup="dialog"
+          aria-expanded={policyOpen}
+          title={`${activePolicy.label}：${activePolicy.description}${grants.length > 0 ? `（含 ${grants.length} 项常驻授权）` : ''}`}
+          onClick={() => {
+            setContextOpen(false)
+            setPolicyOpen(v => !v)
+          }}
+          className="ga-btn relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink"
+        >
+          <PolicyModeIcon policyId={activePolicy.id} size={16} />
+          {grants.length > 0 && (
+            <span
+              data-anti-grants-badge
+              className="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold leading-none text-white tabular-nums shadow-xs"
+            >
+              {grants.length}
+            </span>
+          )}
+        </button>
+        {policyOpen && (
+          <div
+            ref={policyMenuRef}
+            role="dialog"
+            aria-label="执行与审批模式面板"
+            style={{ zIndex: Z_LAYERS.contextMenu }}
+            className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl p-1.5"
+          >
+            <div role="listbox" aria-label="执行与审批模式选项">
+              {EXECUTION_POLICIES.map(option => {
+                const selected = option.id === activePolicy.id
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    onClick={() => {
+                      setMode(option.mode)
+                      if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
+                      persistSessionPreferences({
+                        mode: option.mode,
+                        permission_mode: option.permissionMode,
+                      })
+                      setPolicyOpen(false)
+                    }}
+                    className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${selected
+                      ? 'bg-accent-soft/75 text-ink ring-1 ring-accent/30'
+                      : 'hover:bg-bg-card/85 text-ink'
+                      }`}
+                  >
+                    <span className="mt-0.5 shrink-0">
+                      <PolicyModeIcon policyId={option.id} size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-semibold leading-tight">{option.label}</span>
+                      <span className="mt-0.5 block text-[11px] leading-snug text-ink-muted">{option.description}</span>
+                    </span>
+                    {selected && <Check size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />}
+                  </button>
+                )
+              })}
+            </div>
+            {grants.length > 0 && (
+              <div
+                data-anti-session-grants
+                className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1 text-[11px] text-ink-muted"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-ink-muted">已常驻授权 ({grants.length})</span>
+                  <button
+                    type="button"
+                    disabled={clearGrants.isPending}
+                    onClick={() => clearGrants.mutate(undefined)}
+                    className="ga-btn-link px-1 py-0 text-[11px] text-status-danger disabled:opacity-45"
+                  >
+                    全部收回
+                  </button>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  {grants.map(kind => (
+                    <span
+                      key={kind}
+                      className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[11px] text-ink"
+                    >
+                      <span>{grantLabels[kind] ?? kind}</span>
+                      <button
+                        type="button"
+                        disabled={clearGrants.isPending}
+                        aria-label={`收回 ${grantLabels[kind] ?? kind} 授权`}
+                        title="收回此项授权"
+                        onClick={() => clearGrants.mutate(kind)}
+                        className="inline-flex h-4 w-4 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <X size={10} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div
+              data-anti-allowlist-section
+              className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-ink-muted">
+                  永久白名单{allowlistRules.length > 0 ? ` (${allowlistRules.length})` : ''}
+                </span>
+                {allowlistRules.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={removeAllowRule.isPending}
+                    onClick={() => removeAllowRule.mutate(undefined)}
+                    className="ga-btn-link px-1 py-0 text-[11px] text-status-danger disabled:opacity-45"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              {allowlistQuery.isLoading ? (
+                <p className="mt-1 text-[11px] text-ink-faint">正在读取永久白名单…</p>
+              ) : allowlistRules.length === 0 ? (
+                <p className="mt-1 text-[11px] leading-snug text-ink-faint">
+                  暂无永久放行规则；审批时点「永久写入白名单」即可沉淀常用命令
+                </p>
+              ) : (
+                <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                  {allowlistRules.map(rule => (
+                    <li
+                      key={rule}
+                      className="flex items-center justify-between gap-1.5 rounded-md border border-line/65 bg-bg-soft/80 px-2 py-1 text-[11px] text-ink"
+                    >
+                      <code className="min-w-0 flex-1 truncate font-mono text-[11px]" title={rule}>
+                        {rule}
+                      </code>
+                      <button
+                        type="button"
+                        disabled={removeAllowRule.isPending}
+                        aria-label={`移除白名单规则 ${rule}`}
+                        title="移除此条永久白名单规则"
+                        onClick={() => removeAllowRule.mutate(rule)}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:opacity-45"
+                      >
+                        <X size={10} aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  ), [
+    activePolicy,
+    allowlistQuery.isLoading,
+    allowlistRules,
+    clearGrants.isPending,
+    clearGrants.mutate,
+    compactContext.isPending,
+    compactContext.mutate,
+    contextOpen,
+    contextWindow,
+    grants,
+    hasActiveOrPending,
+    hasCurrentRun,
+    persistSessionPreferences,
+    policyOpen,
+    removeAllowRule.isPending,
+    removeAllowRule.mutate,
+    setMode,
+    setPermissionMode,
+  ])
   return <>
     {headerActions && createPortal(<>
       <AntiModelSelector
@@ -2967,7 +3349,7 @@ function Conversation({ session, headerActions, profileId, profilesData, support
         )}
       </ChatUtilityDock>
       <ConversationCollapseControl />
-      <div ref={transcript} tabIndex={-1} className={chatTranscriptClass} data-anti-chat-scroll data-chat-scope>
+      <div ref={transcript} tabIndex={-1} className={clsx(chatTranscriptClass, '[contain:layout_style]')} data-anti-chat-scroll data-chat-scope>
         {!history.data?.length && !showOptimisticPending && !history.error && <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-sm text-ink-faint">
           <AntiIcon className="h-11 w-11 text-accent" />
           {history.isPending ? '正在加载 Agy 会话…' : '想让 Agy 为这个项目做什么？'}
@@ -3212,329 +3594,15 @@ function Conversation({ session, headerActions, profileId, profilesData, support
           pendingCancelling={pendingCancelling}
           cancelIsPending={cancel.isPending}
           cancelForce={Boolean(cancel.variables?.force)}
-          onSubmit={submit}
-          onReplyToQuestion={() => { void replyToQuestionFromComposer() }}
-          onQueueCurrentInput={queueCurrentInput}
-          onSteerCurrentInput={steerCurrentInput}
-          onStop={() => {
-            if (current) {
-              if (hasLiveSubagents && !canForceStop && !cancelSubagentConfirmOpen) {
-                setCancelSubagentConfirmOpen(true)
-                return
-              }
-              setCancelSubagentConfirmOpen(false)
-              cancel.mutate({ rid: current.id, force: canForceStop })
-              return
-            }
-            if (isStoppingPending && !pendingCancelRequestedRef.current) {
-              pendingCancelRequestedRef.current = true
-              setPendingCancelling(true)
-            }
-          }}
-          submitAccessory={
-            <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
-              {contextWindow !== null && (() => {
-                const ratio = contextWindow.size > 0 ? Math.min(1, contextWindow.used / contextWindow.size) : 0
-                const pct = Math.min(100, Math.round(ratio * 100))
-                const isDanger = pct >= 90
-                const isWarn = pct >= 75
-                const radius = 10
-                const circumference = 2 * Math.PI * radius
-                const strokeOffset = circumference * (1 - ratio)
-                const contextSummary = `上下文 ${pct}% · ${formatCompactTokens(contextWindow.used)} / ${formatCompactTokens(contextWindow.size)}`
-                return (
-                  <div ref={contextAnchorRef} className="group/ctx relative shrink-0">
-                    <button
-                      ref={contextTriggerRef}
-                      type="button"
-                      data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
-                      aria-label={`上下文窗口使用率 ${pct}%`}
-                      aria-haspopup="dialog"
-                      aria-expanded={contextOpen}
-                      title={`${contextSummary}（${contextWindow.used.toLocaleString()} / ${contextWindow.size.toLocaleString()} tokens）`}
-                      onClick={() => {
-                        setPolicyOpen(false)
-                        setContextOpen(v => !v)
-                      }}
-                      className={clsx(
-                        'ga-btn relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors',
-                        isDanger
-                          ? 'border-status-danger-line/80 text-status-danger'
-                          : isWarn
-                            ? 'border-status-warning-line/80 text-status-warning'
-                            : 'text-ink-muted hover:text-ink',
-                      )}
-                    >
-                      <svg viewBox="0 0 28 28" className="h-6 w-6 shrink-0" aria-hidden="true">
-                        <circle
-                          cx="14"
-                          cy="14"
-                          r={radius}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.75"
-                          className="text-line/65"
-                        />
-                        <circle
-                          cx="14"
-                          cy="14"
-                          r={radius}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.75"
-                          strokeLinecap="round"
-                          strokeDasharray={circumference}
-                          strokeDashoffset={strokeOffset}
-                          transform="rotate(-90 14 14)"
-                          className={clsx(
-                            'transition-all duration-300',
-                            isDanger ? 'text-status-danger' : isWarn ? 'text-status-warning' : 'text-accent',
-                          )}
-                        />
-                      </svg>
-                      {isWarn && (
-                        <span
-                          aria-hidden="true"
-                          className={clsx(
-                            'absolute top-1 right-1 h-1.5 w-1.5 rounded-full',
-                            isDanger ? 'bg-status-danger' : 'bg-status-warning',
-                          )}
-                        />
-                      )}
-                    </button>
-                    {!contextOpen && (
-                      <div
-                        role="tooltip"
-                        style={{ zIndex: Z_LAYERS.contextMenu }}
-                        className="pointer-events-none invisible absolute right-0 bottom-full mb-2 whitespace-nowrap rounded-lg border border-line bg-bg-card px-2.5 py-1 text-[11px] font-medium text-ink opacity-0 shadow-md transition-opacity group-hover/ctx:visible group-hover/ctx:opacity-100 group-focus-within/ctx:visible group-focus-within/ctx:opacity-100"
-                      >
-                        {contextSummary}
-                      </div>
-                    )}
-                    {contextOpen && (
-                      <div
-                        ref={contextMenuRef}
-                        role="dialog"
-                        aria-label="上下文窗口详情"
-                        style={{ zIndex: Z_LAYERS.contextMenu }}
-                        className="ga-paper-popover absolute right-0 bottom-full mb-2 w-60 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold">上下文窗口</span>
-                          <span
-                            className={clsx(
-                              'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
-                              isDanger
-                                ? 'bg-status-danger-soft text-status-danger'
-                                : isWarn
-                                  ? 'bg-status-warning-soft text-status-warning'
-                                  : 'bg-bg-soft text-ink-muted',
-                            )}
-                          >
-                            {pct}%
-                          </span>
-                        </div>
-                        <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
-                          <div
-                            className={clsx(
-                              'h-full rounded-full transition-all duration-300',
-                              isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
-                            )}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                        <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
-                          {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
-                        </p>
-                        <button
-                          type="button"
-                          data-anti-context-compact-btn
-                          disabled={Boolean(current) || compactContext.isPending}
-                          onClick={() => {
-                            setContextOpen(false)
-                            compactContext.mutate()
-                          }}
-                          className={clsx(
-                            'mt-2.5 w-full rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-45',
-                            isDanger
-                              ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
-                              : isWarn
-                                ? 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80'
-                                : 'bg-bg-soft text-ink hover:bg-line/40',
-                          )}
-                        >
-                          {compactContext.isPending ? '压缩中…' : '压缩上下文'}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )
-              })()}
-              <div ref={policyAnchorRef} className="relative shrink-0">
-                <button
-                  ref={policyTriggerRef}
-                  type="button"
-                  disabled={Boolean(current || pending)}
-                  data-anti-policy={activePolicy.id}
-                  aria-label="执行与审批模式"
-                  aria-haspopup="dialog"
-                  aria-expanded={policyOpen}
-                  title={`${activePolicy.label}：${activePolicy.description}${grants.length > 0 ? `（含 ${grants.length} 项常驻授权）` : ''}`}
-                  onClick={() => {
-                    setContextOpen(false)
-                    setPolicyOpen(v => !v)
-                  }}
-                  className="ga-btn relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-ink"
-                >
-                  <PolicyModeIcon policyId={activePolicy.id} size={16} />
-                  {grants.length > 0 && (
-                    <span
-                      data-anti-grants-badge
-                      className="absolute -top-1 -right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold leading-none text-white tabular-nums shadow-xs"
-                    >
-                      {grants.length}
-                    </span>
-                  )}
-                </button>
-                {policyOpen && (
-                  <div
-                    ref={policyMenuRef}
-                    role="dialog"
-                    aria-label="执行与审批模式面板"
-                    style={{ zIndex: Z_LAYERS.contextMenu }}
-                    className="ga-paper-popover absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-xl p-1.5"
-                  >
-                    <div role="listbox" aria-label="执行与审批模式选项">
-                      {EXECUTION_POLICIES.map(option => {
-                        const selected = option.id === activePolicy.id
-                        return (
-                          <button
-                            key={option.id}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            onClick={() => {
-                              setMode(option.mode)
-                              if (option.mode === 'accept-edits') setPermissionMode(option.permissionMode)
-                              persistSessionPreferences({
-                                mode: option.mode,
-                                permission_mode: option.permissionMode,
-                              })
-                              setPolicyOpen(false)
-                            }}
-                            className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${selected
-                              ? 'bg-accent-soft/75 text-ink ring-1 ring-accent/30'
-                              : 'hover:bg-bg-card/85 text-ink'
-                              }`}
-                          >
-                            <span className="mt-0.5 shrink-0">
-                              <PolicyModeIcon policyId={option.id} size={14} />
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block text-xs font-semibold leading-tight">{option.label}</span>
-                              <span className="mt-0.5 block text-[11px] leading-snug text-ink-muted">{option.description}</span>
-                            </span>
-                            {selected && <Check size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />}
-                          </button>
-                        )
-                      })}
-                    </div>
-                    {grants.length > 0 && (
-                      <div
-                        data-anti-session-grants
-                        className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1 text-[11px] text-ink-muted"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-ink-muted">已常驻授权 ({grants.length})</span>
-                          <button
-                            type="button"
-                            disabled={clearGrants.isPending}
-                            onClick={() => clearGrants.mutate(undefined)}
-                            className="ga-btn-link px-1 py-0 text-[11px] text-status-danger disabled:opacity-45"
-                          >
-                            全部收回
-                          </button>
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          {grants.map(kind => (
-                            <span
-                              key={kind}
-                              className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[11px] text-ink"
-                            >
-                              <span>{grantLabels[kind] ?? kind}</span>
-                              <button
-                                type="button"
-                                disabled={clearGrants.isPending}
-                                aria-label={`收回 ${grantLabels[kind] ?? kind} 授权`}
-                                title="收回此项授权"
-                                onClick={() => clearGrants.mutate(kind)}
-                                className="inline-flex h-4 w-4 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:cursor-not-allowed disabled:opacity-45"
-                              >
-                                <X size={10} aria-hidden="true" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    <div
-                      data-anti-allowlist-section
-                      className="mt-1.5 border-t border-line/60 px-2 pt-2 pb-1"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="font-medium text-ink-muted">
-                          永久白名单{allowlistRules.length > 0 ? ` (${allowlistRules.length})` : ''}
-                        </span>
-                        {allowlistRules.length > 0 && (
-                          <button
-                            type="button"
-                            disabled={removeAllowRule.isPending}
-                            onClick={() => removeAllowRule.mutate(undefined)}
-                            className="ga-btn-link px-1 py-0 text-[11px] text-status-danger disabled:opacity-45"
-                          >
-                            清空
-                          </button>
-                        )}
-                      </div>
-                      {allowlistQuery.isLoading ? (
-                        <p className="mt-1 text-[11px] text-ink-faint">正在读取永久白名单…</p>
-                      ) : allowlistRules.length === 0 ? (
-                        <p className="mt-1 text-[11px] leading-snug text-ink-faint">
-                          暂无永久放行规则；审批时点「永久写入白名单」即可沉淀常用命令
-                        </p>
-                      ) : (
-                        <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
-                          {allowlistRules.map(rule => (
-                            <li
-                              key={rule}
-                              className="flex items-center justify-between gap-1.5 rounded-md border border-line/65 bg-bg-soft/80 px-2 py-1 text-[11px] text-ink"
-                            >
-                              <code className="min-w-0 flex-1 truncate font-mono text-[11px]" title={rule}>
-                                {rule}
-                              </code>
-                              <button
-                                type="button"
-                                disabled={removeAllowRule.isPending}
-                                aria-label={`移除白名单规则 ${rule}`}
-                                title="移除此条永久白名单规则"
-                                onClick={() => removeAllowRule.mutate(rule)}
-                                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger disabled:opacity-45"
-                              >
-                                <X size={10} aria-hidden="true" />
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          }
+          onSubmit={handleComposerSubmit}
+          onReplyToQuestion={handleComposerReplyToQuestion}
+          onQueueCurrentInput={handleComposerQueue}
+          onSteerCurrentInput={handleComposerSteer}
+          onStop={handleComposerStop}
+          submitAccessory={composerSubmitAccessory}
         />
       </ChatComposerFrame>
     </div>
   </div>
   </>
-}
+})
