@@ -821,6 +821,8 @@ export const antiApi = {
       auto_compact_override?: string
       compact_idle_minutes?: number
       compact_idle_model?: string
+      compact_idle_auto?: boolean
+      compact_idle_min_tokens?: string
     },
   ) => {
     const body = typeof patch === 'string' ? { agy_path: patch } : patch

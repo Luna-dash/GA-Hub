@@ -6108,6 +6108,8 @@ it('aligns context ring denominator with absolute threshold and configures idle-
     auto_compact_env_override: false,
     compact_idle_minutes: 30,
     compact_idle_model: null as string | null,
+    compact_idle_auto: false,
+    compact_idle_min_tokens: '150K',
   }
   const session = {
     id: 's-idle-compact',
@@ -6163,6 +6165,8 @@ it('aligns context ring denominator with absolute threshold and configures idle-
         ...acpCfg,
         ...(typeof patch.compact_idle_minutes === 'number' ? { compact_idle_minutes: patch.compact_idle_minutes } : {}),
         ...(typeof patch.compact_idle_model === 'string' ? { compact_idle_model: patch.compact_idle_model || null } : {}),
+        ...(typeof patch.compact_idle_auto === 'boolean' ? { compact_idle_auto: patch.compact_idle_auto } : {}),
+        ...(typeof patch.compact_idle_min_tokens === 'string' ? { compact_idle_min_tokens: patch.compact_idle_min_tokens } : {}),
       }
       return reply(acpCfg)
     }
@@ -6249,17 +6253,32 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       setNative(minutesInput, '20')
       setNative(select, 'gemini-4-hydrogen')
     })
+    await flush()
+    const autoCheckbox = panel.querySelector<HTMLInputElement>('input[aria-label="续聊自动预压缩"]')!
+    expect(autoCheckbox.disabled).toBe(false)
+    await act(async () => { autoCheckbox.click() })
+    await flush()
+    const minTokensInput = panel.querySelector<HTMLInputElement>('input[aria-label="自动预压缩最小阈值"]')!
+    expect(minTokensInput).not.toBeNull()
+    await act(async () => {
+      setNative(minTokensInput, '180K')
+    })
     await act(async () => {
       panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await flush()
     })
     await vi.waitFor(() => {
-      expect(savedPatches).toContainEqual({ compact_idle_minutes: 20, compact_idle_model: 'gemini-4-hydrogen' })
+      expect(savedPatches).toContainEqual({
+        compact_idle_minutes: 20,
+        compact_idle_model: 'gemini-4-hydrogen',
+        compact_idle_auto: true,
+        compact_idle_min_tokens: '180K',
+      })
     })
     await flush()
 
-    // Session has been idle 45min >= 20min -> hint shows idle compact model & clicking compact uses it
-    expect(host.querySelector('[data-anti-compact-idle-hint]')?.textContent).toContain('Gemini 4 Hydrogen')
+    // Session has been idle 45min >= 20min and 200K >= 180K -> hint shows auto pre-compact & clicking compact uses it
+    expect(host.querySelector('[data-anti-compact-idle-hint]')?.textContent).toContain('自动用 Gemini 4 Hydrogen 预压缩')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()

@@ -2029,6 +2029,9 @@ class AntiSessions:
                     context=live_context_to_persist,
                 )
                 if updated:
+                    op_row = db.execute("SELECT operation FROM runs WHERE id=?", (rid,)).fetchone()
+                    finished_operation = str(op_row[0] or "") if op_row else ""
+                    is_auto_compact_run = finished_operation.startswith("auto_compact_")
                     had_queued_at_finish = db.execute(
                         "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
                         (sid,),
@@ -2038,7 +2041,12 @@ class AntiSessions:
                         if handoff_to_background and status == "success":
                             atomic_pause_reason = "正在等待后台子代理汇总结果，已暂缓自动发送排队消息"
                         elif status != "success":
-                            if status == "cancelled":
+                            if is_auto_compact_run and status != "cancelled":
+                                # Auto pre-compact failure falls back immediately to the queued user prompt.
+                                atomic_pause_reason = None
+                            elif is_auto_compact_run and status == "cancelled":
+                                atomic_pause_reason = "已中止冷会话自动压缩，可点击队列立即发送原消息"
+                            elif status == "cancelled":
                                 atomic_pause_reason = "上一轮任务已中止，已暂停自动发送排队消息"
                             elif status == "rate_limited":
                                 atomic_pause_reason = "当前账号触发限流保护，已暂停自动发送排队消息"
@@ -2151,6 +2159,7 @@ class AntiSessions:
                 error=error,
                 fallback_profile_id=profile_id,
                 handoff_to_background=handoff_to_background,
+                is_auto_compact=is_auto_compact_run,
             )
 
     def _handle_worker_async_wakeup(self, worker: Any, ctx: dict[str, Any]) -> None:
@@ -2471,6 +2480,196 @@ class AntiSessions:
             "pending_approvals": [],
         })
 
+    @staticmethod
+    def _parse_iso_utc(raw: Any) -> datetime | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def _strip_effort_suffix(model_id: str) -> str:
+        return re.sub(r"-(low|medium|high|xhigh|max)$", "", (model_id or "").strip(), flags=re.IGNORECASE)
+
+    def _resolve_legal_compact_model(self, raw_model: str, *, profile_id: str) -> tuple[str, str] | None:
+        """Resolve a configured idle-compact model family/ID against the profile's legal catalog."""
+        target = (raw_model or "").strip()
+        if not target:
+            return None
+        target_family = self._strip_effort_suffix(target).lower()
+        items: list[dict[str, Any]] = []
+        models_fn = getattr(self.runtime, "models", None)
+        if callable(models_fn):
+            try:
+                raw_items = models_fn(profile_id=profile_id)
+            except TypeError:
+                try:
+                    raw_items = models_fn()
+                except Exception:
+                    raw_items = []
+            except Exception:
+                raw_items = []
+            if isinstance(raw_items, list):
+                items = [it for it in raw_items if isinstance(it, dict) and isinstance(it.get("id"), str)]
+
+        if not items:
+            # No live catalog cached yet (e.g. cold boot / unit tests): accept concrete non-orchestrator ID.
+            if "orchestrator" in target.lower():
+                return None
+            return target, "medium"
+
+        matches: list[dict[str, Any]] = []
+        for item in items:
+            item_id = str(item.get("id") or "").strip()
+            if not item_id or item.get("is_orchestrator") or "orchestrator" in item_id.lower():
+                continue
+            item_family = self._strip_effort_suffix(item_id).lower()
+            if item_id.lower() == target.lower() or item_family == target_family:
+                matches.append(item)
+        if not matches:
+            return None
+
+        by_effort: dict[str, str] = {}
+        plain_item: dict[str, Any] | None = None
+        for item in matches:
+            item_id = str(item["id"]).strip()
+            m = re.search(r"-(low|medium|high|xhigh|max)$", item_id, flags=re.IGNORECASE)
+            if m:
+                by_effort[m.group(1).lower()] = item_id
+            else:
+                plain_item = item
+
+        for pref in ("medium", "low", "high"):
+            if pref in by_effort:
+                return by_effort[pref], pref
+        if plain_item is not None:
+            efforts = [str(e).lower() for e in (plain_item.get("efforts") or []) if isinstance(e, str)]
+            chosen_eff = next(
+                (e for e in ("medium", "low", str(plain_item.get("default_effort") or "").lower(), DEFAULT_EFFORT) if e and (not efforts or e in efforts)),
+                DEFAULT_EFFORT,
+            )
+            return str(plain_item["id"]).strip(), chosen_eff
+        first_id = str(matches[0]["id"]).strip()
+        m_first = re.search(r"-(low|medium|high|xhigh|max)$", first_id, flags=re.IGNORECASE)
+        return first_id, (m_first.group(1).lower() if m_first else DEFAULT_EFFORT)
+
+    def _resolve_auto_idle_compact(
+        self,
+        db: sqlite3.Connection,
+        session: dict[str, Any],
+        *,
+        sid: str,
+        operation: str,
+        prompt: str,
+        model: str,
+        orchestrator_planner: str | None,
+        profile_id: str,
+        consume_queued_id: str | None,
+    ) -> tuple[str, str] | None:
+        """Return `(compact_model, compact_effort)` when cold+heavy pre-compaction should run first."""
+        if consume_queued_id is not None:
+            return None
+        if operation.startswith(("compact_", "auto_compact_")):
+            return None
+        stripped = (prompt or "").strip()
+        if not stripped or stripped.startswith("/"):
+            return None
+
+        policy = agy_profile.get_compact_idle_policy()
+        if not policy.get("auto") or not policy.get("model"):
+            return None
+        min_tokens = int(policy.get("min_tokens") or 150_000)
+        idle_minutes = int(policy.get("idle_minutes") or 30)
+
+        context_used = int(session.get("context_used") or 0)
+        if context_used < min_tokens:
+            return None
+
+        has_conv = bool(session.get("conversation"))
+        if not has_conv:
+            has_conv = db.execute(
+                "SELECT 1 FROM profile_conversations WHERE session_id=? LIMIT 1",
+                (sid,),
+            ).fetchone() is not None
+        if not has_conv:
+            return None
+
+        if db.execute("SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1", (sid,)).fetchone() is not None:
+            return None
+
+        last_run = db.execute(
+            "SELECT prompt, operation, finished_at, started_at FROM runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if last_run is not None:
+            last_prompt = str(last_run["prompt"] or "").strip().lower()
+            last_op = str(last_run["operation"] or "")
+            if last_prompt.startswith("/compact") or last_op.startswith(("compact_", "auto_compact_")):
+                return None
+            last_ts = self._parse_iso_utc(last_run["finished_at"]) or self._parse_iso_utc(last_run["started_at"])
+        else:
+            last_ts = None
+        if last_ts is None:
+            last_ts = self._parse_iso_utc(session.get("updated_at"))
+        if last_ts is None:
+            return None
+        if (datetime.now(timezone.utc) - last_ts).total_seconds() < idle_minutes * 60:
+            return None
+
+        # Never interrupt active subagent background watch or pending approvals.
+        pending_fn = getattr(self.runtime, "session_pending_approvals", None)
+        if callable(pending_fn):
+            try:
+                if pending_fn(str(self._db_key), sid):
+                    return None
+            except Exception:
+                pass
+        workers_fn = getattr(self.runtime, "workers", None)
+        if callable(workers_fn):
+            try:
+                for w in workers_fn() or []:
+                    if str(w.get("session_id") or "") == sid and (
+                        w.get("background_watching")
+                        or w.get("subagent_state") in ("working", "blocked")
+                    ):
+                        return None
+            except Exception:
+                pass
+
+        has_cached_fn = getattr(self.runtime, "has_cached_commands", None)
+        if callable(has_cached_fn) and has_cached_fn(profile_id):
+            cmds = {str(c.get("name") or "") for c in self.commands(profile_id=profile_id).get("items", [])}
+            if "compact" not in cmds:
+                return None
+
+        resolved = self._resolve_legal_compact_model(str(policy["model"]), profile_id=profile_id)
+        if resolved is None:
+            return None
+        compact_model, compact_effort = resolved
+
+        # Monotonic cheaper check: only auto pre-compact when compact_model input rate < main model input rate.
+        main_pricing_id = (orchestrator_planner or model or DEFAULT_MODEL).strip()
+        try:
+            compact_rate = agy_pricing.resolve_model_rates(compact_model).tier_for_context(context_used).input
+            main_rate = agy_pricing.resolve_model_rates(main_pricing_id).tier_for_context(context_used).input
+            if compact_rate >= main_rate:
+                return None
+        except Exception:
+            log.debug("Auto idle compact rate comparison skipped", exc_info=True)
+
+        allowed, _ = self.ledger.check_run_allowed(compact_model, profile_id=profile_id, conn=db)
+        if not allowed:
+            return None
+        return compact_model, compact_effort
+
     def submit(
         self,
         sid: str,
@@ -2516,9 +2715,15 @@ class AntiSessions:
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                existing = db.execute("SELECT * FROM runs WHERE session_id=? AND operation=?", (sid, operation)).fetchone()
+                auto_compact_op = f"auto_compact_{operation}"
+                existing = db.execute(
+                    "SELECT * FROM runs WHERE session_id=? AND operation IN (?, ?)",
+                    (sid, operation, auto_compact_op),
+                ).fetchone()
                 if existing is not None:
                     decoded = self._decode_run(existing)
+                    if existing["operation"] == auto_compact_op:
+                        return decoded
                     if (
                         decoded["prompt"] != prompt
                         or (decoded["model"] or DEFAULT_MODEL) != model
@@ -2542,6 +2747,46 @@ class AntiSessions:
                 allowed, blocked_reason = self.ledger.check_run_allowed(model, profile_id=profile_id, conn=db)
                 if not allowed:
                     raise AntiError(429, blocked_reason or "当前账号处于风控冷却中，请稍后重试。")
+
+                auto_compact = self._resolve_auto_idle_compact(
+                    db,
+                    session,
+                    sid=sid,
+                    operation=operation,
+                    prompt=prompt,
+                    model=model,
+                    orchestrator_planner=orchestrator_planner,
+                    profile_id=profile_id,
+                    consume_queued_id=consume_queued_id,
+                )
+                if auto_compact is not None:
+                    compact_model, compact_effort = auto_compact
+                    queued_id = f"q_ac_{uuid4().hex[:12]}"
+                    created_at = _now()
+                    db.execute(
+                        """
+                        INSERT INTO queued_prompts (
+                            id, session_id, position, prompt, model, effort,
+                            references_json, attachments_json, mode, permission_mode,
+                            orchestrator_planner, orchestrator_executor, created_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            queued_id, sid, 0, prompt, model, effort,
+                            refs_json, attachments_json, mode, resolved_permission,
+                            orchestrator_planner, orchestrator_executor, created_at,
+                        ),
+                    )
+                    operation = auto_compact_op
+                    prompt = "/compact"
+                    model = compact_model
+                    effort = compact_effort
+                    references = []
+                    attachments = []
+                    refs_json = "[]"
+                    attachments_json = "[]"
+                    orchestrator_planner = None
+                    orchestrator_executor = None
 
                 rid = f"run_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex}"
                 staging = artifacts / "references" / rid
@@ -3685,6 +3930,7 @@ class AntiSessions:
         error: str | None,  # noqa: ARG002
         fallback_profile_id: str,
         handoff_to_background: bool = False,
+        is_auto_compact: bool = False,
     ) -> None:
         with self.connect() as db:
             has_queued = db.execute(
@@ -3696,8 +3942,11 @@ class AntiSessions:
         if handoff_to_background and status == "success":
             self._set_queue_pause_reason_if_nonempty(sid, "正在等待后台子代理汇总结果，已暂缓自动发送排队消息")
             return
-        if status != "success":
-            if status == "cancelled":
+        auto_compact_fallback = is_auto_compact and status != "success" and status != "cancelled"
+        if status != "success" and not auto_compact_fallback:
+            if is_auto_compact and status == "cancelled":
+                reason = "已中止冷会话自动压缩，可点击队列立即发送原消息"
+            elif status == "cancelled":
                 reason = "上一轮任务已中止，已暂停自动发送排队消息"
             elif status == "rate_limited":
                 reason = "当前账号触发限流保护，已暂停自动发送排队消息"
@@ -3726,6 +3975,16 @@ class AntiSessions:
                     )
                     if candidate is None:
                         return
+                    if auto_compact_fallback and not str(candidate["id"]).startswith("q_ac_"):
+                        self._set_queue_pause_reason_if_nonempty(sid, "冷会话自动压缩未成功，已暂停自动发送排队消息")
+                        return
+                    if auto_compact_fallback:
+                        log.info(
+                            "Auto idle pre-compact ended with status=%s for session %s; falling back to queued prompt %s",
+                            status,
+                            sid,
+                            candidate["id"],
+                        )
                     item = self._decode_queued_prompt(candidate)
                     refs = [(int(ref["id"]), str(ref["path"])) for ref in item["references"]]
                     self.submit(

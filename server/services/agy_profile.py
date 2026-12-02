@@ -45,6 +45,7 @@ _AUTO_COMPACT_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmM])$")
 DEFAULT_COMPACT_IDLE_MINUTES = 30
 MIN_COMPACT_IDLE_MINUTES = 1
 MAX_COMPACT_IDLE_MINUTES = 1440
+DEFAULT_COMPACT_IDLE_MIN_TOKENS = "150K"
 _COMPACT_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
@@ -821,6 +822,73 @@ def _saved_compact_idle_model() -> str | None:
         return None
 
 
+def parse_token_threshold(raw: str | None) -> int | None:
+    """Parse an absolute token threshold string (e.g. '150K', '0.2M', '150000') into an integer."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if _AUTO_COMPACT_INT_RE.match(text):
+        val = int(text)
+        return val if val > 0 else None
+    m_unit = _AUTO_COMPACT_UNIT_RE.match(text)
+    if m_unit:
+        num = float(m_unit.group(1))
+        factor = 1_000_000 if m_unit.group(2).lower() == "m" else 1_000
+        val = int(round(num * factor))
+        return val if val > 0 else None
+    return None
+
+
+def normalize_compact_idle_min_tokens(raw: str | None) -> str:
+    """Validate absolute minimum context token threshold for auto idle pre-compaction."""
+    text = (raw or "").strip()
+    if not text:
+        return DEFAULT_COMPACT_IDLE_MIN_TOKENS
+    if text.endswith("%"):
+        raise AgyProfileError(
+            400,
+            "自动预压缩最小阈值仅支持绝对 token 数（如 100K、150K、200K 或 150000），不支持百分比",
+        )
+    if _AUTO_COMPACT_INT_RE.match(text):
+        val = int(text)
+        if val <= 0:
+            raise AgyProfileError(400, "自动预压缩最小阈值必须大于 0（示例：150K、200K 或 150000）")
+        return str(val)
+    m_unit = _AUTO_COMPACT_UNIT_RE.match(text)
+    if m_unit:
+        num = float(m_unit.group(1))
+        if num <= 0:
+            raise AgyProfileError(400, "自动预压缩最小阈值必须大于 0（示例：150K、200K 或 150000）")
+        return f"{m_unit.group(1)}{m_unit.group(2).upper()}"
+    raise AgyProfileError(400, "自动预压缩最小阈值格式无效，仅支持绝对值如 100K、150K、200K 或 150000")
+
+
+def _saved_compact_idle_auto() -> bool:
+    return bool(_paths.load_config().get("agy_compact_idle_auto", False))
+
+
+def _saved_compact_idle_min_tokens() -> str:
+    raw = _paths.load_config().get("agy_compact_idle_min_tokens")
+    if not isinstance(raw, str) or not raw.strip():
+        return DEFAULT_COMPACT_IDLE_MIN_TOKENS
+    try:
+        return normalize_compact_idle_min_tokens(raw)
+    except AgyProfileError:
+        return DEFAULT_COMPACT_IDLE_MIN_TOKENS
+
+
+def get_compact_idle_policy() -> dict[str, Any]:
+    """Return normalized idle-compaction policy for backend runtime use."""
+    min_tokens_str = _saved_compact_idle_min_tokens()
+    return {
+        "auto": _saved_compact_idle_auto(),
+        "idle_minutes": _saved_compact_idle_minutes(),
+        "model": _saved_compact_idle_model(),
+        "min_tokens_str": min_tokens_str,
+        "min_tokens": parse_token_threshold(min_tokens_str) or 150_000,
+    }
+
+
 def _saved_auto_compact_override() -> str | None:
     raw = _paths.load_config().get("agy_auto_compact_override")
     if not isinstance(raw, str) or not raw.strip():
@@ -1091,6 +1159,8 @@ def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
         "auto_compact_env_override": auto_compact_source == "env",
         "compact_idle_minutes": _saved_compact_idle_minutes(),
         "compact_idle_model": _saved_compact_idle_model(),
+        "compact_idle_auto": _saved_compact_idle_auto(),
+        "compact_idle_min_tokens": _saved_compact_idle_min_tokens(),
     }
 
 
@@ -1100,6 +1170,8 @@ def save_agy_acp_config(
     auto_compact_override: str | None = _UNSET,
     compact_idle_minutes: int | None = _UNSET,
     compact_idle_model: str | None = _UNSET,
+    compact_idle_auto: bool | None = _UNSET,
+    compact_idle_min_tokens: str | None = _UNSET,
 ) -> dict[str, Any]:
     """Validate and persist Agy ACP settings in local config.json."""
     normalized_compact: str | None = None
@@ -1120,6 +1192,16 @@ def save_agy_acp_config(
     update_idle_model = compact_idle_model is not _UNSET
     if update_idle_model:
         normalized_idle_model = normalize_compact_idle_model(compact_idle_model)
+
+    normalized_idle_auto: bool | None = None
+    update_idle_auto = compact_idle_auto is not _UNSET
+    if update_idle_auto:
+        normalized_idle_auto = bool(compact_idle_auto)
+
+    normalized_idle_min_tokens: str | None = None
+    update_idle_min_tokens = compact_idle_min_tokens is not _UNSET
+    if update_idle_min_tokens:
+        normalized_idle_min_tokens = normalize_compact_idle_min_tokens(compact_idle_min_tokens)
 
     update_path = agy_path is not None
     raw_path = (agy_path or "").strip() if update_path else ""
@@ -1155,10 +1237,17 @@ def save_agy_acp_config(
         if update_idle_model:
             if normalized_idle_model is None:
                 cfg.pop("agy_compact_idle_model", None)
+                # Disabling the idle compact model also turns off auto pre-compact cleanly.
+                if not update_idle_auto:
+                    cfg["agy_compact_idle_auto"] = False
             else:
                 cfg["agy_compact_idle_model"] = normalized_idle_model
+        if update_idle_auto:
+            cfg["agy_compact_idle_auto"] = bool(normalized_idle_auto)
+        if update_idle_min_tokens and normalized_idle_min_tokens is not None:
+            cfg["agy_compact_idle_min_tokens"] = normalized_idle_min_tokens
 
-    if update_path or update_compact or update_idle_minutes or update_idle_model:
+    if update_path or update_compact or update_idle_minutes or update_idle_model or update_idle_auto or update_idle_min_tokens:
         _paths.update_config(_apply)
     return get_agy_acp_config(probe=not (update_path and bool(raw_path)))
 

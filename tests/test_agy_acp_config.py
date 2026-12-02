@@ -204,11 +204,18 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
         # 2b. Idle-compact settings persist cleanly, reject invalid values, and do not recycle workers
         with mock.patch.object(daemon, "invalidate_runtime_config") as no_recycle_mock:
             res_idle = anti.update_acp_config(
-                anti.AgyAcpConfigUpdateReq(compact_idle_minutes=45, compact_idle_model="gemini-3.8-flash"),
+                anti.AgyAcpConfigUpdateReq(
+                    compact_idle_minutes=45,
+                    compact_idle_model="gemini-3.8-flash",
+                    compact_idle_auto=True,
+                    compact_idle_min_tokens="200k",
+                ),
                 req,
             )
             assert res_idle["compact_idle_minutes"] == 45
             assert res_idle["compact_idle_model"] == "gemini-3.8-flash"
+            assert res_idle["compact_idle_auto"] is True
+            assert res_idle["compact_idle_min_tokens"] == "200K"
             assert res_idle["auto_compact_override"] == "700000"
             no_recycle_mock.assert_not_called()
 
@@ -218,7 +225,16 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
             )
             assert res_clear_model["compact_idle_minutes"] == 45
             assert res_clear_model["compact_idle_model"] is None
+            assert res_clear_model["compact_idle_auto"] is False
             no_recycle_mock.assert_not_called()
+
+        for bad_min in ("80%", "0", "-50K", "invalid"):
+            with pytest.raises(HTTPException) as bad_min_err:
+                anti.update_acp_config(
+                    anti.AgyAcpConfigUpdateReq(compact_idle_min_tokens=bad_min),
+                    req,
+                )
+            assert bad_min_err.value.status_code == 400
 
         with pytest.raises(HTTPException) as bad_orch:
             anti.update_acp_config(
@@ -525,3 +541,124 @@ def test_managed_dir_scandir_inbox_cache_incremental_transcript_and_tracker_fing
     s4 = tracker.snapshot(app_dir, root_cid, extra_awakened_subagents={child_cid}, force=True)
     assert s4.state == "working"
     assert scan_calls == 3
+
+
+def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from server.services import anti_engine
+    from server.services.anti_engine import AntiSessions
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"ga_root": "D:/ga"}', encoding="utf-8")
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", config_file)
+    agy_profile._paths.reset_config_cache()
+
+    workspace = tmp_path / "ws"
+    artifacts = tmp_path / "art"
+    workspace.mkdir()
+    artifacts.mkdir()
+    monkeypatch.setattr(anti_engine, "project", lambda _name: (workspace, artifacts))
+
+    class _FakeRuntime:
+        def models(self, profile_id=None):  # noqa: ARG002
+            return [
+                {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-4-hydrogen-medium", "display_name": "Gemini 4 Hydrogen (Medium)", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-3-flash-low", "display_name": "Gemini 3 Flash (Low)", "efforts": ["low", "medium"]},
+            ]
+
+        def has_cached_commands(self, profile_id=None):  # noqa: ARG002
+            return False
+
+        def workers(self):
+            return []
+
+        def session_pending_approvals(self, db_key, sid):  # noqa: ARG002
+            return []
+
+    launched: list[dict] = []
+
+    def _capture_bg(self, **kwargs):  # noqa: ARG001
+        launched.append(dict(kwargs))
+
+    monkeypatch.setattr(AntiSessions, "_run_background", _capture_bg)
+    svc = AntiSessions(db=tmp_path / "anti.sqlite3", runtime=_FakeRuntime())
+    stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=50)).isoformat()
+
+    def _seed_session(sid: str, *, context_used: int, last_prompt: str = "earlier work", model: str = "gemini-4-neon-high"):
+        with svc.connect() as db, db:
+            db.execute(
+                """INSERT INTO sessions (id, project, workspace, title, conversation, updated_at, model, effort, mode, permission_mode, context_used, context_size)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, "demo", str(workspace), "Title", f"conv-{sid}", stale_iso, model, "high", "accept-edits", "auto-accept-edits", context_used, 1_048_576),
+            )
+            db.execute(
+                """INSERT INTO runs (id, session_id, operation, prompt, status, model, effort, started_at, finished_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (f"prev-{sid}", sid, f"op-prev-{sid}", last_prompt, "success", model, "high", stale_iso, stale_iso),
+            )
+
+    try:
+        agy_profile.save_agy_acp_config(
+            compact_idle_minutes=30,
+            compact_idle_model="gemini-4-hydrogen",
+            compact_idle_auto=True,
+            compact_idle_min_tokens="150K",
+        )
+
+        # 1. Cold + heavy (>=150K) + strictly cheaper compact model -> auto pre-compact & atomic queue
+        _seed_session("s-cold-heavy", context_used=200_000)
+        run_ac = svc.submit("s-cold-heavy", "op-user-1", "继续修复构建问题", "gemini-4-neon-high", "high")
+        assert run_ac["operation"] == "auto_compact_op-user-1"
+        assert run_ac["prompt"] == "/compact"
+        assert run_ac["model"] == "gemini-4-hydrogen-medium"
+        assert run_ac["effort"] == "medium"
+
+        # Idempotent retry with same operation returns the existing auto_compact run without double-queuing
+        run_ac_retry = svc.submit("s-cold-heavy", "op-user-1", "继续修复构建问题", "gemini-4-neon-high", "high")
+        assert run_ac_retry["id"] == run_ac["id"]
+        q_state = svc.queue_state("s-cold-heavy")
+        assert len(q_state["items"]) == 1
+        assert q_state["items"][0]["id"].startswith("q_ac_")
+        assert q_state["items"][0]["prompt"] == "继续修复构建问题"
+        assert q_state["items"][0]["model"] == "gemini-4-neon-high"
+
+        # 2. Failure fallback: if auto_compact fails with cli_error, queued user prompt auto-dispatches on main model!
+        with svc.connect() as db, db:
+            db.execute("UPDATE runs SET status='cli_error', error='boom', finished_at=? WHERE id=?", (stale_iso, run_ac["id"]))
+        before_count = len(launched)
+        svc._handle_queue_after_run(
+            "s-cold-heavy",
+            status="cli_error",
+            error="boom",
+            fallback_profile_id="default",
+            is_auto_compact=True,
+        )
+        assert svc.queue_state("s-cold-heavy")["items"] == []
+        assert len(launched) == before_count + 1
+        assert launched[-1]["prompt_text"] == "继续修复构建问题"
+        assert launched[-1]["model"] == "gemini-4-neon-high"
+
+        # 3. Below configurable min_tokens threshold -> skips auto pre-compact and runs directly
+        agy_profile.save_agy_acp_config(compact_idle_min_tokens="250K")
+        _seed_session("s-below-min", context_used=200_000)
+        run_direct = svc.submit("s-below-min", "op-direct", "直接跑", "gemini-4-neon-high", "high")
+        assert run_direct["operation"] == "op-direct"
+        assert run_direct["prompt"] == "直接跑"
+        assert run_direct["model"] == "gemini-4-neon-high"
+        assert svc.queue_state("s-below-min")["items"] == []
+
+        # 4. Monotonic cheaper guard: already on cheaper model (gemini-3-flash < gemini-4-hydrogen) -> skips
+        agy_profile.save_agy_acp_config(compact_idle_min_tokens="100K")
+        _seed_session("s-already-cheap", context_used=200_000, model="gemini-3-flash-low")
+        run_cheap = svc.submit("s-already-cheap", "op-cheap", "直接用 flash", "gemini-3-flash-low", "low")
+        assert run_cheap["operation"] == "op-cheap"
+        assert run_cheap["prompt"] == "直接用 flash"
+
+        # 5. Anti-double-compact guard: last run was already /compact -> skips
+        _seed_session("s-just-compacted", context_used=200_000, last_prompt="/compact")
+        run_after_c = svc.submit("s-just-compacted", "op-after-c", "继续任务", "gemini-4-neon-high", "high")
+        assert run_after_c["operation"] == "op-after-c"
+        assert run_after_c["prompt"] == "继续任务"
+    finally:
+        agy_profile._paths.reset_config_cache()

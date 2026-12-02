@@ -280,6 +280,7 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
 
 const AGY_BUILTIN_CONTEXT_SIZE = 512_000
 const DEFAULT_COMPACT_IDLE_MINUTES = 30
+const DEFAULT_COMPACT_IDLE_MIN_TOKENS = '150K'
 
 function parseAutoCompactThresholdTokens(
   raw: string | null | undefined,
@@ -2207,6 +2208,10 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       setRateLimitDismissed(false)
       cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
       setPending(undefined)
+      if (run.operation?.startsWith('auto_compact_')) {
+        void cache.invalidateQueries({ queryKey: queueKey })
+        toast.info('会话已静默超时，正在先用低价模型自动预压缩，完成后自动执行原消息')
+      }
       if (pendingCancelRequestedRef.current) {
         pendingCancelRequestedRef.current = false
         setPendingCancelling(false)
@@ -2260,12 +2265,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
   const [compactMinutesInput, setCompactMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
   const [compactModelInput, setCompactModelInput] = useState('')
+  const [compactAutoInput, setCompactAutoInput] = useState(false)
+  const [compactMinTokensInput, setCompactMinTokensInput] = useState(DEFAULT_COMPACT_IDLE_MIN_TOKENS)
   useEffect(() => {
     setLiveContext(null)
   }, [sid, activeRunId])
   const effectiveAutoCompactOverride = acpConfigQuery.data?.effective_auto_compact_override ?? null
   const compactIdleMinutes = acpConfigQuery.data?.compact_idle_minutes ?? DEFAULT_COMPACT_IDLE_MINUTES
   const savedCompactIdleModel = acpConfigQuery.data?.compact_idle_model ?? ''
+  const compactIdleAuto = Boolean(acpConfigQuery.data?.compact_idle_auto)
+  const compactIdleMinTokens = acpConfigQuery.data?.compact_idle_min_tokens || DEFAULT_COMPACT_IDLE_MIN_TOKENS
   const configuredIdleCompactFamily = useMemo(() => {
     if (!savedCompactIdleModel) return null
     const parsedFamily = splitModelVariantId(savedCompactIdleModel).familyKey
@@ -2308,15 +2317,21 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     return null
   }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
   const saveCompactSettings = useMutation({
-    mutationFn: (payload: { compact_idle_minutes: number; compact_idle_model: string }) =>
-      antiApi.saveAcpConfig(payload),
+    mutationFn: (payload: {
+      compact_idle_minutes: number
+      compact_idle_model: string
+      compact_idle_auto: boolean
+      compact_idle_min_tokens: string
+    }) => antiApi.saveAcpConfig(payload),
     onSuccess: (saved) => {
       cache.setQueryData(queryKeys.anti.acpConfig, saved)
       setCompactSettingsOpen(false)
       toast.success(
-        saved.compact_idle_model
-          ? `已保存超时压缩设置（静默 ≥${saved.compact_idle_minutes} 分钟切换模型）`
-          : '已保存压缩设置（沿用当前模型）',
+        saved.compact_idle_model && saved.compact_idle_auto
+          ? `已开启自动预压缩（静默 ≥${saved.compact_idle_minutes} 分钟且 ≥${saved.compact_idle_min_tokens}）`
+          : saved.compact_idle_model
+            ? `已保存超时压缩设置（静默 ≥${saved.compact_idle_minutes} 分钟手动切换模型）`
+            : '已保存压缩设置（沿用当前模型）',
       )
     },
     onError: (error) => {
@@ -3434,6 +3449,13 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               const willUseIdleModel = Boolean(
                 configuredIdleCompactFamily && sessionLastActivityMs !== null && idleMinutes >= compactIdleMinutes,
               )
+              const autoMinThresholdTokens = parseAutoCompactThresholdTokens(
+                compactIdleMinTokens,
+                rawContextSize ?? contextWindow.size,
+              )
+              const willAutoPreCompact = Boolean(
+                willUseIdleModel && compactIdleAuto && contextWindow.used >= autoMinThresholdTokens,
+              )
               return (
                 <div
                   ref={contextMenuRef}
@@ -3472,6 +3494,8 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                             if (next) {
                               setCompactMinutesInput(String(compactIdleMinutes))
                               setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
+                              setCompactAutoInput(Boolean(compactIdleAuto && configuredIdleCompactFamily))
+                              setCompactMinTokensInput(compactIdleMinTokens)
                             }
                             return next
                           })
@@ -3519,9 +3543,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           toast.error('请从合法模型列表中选择超时压缩模型')
                           return
                         }
+                        const trimmedMinTokens = compactMinTokensInput.trim() || DEFAULT_COMPACT_IDLE_MIN_TOKENS
+                        if (!/^(?:\d+|\d+(?:\.\d+)?[kKmM])$/.test(trimmedMinTokens)) {
+                          toast.error('自动预压缩最小阈值仅支持绝对 token 数（如 150K、200K 或 150000）')
+                          return
+                        }
                         saveCompactSettings.mutate({
                           compact_idle_minutes: parsed,
                           compact_idle_model: compactModelInput,
+                          compact_idle_auto: Boolean(compactModelInput && compactAutoInput),
+                          compact_idle_min_tokens: trimmedMinTokens,
                         })
                       }}
                     >
@@ -3553,7 +3584,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           id="anti-compact-idle-model"
                           aria-label="超时压缩模型"
                           value={compactModelInput}
-                          onChange={(e) => setCompactModelInput(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            setCompactModelInput(val)
+                            if (!val) setCompactAutoInput(false)
+                          }}
                           disabled={saveCompactSettings.isPending}
                           className="ga-input h-7 w-full px-2 py-0 text-[11px]"
                         >
@@ -3565,8 +3600,63 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           ))}
                         </select>
                       </div>
+                      <label
+                        className={clsx(
+                          'flex items-center justify-between gap-2 rounded-lg border border-line/60 px-2 py-1.5 text-[11px]',
+                          compactModelInput ? 'cursor-pointer text-ink' : 'cursor-not-allowed opacity-55 text-ink-muted',
+                        )}
+                      >
+                        <span>续聊时自动预压缩</span>
+                        <input
+                          type="checkbox"
+                          aria-label="续聊自动预压缩"
+                          checked={Boolean(compactModelInput && compactAutoInput)}
+                          disabled={!compactModelInput || saveCompactSettings.isPending}
+                          onChange={(e) => setCompactAutoInput(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-[var(--c-accent)]"
+                        />
+                      </label>
+                      {Boolean(compactModelInput && compactAutoInput) && (
+                        <div className="space-y-1.5 rounded-lg bg-bg-soft/60 p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label htmlFor="anti-compact-min-tokens" className="text-[11px] text-ink-muted shrink-0">
+                              最小触发阈值
+                            </label>
+                            <input
+                              id="anti-compact-min-tokens"
+                              type="text"
+                              aria-label="自动预压缩最小阈值"
+                              placeholder="如 150K"
+                              value={compactMinTokensInput}
+                              onChange={(e) => setCompactMinTokensInput(e.target.value)}
+                              disabled={saveCompactSettings.isPending}
+                              className="ga-input h-7 w-24 px-2 py-0 text-right font-mono text-[11px]"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                            {(['100K', '150K', '200K', '300K'] as const).map(preset => (
+                              <button
+                                key={preset}
+                                type="button"
+                                disabled={saveCompactSettings.isPending}
+                                onClick={() => setCompactMinTokensInput(preset)}
+                                className={clsx(
+                                  'rounded border px-1.5 py-0.5 font-mono transition-colors',
+                                  compactMinTokensInput.trim().toUpperCase() === preset
+                                    ? 'border-accent/60 bg-accent/10 text-accent'
+                                    : 'border-line/60 bg-bg-card text-ink-muted hover:text-ink',
+                                )}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       <p className="text-[10px] leading-snug text-ink-faint">
-                        距上次活动超过静默时间后，手动压缩将临时切换至所选低价模型以节省冷缓存消耗。
+                        {compactModelInput && compactAutoInput
+                          ? '静默超时且上下文达到最小阈值时，发送新消息会自动先用低价模型压缩，再继续执行原任务（失败自动直发）。'
+                          : '距上次活动超过静默时间后，手动压缩将临时切换至所选低价模型以节省冷缓存消耗。'}
                       </p>
                       <div className="flex items-center justify-end gap-1.5 pt-0.5">
                         <button
@@ -3593,14 +3683,18 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           data-anti-compact-idle-hint
                           className={clsx(
                             'mt-2 rounded-md px-2 py-1 text-[10px] leading-snug',
-                            willUseIdleModel
+                            willAutoPreCompact || willUseIdleModel
                               ? 'bg-accent/10 text-accent'
                               : 'bg-bg-soft/70 text-ink-faint',
                           )}
                         >
-                          {willUseIdleModel
-                            ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 将用 ${configuredIdleCompactFamily.name} 压缩`
-                            : `静默 ≥${compactIdleMinutes} 分钟时将用 ${configuredIdleCompactFamily.name} 压缩`}
+                          {willAutoPreCompact
+                            ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 续聊自动用 ${configuredIdleCompactFamily.name} 预压缩`
+                            : compactIdleAuto
+                              ? `静默 ≥${compactIdleMinutes} 分钟且 ≥${compactIdleMinTokens} 时自动用 ${configuredIdleCompactFamily.name} 预压缩`
+                              : willUseIdleModel
+                                ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 将用 ${configuredIdleCompactFamily.name} 压缩`
+                                : `静默 ≥${compactIdleMinutes} 分钟时将用 ${configuredIdleCompactFamily.name} 压缩`}
                         </p>
                       )}
                       <button
@@ -3812,9 +3906,13 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     allowlistRules,
     clearGrants.isPending,
     clearGrants.mutate,
+    compactAutoInput,
     compactContext.isPending,
     compactContext.mutate,
+    compactIdleAuto,
+    compactIdleMinTokens,
     compactIdleMinutes,
+    compactMinTokensInput,
     compactMinutesInput,
     compactModelInput,
     compactSettingsOpen,

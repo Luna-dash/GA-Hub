@@ -3695,6 +3695,16 @@ export interface components {
             compact_idle_minutes: number;
             /** Compact Idle Model */
             compact_idle_model?: string | null;
+            /**
+             * Compact Idle Auto
+             * @default false
+             */
+            compact_idle_auto: boolean;
+            /**
+             * Compact Idle Min Tokens
+             * @default 150K
+             */
+            compact_idle_min_tokens: string;
         };
         /** AgyAcpConfigUpdateReq */
         AgyAcpConfigUpdateReq: {
@@ -3706,6 +3716,10 @@ export interface components {
             compact_idle_minutes?: number | null;
             /** Compact Idle Model */
             compact_idle_model?: string | null;
+            /** Compact Idle Auto */
+            compact_idle_auto?: boolean | null;
+            /** Compact Idle Min Tokens */
+            compact_idle_min_tokens?: string | null;
         };
         /** AgyAcpDiscoverReq */
         AgyAcpDiscoverReq: {

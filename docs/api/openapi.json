@@ -9213,6 +9213,16 @@
               }
             ],
             "title": "Compact Idle Model"
+          },
+          "compact_idle_auto": {
+            "type": "boolean",
+            "title": "Compact Idle Auto",
+            "default": false
+          },
+          "compact_idle_min_tokens": {
+            "type": "string",
+            "title": "Compact Idle Min Tokens",
+            "default": "150K"
           }
         },
         "type": "object",
@@ -9268,6 +9278,29 @@
               }
             ],
             "title": "Compact Idle Model"
+          },
+          "compact_idle_auto": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Idle Auto"
+          },
+          "compact_idle_min_tokens": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Idle Min Tokens"
           }
         },
         "type": "object",
