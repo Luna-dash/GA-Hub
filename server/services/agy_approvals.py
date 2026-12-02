@@ -211,11 +211,21 @@ def parse_subagent_tool_call_id(tool_call_id: Any) -> tuple[str | None, str]:
 
 
 def is_user_input_request(params: dict[str, Any]) -> bool:
-    """Native agy questions share `session/request_permission` with id `interaction_*` (or `<child_id>:interaction_*`)."""
+    """Native agy questions share `session/request_permission` with id `interaction_*` (or `<child_id>:interaction_*`) or `ask_user`/`ask_question` tool names."""
     tool_call = params.get("toolCall")
-    tid = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
+    if not isinstance(tool_call, dict):
+        return False
+    tid = tool_call.get("toolCallId")
     _, inner = parse_subagent_tool_call_id(tid)
-    return bool(inner) and inner.startswith("interaction_")
+    if bool(inner) and inner.startswith("interaction_"):
+        return True
+    raw_input = tool_call.get("rawInput")
+    names = [
+        str(tool_call.get("title") or "").strip().lower(),
+        str(raw_input.get("ToolName") or raw_input.get("tool_name") or "").strip().lower()
+        if isinstance(raw_input, dict) else "",
+    ]
+    return any(n in ("ask_user", "ask_question") for n in names if n)
 
 
 def parse_subagent_source_id(tool_call_id: Any) -> str | None:
@@ -503,6 +513,447 @@ def is_safe_readonly_command(command: str | None) -> bool:
     return all(_is_safe_readonly_segment(seg) for seg in segments)
 
 
+_DESTRUCTIVE_DELETE_BINS = frozenset({
+    "rm", "rmdir", "unlink", "shred", "srm", "wipe",
+    "del", "erase", "rd",
+    "remove-item", "ri", "clear-content", "clc", "clear-item", "cli",
+    "remove-itemproperty", "rp",
+})
+_DESTRUCTIVE_SYSTEM_BINS = frozenset({
+    "format", "diskpart", "fdisk", "parted", "dd",
+    "shutdown", "reboot", "poweroff", "halt",
+    "stop-computer", "restart-computer",
+    "clear-disk", "initialize-disk", "remove-partition",
+})
+_TRANSPARENT_PREFIX_BINS = frozenset({
+    "env", "command", "nohup", "time", "nice", "sudo", "doas", "runas", "call",
+})
+_SHELL_WRAPPER_BINS = frozenset({
+    "sh", "bash", "zsh", "fish", "dash", "ksh",
+    "pwsh", "powershell", "cmd",
+})
+_SCRIPT_INLINE_BINS = frozenset({"python", "python3", "py", "node", "deno", "bun", "ruby", "perl"})
+_DB_CLI_BINS = frozenset({"sqlite3", "psql", "mysql", "mariadb", "sqlcmd", "duckdb"})
+_INLINE_DELETE_RE = re.compile(
+    r"(?:"
+    r"shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)\s*\("
+    r"|\.(?:unlink|rmdir|rmSync|unlinkSync|rmdirSync)\s*\("
+    r"|(?:fs|promises|require\s*\(\s*['\"](?:node:)?fs(?:/promises)?['\"]\s*\))\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\("
+    r"|fs\.promises\.(?:rm|unlink|rmdir)\s*\("
+    r"|\[(?:System\.)?IO\.(?:File|Directory)\]::Delete\s*\("
+    r"|\bRemove-Item\b"
+    r")",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_SQL_RE = re.compile(
+    r"\b(?:drop\s+(?:table|database|schema|index|view)|truncate\s+table)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_TOOL_NAME_RE = re.compile(
+    r"(?:^|[._:/-])(?:delete|remove|destroy|drop|purge|wipe|truncate|rmdir|unlink|rm)(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+
+
+def _norm_bin_name(raw_token: str) -> str:
+    cleaned = raw_token.strip().strip("\"'")
+    if not cleaned:
+        return ""
+    name = cleaned.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in (".exe", ".cmd", ".bat", ".com", ".ps1"):
+        if name.endswith(ext) and len(name) > len(ext):
+            name = name[: -len(ext)]
+            break
+    return name
+
+
+def _split_command_segments(command: str) -> list[str]:
+    """Split a shell command on control operators outside quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\", "$", "`"):
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("\r", "\n", ";", "|"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            if ch == "|" and i + 1 < n and command[i + 1] == "|":
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and command[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            # PowerShell call operator `& "cmd"` at segment start is NOT a separator.
+            if "".join(buf).strip():
+                # Keep `2>&1` / `>&` redirections intact.
+                prev = command[i - 1] if i > 0 else ""
+                nxt = command[i + 1] if i + 1 < n else ""
+                if prev == ">" or nxt == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _extract_subshell_expressions(command: str) -> list[str]:
+    """Extract `$(...)` and backtick command substitutions outside single quotes."""
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "'" and not in_single:
+            in_single = True
+            i += 1
+            continue
+        if ch == "'" and in_single:
+            in_single = False
+            i += 1
+            continue
+        if in_single:
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            depth = 1
+            start = i + 2
+            j = start
+            while j < n and depth > 0:
+                if command[j] == "(":
+                    depth += 1
+                elif command[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                inner = command[start : j - 1].strip()
+                if inner:
+                    out.append(inner)
+                i = j
+                continue
+        if ch == "`":
+            j = command.find("`", i + 1)
+            if j > i + 1:
+                inner = command[i + 1 : j].strip()
+                if inner:
+                    out.append(inner)
+                i = j + 1
+                continue
+        i += 1
+    return out
+
+
+def _tokenize_segment(segment: str) -> list[str]:
+    """Quote-aware tokenizer that preserves Windows backslashes in unquoted paths."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "\\"):
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _is_destructive_git(tokens: list[str]) -> bool:
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+    sub = tokens[idx].lower()
+    rest = tokens[idx + 1 :]
+    rest_low = [t.lower() for t in rest]
+
+    if sub == "rm":
+        return True
+    if sub in ("filter-branch", "filter-repo"):
+        return True
+    if sub == "reset":
+        return any(a in ("--hard", "--merge") for a in rest_low)
+    if sub == "clean":
+        if any(a in ("-n", "--dry-run") for a in rest_low):
+            return False
+        for a in rest_low:
+            if a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]):
+                return True
+        return False
+    if sub == "push":
+        for a in rest:
+            al = a.lower()
+            if al in ("-f", "--force", "--force-with-lease", "--delete", "-d") or al.startswith("--force-with-lease="):
+                return True
+            if a.startswith(":") and len(a) > 1:
+                return True
+        return False
+    if sub in ("branch", "tag"):
+        return any(a in ("-d", "-D", "--delete") for a in rest)
+    if sub == "stash":
+        return bool(rest_low and rest_low[0] in ("drop", "clear"))
+    if sub == "checkout":
+        if "--" in rest:
+            return True
+        return any(a == "." for a in rest)
+    if sub == "restore":
+        has_staged = any(a in ("-S", "--staged") for a in rest)
+        has_worktree = any(a in ("-W", "--worktree") for a in rest)
+        return not has_staged or has_worktree
+    if sub == "gc":
+        return any(a == "--prune=now" for a in rest_low)
+    return False
+
+
+def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
+    if not tokens or depth > 4:
+        return False
+    idx = 0
+    while idx < len(tokens):
+        raw = tokens[idx]
+        if raw == "&":
+            idx += 1
+            continue
+        # Leading POSIX env assignment `FOO=bar`
+        if "=" in raw and not raw.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+            idx += 1
+            continue
+        exe = _norm_bin_name(raw)
+        if exe in _TRANSPARENT_PREFIX_BINS:
+            idx += 1
+            # Skip short/long flags belonging to the wrapper (`env -u X`, `sudo -u root`, `nice -n 5`)
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in ("-u", "-n", "-g", "-C", "--chdir", "--user") and idx < len(tokens):
+                    idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+
+    cmd_tokens = tokens[idx:]
+    exe = _norm_bin_name(cmd_tokens[0])
+    rest = cmd_tokens[1:]
+    rest_low = [t.lower() for t in rest]
+
+    if exe in _DESTRUCTIVE_DELETE_BINS or exe in _DESTRUCTIVE_SYSTEM_BINS or exe.startswith("mkfs."):
+        return True
+    if exe == "reg" and rest_low and rest_low[0] == "delete":
+        return True
+    if exe == "cipher" and any(a.startswith(("/w", "-w")) for a in rest_low):
+        return True
+    if exe == "git":
+        return _is_destructive_git(cmd_tokens)
+
+    # Unwrap shell sub-invocations (`pwsh -Command "..."`, `bash -c "..."`, `cmd /c "..."`)
+    if exe in _SHELL_WRAPPER_BINS:
+        for i, arg in enumerate(rest_low):
+            if arg in ("-c", "/c", "-command", "-cmd") and i + 1 < len(rest):
+                inner = " ".join(rest[i + 1 :])
+                if _INLINE_DELETE_RE.search(inner) or _DESTRUCTIVE_SQL_RE.search(inner):
+                    return True
+                return is_destructive_command(inner, _depth=depth + 1)
+        return False
+
+    # Inspect xargs target command (`git ls-files | xargs rm -f`)
+    if exe == "xargs":
+        j = 0
+        while j < len(rest):
+            arg = rest[j]
+            if arg.startswith("-"):
+                j += 1
+                if arg in ("-I", "-L", "-n", "-P", "-d", "-E", "-s") and j < len(rest):
+                    j += 1
+                continue
+            break
+        if j < len(rest):
+            return _is_destructive_tokens(rest[j:], depth=depth + 1)
+        return False
+
+    # Inspect `find -delete` / `find -exec <destructive>` and `fd -x <destructive>`
+    if exe == "find":
+        if "-delete" in rest_low:
+            return True
+        for i, arg in enumerate(rest_low):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(rest):
+                if _is_destructive_tokens(rest[i + 1 :], depth=depth + 1):
+                    return True
+        return False
+    if exe in ("fd", "fdfind"):
+        for i, arg in enumerate(rest_low):
+            if arg in ("-x", "--exec", "-X", "--exec-batch") and i + 1 < len(rest):
+                if _is_destructive_tokens(rest[i + 1 :], depth=depth + 1):
+                    return True
+        return False
+
+    # Inspect inline script snippets (`python -c ...`, `node -e ...`)
+    if exe in _SCRIPT_INLINE_BINS:
+        for i, arg in enumerate(rest_low):
+            if arg in ("-c", "-e", "--eval") and i + 1 < len(rest):
+                snippet = rest[i + 1]
+                if _INLINE_DELETE_RE.search(snippet) or _DESTRUCTIVE_SQL_RE.search(snippet):
+                    return True
+        return False
+
+    # Inspect DB CLIs for DROP TABLE/DATABASE or TRUNCATE TABLE
+    if exe in _DB_CLI_BINS:
+        joined = " ".join(rest)
+        return bool(_DESTRUCTIVE_SQL_RE.search(joined))
+
+    # Container / cluster destructive cleanup
+    if exe == "docker" and rest_low:
+        if rest_low[0] == "rmi":
+            return True
+        if rest_low[0] == "rm" and any(a in ("-f", "--force") for a in rest_low[1:]):
+            return True
+        if len(rest_low) >= 2 and rest_low[0] in ("system", "volume", "container", "image") and rest_low[1] in ("prune", "rm"):
+            return True
+    if exe == "kubectl" and rest_low and rest_low[0] == "delete":
+        return True
+
+    return False
+
+
+def is_destructive_command(command: str | None, *, _depth: int = 0) -> bool:
+    """Return True if `command` performs deletion, truncation, irreversible Git history loss, or system/DB destruction."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if _depth > 4:
+        return True
+    if _depth == 0 and is_safe_readonly_command(command):
+        return False
+    if _INLINE_DELETE_RE.search(command):
+        # Allow read-only inspection commands above; for executable commands containing direct .NET/script deletes, flag.
+        # Only inspect segments that are not plain commit messages/echoes by checking segment tokens below when possible.
+        pass
+    for sub_expr in _extract_subshell_expressions(command):
+        if is_destructive_command(sub_expr, _depth=_depth + 1):
+            return True
+    for segment in _split_command_segments(command):
+        tokens = _tokenize_segment(segment)
+        if _is_destructive_tokens(tokens, depth=_depth):
+            return True
+        # Catch PowerShell `[System.IO.File]::Delete(...)` directly at segment level (outside git commit/echo/rg).
+        if tokens:
+            head = _norm_bin_name(tokens[0])
+            if head not in ("git", "echo", "write-output", "printf", "rg", "grep", "select-string") and (
+                "[system.io.file]::delete" in segment.lower()
+                or "[system.io.directory]::delete" in segment.lower()
+                or "[io.file]::delete" in segment.lower()
+                or "[io.directory]::delete" in segment.lower()
+            ):
+                return True
+    return False
+
+
+def _is_destructive_tool_call(tool_call: dict[str, Any]) -> bool:
+    raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+    for candidate in (
+        tool_call.get("title"),
+        raw.get("ToolName"),
+        raw.get("tool_name"),
+        raw.get("tool"),
+        raw.get("name"),
+    ):
+        if isinstance(candidate, str) and candidate.strip() and _DESTRUCTIVE_TOOL_NAME_RE.search(candidate.strip()):
+            return True
+    cmd = _extract_tool_command(tool_call)
+    if cmd and is_destructive_command(cmd):
+        return True
+    return False
+
+
 def evaluate_permission(
     mode: str,
     permission_mode: str,
@@ -523,30 +974,27 @@ def evaluate_permission(
         return "allow"
     if grants.allows(kind):
         return "allow"
-    if kind == "execute" and (effective_perm == "auto-accept-edits" or mode == "plan"):
-        cmd = _extract_tool_command(tool_call)
-        if is_safe_readonly_command(cmd):
-            return "allow"
-    if effective_perm == "auto-accept-edits":
-        if kind in _MUTATION_KINDS:
-            locations = tool_call.get("locations") or []
-            roots = [r for r in [workspace, *(extra_roots or [])] if r is not None]
-            if not locations and workspace is not None:
-                raw_input = tool_call.get("rawInput") or {}
-                for key in ("path", "TargetFile", "target_file", "file_path", "AbsolutePath"):
-                    val = raw_input.get(key) if isinstance(raw_input, dict) else None
-                    if isinstance(val, str) and val.strip():
-                        locations = [{"path": val.strip()}]
-                        break
-            if roots and locations and all(
-                isinstance(loc, dict)
-                and isinstance(loc.get("path"), str)
-                and (resolved := _resolve_permission_path(loc["path"], workspace)) is not None
-                and _is_within_roots(resolved, roots)
-                for loc in locations
-            ):
+    if mode == "plan":
+        if kind == "execute":
+            cmd = _extract_tool_command(tool_call)
+            if is_safe_readonly_command(cmd):
                 return "allow"
         return "ask"
+    if effective_perm == "auto-accept-edits":
+        # Auto guardrail policy: allow normal edits, moves, commands, and tools automatically;
+        # intercept ONLY destructive operations (deletions, irreversible Git/disk/DB commands).
+        if kind == "delete":
+            return "ask"
+        if kind in ("edit", "move"):
+            return "allow"
+        if kind == "execute":
+            cmd = _extract_tool_command(tool_call)
+            if not cmd or is_destructive_command(cmd):
+                return "ask"
+            return "allow"
+        if _is_destructive_tool_call(tool_call):
+            return "ask"
+        return "allow"
     return "ask"
 
 

@@ -30,16 +30,22 @@ def test_session_mode_and_permission_policy_decoupling(tmp_path):
     read_req = {"toolCall": {"toolCallId": "t1", "kind": "read", "locations": [{"path": str(inside)}]}}
     edit_inside = {"toolCall": {"toolCallId": "t2", "kind": "edit", "locations": [{"path": str(inside)}]}}
     edit_outside = {"toolCall": {"toolCallId": "t3", "kind": "edit", "locations": [{"path": str(outside)}]}}
+    delete_req = {"toolCall": {"toolCallId": "t3d", "kind": "delete", "locations": [{"path": str(inside)}]}}
     exec_req = {"toolCall": {"toolCallId": "t4", "kind": "execute", "rawInput": {"CommandLine": "pytest"}}}
+    destructive_exec = {"toolCall": {"toolCallId": "t4d", "kind": "execute", "rawInput": {"CommandLine": "rm -rf dist"}}}
     question_req = {"toolCall": {"toolCallId": "interaction_1", "kind": "other", "title": "Pick one"}}
 
-    # Read always allowed; edits ask under approval-required, auto-allow inside workspace under auto-accept-edits.
+    # Read always allowed; approval-required asks on writes/commands; Auto (auto-accept-edits) allows
+    # normal edits/commands and only intercepts destructive operations; Turbo (full-access) allows all tools.
     assert proto.evaluate_permission("accept-edits", "approval-required", read_req, grants, workspace) == "allow"
     assert proto.evaluate_permission("accept-edits", "approval-required", edit_inside, grants, workspace) == "ask"
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", edit_inside, grants, workspace) == "allow"
-    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", edit_outside, grants, workspace) == "ask"
-    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", exec_req, grants, workspace) == "ask"
-    assert proto.evaluate_permission("accept-edits", "full-access", exec_req, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", edit_outside, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", exec_req, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", delete_req, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", destructive_exec, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "full-access", delete_req, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "full-access", destructive_exec, grants, workspace) == "allow"
     # Native interaction_* questions ALWAYS ask the user even under full-access.
     assert proto.evaluate_permission("accept-edits", "full-access", question_req, grants, workspace) == "ask"
 
@@ -2593,15 +2599,114 @@ def test_readonly_command_classifier_and_builtin_read_tools(tmp_path):
     for cmd in unsafe_cmds:
         assert proto.is_safe_readonly_command(cmd) is False, f"expected unsafe: {cmd}"
         req = {"toolCall": {"toolCallId": "c2", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
-        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "ask"
+        # Plan mode stays strictly read-only and prompts on every non-readonly command.
         assert proto.evaluate_permission("plan", "approval-required", req, grants, workspace) == "ask"
 
-    # Builtin read tool tagged kind="other" is allowed; MCP tool tagged kind="other" still asks.
+    # Builtin read tool tagged kind="other" is allowed in Plan mode; MCP tool tagged kind="other" still asks in Plan.
     builtin_read_other = {
         "toolCall": {"toolCallId": "r1", "kind": "other", "title": "read_file", "rawInput": {"ToolName": "read_file", "Path": "a.py"}}
     }
     mcp_other = {
         "toolCall": {"toolCallId": "m1", "kind": "other", "title": "read_file", "_meta": {"is_mcp_tool_call": True}, "rawInput": {}}
     }
+    assert proto.evaluate_permission("plan", "approval-required", builtin_read_other, grants, workspace) == "allow"
+    assert proto.evaluate_permission("plan", "approval-required", mcp_other, grants, workspace) == "ask"
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", builtin_read_other, grants, workspace) == "allow"
-    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", mcp_other, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", mcp_other, grants, workspace) == "allow"
+
+
+def test_auto_mode_destructive_only_blacklist(tmp_path):
+    """Auto mode (auto-accept-edits) allows routine work and only intercepts destructive operations."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    grants = proto.RuntimeGrants()
+
+    allowed_cmds = [
+        "pytest -q",
+        "npm test -- --run",
+        "npm run lint && npm run build",
+        "python scripts/build_all.py",
+        'git add . && git commit -m "document rm -rf guard"',
+        'rg -n "rm -rf|DROP TABLE" server/',
+        "git checkout -b feat/policy",
+        "git push origin feat/policy",
+        "git clean -n",
+        "git clean --dry-run -fd",
+        "git restore --staged app.py",
+        "curl -sS https://example.com",
+        "cat a.txt > out.txt",
+        'python -c "print(1 + 2)"',
+    ]
+    for cmd in allowed_cmds:
+        assert proto.is_destructive_command(cmd) is False, f"unexpectedly flagged destructive: {cmd}"
+        req = {"toolCall": {"toolCallId": "ok", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "allow", cmd
+
+    destructive_cmds = [
+        "",
+        "rm -rf dist",
+        "rmdir /s /q build",
+        "del /q foo.py",
+        "Remove-Item -Recurse -Force temp/a",
+        "ri ./cache",
+        "Clear-Content app.log",
+        "shred secret.key",
+        'pwsh -Command "Remove-Item foo.txt"',
+        'bash -c "rm -f bar.txt"',
+        'cmd /c "del foo.txt"',
+        "git status && rm -rf build",
+        "git status; rm -rf /tmp/demo",
+        "git ls-files | xargs rm",
+        "find . -delete",
+        "find . -exec rm {} +",
+        "fd -x rm {} .",
+        'echo $(rm -rf tmp)',
+        'python -c "import shutil; shutil.rmtree(\'x\')"',
+        'node -e "require(\'fs\').rmSync(\'x\', { recursive: true })"',
+        'pwsh -c "[System.IO.File]::Delete(\'a.txt\')"',
+        "git rm app.py",
+        "git reset --hard HEAD~1",
+        "git clean -fdx",
+        "git push --force origin main",
+        "git push -f",
+        "git push origin --delete old-branch",
+        "git push origin :old-branch",
+        "git branch -D feature",
+        "git tag -d v1.0",
+        "git stash drop",
+        "git stash clear",
+        "git checkout -- .",
+        "git restore app.py",
+        "git filter-repo --path secrets.txt",
+        "format C:",
+        "diskpart",
+        "shutdown /s /t 0",
+        r"reg delete HKCU\Software\Foo /f",
+        'sqlite3 app.db "DROP TABLE runs"',
+        'psql -c "TRUNCATE TABLE users"',
+        "docker system prune -f",
+        "docker rm -f web",
+        "kubectl delete pod api",
+    ]
+    for cmd in destructive_cmds:
+        if cmd:
+            assert proto.is_destructive_command(cmd) is True, f"expected destructive: {cmd}"
+        req = {"toolCall": {"toolCallId": "bad", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "ask", cmd
+        assert proto.evaluate_permission("accept-edits", "full-access", req, grants, workspace) == "allow", cmd
+
+    # Non-command tool kinds in Auto vs Turbo
+    move_req = {"toolCall": {"toolCallId": "mv1", "kind": "move", "locations": [{"path": str(workspace / "a.py")}]}}
+    delete_req = {"toolCall": {"toolCallId": "del1", "kind": "delete", "locations": [{"path": str(workspace / "a.py")}]}}
+    mcp_safe = {"toolCall": {"toolCallId": "m_ok", "kind": "other", "title": "search_docs", "_meta": {"is_mcp_tool_call": True}, "rawInput": {}}}
+    mcp_delete = {"toolCall": {"toolCallId": "m_del", "kind": "other", "title": "delete_record", "_meta": {"is_mcp_tool_call": True}, "rawInput": {}}}
+    ask_user_req = {"toolCall": {"toolCallId": "ask1", "kind": "other", "title": "ask_user", "rawInput": {"ToolName": "ask_user"}}}
+
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", move_req, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", delete_req, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "full-access", delete_req, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", mcp_safe, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", mcp_delete, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "full-access", mcp_delete, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", ask_user_req, grants, workspace) == "ask"
+    assert proto.evaluate_permission("accept-edits", "full-access", ask_user_req, grants, workspace) == "ask"

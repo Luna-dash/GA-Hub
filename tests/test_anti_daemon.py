@@ -5657,6 +5657,8 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
     assert replies["edit-1"]["result"] == {"outcome": {"outcome": "selected", "optionId": "always_allow"}}
 
     # Second: two concurrent execute requests (parent + subagent) queue cleanly without overwriting each other!
+    # Switch worker to approval-required so non-destructive test commands (`pytest -q`, `cargo test`) prompt & test rule persistence.
+    w_perm._policy_permission_mode = "approval-required"
     child_cid = "535ad909-1f69-46ab-8c96-0eaf54280a0d"
     sub_dir = agy_profile.workspace_app_data_dir() / "brain" / w_perm.acp_session_id / ".system_generated" / "subagents"
     sub_dir.mkdir(parents=True, exist_ok=True)
@@ -5759,8 +5761,8 @@ def test_phase1_skip_permissions_isolation_concurrent_approvals_and_settings_per
         "toolCall": {
             "toolCallId": f"{child_cid}:call-build",
             "kind": "execute",
-            "title": "cargo build",
-            "rawInput": {"CommandLine": "cargo build"},
+            "title": "rm -rf target",
+            "rawInput": {"CommandLine": "rm -rf target"},
         },
         "options": [
             {"optionId": "allow_once_id", "kind": "allow_once"},
