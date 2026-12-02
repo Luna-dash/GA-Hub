@@ -27,7 +27,7 @@ export function useAntiDaemonStatus() {
     queryFn: ({ signal }) => antiApi.daemonStatus(signal),
     retry: false,
     gcTime: Infinity,
-    refetchInterval: ({ state }) => state.data?.state === 'starting' || state.data?.auth_state === 'checking' ? 1_000 : 10_000,
+    refetchInterval: ({ state }) => state.data?.state === 'starting' || state.data?.auth_state === 'checking' ? 1_000 : 30_000,
     refetchIntervalInBackground: false,
   })
   useEffect(() => {

@@ -2659,7 +2659,7 @@ def test_auto_mode_destructive_only_blacklist(tmp_path):
         "rimraf dist",
         "sdelete -p 1 secret.bin",
         "del-item temp.log",
-        "Remove-Item -Recurse -Force temp/a",
+        "Remove-Item -Recurse -Force build/a",
         "ri ./cache",
         "Clear-Content app.log",
         "shred secret.key",
@@ -2785,3 +2785,41 @@ def test_catastrophic_commands_hard_denied_even_with_session_grants(tmp_path):
     # Native `kind="delete"` tool targeting a catastrophic directory is also hard-denied despite session delete grant.
     del_win = {"toolCall": {"toolCallId": "cat_del", "kind": "delete", "locations": [{"path": r"C:\Windows"}]}}
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_win, grants, workspace) == "deny"
+
+
+def test_auto_mode_allows_workspace_cache_and_temp_dir_cleanup(tmp_path):
+    """Auto mode allows deleting workspace scratch/cache dirs while still prompting on normal project files or traversal."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    grants = proto.RuntimeGrants()
+
+    allowed_cache_cmds = [
+        "rm -rf temp/pt_arch",
+        "rm -rf temp/*",
+        f"Remove-Item -Recurse -Force {workspace / 'temp' / 'pt_arch'}",
+        "Remove-Item -Recurse -Force .pytest_cache",
+        "rm -rf server/__pycache__",
+        "rm -rf webui/node_modules/.cache",
+        f"pytest -q; Remove-Item -Recurse -Force {workspace / 'temp' / 'pt_1'}",
+    ]
+    for cmd in allowed_cache_cmds:
+        req = {"toolCall": {"toolCallId": "c_ok", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "allow", cmd
+
+    # Still ask for non-cache project files, traversal, mixed targets, or wildcards outside cache dirs.
+    blocked_cmds = [
+        "rm -rf temp/../server",
+        "rm -rf temp*",
+        "rm -rf temp/a server/app.py",
+        f"Remove-Item -Recurse -Force {tmp_path / 'outside_temp'}",
+        "Remove-Item -Recurse -Force dist",
+    ]
+    for cmd in blocked_cmds:
+        req = {"toolCall": {"toolCallId": "c_ask", "kind": "execute", "rawInput": {"CommandLine": cmd}}}
+        assert proto.evaluate_permission("accept-edits", "auto-accept-edits", req, grants, workspace) == "ask", cmd
+
+    # Native `kind="delete"` inside workspace temp/ is allowed; normal file still prompts.
+    del_temp = {"toolCall": {"toolCallId": "d_ok", "kind": "delete", "locations": [{"path": str(workspace / "temp" / "foo.txt")}]}}
+    del_src = {"toolCall": {"toolCallId": "d_ask", "kind": "delete", "locations": [{"path": str(workspace / "server" / "main.py")}]}}
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_temp, grants, workspace) == "allow"
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_src, grants, workspace) == "ask"

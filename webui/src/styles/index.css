@@ -1282,12 +1282,16 @@ option {
   animation: ga-session-dot-pulse 1.8s ease-in-out infinite;
 }
 
-/* 窗口最小化或切到后台时暂停所有纯装饰无限动画，避免合成器与 GPU 进程持续唤醒 */
+/* 窗口最小化、切到后台或侧栏不可见时暂停装饰/无限动画，避免合成器与 GPU 进程持续唤醒 */
 html[data-page-hidden="true"] .ga-session-dot-running::after,
 html[data-page-hidden="true"] .ga-account-pill--ultra::after,
 html[data-page-hidden="true"] .cursor-blink::after,
 html[data-page-hidden="true"] .animate-pulse,
-html[data-page-hidden="true"] .animate-spin {
+html[data-page-hidden="true"] .animate-spin,
+html[data-page-hidden="true"] .motion-safe\:animate-spin,
+html[data-page-hidden="true"] .conductor-history-running,
+[data-collapsed="true"] aside .ga-session-dot-running::after,
+[data-collapsed="false"] [aria-label="最近活动会话"] .ga-session-dot-running::after {
   animation-play-state: paused !important;
 }
 

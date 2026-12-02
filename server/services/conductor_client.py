@@ -462,14 +462,20 @@ class GahubProcessManager:
             )
             log.info("gahub_app_spawn cmd=%s",
                      spawn_cmd if isinstance(spawn_cmd, str) else " ".join(spawn_cmd))
-            self._proc = child_job.spawn(
-                spawn_cmd, kind="engine", marker=script, cwd=self.ga_root,
-                stdout=log_file, stderr=subprocess.STDOUT,
-                # Inheriting the sidecar's stdin would hand the engine the
-                # owner pipe whose EOF is the app's shutdown signal.
-                stdin=subprocess.DEVNULL,
-                env=_engine_spawn_env(), **spawn_kwargs, **hidden_process_kwargs(),
-            )
+            try:
+                self._proc = child_job.spawn(
+                    spawn_cmd, kind="engine", marker=script, cwd=self.ga_root,
+                    stdout=log_file, stderr=subprocess.STDOUT,
+                    # Inheriting the sidecar's stdin would hand the engine the
+                    # owner pipe whose EOF is the app's shutdown signal.
+                    stdin=subprocess.DEVNULL,
+                    env=_engine_spawn_env(), **spawn_kwargs, **hidden_process_kwargs(),
+                )
+            finally:
+                try:
+                    log_file.close()
+                except OSError:
+                    pass
             # Attach per-engine nested Job Object and adopt any cmd.exe descendants.
             self._process_group = child_job.create_process_group(self._proc)
             child_job.cage_descendants(getattr(self._proc, "pid", None))

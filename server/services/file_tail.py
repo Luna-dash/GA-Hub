@@ -8,25 +8,41 @@ from pathlib import Path
 from typing import Any
 
 
-def read_tail_lines(path: str | Path, limit: int, *, max_limit: int = 5000) -> list[str]:
-    """Return final text lines without scanning bytes before the requested tail."""
+def read_tail_lines(
+    path: str | Path,
+    limit: int,
+    *,
+    max_limit: int = 5000,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> list[str]:
+    """Return final text lines in O(N) time with a hard byte ceiling."""
     limit = max(1, min(int(limit), max_limit))
+    byte_cap = max(64 * 1024, int(max_bytes))
     try:
         with Path(path).open("rb") as handle:
             end = int(handle.seek(0, os.SEEK_END))
             if end <= 0:
                 return []
             position = end
-            data = b""
+            chunks: list[bytes] = []
+            newline_count = 0
+            bytes_read = 0
             block_size = 64 * 1024
-            while position > 0 and data.count(b"\n") <= limit:
-                start = max(0, position - block_size)
+            while position > 0 and newline_count <= limit and bytes_read < byte_cap:
+                to_read = min(block_size, position, byte_cap - bytes_read)
+                start = position - to_read
                 handle.seek(start)
-                data = handle.read(position - start) + data
+                chunk = handle.read(to_read)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                newline_count += chunk.count(b"\n")
+                bytes_read += len(chunk)
                 position = start
     except (FileNotFoundError, IsADirectoryError):
         return []
 
+    data = b"".join(reversed(chunks))
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return text.splitlines()[-limit:]
 

@@ -97,15 +97,35 @@ async def ws_goalhive(ws: WebSocket):
 
 
 async def _broadcast_updates(ws: WebSocket, service):
-    """Poll and broadcast message updates."""
+    """Event-driven broadcaster: 0 Hz when idle, coalesced at ~100ms while streaming."""
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    unsub = service.subscribe_changes(loop, changed) if hasattr(service, "subscribe_changes") else None
+    last_version = service.version() if hasattr(service, "version") else -1
     last_state = ""
-    while True:
-        await asyncio.sleep(0.2)
-        try:
-            messages = service.get_messages()
-            state = json.dumps(messages, ensure_ascii=False)
-            if state != last_state:
-                last_state = state
+    try:
+        while True:
+            if unsub is not None:
+                await changed.wait()
+                changed.clear()
+                # Coalesce rapid token bursts without burning CPU on idle sockets.
+                await asyncio.sleep(0.1)
+                changed.clear()
+                cur_version = service.version()
+                if cur_version == last_version:
+                    continue
+                last_version = cur_version
+                messages = service.get_messages()
                 await ws.send_json({"type": "update", "messages": messages})
-        except Exception:
-            break
+            else:
+                await asyncio.sleep(0.2)
+                messages = service.get_messages()
+                state = json.dumps(messages, ensure_ascii=False)
+                if state != last_state:
+                    last_state = state
+                    await ws.send_json({"type": "update", "messages": messages})
+    except Exception:
+        return
+    finally:
+        if unsub is not None:
+            unsub()

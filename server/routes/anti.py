@@ -1246,9 +1246,13 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
                 return
             ver = anti_engine._EVENT_BUS.version(key)
             try:
-                cur, eph_cur, chunks, finished = await asyncio.to_thread(
-                    sessions_svc.poll_stream_step, sid, rid, cur, eph_cur
-                )
+                fast_step = sessions_svc.try_poll_stream_step_fast(sid, rid, cur, eph_cur)
+                if fast_step is not None:
+                    cur, eph_cur, chunks, finished = fast_step
+                else:
+                    cur, eph_cur, chunks, finished = await asyncio.to_thread(
+                        sessions_svc.poll_stream_step, sid, rid, cur, eph_cur
+                    )
             except AntiError:
                 return
             if chunks:

@@ -342,8 +342,11 @@
     width: 44%;
     background: linear-gradient(105deg, transparent 0%, rgba(255, 246, 206, 0.52) 50%, transparent 100%);
     transform: translateX(-160%) skewX(-18deg);
-    animation: ga-account-ultra-sheen 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
     pointer-events: none;
+  }
+
+  .ga-account-pill--ultra:hover:not(:disabled)::after {
+    animation: ga-account-ultra-sheen 1.4s cubic-bezier(0.22, 1, 0.36, 1) 1;
   }
 
   .ga-account-pill--pro {

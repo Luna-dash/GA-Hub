@@ -75,6 +75,10 @@ def health_summary(request: Request):
             }],
             "timestamp": int(time.time()),
         }
+    if request.headers.get("x-hub-liveness") == "1":
+        # Fast liveness probe for Nova 5s heartbeat: core_contract is already verified above;
+        # avoid running full panel diagnostics (proxy TCP handshake, Windows Registry, Conductor HTTP).
+        return {"status": "healthy", "services": [], "timestamp": int(time.time())}
     return request.app.state.service_registry.health_summary()
 
 

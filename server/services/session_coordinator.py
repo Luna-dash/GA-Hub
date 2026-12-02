@@ -193,6 +193,45 @@ class SessionCoordinator:
         # instead of installing an orphan. Entries are never removed: dropping
         # one would make an in-flight creation's captured epoch look current.
         self._runtime_epoch: dict[str, int] = {}
+        self._reaper_lock = threading.Lock()
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self._reaper_interval = 60.0
+
+    def start_reaper(self, interval: float = 60.0) -> None:
+        """Start background idle-runtime reaper so IDLE_RUNTIME_TTL is enforced even when no new sessions open."""
+        with self._reaper_lock:
+            if self._shutdown_is_requested():
+                return
+            existing = self._reaper_thread
+            if existing is not None and existing.is_alive():
+                return
+            self._reaper_interval = max(5.0, float(interval))
+            self._reaper_stop.clear()
+            thread = threading.Thread(
+                target=self._reaper_loop,
+                daemon=True,
+                name="ga-runtime-reaper",
+            )
+            self._reaper_thread = thread
+            thread.start()
+
+    def stop_reaper(self, timeout: float = 1.0) -> None:
+        self._reaper_stop.set()
+        with self._reaper_lock:
+            thread = self._reaper_thread
+            self._reaper_thread = None
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=max(0.0, float(timeout)))
+
+    def _reaper_loop(self) -> None:
+        while not self._reaper_stop.wait(self._reaper_interval):
+            if self._shutdown_is_requested():
+                break
+            try:
+                self.reap_idle_runtimes()
+            except Exception:
+                log.debug("ga-runtime-reaper iteration failed", exc_info=True)
 
     @property
     def capacity(self) -> int:
@@ -674,7 +713,6 @@ class SessionCoordinator:
                     sid in protected
                     or sid in self._active_by_session
                     or sid in self._exclusive_controls
-                    or sid in self._watchers
                     or self._side_questions.get(sid, 0) > 0
                 ):
                     continue
@@ -912,6 +950,7 @@ class SessionCoordinator:
             return False
         try:
             self._request_shutdown()
+            self.stop_reaper(timeout=min(0.5, self._remaining(deadline)))
             if not self._wait_for_controls(deadline):
                 return False
 
@@ -1086,8 +1125,10 @@ class SessionCoordinator:
         try:
             # Recovery-capable handles expose completion of the whole run;
             # legacy runtimes have only a single physical stream.
+            done_evt = getattr(handle, "_fanout_done", None)
             while not getattr(handle, "run_finished", handle.finished):
                 notification: RuntimeState | None = None
+                wait_timeout = 5.0
                 with self._lock:
                     active = self._active_by_session.get(session_id)
                     abort_started = self._abort_started.get(run_id)
@@ -1096,15 +1137,24 @@ class SessionCoordinator:
                         and active.run_id == run_id
                         and active.status == STATUS_ABORTING
                         and abort_started is not None
-                        and time.monotonic() - abort_started >= self._abort_timeout
                     ):
-                        failed = replace(active, status=STATUS_ERROR, error="abort_timeout")
-                        self._active_by_session[session_id] = failed
-                        self._states[session_id] = failed
-                        notification = replace(failed)
+                        elapsed = time.monotonic() - abort_started
+                        if elapsed >= self._abort_timeout:
+                            failed = replace(active, status=STATUS_ERROR, error="abort_timeout")
+                            self._active_by_session[session_id] = failed
+                            self._states[session_id] = failed
+                            notification = replace(failed)
+                        else:
+                            wait_timeout = max(0.05, min(wait_timeout, self._abort_timeout - elapsed))
                 if notification is not None:
                     self._emit_state_change(notification)
-                time.sleep(self._poll_interval)
+                if isinstance(done_evt, threading.Event):
+                    # Event-driven wait: wakes immediately on fanout completion instead of 20 Hz busy-polling.
+                    done_evt.wait(timeout=wait_timeout)
+                    if done_evt.is_set() and not getattr(handle, "run_finished", handle.finished):
+                        time.sleep(self._poll_interval)
+                else:
+                    time.sleep(self._poll_interval)
             with self._lock:
                 # A stale watcher must never clear a newer run in the same session.
                 active = self._active_by_session.get(session_id)

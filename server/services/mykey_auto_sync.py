@@ -73,27 +73,38 @@ class MykeyAutoSync:
                 "next_check": next_check.isoformat() if self.state["enabled"] and not self.stopped else None,
             }
 
+    def _sync_job_registration(self) -> None:
+        if not self.stopped and self.state.get("enabled"):
+            # Minute tick catches sleep/resume and app startup after noon when enabled.
+            self.runtime.add_job(
+                self.tick,
+                "interval",
+                minutes=1,
+                id="mykey-auto-sync",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                next_run_time=self.now(),
+            )
+        else:
+            try:
+                self.runtime.remove_job("mykey-auto-sync")
+            except Exception:
+                pass
+
     def configure(self, enabled: bool, mode: str | None = None):
         with self.lock:
             self.state["enabled"] = enabled
             if mode in {"auto", "notify"}:
                 self.state["mode"] = mode
             self._save()
+            self._sync_job_registration()
         return self.status()
 
     def start(self):
-        self.stopped = False
-        # Minute tick also catches sleep/resume and app startup after noon.
-        self.runtime.add_job(
-            self.tick,
-            "interval",
-            minutes=1,
-            id="mykey-auto-sync",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            next_run_time=self.now(),
-        )
+        with self.lock:
+            self.stopped = False
+            self._sync_job_registration()
 
     def tick(self):
         with self.lock:

@@ -556,9 +556,16 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       onApprovalRequestedRef.current?.()
     }
 
+    const buildConnectUrl = () => {
+      if (maxStreamSeq <= 0) return streamUrl
+      const sep = streamUrl.includes('?') ? '&' : '?'
+      return `${streamUrl}${sep}after=${maxStreamSeq}`
+    }
+
     const connect = () => {
       if (disposed) return
-      const next = new EventSource(streamUrl)
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const next = new EventSource(buildConnectUrl())
       source = next
       next.onopen = () => {
         reconnectAttempts = 0
@@ -575,7 +582,9 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         flush()
         setStreamConnected(false)
         next.close()
+        if (source === next) source = null
         if (disposed) return
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
         // Notify parent immediately on first disconnect so terminal runs settle promptly,
         // while scheduling bounded reconnects in case of transient network hiccups while active.
         if (reconnectAttempts === 0) {
@@ -588,10 +597,36 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         }
       }
     }
+
+    const handleVisibilityChange = () => {
+      if (disposed) return
+      if (document.visibilityState === 'hidden') {
+        flush()
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
+        if (source) {
+          source.close()
+          source = null
+        }
+        setStreamConnected(false)
+      } else if (!source) {
+        reconnectAttempts = 0
+        connect()
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+    }
     connect()
 
     return () => {
       disposed = true
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
       if (flushTimer !== null) window.clearTimeout(flushTimer)
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       setStreamConnected(false)
@@ -611,6 +646,13 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   if (data && data.length > 0) {
     lastEventsRef.current = data
   }
+  // Release transient SSE streamEvents once the run completes and settled history has loaded
+  // so completed live turns do not retain duplicate event arrays in JS heap permanently.
+  useEffect(() => {
+    if (!active && data && data.length > 0 && streamEvents.length > 0) {
+      setStreamEvents([])
+    }
+  }, [active, data, streamEvents.length])
   // Keep streamEvents or last settled events visible across active -> terminal queryKey swap
   // so the timeline never flashes "此轮没有步骤记录" while the final HTTP log is loading.
   const effectiveData = data ?? lastEventsRef.current
@@ -682,7 +724,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         {visibleSteps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {visibleSteps.length} 步</span>}
         {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', visibleSteps.length === 0 && 'ml-auto')} />}
       </summary>
-      {(open || startedLive) && <div className="mt-1.5 space-y-2 px-1 py-1">
+      {open && <div className="mt-1.5 space-y-2 px-1 py-1">
         {isError && <p role="alert">过程记录加载失败。<button type="button" className="ga-btn-link ml-2" onClick={() => void refetch()}>重试</button></p>}
         {visibleSteps.length > 0 ? <ol className="space-y-2" aria-label="任务步骤">
           {visibleSteps.map(step => {

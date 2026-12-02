@@ -594,6 +594,63 @@ _WINDOWS_PROGRAM_ROOT_RE = re.compile(
     r"^(?:[A-Za-z]:[\\/]|/(?:mnt/)?[A-Za-z]/)(?:program\s*files(?:\s*\(x86\))?|programdata)(?:[\\/]\*?)?$",
     re.IGNORECASE,
 )
+_SAFE_WORKSPACE_TOP_CACHE_DIRS = frozenset({
+    "temp",
+    ".pytest_cache",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".vitest",
+    ".cache",
+})
+_SAFE_NESTED_CACHE_DIRS = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".vitest",
+})
+
+
+def _is_safe_cache_delete_target(raw_target: str, workspace: Path | None) -> bool:
+    """Return True iff `raw_target` resolves strictly inside a workspace scratch/cache directory."""
+    if workspace is None:
+        return False
+    t = raw_target.strip().strip("\"'")
+    if not t or _is_catastrophic_delete_target(t):
+        return False
+    if any(ch in t for ch in ("$", "%", "`", ";", "|", "&")):
+        return False
+    # Allow trailing `/*` or `\*` inside a cache dir, reject any other wildcards (`temp*`, `a*b`).
+    cleaned = t.replace("\\", "/")
+    if cleaned.endswith("/*"):
+        cleaned = cleaned[:-2]
+    if any(ch in cleaned for ch in ("*", "?", "[", "]")):
+        return False
+    raw_parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not raw_parts or any(p == ".." for p in raw_parts):
+        return False
+    try:
+        ws_resolved = workspace.resolve()
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            candidate = ws_resolved / candidate
+        # Lexical normalization without following symlinks outside workspace.
+        resolved = Path(os.path.normpath(str(candidate)))
+        rel = resolved.relative_to(ws_resolved)
+    except (OSError, ValueError):
+        return False
+    rel_parts = [p.lower() for p in rel.parts]
+    if not rel_parts:
+        return False
+    if rel_parts[0] in _SAFE_WORKSPACE_TOP_CACHE_DIRS:
+        return True
+    if any(p in _SAFE_NESTED_CACHE_DIRS for p in rel_parts):
+        return True
+    for i in range(len(rel_parts) - 1):
+        if rel_parts[i] == "node_modules" and rel_parts[i + 1] == ".cache":
+            return True
+    return False
 
 
 def _norm_bin_name(raw_token: str) -> str:
@@ -836,7 +893,12 @@ def _is_destructive_git(tokens: list[str]) -> bool:
     return False
 
 
-def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
+def _is_destructive_tokens(
+    tokens: list[str],
+    *,
+    depth: int = 0,
+    workspace: Path | None = None,
+) -> bool:
     if not tokens or depth > 4:
         return False
     idx = 0
@@ -868,7 +930,13 @@ def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
     rest = cmd_tokens[1:]
     rest_low = [t.lower() for t in rest]
 
-    if exe in _DESTRUCTIVE_DELETE_BINS or exe in _DESTRUCTIVE_SYSTEM_BINS or exe.startswith("mkfs."):
+    if exe in _DESTRUCTIVE_DELETE_BINS:
+        if workspace is not None:
+            targets = _extract_delete_target_candidates(rest, exe=exe)
+            if targets and all(_is_safe_cache_delete_target(target, workspace) for target in targets):
+                return False
+        return True
+    if exe in _DESTRUCTIVE_SYSTEM_BINS or exe.startswith("mkfs."):
         return True
     if exe == "reg" and rest_low and rest_low[0] == "delete":
         return True
@@ -882,9 +950,26 @@ def _is_destructive_tokens(tokens: list[str], *, depth: int = 0) -> bool:
         for i, arg in enumerate(rest_low):
             if arg in ("-c", "/c", "-command", "-cmd") and i + 1 < len(rest):
                 inner = " ".join(rest[i + 1 :])
-                if _INLINE_DELETE_RE.search(inner) or _DESTRUCTIVE_SQL_RE.search(inner):
+                if _DESTRUCTIVE_SQL_RE.search(inner):
                     return True
-                return is_destructive_command(inner, _depth=depth + 1)
+                if is_destructive_command(inner, _depth=depth + 1, workspace=workspace):
+                    return True
+                if _INLINE_DELETE_RE.search(inner):
+                    # Allow shell wrapper when inner command was a safe workspace cache `Remove-Item`.
+                    inner_segs = _split_command_segments(inner)
+                    if not inner_segs or any(
+                        _is_destructive_tokens(_tokenize_segment(seg), depth=depth + 1, workspace=workspace)
+                        for seg in inner_segs
+                    ):
+                        return True
+                    # Non-Remove-Item inline deletes (e.g. `[IO.File]::Delete`) still prompt.
+                    if any(
+                        tok not in _DESTRUCTIVE_DELETE_BINS
+                        for seg in inner_segs
+                        for tok in [_norm_bin_name(_tokenize_segment(seg)[0])] if _tokenize_segment(seg)
+                    ):
+                        return True
+                return False
         return False
 
     # Inspect xargs target command (`git ls-files | xargs rm -f`)
@@ -1157,7 +1242,12 @@ def is_catastrophic_command(command: str | None, *, _depth: int = 0) -> bool:
     return False
 
 
-def is_destructive_command(command: str | None, *, _depth: int = 0) -> bool:
+def is_destructive_command(
+    command: str | None,
+    *,
+    _depth: int = 0,
+    workspace: Path | None = None,
+) -> bool:
     """Return True if `command` performs deletion, truncation, irreversible Git history loss, or system/DB destruction."""
     if not isinstance(command, str) or not command.strip():
         return False
@@ -1165,16 +1255,12 @@ def is_destructive_command(command: str | None, *, _depth: int = 0) -> bool:
         return True
     if _depth == 0 and is_safe_readonly_command(command):
         return False
-    if _INLINE_DELETE_RE.search(command):
-        # Allow read-only inspection commands above; for executable commands containing direct .NET/script deletes, flag.
-        # Only inspect segments that are not plain commit messages/echoes by checking segment tokens below when possible.
-        pass
     for sub_expr in _extract_subshell_expressions(command):
-        if is_destructive_command(sub_expr, _depth=_depth + 1):
+        if is_destructive_command(sub_expr, _depth=_depth + 1, workspace=workspace):
             return True
     for segment in _split_command_segments(command):
         tokens = _tokenize_segment(segment)
-        if _is_destructive_tokens(tokens, depth=_depth):
+        if _is_destructive_tokens(tokens, depth=_depth, workspace=workspace):
             return True
         # Catch PowerShell `[System.IO.File]::Delete(...)` directly at segment level (outside git commit/echo/rg).
         if tokens:
@@ -1245,14 +1331,22 @@ def evaluate_permission(
         return "ask"
     if effective_perm == "auto-accept-edits":
         # Auto guardrail policy: allow normal edits, moves, commands, and tools automatically;
-        # intercept ONLY destructive operations (deletions, irreversible Git/disk/DB commands).
+        # allow deleting workspace scratch/cache directories (`temp/`, `.pytest_cache/`, `__pycache__/`, etc.);
+        # intercept all other destructive operations.
         if kind == "delete":
+            locs = [
+                loc["path"]
+                for loc in (tool_call.get("locations") or ())
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip()
+            ]
+            if locs and all(_is_safe_cache_delete_target(p, workspace) for p in locs):
+                return "allow"
             return "ask"
         if kind in ("edit", "move"):
             return "allow"
         if kind == "execute":
             cmd = _extract_tool_command(tool_call)
-            if not cmd or is_destructive_command(cmd):
+            if not cmd or is_destructive_command(cmd, workspace=workspace):
                 return "ask"
             return "allow"
         if _is_destructive_tool_call(tool_call):

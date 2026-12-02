@@ -182,3 +182,157 @@ def test_agy_profile_preserves_host_toolchain_caches(tmp_path: Path, monkeypatch
     custom = {**base_env, "CARGO_HOME": "E:\\custom-cargo"}
     env2 = agy_profile.clean_agy_env("default", base_env=custom)
     assert env2["CARGO_HOME"] == "E:\\custom-cargo"
+
+
+def test_agy_standby_subagent_workers_bounded_by_cap_and_ttl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.services.agy_runtime import (
+        MAX_STANDBY_IDLE_WORKERS,
+        STALE_PROTECTION_TTL,
+        STANDBY_SUBAGENT_IDLE_TTL,
+    )
+
+    assert STANDBY_SUBAGENT_IDLE_TTL == 900.0
+    assert MAX_STANDBY_IDLE_WORKERS == 2
+
+    mgr = AgyRuntimeManager(idle_ttl=600.0, max_idle_workers=2, standby_idle_ttl=900.0, max_standby_idle_workers=2)
+    closed: list[str] = []
+
+    class _FakeWorker:
+        def __init__(self, sid: str, last_used: float, state: tuple[bool, bool]) -> None:
+            self.session_id = sid
+            self.profile_id = "default"
+            self.workspace = tmp_path
+            self.active_turn = None
+            self._closed = False
+            self._retired = False
+            self.last_used = last_used
+            self._sub_state = state
+
+        def exit_pending(self) -> bool:
+            return False
+
+        def close(self, force: bool = False) -> None:
+            closed.append(self.session_id)
+
+    monkeypatch.setattr(mgr, "_worker_subagent_state", lambda w: w._sub_state)
+    now = 10_000.0
+    # 3 standby-subagent idle workers -> oldest 1 evicted by MAX_STANDBY_IDLE_WORKERS=2
+    mgr._workers[(str(tmp_path), "default", "sb1")] = _FakeWorker("sb1", now - 300, (True, False))
+    mgr._workers[(str(tmp_path), "default", "sb2")] = _FakeWorker("sb2", now - 200, (True, False))
+    mgr._workers[(str(tmp_path), "default", "sb3")] = _FakeWorker("sb3", now - 100, (True, False))
+    # 1 abandoned busy worker past STALE_PROTECTION_TTL -> reaped by safety ceiling
+    mgr._workers[(str(tmp_path), "default", "stuck")] = _FakeWorker("stuck", now - STALE_PROTECTION_TTL - 10, (True, True))
+
+    reaped = mgr.reap_idle_workers(now=now)
+    assert reaped == 2
+    assert set(closed) == {"sb1", "stuck"}
+    assert {k[2] for k in mgr._workers} == {"sb2", "sb3"}
+
+
+def test_disk_task_activity_tracker_throttles_descendant_scan_with_zero_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.services import agy_protocol
+
+    calls = 0
+    wall = [100.0]
+
+    def fake_discover(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(agy_protocol, "discover_descendant_conversations", fake_discover)
+    tracker = agy_protocol.DiskTaskActivityTracker(
+        tmp_path,
+        "11111111-1111-1111-1111-111111111111",
+        wall_clock=lambda: wall[0],
+    )
+    tracker.poll()
+    wall[0] = 101.0
+    tracker.poll()
+    wall[0] = 104.5
+    tracker.poll()
+    assert calls == 1  # Throttled across 4.5s despite empty descendants!
+    wall[0] = 105.5
+    tracker.poll()
+    assert calls == 2
+
+
+def test_file_tail_read_tail_lines_respects_max_bytes_ceiling(tmp_path: Path) -> None:
+    from server.services.file_tail import read_tail_lines
+
+    log_file = tmp_path / "big.log"
+    # Write ~300 KiB of lines
+    lines = [f"line-{i:05d}-" + ("x" * 100) for i in range(2800)]
+    log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tail = read_tail_lines(log_file, 5000, max_bytes=64 * 1024)
+    assert len(tail) < 700
+    assert tail[-1] == lines[-1]
+
+
+def test_health_liveness_header_skips_heavy_service_panel() -> None:
+    from server.routes.system import health_summary
+
+    panel_calls = 0
+
+    class _FakeRegistry:
+        def health_summary(self):
+            nonlocal panel_calls
+            panel_calls += 1
+            return {"status": "healthy", "services": [{"id": "anti", "status": "healthy", "summary": "ok"}], "timestamp": 1}
+
+    fake_state = SimpleNamespace(
+        setup_mode=False,
+        core_contract=SimpleNamespace(ok=True),
+        service_registry=_FakeRegistry(),
+    )
+    req_fast = SimpleNamespace(app=SimpleNamespace(state=fake_state), headers={"x-hub-liveness": "1"})
+    r_fast = health_summary(req_fast)
+    assert r_fast["status"] == "healthy"
+    assert panel_calls == 0
+
+    req_full = SimpleNamespace(app=SimpleNamespace(state=fake_state), headers={})
+    r_full = health_summary(req_full)
+    assert r_full["status"] == "healthy"
+    assert panel_calls == 1
+
+
+def test_mykey_auto_sync_only_schedules_job_when_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.services.mykey_auto_sync import MykeyAutoSync
+
+    jobs: dict[str, object] = {}
+
+    class _FakeRuntime:
+        def add_job(self, func, trigger, **kwargs):
+            jobs[kwargs["id"]] = func
+
+        def remove_job(self, job_id):
+            jobs.pop(job_id, None)
+
+    sync = MykeyAutoSync(path=tmp_path / "state.json", scheduler_runtime=_FakeRuntime())
+    sync.start()
+    assert "mykey-auto-sync" not in jobs  # Disabled by default -> no 1-min idle job!
+
+    sync.configure(enabled=True)
+    assert "mykey-auto-sync" in jobs
+
+    sync.configure(enabled=False)
+    assert "mykey-auto-sync" not in jobs
+
+
+def test_goalhive_service_event_driven_change_notifications() -> None:
+    from server.services.goalhive_service import GoalHiveService
+
+    async def scenario() -> None:
+        svc = GoalHiveService(agent_factory=lambda: SimpleNamespace(inc_out=False, history=[], run=lambda: None))
+        loop = asyncio.get_running_loop()
+        evt = asyncio.Event()
+        unsub = svc.subscribe_changes(loop, evt)
+        v0 = svc.version()
+        svc.reset()
+        await asyncio.wait_for(evt.wait(), timeout=1.0)
+        assert svc.version() > v0
+        unsub()
+
+    asyncio.run(scenario())

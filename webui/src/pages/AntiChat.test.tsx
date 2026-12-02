@@ -426,6 +426,13 @@ it('reloads the final trace even when the first live request is still pending', 
     expect(loadEvents).toHaveBeenCalledTimes(2)
     expect(liveSignal.aborted).toBe(true)
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    // Collapsed <details> does not mount hidden step DOM until expanded.
+    expect(host.querySelectorAll('ol li')).toHaveLength(0)
+    const liveDetails = host.querySelector('details')!
+    await act(async () => {
+      liveDetails.open = true
+      liveDetails.dispatchEvent(new Event('toggle'))
+    })
     const steps = host.querySelectorAll('ol li')
     expect(steps).toHaveLength(2)
     expect(steps[0].textContent).toContain('读取文件')
@@ -5921,6 +5928,71 @@ it('retains control-plane query caches with gcTime Infinity under default QueryC
     expect(cache.getQueryCache().find({ queryKey: ['anti-daemon-status'] })?.gcTime).toBe(Infinity)
     expect(cache.getQueryCache().find({ queryKey: ['anti-models', 'default'] })?.gcTime).toBe(Infinity)
     expect(host.querySelector('[data-anti-chat-scroll]')?.className).toContain('[contain:layout_style]')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('virtualizes long Agy sessions with pinned active run and collapses older completed progress_messages by default', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = { id: 's-virt', title: 'Virtual Agy', project: 'demo', workspace: 'D:/demo', active_run_id: 'run-29' }
+  const runs = Array.from({ length: 30 }, (_, idx) => ({
+    id: `run-${idx}`,
+    operation: `op-${idx}`,
+    prompt: `Question ${idx}`,
+    status: idx === 29 ? 'running' : 'success',
+    progress_messages: idx === 0 ? ['远古阶段过程一', '远古阶段过程二'] : (idx === 28 ? ['最近阶段过程'] : []),
+    answer: idx === 29 ? null : `Answer ${idx}`,
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+  }))
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-virt/runs') return reply(runs)
+    if (path === '/api/anti/sessions/s-virt/runs/run-29') return reply(runs[29])
+    if (path === '/api/anti/sessions/s-virt/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path.endsWith('/events')) return reply([])
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const list = host.querySelector<HTMLElement>('[data-chat-virtual-list]')
+      expect(list).not.toBeNull()
+      expect(list?.dataset.virtualized).toBe('true')
+      expect(list?.dataset.totalCount).toBe('30')
+      expect(Number(list?.dataset.renderedCount)).toBeLessThan(30)
+    })
+
+    // Active running turn 29 stays pinned even while viewport is at turn 0.
+    expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
+    // Old completed turn 0 collapses its progress_messages into a compact 1-line toggle until clicked.
+    const turn0Progress = host.querySelector('[data-anti-turn="0"] section[data-anti-progress-outputs]')!
+    expect(turn0Progress).not.toBeNull()
+    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBe('true')
+    expect(turn0Progress.querySelector('ul')).toBeNull()
+    const toggleBtn = turn0Progress.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    await act(async () => { toggleBtn.click() })
+    await flush()
+    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBeNull()
+    expect(turn0Progress.textContent).toContain('远古阶段过程一')
   } finally {
     await act(async () => root.unmount())
     cache.clear()

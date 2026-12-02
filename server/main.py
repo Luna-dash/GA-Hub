@@ -455,6 +455,11 @@ def create_app() -> FastAPI:
         log.info("conductor service owned (monitor running)")
 
         try:
+            lifecycle.coordinator.start_reaper()
+        except Exception:
+            log.debug("ga runtime reaper start skipped", exc_info=True)
+
+        try:
             from .services.agy_runtime import runtime as agy_runtime_instance
             services.agy_runtime = agy_runtime_instance
             agy_runtime_instance.start_background_maintenance()

@@ -954,7 +954,7 @@ async def connect_once(
             if health_supported:
                 async with local_http.get(
                     base + '/api/health',
-                    headers={'Origin': base},
+                    headers={'Origin': base, 'X-Hub-Liveness': '1'},
                     timeout=aiohttp.ClientTimeout(total=4),
                 ) as check:
                     if check.status == 200:

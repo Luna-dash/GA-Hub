@@ -124,17 +124,49 @@ function SessionTimeline({ sessionId, runId, current, enabled, active, onShowRep
     if (!enabled) return
     void load()
     const socket = new ChatSocket(`/ws/sessions/${encodeURIComponent(sessionId)}`)
+    let pendingNext: Parameters<typeof applyEvent>[1] | null = null
+    let nextFlushTimer: ReturnType<typeof setTimeout> | null = null
+    let lastNextFlushAt = 0
+    const flushPendingNext = () => {
+      if (nextFlushTimer !== null) {
+        clearTimeout(nextFlushTimer)
+        nextFlushTimer = null
+      }
+      if (!pendingNext) return
+      const evt = pendingNext
+      pendingNext = null
+      lastNextFlushAt = performance.now()
+      setMessages(old => applyEvent(old, evt))
+    }
     socket.onState = setConnection
     socket.onMessage = event => {
       if (event.session_id && event.session_id !== sessionId) return
       if (event.type === 'resync_required' || event.type === 'rewound' || event.type === 'reset') {
+        pendingNext = null
+        if (nextFlushTimer !== null) { clearTimeout(nextFlushTimer); nextFlushTimer = null }
         setMessages([]); setPage(null); archive.current = []; total.current = null; void load(); return
       }
+      if (event.type === 'next') {
+        pendingNext = event
+        const elapsed = performance.now() - lastNextFlushAt
+        if (elapsed >= 100 && nextFlushTimer === null) {
+          flushPendingNext()
+        } else if (nextFlushTimer === null) {
+          nextFlushTimer = setTimeout(flushPendingNext, Math.max(16, 100 - elapsed))
+        }
+        return
+      }
+      flushPendingNext()
       setMessages(old => applyEvent(old, event))
       if (event.type === 'done' || (event.type === 'session_runtime' && event.status === 'idle')) void load()
     }
     socket.open()
-    return () => { controller.current?.abort(); socket.close() }
+    return () => {
+      pendingNext = null
+      if (nextFlushTimer !== null) clearTimeout(nextFlushTimer)
+      controller.current?.abort()
+      socket.close()
+    }
   }, [sessionId, enabled, load])
   const visible = useMemo(() => current ? (runId ? messages.filter(message => message.runId === runId && message.role === 'assistant') : []) : messages, [messages, current, runId])
   const previousRun = useRef(runId)

@@ -51,7 +51,10 @@ let root: Root
 let client: QueryClient
 const panel = () => host.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')!
 const tab = (id: string) => host.querySelector<HTMLButtonElement>(`#settings-tab-${id}`)!
-async function click(id: string) { await act(async () => tab(id).click()) }
+async function click(id: string) {
+  await act(async () => tab(id).click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+}
 async function change(el: HTMLInputElement, value: string) {
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value)

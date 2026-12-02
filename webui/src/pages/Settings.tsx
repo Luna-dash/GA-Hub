@@ -356,40 +356,44 @@ function SettingsInner({
               </div>
             )}
 
-            {!inSetup && <AgyAcpPanel />}
+            {!inSetup && activeTab === 'general' && <AgyAcpPanel />}
           </div>
           {!inSetup && <>
             <div id="settings-panel-display" role="tabpanel" aria-labelledby="settings-tab-display" tabIndex={0} hidden={activeTab !== 'display'} className="space-y-4">
-              <ThemeAppearancePanel />
-              <ChatAppearancePanel />
+              {activeTab === 'display' && <>
+                <ThemeAppearancePanel />
+                <ChatAppearancePanel />
+              </>}
             </div>
             <div id="settings-panel-fonts" role="tabpanel" aria-labelledby="settings-tab-fonts" tabIndex={0} hidden={activeTab !== 'fonts'}>
-              <FontAppearancePanel />
+              {activeTab === 'fonts' && <FontAppearancePanel />}
             </div>
             <div id="settings-panel-navigation" role="tabpanel" aria-labelledby="settings-tab-navigation" tabIndex={0} hidden={activeTab !== 'navigation'}>
-              <NavManagementPanel />
+              {activeTab === 'navigation' && <NavManagementPanel />}
             </div>
             <div id="settings-panel-chat" role="tabpanel" aria-labelledby="settings-tab-chat" tabIndex={0} hidden={activeTab !== 'chat'}>
-              <ChatRetryPanel />
+              {activeTab === 'chat' && <ChatRetryPanel />}
             </div>
             <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" tabIndex={0} hidden={activeTab !== 'remote'}>
-              <NovaSettingsPanel active={!inSetup && activeTab === 'remote'} />
+              {activeTab === 'remote' && <NovaSettingsPanel active={!inSetup && activeTab === 'remote'} />}
             </div>
             <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'} className="space-y-4">
-              <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />
-              <DownloadProxyCard />
+              {activeTab === 'updates' && <>
+                <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />
+                <DownloadProxyCard />
+              </>}
             </div>
             <div id="settings-panel-network" role="tabpanel" aria-labelledby="settings-tab-network" tabIndex={0} hidden={activeTab !== 'network'}>
-              <NetworkProxyPanel />
+              {activeTab === 'network' && <NetworkProxyPanel />}
             </div>
             <div id="settings-panel-storage" role="tabpanel" aria-labelledby="settings-tab-storage" tabIndex={0} hidden={activeTab !== 'storage'}>
-              <StorageSettingsPanel active={!inSetup && activeTab === 'storage'} />
+              {activeTab === 'storage' && <StorageSettingsPanel active={!inSetup && activeTab === 'storage'} />}
             </div>
             <div id="settings-panel-sync" role="tabpanel" aria-labelledby="settings-tab-sync" tabIndex={0} hidden={activeTab !== 'sync'}>
-              <MyKeySyncPanel />
+              {activeTab === 'sync' && <MyKeySyncPanel />}
             </div>
             <div id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications" tabIndex={0} hidden={activeTab !== 'notifications'}>
-              <NotifyPanel />
+              {activeTab === 'notifications' && <NotifyPanel />}
             </div>
           </>}
         </div>

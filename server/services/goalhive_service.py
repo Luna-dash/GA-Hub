@@ -102,6 +102,33 @@ class GoalHiveService:
         self._shutdown_abort_sent = False
         self._closed = False
         self._active_stream_id: str | None = None
+        self._version: int = 0
+        self._listeners: set[tuple[Any, Any]] = set()
+
+    def subscribe_changes(self, loop: Any, event: Any) -> Callable[[], None]:
+        """Register an asyncio `(loop, asyncio.Event)` notified whenever `messages` changes."""
+        entry = (loop, event)
+        with self._lock:
+            self._listeners.add(entry)
+
+        def _unsub() -> None:
+            with self._lock:
+                self._listeners.discard(entry)
+
+        return _unsub
+
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def _notify_changed_locked(self) -> None:
+        self._version += 1
+        listeners = tuple(self._listeners)
+        for loop, evt in listeners:
+            try:
+                loop.call_soon_threadsafe(evt.set)
+            except Exception:
+                pass
 
     def ensure_agent(self) -> GeneraticAgent:
         """Lazy-init the agent and its single owned queue-consumer thread."""
@@ -157,10 +184,14 @@ class GoalHiveService:
 
     def _finish_active_messages(self) -> None:
         with self._lock:
+            changed = self._active_stream_id is not None
             for msg in self.messages:
                 if msg.streaming:
                     msg.streaming = False
+                    changed = True
             self._active_stream_id = None
+            if changed:
+                self._notify_changed_locked()
 
     @staticmethod
     def _join_until(thread: threading.Thread | None, deadline: float) -> None:
@@ -320,6 +351,7 @@ class GoalHiveService:
             self.messages.append(user_msg)
             self.messages.append(assistant_msg)
             self._active_stream_id = stream_id
+            self._notify_changed_locked()
 
         # Build prompt with goal/hive preamble (verbatim slash_cmds semantics)
         label = "集群目标" if mode == "hive" else "用户目标"
@@ -388,6 +420,7 @@ class GoalHiveService:
                                 break
                         if self._active_stream_id == stream_id:
                             self._active_stream_id = None
+                        self._notify_changed_locked()
                     break
 
                 if "next" in item:
@@ -397,6 +430,7 @@ class GoalHiveService:
                             if msg.id == msg_id:
                                 msg.content = content
                                 break
+                        self._notify_changed_locked()
 
                 if "done" in item:
                     content = item["done"]  # final full text
@@ -408,6 +442,7 @@ class GoalHiveService:
                                 break
                         if self._active_stream_id == stream_id:
                             self._active_stream_id = None
+                        self._notify_changed_locked()
                     break
         except Exception as e:
             log.exception("GoalHive drain failed for %s: %s", stream_id, e)
@@ -420,6 +455,7 @@ class GoalHiveService:
                         break
                 if self._active_stream_id == stream_id:
                     self._active_stream_id = None
+                self._notify_changed_locked()
         finally:
             if self._shutdown_requested.is_set():
                 with self._lock:
@@ -429,6 +465,7 @@ class GoalHiveService:
                             break
                     if self._active_stream_id == stream_id:
                         self._active_stream_id = None
+                    self._notify_changed_locked()
             with self._lifecycle_lock:
                 self._drain_threads.discard(threading.current_thread())
                 with self._lock:
@@ -453,11 +490,12 @@ class GoalHiveService:
             return self._active_stream_id is not None
 
     def panel_status(self) -> dict[str, object]:
-        """Return a read-only panel summary without touching agent state."""
-        return {
-            "running": self.is_running(),
-            "message_count": len(self.get_messages()),
-        }
+        """Return a read-only panel summary without copying message history."""
+        with self._lock:
+            return {
+                "running": self._active_stream_id is not None,
+                "message_count": len(self.messages),
+            }
 
     def abort(self) -> None:
         """Abort the current stream."""
@@ -477,6 +515,7 @@ class GoalHiveService:
                 raise RuntimeError("goalhive is running; stop it before resetting")
             self.messages.clear()
             self._active_stream_id = None
+            self._notify_changed_locked()
         if self.agent:
             try:
                 self.agent.history.clear()

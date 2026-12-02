@@ -98,6 +98,9 @@ APPROVAL_TIMEOUT = 900.0
 INIT_TIMEOUT = 120.0
 IDLE_SESSION_TTL = 600.0
 MAX_IDLE_WORKERS = 2
+STANDBY_SUBAGENT_IDLE_TTL = 900.0
+MAX_STANDBY_IDLE_WORKERS = 2
+STALE_PROTECTION_TTL = 7200.0
 CANCEL_GRACE_TIMEOUT = 2.0
 CANCEL_SUBAGENT_GRACE_TIMEOUT = 8.0
 INACTIVITY_SLICE = 60.0
@@ -520,6 +523,9 @@ class AntiDaemonStatus:
     supports_steering: bool | None = None
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def _log_path() -> Path:
     return _paths.ADMIN_DATA / "logs" / "agy-acp.log"
 
@@ -527,18 +533,37 @@ def _log_path() -> Path:
 def _append_log(line: str) -> None:
     try:
         path = _log_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
-            backup = path.with_suffix(".log.1")
-            try:
-                path.replace(backup)
-            except OSError:
-                pass
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with path.open("a", encoding="utf-8", errors="replace") as fp:
-            fp.write(f"[{stamp}] {line}\n")
+        with _LOG_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
+                backup = path.with_suffix(".log.1")
+                try:
+                    path.replace(backup)
+                except OSError:
+                    pass
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with path.open("a", encoding="utf-8", errors="replace") as fp:
+                fp.write(f"[{stamp}] {line}\n")
     except OSError:
         pass
+
+
+def _drain_stderr_pipe(stream: Any, session_id: str) -> None:
+    """Drain child ACP stderr via pipe into rotating log so Windows never locks agy-acp.log."""
+    if stream is None:
+        return
+    try:
+        for raw_line in stream:
+            text = raw_line.rstrip("\r\n") if isinstance(raw_line, str) else ""
+            if text:
+                _append_log(f"[stderr:{session_id[:8]}] {text[:1000]}")
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 _PendingPermission = PendingApproval
@@ -1413,14 +1438,6 @@ class AgySessionWorker:
                     f"skip_permissions={self.skip_permissions} cwd={self.workspace}"
                 )
 
-                log_fp = None
-                try:
-                    log_path = _log_path()
-                    log_path.parent.mkdir(parents=True, exist_ok=True)
-                    log_fp = log_path.open("ab")
-                except OSError:
-                    log_fp = None
-
                 try:
                     proc = child_job.spawn(
                         cmd,
@@ -1430,7 +1447,7 @@ class AgySessionWorker:
                         env=env,
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
-                        stderr=log_fp if log_fp is not None else subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
                         encoding="utf-8",
                         errors="replace",
                         bufsize=1,
@@ -1445,15 +1462,17 @@ class AgySessionWorker:
                         agy_profile.retire_runtime_temp_dir(self.temp_dir)
                         self.temp_dir = None
                     raise AgyProfileError(503, f"无法启动 agy acp 进程: {exc}") from exc
-                finally:
-                    if log_fp is not None:
-                        try:
-                            log_fp.close()
-                        except OSError:
-                            pass
 
                 self._closed = False
                 self._disconnected_event.clear()
+                stderr_stream = getattr(proc, "stderr", None)
+                if stderr_stream is not None:
+                    threading.Thread(
+                        target=_drain_stderr_pipe,
+                        args=(stderr_stream, self.session_id),
+                        daemon=True,
+                        name=f"agy-stderr-{self.session_id[:8]}",
+                    ).start()
                 self._reader_thread = threading.Thread(target=self._read_loop, args=(self.proc,), daemon=True)
                 self._reader_thread.start()
 
@@ -2112,7 +2131,7 @@ class AgySessionWorker:
                     extra_awakened_subagents=extra_awake,
                     killed_subagents=d_state.killed_subagents,
                     stop_before_step=d_state.subagent_stop_step,
-                    force=True,
+                    force=bool(d_state.progressed),
                 )
                 return summary if summary.has_live else None
 
@@ -3690,6 +3709,8 @@ class AgyRuntimeManager:
         *,
         idle_ttl: float = IDLE_SESSION_TTL,
         max_idle_workers: int = MAX_IDLE_WORKERS,
+        standby_idle_ttl: float = STANDBY_SUBAGENT_IDLE_TTL,
+        max_standby_idle_workers: int = MAX_STANDBY_IDLE_WORKERS,
         reaper_interval: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -3722,6 +3743,8 @@ class AgyRuntimeManager:
         self._code_login: CodeLoginFlow | None = None
         self._idle_ttl = max(0.0, float(idle_ttl))
         self._max_idle_workers = max(0, int(max_idle_workers))
+        self._standby_idle_ttl = max(0.0, float(standby_idle_ttl))
+        self._max_standby_idle_workers = max(0, int(max_standby_idle_workers))
         self._reaper_interval = (
             float(reaper_interval)
             if reaper_interval is not None
@@ -4086,28 +4109,37 @@ class AgyRuntimeManager:
         if len(candidates) <= self._max_idle_workers:
             return 0
         # Perform disk subagent inspection OUTSIDE self._lock.
-        disk_has_live: dict[tuple[str, str, str], bool] = {}
+        disk_states: dict[tuple[str, str, str], tuple[bool, bool]] = {}
         for key, worker in candidates:
             try:
-                has_live, has_busy = self._worker_subagent_state(worker)
-                disk_has_live[key] = bool(has_live or has_busy)
+                disk_states[key] = self._worker_subagent_state(worker)
             except Exception:
-                disk_has_live[key] = False
+                disk_states[key] = (False, False)
         with self._lock:
-            idle: list[tuple[float, tuple[str, str, str]]] = []
+            plain_idle: list[tuple[float, tuple[str, str, str]]] = []
+            standby_idle: list[tuple[float, tuple[str, str, str]]] = []
             for key, worker in candidates:
                 if self._workers.get(key) is not worker or getattr(worker, "_closed", False):
                     continue
                 if self._worker_protection_reason(worker, refresh_disk=False) is not None:
                     continue
-                if disk_has_live.get(key, False):
+                has_live, has_busy = disk_states.get(key, (False, False))
+                if has_busy:
                     continue
-                idle.append((worker.last_used, key))
-            if len(idle) <= self._max_idle_workers:
+                if has_live:
+                    standby_idle.append((worker.last_used, key))
+                else:
+                    plain_idle.append((worker.last_used, key))
+            evict_keys: list[tuple[str, str, str]] = []
+            if len(plain_idle) > self._max_idle_workers:
+                plain_idle.sort(key=lambda item: item[0])
+                evict_keys.extend(key for _, key in plain_idle[: len(plain_idle) - self._max_idle_workers])
+            if len(standby_idle) > self._max_standby_idle_workers:
+                standby_idle.sort(key=lambda item: item[0])
+                evict_keys.extend(key for _, key in standby_idle[: len(standby_idle) - self._max_standby_idle_workers])
+            if not evict_keys:
                 return 0
-            idle.sort(key=lambda item: item[0])
-            overflow = len(idle) - self._max_idle_workers
-            evicted = self._detach_workers_locked([key for _, key in idle[:overflow]])
+            evicted = self._detach_workers_locked(evict_keys)
         if evicted:
             self._close_detached(evicted)
         return len(evicted)
@@ -4148,6 +4180,7 @@ class AgyRuntimeManager:
                     seen_stale.add(key)
 
             remaining_idle: list[tuple[float, tuple[str, str, str]]] = []
+            remaining_standby: list[tuple[float, tuple[str, str, str]]] = []
             for key, worker in candidates:
                 if key in seen_stale or self._workers.get(key) is not worker:
                     continue
@@ -4155,9 +4188,13 @@ class AgyRuntimeManager:
                     continue
                 has_live_sub, has_busy_sub = disk_states.get(key, (False, False))
                 if has_busy_sub:
+                    # Hard ceiling so an abandoned/crashed RUNNING subagent cannot pin an agy.exe forever.
+                    if STALE_PROTECTION_TTL > 0 and (current - worker.last_used) >= STALE_PROTECTION_TTL:
+                        stale_keys.append(key)
+                        seen_stale.add(key)
                     continue
                 effective_ttl = (
-                    max(self._idle_ttl * 6.0, self._idle_ttl)
+                    max(self._standby_idle_ttl, self._idle_ttl)
                     if (self._idle_ttl > 0 and has_live_sub)
                     else self._idle_ttl
                 )
@@ -4165,12 +4202,18 @@ class AgyRuntimeManager:
                 if (not has_live_sub and config_stale) or (effective_ttl > 0 and (current - worker.last_used) >= effective_ttl):
                     stale_keys.append(key)
                     seen_stale.add(key)
-                elif not has_live_sub:
+                elif has_live_sub:
+                    remaining_standby.append((worker.last_used, key))
+                else:
                     remaining_idle.append((worker.last_used, key))
             if len(remaining_idle) > self._max_idle_workers:
                 remaining_idle.sort(key=lambda item: item[0])
                 overflow = len(remaining_idle) - self._max_idle_workers
                 stale_keys.extend(key for _, key in remaining_idle[:overflow] if key not in seen_stale)
+            if len(remaining_standby) > self._max_standby_idle_workers:
+                remaining_standby.sort(key=lambda item: item[0])
+                overflow = len(remaining_standby) - self._max_standby_idle_workers
+                stale_keys.extend(key for _, key in remaining_standby[:overflow] if key not in seen_stale)
             stale = self._detach_workers_locked(stale_keys)
         self._close_detached(stale)
         if stale:
@@ -4459,12 +4502,13 @@ class AgyRuntimeManager:
         return _log_path()
 
     def tail_logs(self, lines: int = 80) -> tuple[list[str], str]:
+        from .file_tail import read_tail_lines
+
         path = _log_path()
         try:
             if not path.is_file():
                 return [], str(path)
-            content = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            return content[-max(1, min(lines, 500)) :], str(path)
+            return read_tail_lines(path, lines, max_limit=500), str(path)
         except OSError:
             return [], str(path)
 

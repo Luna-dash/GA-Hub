@@ -277,7 +277,8 @@ describe('Settings sync domain panel', () => {
       await settle()
     })
 
-    await act(async () => { (host.querySelector('#settings-tab-sync') as HTMLButtonElement).click(); await settle() })
+    await act(async () => { (host.querySelector('#settings-tab-sync') as HTMLButtonElement).click() })
+    await settle()
     const syncPanel = host.querySelector('#settings-panel-sync')!
     expect(syncPanel.querySelector('input[aria-label="下载专属代理"]')).toBeNull()
     expect(syncPanel.textContent).not.toContain('已内置')
@@ -333,7 +334,8 @@ describe('Settings sync domain panel', () => {
     expect(urlInput.value).toBe('https://sync.imported.example')
 
     // Download proxy card remains available in Updates tab
-    await act(async () => { (host.querySelector('#settings-tab-updates') as HTMLButtonElement).click(); await settle() })
+    await act(async () => { (host.querySelector('#settings-tab-updates') as HTMLButtonElement).click() })
+    await settle()
     const updatesPanel = host.querySelector('#settings-panel-updates')!
     expect(updatesPanel.querySelector('input[aria-label="下载专属代理"]')).toBeTruthy()
   })

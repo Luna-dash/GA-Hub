@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 from stat import S_ISREG
+import threading
 
 from .. import _paths
 
@@ -39,19 +40,37 @@ def _reply_title_segment(text: str) -> str:
 
 
 class FileTransfer:
+    _schema_lock = threading.Lock()
+    _initialized_dbs: dict[Path, int] = {}
+
     def __init__(self, db: Path | None = None):
         self.db = db or _paths.ADMIN_DATA / "file_transfer.sqlite3"
 
     def connect(self):
         self.db.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.db)
+        resolved = self.db.resolve()
+        db = sqlite3.connect(self.db, timeout=5.0)
         db.row_factory = sqlite3.Row
-        # Do not migrate the old automatic entries into the curated list.
-        db.execute("""CREATE TABLE IF NOT EXISTS manual_files (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, path_key TEXT NOT NULL UNIQUE,
-            path TEXT NOT NULL, name TEXT NOT NULL, engine TEXT NOT NULL,
-            session_id TEXT NOT NULL, project TEXT
-        )""")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
+        try:
+            ctime_ns = int(self.db.stat().st_ctime_ns) if self.db.exists() else 0
+        except OSError:
+            ctime_ns = 0
+        if self._initialized_dbs.get(resolved) != ctime_ns:
+            with self._schema_lock:
+                if self._initialized_dbs.get(resolved) != ctime_ns:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    # Do not migrate the old automatic entries into the curated list.
+                    db.execute("""CREATE TABLE IF NOT EXISTS manual_files (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, path_key TEXT NOT NULL UNIQUE,
+                        path TEXT NOT NULL, name TEXT NOT NULL, engine TEXT NOT NULL,
+                        session_id TEXT NOT NULL, project TEXT
+                    )""")
+                    try:
+                        self._initialized_dbs[resolved] = int(self.db.stat().st_ctime_ns)
+                    except OSError:
+                        self._initialized_dbs[resolved] = ctime_ns
         return db
 
     def add(self, path: str, engine: str, sid: str, project: str | None) -> None:

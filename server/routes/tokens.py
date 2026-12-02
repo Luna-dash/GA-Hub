@@ -226,8 +226,27 @@ def _parse_iso_timestamp(raw: Any) -> tuple[int, str] | None:
     return int(dt.timestamp()), dt.date().isoformat()
 
 
+def _agy_ledger_signature(conn: sqlite3.Connection, tables: set[str]) -> tuple[int, int, int, int, int, int]:
+    """O(1) row/rowid fingerprint of ledger + session titles, immune to `run_events` WAL churn."""
+    l_cnt, l_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM usage_ledger").fetchone()
+    if "usage_ledger_models" in tables:
+        m_cnt, m_max = conn.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM usage_ledger_models").fetchone()
+    else:
+        m_cnt, m_max = 0, 0
+    if "sessions" in tables:
+        s_cnt, s_tlen = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(title, ''))), 0) FROM sessions"
+        ).fetchone()
+    else:
+        s_cnt, s_tlen = 0, 0
+    return (int(l_cnt), int(l_max), int(m_cnt), int(m_max), int(s_cnt), int(s_tlen))
+
+
+_AGY_LEDGER_SIG_CACHE: tuple[str, tuple[int, int, int, int, int, int], dict[str, Any]] | None = None
+
+
 def _aggregate_agy_ledger(db_path: Path | None = None) -> dict[str, Any]:
-    global _AGY_LEDGER_CACHE
+    global _AGY_LEDGER_CACHE, _AGY_LEDGER_SIG_CACHE
     target = db_path if db_path is not None else _agy_ledger_db_path()
     empty = {"available": False, "days": {}, "all_time": _normalise_totals({}), "sessions": {}}
     if not target.is_file():
@@ -252,6 +271,18 @@ def _aggregate_agy_ledger(db_path: Path | None = None) -> dict[str, Any]:
             }
             if "usage_ledger" not in tables:
                 return empty
+            ledger_sig = _agy_ledger_signature(conn, tables)
+            target_str = str(target)
+            with _AGY_LEDGER_CACHE_LOCK:
+                if (
+                    _AGY_LEDGER_SIG_CACHE is not None
+                    and _AGY_LEDGER_SIG_CACHE[0] == target_str
+                    and _AGY_LEDGER_SIG_CACHE[1] == ledger_sig
+                ):
+                    cached_usage = _AGY_LEDGER_SIG_CACHE[2]
+                    if cache_key is not None:
+                        _AGY_LEDGER_CACHE = (cache_key, cached_usage)
+                    return cached_usage
             cols = {
                 str(row[1])
                 for row in conn.execute("PRAGMA table_info(usage_ledger)")
@@ -365,9 +396,10 @@ def _aggregate_agy_ledger(db_path: Path | None = None) -> dict[str, Any]:
             }
 
     usage = {"available": True, "days": days, "all_time": all_time, "sessions": sessions}
-    if cache_key is not None:
-        with _AGY_LEDGER_CACHE_LOCK:
+    with _AGY_LEDGER_CACHE_LOCK:
+        if cache_key is not None:
             _AGY_LEDGER_CACHE = (cache_key, usage)
+        _AGY_LEDGER_SIG_CACHE = (target_str, ledger_sig, usage)
     return usage
 
 

@@ -167,7 +167,7 @@ async def post_chat(body: ConductorChatIn) -> ConductorChatMessage:
 async def list_subagents() -> ConductorSubagentListResp:
     """Return the subagent pool snapshot the UI renders."""
     service = svc()
-    return service.get_subagent_envelope()
+    return await asyncio.to_thread(service.get_subagent_envelope)
 
 
 @router.get("/api/conductor/operations/{operation_id}")
@@ -180,7 +180,7 @@ async def list_workflows(
     last: int = Query(default=20, ge=1, le=100),
 ) -> ConductorWorkflowListResp:
     """Return the workflow tracker snapshot for the UI board."""
-    return {"items": svc().get_workflow_snapshot(limit=last)}
+    return {"items": await asyncio.to_thread(svc().get_workflow_snapshot, limit=last)}
 
 
 @router.get("/api/conductor/activity")
@@ -195,14 +195,16 @@ async def get_activity(
     reopened from history showed nothing. This is the read that makes the
     timeline durable; ``before_ms`` pages backwards for scroll-up.
     """
-    return svc().get_activity(request_id, limit=limit, before_ms=before_ms)
+    return await asyncio.to_thread(
+        svc().get_activity, request_id, limit=limit, before_ms=before_ms
+    )
 
 
 @router.delete("/api/conductor/workflow/{request_id}")
 async def delete_workflow(request_id: str) -> dict:
     """Remove a terminal workflow from the board (tombstoned, irreversible)."""
     try:
-        svc().forget_workflow(request_id)
+        await asyncio.to_thread(svc().forget_workflow, request_id)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "request_id": request_id}

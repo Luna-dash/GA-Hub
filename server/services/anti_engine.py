@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import inspect
 import json
 import logging
@@ -194,6 +195,9 @@ class AntiSessions:
     _live_run_sids: dict[tuple[Path, str], str] = {}
     _cancel_requested: set[tuple[Path, str]] = set()
     _live_events: dict[tuple[Path, str], list[dict[str, Any]]] = {}
+    _live_event_seqs: dict[tuple[Path, str], list[int]] = {}
+    _live_events_evicted_before: dict[tuple[Path, str], int] = {}
+    _LIVE_EVENTS_TAIL_LIMIT = 512
     _extra_staging_dirs: dict[tuple[Path, str], list[Path]] = {}
     _steering_queued_ids: set[tuple[Path, str]] = set()
     _terminal_states: dict[tuple[Path, str], dict[str, Any]] = {}
@@ -839,7 +843,8 @@ class AntiSessions:
         max_bytes = 256 * 1024
         try:
             st = resolved_target.stat()
-            raw = resolved_target.read_bytes()
+            with resolved_target.open("rb") as handle:
+                raw = handle.read(max_bytes + 1)
         except OSError as exc:
             raise AntiError(404, f"无法读取产物文件: {exc}") from exc
         truncated = len(raw) > max_bytes
@@ -1201,7 +1206,8 @@ class AntiSessions:
         item = dict(row)
         raw_cursor = item.pop("recovery_cursor_json", None)
         raw_artifacts = item.pop("artifacts_json", None)
-        raw_attachments = item.get("attachments_json")
+        item.pop("references_json", None)
+        raw_attachments = item.pop("attachments_json", None)
         if raw_attachments:
             try:
                 parsed = json.loads(raw_attachments)
@@ -1210,7 +1216,7 @@ class AntiSessions:
                 item["attachments"] = []
         else:
             item["attachments"] = []
-        raw_usage = item.get("usage_json")
+        raw_usage = item.pop("usage_json", None)
         if raw_usage:
             try:
                 parsed_usage = json.loads(raw_usage)
@@ -1225,7 +1231,7 @@ class AntiSessions:
                     item["usage"] = None
             except ValueError:
                 item["usage"] = None
-        raw_progress = item.get("progress_messages_json")
+        raw_progress = item.pop("progress_messages_json", None)
         if raw_progress:
             try:
                 parsed_progress = json.loads(raw_progress)
@@ -1389,6 +1395,8 @@ class AntiSessions:
         last_flush_at = _PERF_COUNTER()
         with self._local_lock:
             self._live_events[key] = []
+            self._live_event_seqs[key] = []
+            self._live_events_evicted_before[key] = 0
             self._live_run_sids[key] = sid
 
         def _flush_pending_locked() -> None:
@@ -1407,6 +1415,16 @@ class AntiSessions:
                     )
                 pending_rows.clear()
                 last_flush_at = _PERF_COUNTER()
+                # Bound live in-memory tail once persisted to SQLite; late readers with older cursors fall back to SQLite.
+                with self._local_lock:
+                    live_buf = self._live_events.get(key)
+                    live_seqs = self._live_event_seqs.get(key)
+                    if live_buf is not None and live_seqs is not None and len(live_buf) > self._LIVE_EVENTS_TAIL_LIMIT:
+                        drop = len(live_buf) - self._LIVE_EVENTS_TAIL_LIMIT
+                        del live_buf[:drop]
+                        del live_seqs[:drop]
+                        if live_seqs:
+                            self._live_events_evicted_before[key] = live_seqs[0]
             except (OSError, sqlite3.Error):
                 # Keep pending rows for the next flush retry so transient SQLite lock errors do not
                 # silently drop stream events; bound growth only as an OOM safeguard.
@@ -1449,8 +1467,10 @@ class AntiSessions:
                                         ctx[2].add(matched_name)
                     with self._local_lock:
                         live_buf = self._live_events.get(key)
-                        if live_buf is not None:
+                        live_seqs = self._live_event_seqs.get(key)
+                        if live_buf is not None and live_seqs is not None:
                             live_buf.append(evt)
+                            live_seqs.append(int(evt["seq"]))
                     if etype == "steps.update":
                         steps_list = agy_protocol.normalize_task_steps(evt.get("steps"))
                         focus_val = evt.get("focus")
@@ -1979,6 +1999,8 @@ class AntiSessions:
                 self._live_run_sids.pop(key, None)
                 self._cancel_requested.discard(key)
                 self._live_events.pop(key, None)
+                self._live_event_seqs.pop(key, None)
+                self._live_events_evicted_before.pop(key, None)
                 self._active_run_artifacts_ctx.pop(key, None)
                 extra_dirs = self._extra_staging_dirs.pop(key, [])
             for directory in extra_dirs:
@@ -2432,8 +2454,8 @@ class AntiSessions:
                         decoded["prompt"] != prompt
                         or (decoded["model"] or DEFAULT_MODEL) != model
                         or (decoded["effort"] or DEFAULT_EFFORT) != effort
-                        or (decoded.get("references_json") or "[]") != refs_json
-                        or (decoded.get("attachments_json") or "[]") != attachments_json
+                        or (existing["references_json"] or "[]") != refs_json
+                        or (existing["attachments_json"] or "[]") != attachments_json
                         or (decoded.get("mode") or "accept-edits") != mode
                         or (decoded.get("permission_mode") or default_permission_mode(mode, None)) != resolved_permission
                     ):
@@ -2937,11 +2959,16 @@ class AntiSessions:
         key = (self._db_key, rid)
         with self._local_lock:
             live_buf = self._live_events.get(key)
+            live_seqs = self._live_event_seqs.get(key)
+            evicted_before = self._live_events_evicted_before.get(key, 0)
             owner_sid = self._live_run_sids.get(key)
             if live_buf is not None:
                 if owner_sid is not None and owner_sid != sid:
                     raise AntiError(404, "Anti run not found")
-                if owner_sid == sid:
+                if owner_sid == sid and (evicted_before <= 1 or after >= evicted_before - 1):
+                    if live_seqs is not None and len(live_seqs) == len(live_buf):
+                        idx = bisect_right(live_seqs, after)
+                        return list(live_buf[idx:])
                     return [evt for evt in live_buf if int(evt.get("seq", 0)) > after]
         self.run(sid, rid)
         with self.connect() as db:
@@ -2958,6 +2985,36 @@ class AntiSessions:
             except ValueError:
                 continue
         return out
+
+    def try_poll_stream_step_fast(
+        self, sid: str, rid: str, cursor: int = 0, eph_cursor: int = 0,
+    ) -> tuple[int, int, list[str], bool] | None:
+        """Fast O(log N + K) in-memory SSE step for active local runs without touching SQLite or threadpools."""
+        key = (self._db_key, rid)
+        with self._local_lock:
+            if key not in self._local_runs:
+                return None
+            live_buf = self._live_events.get(key)
+            live_seqs = self._live_event_seqs.get(key)
+            evicted_before = self._live_events_evicted_before.get(key, 0)
+            owner_sid = self._live_run_sids.get(key)
+            if live_buf is None or owner_sid != sid:
+                return None
+            if evicted_before > 1 and cursor < evicted_before - 1:
+                return None
+            if live_seqs is not None and len(live_seqs) == len(live_buf):
+                idx = bisect_right(live_seqs, cursor)
+                batch = list(live_buf[idx:])
+            else:
+                batch = [evt for evt in live_buf if int(evt.get("seq", 0)) > cursor]
+        chunks: list[str] = []
+        for evt in batch:
+            cursor = max(cursor, int(evt["seq"]))
+            chunks.append(self._sse(evt))
+        eph_cursor, ephemerals = _EVENT_BUS.ephemeral_after(key, eph_cursor)
+        for eph in ephemerals:
+            chunks.append(self._sse(eph))
+        return cursor, eph_cursor, chunks, False
 
     @staticmethod
     def _sse(event: dict) -> str:
@@ -3219,11 +3276,15 @@ class AntiSessions:
         deadline = time.monotonic() + (5.0 if force else 3.0)
         sent = False
         while True:
-            current = self.run(sid, rid)
-            if current["status"] in TERMINAL:
-                with self._local_lock:
-                    self._cancel_requested.discard(key)
-                return current
+            ver = _EVENT_BUS.version(key)
+            with self._local_lock:
+                still_local = key in self._local_runs
+            if not still_local or not sent:
+                current = self.run(sid, rid)
+                if current["status"] in TERMINAL:
+                    with self._local_lock:
+                        self._cancel_requested.discard(key)
+                    return current
             if not sent:
                 if force:
                     try:
@@ -3240,14 +3301,15 @@ class AntiSessions:
                             return self.run(sid, rid)
                 else:
                     sent = self.runtime.cancel_turn(self._db_key, rid)
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 if force:
                     self._close_session_runtime(sid, force=True)
                     self._force_finalize_cancelled(rid)
                     return self.run(sid, rid)
                 # A live worker still owns the turn until it commits the result.
                 return self.refresh(sid, rid)
-            time.sleep(0.05)
+            _EVENT_BUS.wait(key, timeout=min(0.25, remaining), after_version=ver)
 
     @staticmethod
     def _decode_queued_prompt(row: sqlite3.Row) -> dict:

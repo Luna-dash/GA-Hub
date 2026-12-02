@@ -5083,7 +5083,7 @@ class DiskTaskActivityTracker:
             )
             cur_sigs["root/transcript.jsonl"] = cur_root_sig
 
-        if not self._descendants or (now_wall - self._last_descendant_scan) >= 5.0:
+        if self._last_descendant_scan <= 0.0 or (now_wall - self._last_descendant_scan) >= 5.0:
             self._descendants = discover_descendant_conversations(
                 self.app_data_dir,
                 self.session_id,
