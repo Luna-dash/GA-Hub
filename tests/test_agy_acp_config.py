@@ -191,7 +191,9 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
             assert cfg["effective_auto_compact_override"] == expected
             assert cfg["auto_compact_env_override"] is False
             assert cfg["compact_idle_minutes"] == 30
+            assert cfg["compact_cold_minutes"] == 45
             assert cfg["compact_idle_model"] is None
+            assert cfg["compact_idle_min_tokens"] == "256K"
 
         # 2. Invalid formats (including percentages) are rejected with HTTP 400 cleanly via route & service
         req = _make_request(headers={"X-GA-Hub-Action": "manage-anti-gateway"})
@@ -205,14 +207,16 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
         with mock.patch.object(daemon, "invalidate_runtime_config") as no_recycle_mock:
             res_idle = anti.update_acp_config(
                 anti.AgyAcpConfigUpdateReq(
-                    compact_idle_minutes=45,
+                    compact_idle_minutes=20,
+                    compact_cold_minutes=60,
                     compact_idle_model="gemini-3.8-flash",
                     compact_idle_auto=True,
                     compact_idle_min_tokens="200k",
                 ),
                 req,
             )
-            assert res_idle["compact_idle_minutes"] == 45
+            assert res_idle["compact_idle_minutes"] == 20
+            assert res_idle["compact_cold_minutes"] == 60
             assert res_idle["compact_idle_model"] == "gemini-3.8-flash"
             assert res_idle["compact_idle_auto"] is True
             assert res_idle["compact_idle_min_tokens"] == "200K"
@@ -223,9 +227,10 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
                 anti.AgyAcpConfigUpdateReq(compact_idle_model=""),
                 req,
             )
-            assert res_clear_model["compact_idle_minutes"] == 45
+            assert res_clear_model["compact_idle_minutes"] == 20
+            assert res_clear_model["compact_cold_minutes"] == 60
             assert res_clear_model["compact_idle_model"] is None
-            assert res_clear_model["compact_idle_auto"] is False
+            assert res_clear_model["compact_idle_auto"] is True
             no_recycle_mock.assert_not_called()
 
         for bad_min in ("80%", "0", "-50K", "invalid"):
@@ -601,10 +606,28 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
     try:
         agy_profile.save_agy_acp_config(
             compact_idle_minutes=30,
+            compact_cold_minutes=45,
             compact_idle_model="gemini-4-hydrogen",
             compact_idle_auto=True,
             compact_idle_min_tokens="150K",
         )
+
+        # 0. Idle 35m (>= 30m cache timeout, < 45m cold timeout) -> skips cold auto pre-compact
+        mid_iso = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+        with svc.connect() as db, db:
+            db.execute(
+                """INSERT INTO sessions (id, project, workspace, title, conversation, updated_at, model, effort, mode, permission_mode, context_used, context_size)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("s-mid-idle", "demo", str(workspace), "Title", "conv-mid", mid_iso, "gemini-4-neon-high", "high", "accept-edits", "auto-accept-edits", 200_000, 1_048_576),
+            )
+            db.execute(
+                """INSERT INTO runs (id, session_id, operation, prompt, status, model, effort, started_at, finished_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("prev-s-mid-idle", "s-mid-idle", "op-prev-mid", "work", "success", "gemini-4-neon-high", "high", mid_iso, mid_iso),
+            )
+        run_mid = svc.submit("s-mid-idle", "op-mid-1", "未满冷启动超时直接发", "gemini-4-neon-high", "high")
+        assert run_mid["operation"] == "op-mid-1"
+        assert run_mid["prompt"] == "未满冷启动超时直接发"
 
         # 1. Cold + heavy (>=150K) + strictly cheaper compact model -> auto pre-compact & atomic queue
         _seed_session("s-cold-heavy", context_used=200_000)
@@ -692,5 +715,12 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
         assert len(launched) == launched_before_cancel + 1
         assert launched[-1]["prompt_text"] == "取消压缩后需保留原提问"
         assert launched[-1]["model"] == "gemini-4-neon-high"
+        # 7. Cold auto pre-compact also works when compact_idle_model is None (uses current model)
+        agy_profile.save_agy_acp_config(compact_idle_model="", compact_idle_auto=True, compact_idle_min_tokens="150K")
+        _seed_session("s-cold-no-model", context_used=200_000)
+        run_nomodel = svc.submit("s-cold-no-model", "op-nomodel", "用原模型冷启动压缩", "gemini-4-neon-high", "high")
+        assert run_nomodel["operation"] == "auto_compact_op-nomodel"
+        assert run_nomodel["prompt"] == "/compact"
+        assert run_nomodel["model"] == "gemini-4-neon-high"
     finally:
         agy_profile._paths.reset_config_cache()

@@ -199,7 +199,6 @@ export function UpdateSettingsPanel({ active = true }: { active?: boolean } = {}
         <h2 className="text-sm font-semibold text-ink">桌面程序更新</h2>
         <span className="text-[11px] text-ink-faint">便携绿色版 · 支持 GitHub 正式版与本地 ZIP</span>
       </div>
-      <p className="text-sm text-ink">准备更新包后点击一键重启切换；若新版本启动健康检查未通过，将自动回退至旧版本。</p>
 
       <div className="ga-paper-subcard space-y-2.5 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -244,7 +243,6 @@ export function UpdateSettingsPanel({ active = true }: { active?: boolean } = {}
               </p>
             </>
           )}
-          {downloading && <p className="text-xs text-ink-muted">后台下载中，可切换其他页面。</p>}
           {downloading && task.updated_at && Date.now() / 1000 - task.updated_at > 15 && (
             <p className="text-xs text-ink-muted">暂未收到新进度，正在等待网络或校验响应，请勿重复下载。</p>
           )}
@@ -295,13 +293,10 @@ export function UpdateSettingsPanel({ active = true }: { active?: boolean } = {}
             <span>我已核实安装包来源可信</span>
           </label>
           {prepared && (
-            <div className="space-y-1.5">
-              <p className="text-xs text-ink-muted">已有候选更新，取消后即可导入另一个 ZIP，不会重启应用。</p>
-              <button type="button" className="ga-btn" disabled={locked} onClick={() => void act(true)}>
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>取消旧候选并更换本地包</span>
-              </button>
-            </div>
+            <button type="button" className="ga-btn" disabled={locked} onClick={() => void act(true)}>
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>取消旧候选并更换本地包</span>
+            </button>
           )}
           <button
             type="button"
@@ -324,19 +319,16 @@ export function UpdateSettingsPanel({ active = true }: { active?: boolean } = {}
       )}
 
       {status?.plan?.state === 'prepared' && (
-        <>
-          <p className="text-sm text-ink">更新包已通过 SHA-256 校验，点击下方按钮将立即关闭当前窗口并切换至新版本。</p>
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="ga-btn-primary" disabled={locked} onClick={() => void applyNow()}>
-              <Power className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>立即重启并更新</span>
-            </button>
-            <button type="button" className="ga-btn" disabled={locked} onClick={() => void act(true)}>
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>取消候选更新</span>
-            </button>
-          </div>
-        </>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="ga-btn-primary" disabled={locked} onClick={() => void applyNow()}>
+            <Power className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>立即重启并更新</span>
+          </button>
+          <button type="button" className="ga-btn" disabled={locked} onClick={() => void act(true)}>
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>取消候选更新</span>
+          </button>
+        </div>
       )}
 
       {status?.plan?.state === 'failed' && status.plan.switch_started === false && status.plan.id && (

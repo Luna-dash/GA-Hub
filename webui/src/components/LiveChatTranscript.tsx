@@ -557,7 +557,6 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
                         }}
                         onBlur={() => setHoveredSchedule(null)}
                         className={`${scheduleClockButtonClass} block aspect-square w-full text-accent transition-[background-color,transform] hover:scale-[1.03]`}
-                        title="点击取消定时发送"
                         aria-label={`${countdown}后发送；悬停查看消息；点击取消`}
                       >
                         <ScheduleClockFace pending />
@@ -608,6 +607,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             {hoveredSchedule.task.images.length > 0 && (
               <div className="mt-2 text-xs text-ink-muted">附件 {hoveredSchedule.task.images.length} 个</div>
             )}
+            <div className="mt-2 text-[11px] text-ink-faint">点击图标可取消定时发送</div>
           </div>
         )}
       </div>

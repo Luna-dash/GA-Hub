@@ -114,9 +114,10 @@ class AgyAcpConfigResp(BaseModel):
     effective_auto_compact_override: str | None = None
     auto_compact_env_override: bool = False
     compact_idle_minutes: int = 30
+    compact_cold_minutes: int = 45
     compact_idle_model: str | None = None
     compact_idle_auto: bool = False
-    compact_idle_min_tokens: str = "150K"
+    compact_idle_min_tokens: str = "256K"
 
 
 class AgyAcpDiscoverReq(BaseModel):
@@ -132,6 +133,7 @@ class AgyAcpConfigUpdateReq(BaseModel):
     agy_path: str | None = Field(default=None, max_length=4096)
     auto_compact_override: str | None = Field(default=None, max_length=64)
     compact_idle_minutes: int | None = Field(default=None, ge=1, le=1440)
+    compact_cold_minutes: int | None = Field(default=None, ge=1, le=1440)
     compact_idle_model: str | None = Field(default=None, max_length=128)
     compact_idle_auto: bool | None = None
     compact_idle_min_tokens: str | None = Field(default=None, max_length=64)
@@ -702,6 +704,8 @@ def update_acp_config(body: AgyAcpConfigUpdateReq, request: Request):
             kwargs["auto_compact_override"] = body.auto_compact_override or ""
         if "compact_idle_minutes" in fields:
             kwargs["compact_idle_minutes"] = body.compact_idle_minutes
+        if "compact_cold_minutes" in fields:
+            kwargs["compact_cold_minutes"] = body.compact_cold_minutes
         if "compact_idle_model" in fields:
             kwargs["compact_idle_model"] = body.compact_idle_model or ""
         if "compact_idle_auto" in fields:

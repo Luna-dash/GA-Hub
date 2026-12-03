@@ -3693,6 +3693,11 @@ export interface components {
              * @default 30
              */
             compact_idle_minutes: number;
+            /**
+             * Compact Cold Minutes
+             * @default 45
+             */
+            compact_cold_minutes: number;
             /** Compact Idle Model */
             compact_idle_model?: string | null;
             /**
@@ -3702,7 +3707,7 @@ export interface components {
             compact_idle_auto: boolean;
             /**
              * Compact Idle Min Tokens
-             * @default 150K
+             * @default 256K
              */
             compact_idle_min_tokens: string;
         };
@@ -3714,6 +3719,8 @@ export interface components {
             auto_compact_override?: string | null;
             /** Compact Idle Minutes */
             compact_idle_minutes?: number | null;
+            /** Compact Cold Minutes */
+            compact_cold_minutes?: number | null;
             /** Compact Idle Model */
             compact_idle_model?: string | null;
             /** Compact Idle Auto */

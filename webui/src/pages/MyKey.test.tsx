@@ -122,7 +122,7 @@ describe('MyKey upload button visibility', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
     const toggle = host.querySelector<HTMLInputElement>('[aria-label="启用每日自动同步"]')!
     expect(toggle.checked).toBe(true)
-    expect(host.textContent).toContain('每天 12:00 自动检查并同步云端配置')
+    expect(host.textContent).toContain('云端自动同步')
     expect(host.textContent).toContain('云端与本地一致，无需下载')
     await act(async () => { toggle.click(); await new Promise((resolve) => setTimeout(resolve, 20)) })
     expect(apiMock.setMyKeyAutoSync).toHaveBeenCalledWith(false)

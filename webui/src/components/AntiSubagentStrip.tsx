@@ -176,9 +176,7 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
 
   const orderedItems = orderSubagentTree(items)
   const silentLabel = extractSilentLabel(liveWait?.detail)
-  const pillTitle = liveWait?.detail
-    ? `${liveWait.detail}（点击${open ? '收起' : '展开'}详情）`
-    : `${headline}（点击${open ? '收起' : '展开'}详情）`
+  const pillTitle = liveWait?.detail || headline
 
   return (
     <div

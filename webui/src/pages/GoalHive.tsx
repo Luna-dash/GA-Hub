@@ -27,8 +27,6 @@ interface ModeConfig {
   subtitle: string
   command: '/goal' | '/hive'
   placeholder: string
-  helper: string
-  chips: string[]
 }
 
 const modeConfigs: Record<GoalMode, ModeConfig> = {
@@ -37,16 +35,12 @@ const modeConfigs: Record<GoalMode, ModeConfig> = {
     subtitle: '单 Agent 长程自驱，按目标与终止条件持续推进。',
     command: '/goal',
     placeholder: '例如：持续优化 Gyra 的前端体验，预算 2 小时，完成后给出变更摘要与验证结果',
-    helper: '适合单线深挖、迭代优化、代码整理、调研总结等目标明确的长程任务。',
-    chips: ['一句话目标', 'condition 约束', '时间 / token 预算'],
   },
   hive: {
     title: 'Goal Hive',
     subtitle: '多 worker 协作版 Goal，由 Master 拆分、调度和验收。',
     command: '/hive',
     placeholder: '例如：并行审查 Gyra 的路由、状态管理和构建链路，3 个 worker，终止条件是输出可执行修复清单',
-    helper: '适合大范围审计、多模块并行探索、需要 Master/Worker 协同推进的复杂目标。',
-    chips: ['集群目标', 'worker 配额', '终止条件'],
   },
 }
 
@@ -287,18 +281,7 @@ export default function GoalHive() {
                 <span className="text-[11px] font-medium text-accent">{config.title}</span>
               </div>
 
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-ink leading-snug">{config.subtitle}</h2>
-                <p className="text-xs text-ink-muted leading-5">{config.helper}</p>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {config.chips.map((chip) => (
-                  <span key={chip} className="rounded-full bg-bg-soft/85 px-2.5 py-0.5 text-[11px] text-ink-muted">
-                    {chip}
-                  </span>
-                ))}
-              </div>
+              <h2 className="text-sm font-semibold text-ink leading-snug">{config.subtitle}</h2>
 
               <hr className="ga-hairline" />
 
@@ -356,33 +339,31 @@ export default function GoalHive() {
             </div>
 
             <div className="shrink-0 bg-bg-soft/45 px-4 py-3 flex items-center justify-between gap-3 border-t border-line/40">
-              <p
-                className={clsx(
-                  'min-w-0 text-xs truncate',
-                  !streaming && conn === 'open' && effectiveLlmIndex === null ? 'text-status-warning' : 'text-ink-muted',
-                )}
-                title={
-                  streaming
-                    ? '当前任务输出中，完成后可启动下一项。'
+              {(streaming || conn !== 'open' || effectiveLlmIndex === null) ? (
+                <p
+                  className={clsx(
+                    'min-w-0 text-xs truncate',
+                    !streaming && conn === 'open' && effectiveLlmIndex === null ? 'text-status-warning' : 'text-ink-muted',
+                  )}
+                  title={
+                    streaming
+                      ? '当前任务输出中，完成后可启动下一项。'
+                      : conn === 'connecting'
+                        ? '正在连接实时通道，完成后即可启动。'
+                        : conn === 'closed'
+                          ? '实时通道已断开，正在等待重连。'
+                          : '请先在 LLM 管理中配置可用模型。'
+                  }
+                >
+                  {streaming
+                    ? '任务输出中，完成后可继续发起'
                     : conn === 'connecting'
-                      ? '正在连接实时通道，完成后即可启动。'
+                      ? '正在连接实时通道…'
                       : conn === 'closed'
-                        ? '实时通道已断开，正在等待重连。'
-                        : effectiveLlmIndex === null
-                          ? '请先在 LLM 管理中配置可用模型。'
-                          : '输出保留在本页面日志区，不混入普通聊天。'
-                }
-              >
-                {streaming
-                  ? '任务输出中，完成后可继续发起'
-                  : conn === 'connecting'
-                    ? '正在连接实时通道…'
-                    : conn === 'closed'
-                      ? '实时通道已断开，正在等待重连…'
-                      : effectiveLlmIndex === null
-                        ? '请先在 LLM 管理中配置可用模型'
-                        : '独立工作台输出，不混入普通聊天'}
-              </p>
+                        ? '实时通道已断开，正在等待重连…'
+                        : '请先在 LLM 管理中配置可用模型'}
+                </p>
+              ) : <span />}
               <button
                 type="submit"
                 disabled={!canSubmit}

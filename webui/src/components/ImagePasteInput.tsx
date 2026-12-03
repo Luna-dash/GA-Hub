@@ -973,10 +973,7 @@ function BtwDialog({ sessionId, onClose }: { sessionId: string; onClose: () => v
       }}
       className="absolute bottom-full right-2 mb-2 w-[min(520px,calc(100vw-2rem))] rounded-2xl border border-status-warning-line bg-status-warning-soft backdrop-blur-sm shadow-2xl shadow-black/40 overflow-hidden">
       <div className="flex items-center justify-between border-b border-status-warning-line px-3 py-2 bg-status-warning-soft">
-        <div>
-          <div className="text-sm font-medium text-status-warning">BTW 旁路提问</div>
-          <div className="text-[11px] text-status-warning-strong">不打断主任务，答案只显示在这个小窗里</div>
-        </div>
+        <div className="text-sm font-medium text-status-warning">BTW 旁路提问</div>
         <CloseIconButton
           label="关闭 BTW"
           variant="ghost"
@@ -987,11 +984,6 @@ function BtwDialog({ sessionId, onClose }: { sessionId: string; onClose: () => v
       </div>
 
       <div className="max-h-80 overflow-y-auto p-3 space-y-3 text-sm">
-        {turns.length === 0 && (
-          <div className="text-xs text-ink-muted leading-relaxed">
-            可以问：当前做到哪一步？为什么要这样做？有没有风险？
-          </div>
-        )}
         {turns.map((t) => (
           <div key={t.id} className="space-y-2">
             <div className="ml-auto max-w-[85%] rounded-xl bg-status-warning-soft border border-status-warning-line px-3 py-2 text-status-warning whitespace-pre-wrap break-words">

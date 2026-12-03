@@ -185,13 +185,9 @@ export function AntiApprovalDock({
         </div>
       )}
 
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-b-xl border-t border-line/45 bg-bg-soft/55 px-3.5 py-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 rounded-b-xl border-t border-line/45 bg-bg-soft/55 px-3.5 py-2">
         {isQuestion ? (
-          <>
-            <span className="text-[11px] text-ink-muted">
-              或直接在下方输入框输入自定义回答
-            </span>
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
               <button
                 type="button"
                 className="ga-btn-sm"
@@ -214,7 +210,6 @@ export function AntiApprovalDock({
                 </button>
               ))}
             </div>
-          </>
         ) : (
           <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
             <button

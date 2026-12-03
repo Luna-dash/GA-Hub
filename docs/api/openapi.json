@@ -9203,6 +9203,11 @@
             "title": "Compact Idle Minutes",
             "default": 30
           },
+          "compact_cold_minutes": {
+            "type": "integer",
+            "title": "Compact Cold Minutes",
+            "default": 45
+          },
           "compact_idle_model": {
             "anyOf": [
               {
@@ -9222,7 +9227,7 @@
           "compact_idle_min_tokens": {
             "type": "string",
             "title": "Compact Idle Min Tokens",
-            "default": "150K"
+            "default": "256K"
           }
         },
         "type": "object",
@@ -9266,6 +9271,19 @@
               }
             ],
             "title": "Compact Idle Minutes"
+          },
+          "compact_cold_minutes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1440.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Cold Minutes"
           },
           "compact_idle_model": {
             "anyOf": [

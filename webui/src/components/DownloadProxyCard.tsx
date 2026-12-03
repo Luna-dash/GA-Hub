@@ -58,9 +58,6 @@ export function DownloadProxyCard() {
               </span>
             )}
           </div>
-          <div className="text-xs text-ink-faint mt-1">
-            仅用于 GitHub 程序更新下载（MyKey 同步走自有服务直连，不使用此代理）。已保存的认证信息不会显示；更换认证代理时，请重新输入完整地址。
-          </div>
         </div>
       </div>
 

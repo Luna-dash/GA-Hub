@@ -100,7 +100,6 @@ export function NovaSettingsPanel({ active = true }: { active?: boolean } = {}) 
   return <section className="ga-paper-card p-4 space-y-4" aria-label="Nova 远程连接">
     <header>
       <h2 className="text-sm font-semibold text-ink">远程连接 <span className="ml-1 text-xs font-normal text-ink-faint">Nova</span></h2>
-      <p className="mt-1 text-xs leading-relaxed text-ink-muted">关联账号后，即可通过 Nova 远程访问这台电脑。</p>
     </header>
     {!status ? (
       statusError ? (
@@ -157,7 +156,6 @@ export function NovaSettingsPanel({ active = true }: { active?: boolean } = {}) 
             {revoking ? <Unlink className="h-3.5 w-3.5" aria-hidden="true" /> : <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
             <span>{busy ? '处理中…' : revoking ? '确认撤销关联' : register ? '注册并关联本机' : '登录并关联本机'}</span>
           </button>
-          <p className="text-xs text-ink-faint">密码仅用于本次验证，不作保存。</p>
         </div>
       </form>}
       {actionError && <p role="alert" className="break-words text-sm text-status-warning">{actionError}</p>}

@@ -5,7 +5,7 @@ import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, RefreshCw, Settings2, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, HelpCircle, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Snowflake, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
@@ -280,27 +280,36 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
 
 const AGY_BUILTIN_CONTEXT_SIZE = 512_000
 const DEFAULT_COMPACT_IDLE_MINUTES = 30
-const DEFAULT_COMPACT_IDLE_MIN_TOKENS = '150K'
+const DEFAULT_COMPACT_COLD_MINUTES = 45
+const DEFAULT_COMPACT_WINDOW_K = 256
+const DEFAULT_COMPACT_IDLE_MIN_TOKENS = '256K'
 
-function parseAutoCompactThresholdTokens(
-  raw: string | null | undefined,
-  physicalSize: number,
-): number {
-  const fallback = AGY_BUILTIN_CONTEXT_SIZE
-  if (!raw || typeof raw !== 'string') return fallback
+function parsePositiveTokensOrNull(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null
   const text = raw.trim()
-  if (!text) return fallback
+  if (!text) return null
   if (/^\d+$/.test(text)) {
     const val = Number.parseInt(text, 10)
-    return Number.isFinite(val) && val > 0 ? val : fallback
+    return Number.isFinite(val) && val > 0 ? val : null
   }
   const unitMatch = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(text)
   if (unitMatch) {
     const num = Number.parseFloat(unitMatch[1])
     const factor = unitMatch[2].toLowerCase() === 'm' ? 1_000_000 : 1_000
     const val = Math.round(num * factor)
-    return Number.isFinite(val) && val > 0 ? val : fallback
+    return Number.isFinite(val) && val > 0 ? val : null
   }
+  return null
+}
+
+function parseAutoCompactThresholdTokens(
+  raw: string | null | undefined,
+  physicalSize: number,
+): number {
+  const fallback = AGY_BUILTIN_CONTEXT_SIZE
+  const absVal = parsePositiveTokensOrNull(raw)
+  if (absVal !== null) return absVal
+  const text = (raw || '').trim()
   const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(text)
   if (pctMatch && physicalSize > 0) {
     const pct = Number.parseFloat(pctMatch[1])
@@ -322,10 +331,17 @@ function normalizeAntiContextWindow(
   }
 }
 
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
-  return String(tokens)
+function formatKTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0K'
+  if (tokens < 1000) return `${(tokens / 1000).toFixed(1)}K`
+  return `${Math.round(tokens / 1000)}K`
+}
+
+function parsePositiveIntInput(raw: string): number | null {
+  const t = raw.trim()
+  if (!/^[1-9]\d*$/.test(t)) return null
+  const n = Number.parseInt(t, 10)
+  return Number.isSafeInteger(n) && n >= 1 ? n : null
 }
 
 const EMPTY_ATTACHMENTS: PasteAttachment[] = []
@@ -887,7 +903,6 @@ export default function AntiChat() {
         create.mutate({ projectName: selectedProject.name, preferences: inheritedPreferences })
       }}>
         <h2 id="anti-create-session-title" className="text-base font-semibold text-ink">新建会话</h2>
-        <p className="text-sm text-ink-muted">为这次 Agy 会话选择项目。创建后，会话会归入该项目。</p>
         <ProjectSelect standalone aria-label="项目目录" placeholder="选择项目目录" value={project ?? ''} onChange={setProject}
           options={available.map(item => ({ key: item.name, name: item.display_name ?? item.name }))} />
         {selectedProject && <p className="break-all text-xs text-ink-muted">{selectedProject.path}</p>}
@@ -1024,7 +1039,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
 
   return (
     <article
-      className={clsx('space-y-2', !isRunActive && !subagentPill && '[content-visibility:auto] [contain-intrinsic-size:auto_220px]')}
+      className="space-y-2"
       data-anti-turn={runIndex}
       data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}
     >
@@ -2263,15 +2278,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
   const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
-  const [compactMinutesInput, setCompactMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactCacheMinutesInput, setCompactCacheMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactColdMinutesInput, setCompactColdMinutesInput] = useState(String(DEFAULT_COMPACT_COLD_MINUTES))
   const [compactModelInput, setCompactModelInput] = useState('')
-  const [compactAutoInput, setCompactAutoInput] = useState(false)
-  const [compactMinTokensInput, setCompactMinTokensInput] = useState(DEFAULT_COMPACT_IDLE_MIN_TOKENS)
+  const [compactColdWindowInput, setCompactColdWindowInput] = useState(String(DEFAULT_COMPACT_WINDOW_K))
   useEffect(() => {
     setLiveContext(null)
   }, [sid, activeRunId])
   const effectiveAutoCompactOverride = acpConfigQuery.data?.effective_auto_compact_override ?? null
   const compactIdleMinutes = acpConfigQuery.data?.compact_idle_minutes ?? DEFAULT_COMPACT_IDLE_MINUTES
+  const compactColdMinutes = acpConfigQuery.data?.compact_cold_minutes ?? DEFAULT_COMPACT_COLD_MINUTES
   const savedCompactIdleModel = acpConfigQuery.data?.compact_idle_model ?? ''
   const compactIdleAuto = Boolean(acpConfigQuery.data?.compact_idle_auto)
   const compactIdleMinTokens = acpConfigQuery.data?.compact_idle_min_tokens || DEFAULT_COMPACT_IDLE_MIN_TOKENS
@@ -2299,11 +2315,6 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return latest
   }, [history.data, session.updated_at])
-  const rawContextSize = useMemo<number | null>(() => {
-    if (liveContext && liveContext.size > 0) return liveContext.size
-    if (typeof session.context_size === 'number' && session.context_size > 0) return session.context_size
-    return null
-  }, [liveContext, session.context_size])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
     if (liveContext && liveContext.size > 0) {
       return normalizeAntiContextWindow(liveContext, effectiveAutoCompactOverride)
@@ -2316,23 +2327,27 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return null
   }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
+  const toggleColdAutoCompact = useMutation({
+    mutationFn: (enabled: boolean) => antiApi.saveAcpConfig({ compact_idle_auto: enabled }),
+    onSuccess: (saved) => {
+      cache.setQueryData(queryKeys.anti.acpConfig, saved)
+      toast.success(saved.compact_idle_auto ? '已开启冷启动自动压缩' : '已关闭冷启动自动压缩')
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '切换冷启动自动压缩失败'))
+    },
+  })
   const saveCompactSettings = useMutation({
     mutationFn: (payload: {
       compact_idle_minutes: number
+      compact_cold_minutes: number
       compact_idle_model: string
-      compact_idle_auto: boolean
       compact_idle_min_tokens: string
     }) => antiApi.saveAcpConfig(payload),
     onSuccess: (saved) => {
       cache.setQueryData(queryKeys.anti.acpConfig, saved)
       setCompactSettingsOpen(false)
-      toast.success(
-        saved.compact_idle_model && saved.compact_idle_auto
-          ? `已开启自动预压缩（静默 ≥${saved.compact_idle_minutes} 分钟且 ≥${saved.compact_idle_min_tokens}）`
-          : saved.compact_idle_model
-            ? `已保存超时压缩设置（静默 ≥${saved.compact_idle_minutes} 分钟手动切换模型）`
-            : '已保存压缩设置（沿用当前模型）',
-      )
+      toast.success('已保存压缩设置')
     },
     onError: (error) => {
       toast.error(extractErrorMessage(error, '保存压缩设置失败'))
@@ -3372,17 +3387,17 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         const radius = 10
         const circumference = 2 * Math.PI * radius
         const strokeOffset = circumference * (1 - ratio)
-        const contextSummary = `上下文 ${pct}% · ${formatCompactTokens(contextWindow.used)} / ${formatCompactTokens(contextWindow.size)}`
+        const contextSummary = `上下文 ${pct}% · ${formatKTokens(contextWindow.used)} / ${formatKTokens(contextWindow.size)}`
+        const maxColdWindowK = Math.max(1, Math.floor(contextWindow.size / 1000))
         return (
           <div ref={contextAnchorRef} className="group/ctx relative shrink-0">
             <button
               ref={contextTriggerRef}
               type="button"
               data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
-              aria-label={`上下文窗口使用率 ${pct}%`}
+              aria-label={`上下文占用 ${pct}%`}
               aria-haspopup="dialog"
               aria-expanded={contextOpen}
-              title={`${contextSummary}（${contextWindow.used.toLocaleString()} / ${contextWindow.size.toLocaleString()} tokens）`}
               onClick={() => {
                 setPolicyOpen(false)
                 setContextOpen(v => !v)
@@ -3443,156 +3458,80 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               </div>
             )}
             {contextOpen && (() => {
-              const idleMinutes = sessionLastActivityMs !== null
-                ? Math.max(0, (Date.now() - sessionLastActivityMs) / 60_000)
-                : 0
-              const willUseIdleModel = Boolean(
-                configuredIdleCompactFamily && sessionLastActivityMs !== null && idleMinutes >= compactIdleMinutes,
-              )
-              const autoMinThresholdTokens = parseAutoCompactThresholdTokens(
-                compactIdleMinTokens,
-                rawContextSize ?? contextWindow.size,
-              )
-              const willAutoPreCompact = Boolean(
-                willUseIdleModel && compactIdleAuto && contextWindow.used >= autoMinThresholdTokens,
-              )
+              const cacheMinutesVal = parsePositiveIntInput(compactCacheMinutesInput)
+              const coldMinutesVal = parsePositiveIntInput(compactColdMinutesInput)
+              const coldWindowKVal = parsePositiveIntInput(compactColdWindowInput)
+              const cacheMinutesInvalid = cacheMinutesVal === null || cacheMinutesVal > 1440
+              const coldMinutesInvalid = coldMinutesVal === null || coldMinutesVal > 1440
+              const coldWindowInvalid = coldWindowKVal === null || coldWindowKVal > maxColdWindowK
+              const timeoutDiffTooltip = '缓存超时：手动点「压缩上下文」超此时长切换无缓压缩模型；冷启动超时：提问前静默超此时长且达冷启动窗口时自动先压缩'
+              const coldWindowTooltip = `提问触发冷启动自动压缩的最小上下文占用（上限 ${maxColdWindowK}K）`
+
               return (
                 <div
                   ref={contextMenuRef}
                   role="dialog"
-                  aria-label="上下文窗口详情"
+                  aria-label="上下文占用详情"
                   style={{ zIndex: Z_LAYERS.contextMenu }}
-                  className={clsx(
-                    'ga-paper-popover absolute right-0 bottom-full mb-2 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink',
-                    compactSettingsOpen ? 'w-72' : 'w-64',
-                  )}
+                  className="ga-paper-popover absolute right-0 bottom-full mb-2 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold">上下文窗口</span>
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={clsx(
-                          'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
-                          isDanger
-                            ? 'bg-status-danger-soft text-status-danger'
-                            : isWarn
-                              ? 'bg-status-warning-soft text-status-warning'
-                              : 'bg-bg-soft text-ink-muted',
-                        )}
-                      >
-                        {pct}%
-                      </span>
-                      <button
-                        type="button"
-                        data-anti-compact-settings-btn
-                        aria-label="压缩设置"
-                        aria-expanded={compactSettingsOpen}
-                        title="超时压缩设置"
-                        onClick={() => {
-                          setCompactSettingsOpen(open => {
-                            const next = !open
-                            if (next) {
-                              setCompactMinutesInput(String(compactIdleMinutes))
-                              setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
-                              setCompactAutoInput(Boolean(compactIdleAuto && configuredIdleCompactFamily))
-                              setCompactMinTokensInput(compactIdleMinTokens)
-                            }
-                            return next
-                          })
-                        }}
-                        className={clsx(
-                          'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors',
-                          compactSettingsOpen || configuredIdleCompactFamily
-                            ? 'border-accent/40 bg-accent/10 text-accent'
-                            : 'border-transparent text-ink-muted hover:bg-bg-soft hover:text-ink',
-                        )}
-                      >
-                        <Settings2 size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                  <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
-                    <div
-                      className={clsx(
-                        'h-full rounded-full transition-all duration-300',
-                        isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
-                      )}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                  <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
-                    {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
-                  </p>
-                  {rawContextSize !== null && rawContextSize > contextWindow.size && (
-                    <p className="mt-0.5 text-[10px] text-ink-faint tabular-nums">
-                      模型窗口 {formatCompactTokens(rawContextSize)}（当前按阈值 {formatCompactTokens(contextWindow.size)} 计算）
-                    </p>
-                  )}
                   {compactSettingsOpen ? (
                     <form
                       data-anti-compact-settings-panel
-                      className="mt-2.5 space-y-2 border-t border-line/60 pt-2.5"
+                      className="space-y-2"
                       onSubmit={(e) => {
                         e.preventDefault()
-                        const parsed = Number.parseInt(compactMinutesInput.trim(), 10)
-                        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
-                          toast.error('静默时间须为 1–1440 之间的整数（分钟）')
+                        if (cacheMinutesInvalid) {
+                          toast.error('缓存超时须为 1–1440 的正整数（分）')
+                          return
+                        }
+                        if (coldMinutesInvalid) {
+                          toast.error('冷启动超时须为 1–1440 的正整数（分）')
+                          return
+                        }
+                        if (coldWindowInvalid) {
+                          toast.error(`冷启动窗口须为 1–${maxColdWindowK} 的正整数（K）`)
                           return
                         }
                         if (compactModelInput && !legalCompactFamilies.some(item => item.key === compactModelInput)) {
-                          toast.error('请从合法模型列表中选择超时压缩模型')
-                          return
-                        }
-                        const trimmedMinTokens = compactMinTokensInput.trim() || DEFAULT_COMPACT_IDLE_MIN_TOKENS
-                        if (!/^(?:\d+|\d+(?:\.\d+)?[kKmM])$/.test(trimmedMinTokens)) {
-                          toast.error('自动预压缩最小阈值仅支持绝对 token 数（如 150K、200K 或 150000）')
+                          toast.error('请从合法模型列表中选择无缓压缩模型')
                           return
                         }
                         saveCompactSettings.mutate({
-                          compact_idle_minutes: parsed,
                           compact_idle_model: compactModelInput,
-                          compact_idle_auto: Boolean(compactModelInput && compactAutoInput),
-                          compact_idle_min_tokens: trimmedMinTokens,
+                          compact_idle_minutes: cacheMinutesVal,
+                          compact_cold_minutes: coldMinutesVal,
+                          compact_idle_min_tokens: `${coldWindowKVal}K`,
                         })
                       }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="anti-compact-idle-minutes" className="text-[11px] text-ink-muted shrink-0">
-                          静默超时
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            id="anti-compact-idle-minutes"
-                            type="number"
-                            min={1}
-                            max={1440}
-                            step={1}
-                            aria-label="静默超时分钟"
-                            value={compactMinutesInput}
-                            onChange={(e) => setCompactMinutesInput(e.target.value)}
-                            disabled={saveCompactSettings.isPending}
-                            className="ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums"
-                          />
-                          <span className="text-[11px] text-ink-faint">分钟</span>
-                        </div>
+                      <div className="flex items-center justify-between gap-2 pb-0.5">
+                        <span className="font-semibold">压缩设置</span>
+                        <button
+                          type="button"
+                          data-anti-compact-settings-btn
+                          aria-label="返回上下文占用"
+                          aria-expanded={true}
+                          title="返回"
+                          onClick={() => setCompactSettingsOpen(false)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-accent/40 bg-accent/10 text-accent transition-colors"
+                        >
+                          <Settings2 size={13} aria-hidden="true" />
+                        </button>
                       </div>
                       <div className="space-y-1">
                         <label htmlFor="anti-compact-idle-model" className="block text-[11px] text-ink-muted">
-                          超时压缩模型
+                          无缓压缩模型
                         </label>
                         <select
                           id="anti-compact-idle-model"
-                          aria-label="超时压缩模型"
+                          aria-label="无缓压缩模型"
                           value={compactModelInput}
-                          onChange={(e) => {
-                            const val = e.target.value
-                            setCompactModelInput(val)
-                            if (!val) setCompactAutoInput(false)
-                          }}
+                          onChange={(e) => setCompactModelInput(e.target.value)}
                           disabled={saveCompactSettings.isPending}
                           className="ga-input h-7 w-full px-2 py-0 text-[11px]"
                         >
-                          <option value="">沿用当前模型（不切换）</option>
+                          <option value="">沿用当前模型</option>
                           {legalCompactFamilies.map(item => (
                             <option key={item.key} value={item.key}>
                               {item.name}
@@ -3600,65 +3539,82 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           ))}
                         </select>
                       </div>
-                      <label
-                        className={clsx(
-                          'flex items-center justify-between gap-2 rounded-lg border border-line/60 px-2 py-1.5 text-[11px]',
-                          compactModelInput ? 'cursor-pointer text-ink' : 'cursor-not-allowed opacity-55 text-ink-muted',
-                        )}
-                      >
-                        <span>续聊时自动预压缩</span>
-                        <input
-                          type="checkbox"
-                          aria-label="续聊自动预压缩"
-                          checked={Boolean(compactModelInput && compactAutoInput)}
-                          disabled={!compactModelInput || saveCompactSettings.isPending}
-                          onChange={(e) => setCompactAutoInput(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-[var(--c-accent)]"
-                        />
-                      </label>
-                      {Boolean(compactModelInput && compactAutoInput) && (
-                        <div className="space-y-1.5 rounded-lg bg-bg-soft/60 p-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <label htmlFor="anti-compact-min-tokens" className="text-[11px] text-ink-muted shrink-0">
-                              最小触发阈值
-                            </label>
-                            <input
-                              id="anti-compact-min-tokens"
-                              type="text"
-                              aria-label="自动预压缩最小阈值"
-                              placeholder="如 150K"
-                              value={compactMinTokensInput}
-                              onChange={(e) => setCompactMinTokensInput(e.target.value)}
-                              disabled={saveCompactSettings.isPending}
-                              className="ga-input h-7 w-24 px-2 py-0 text-right font-mono text-[11px]"
-                            />
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                            {(['100K', '150K', '200K', '300K'] as const).map(preset => (
-                              <button
-                                key={preset}
-                                type="button"
-                                disabled={saveCompactSettings.isPending}
-                                onClick={() => setCompactMinTokensInput(preset)}
-                                className={clsx(
-                                  'rounded border px-1.5 py-0.5 font-mono transition-colors',
-                                  compactMinTokensInput.trim().toUpperCase() === preset
-                                    ? 'border-accent/60 bg-accent/10 text-accent'
-                                    : 'border-line/60 bg-bg-card text-ink-muted hover:text-ink',
-                                )}
-                              >
-                                {preset}
-                              </button>
-                            ))}
-                          </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cache-minutes" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>缓存超时</span>
+                          <span title={timeoutDiffTooltip} aria-label="缓存超时与冷启动超时说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cache-minutes"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="缓存超时"
+                            aria-invalid={cacheMinutesInvalid || undefined}
+                            value={compactCacheMinutesInput}
+                            onChange={(e) => setCompactCacheMinutesInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              cacheMinutesInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">分</span>
                         </div>
-                      )}
-                      <p className="text-[10px] leading-snug text-ink-faint">
-                        {compactModelInput && compactAutoInput
-                          ? '静默超时且上下文达到最小阈值时，发送新消息会自动先用低价模型压缩，再继续执行原任务（失败自动直发）。'
-                          : '距上次活动超过静默时间后，手动压缩将临时切换至所选低价模型以节省冷缓存消耗。'}
-                      </p>
-                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cold-minutes" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>冷启动超时</span>
+                          <span title={timeoutDiffTooltip} aria-label="缓存超时与冷启动超时说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cold-minutes"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="冷启动超时"
+                            aria-invalid={coldMinutesInvalid || undefined}
+                            value={compactColdMinutesInput}
+                            onChange={(e) => setCompactColdMinutesInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              coldMinutesInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">分</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cold-window" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>冷启动窗口</span>
+                          <span title={coldWindowTooltip} aria-label="冷启动窗口说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cold-window"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="冷启动窗口"
+                            aria-invalid={coldWindowInvalid || undefined}
+                            value={compactColdWindowInput}
+                            onChange={(e) => setCompactColdWindowInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              coldWindowInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">K</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5 pt-1">
                         <button
                           type="button"
                           disabled={saveCompactSettings.isPending}
@@ -3678,25 +3634,82 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                     </form>
                   ) : (
                     <>
-                      {configuredIdleCompactFamily && (
-                        <p
-                          data-anti-compact-idle-hint
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="font-semibold">上下文占用</span>
+                          <span
+                            className={clsx(
+                              'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
+                              isDanger
+                                ? 'bg-status-danger-soft text-status-danger'
+                                : isWarn
+                                  ? 'bg-status-warning-soft text-status-warning'
+                                  : 'bg-bg-soft text-ink-muted',
+                            )}
+                          >
+                            {pct}%
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            data-anti-cold-auto-compact-toggle
+                            aria-label="冷启动自动压缩"
+                            aria-pressed={compactIdleAuto}
+                            disabled={toggleColdAutoCompact.isPending}
+                            title={`冷启动自动压缩：${compactIdleAuto ? '已开启' : '已关闭'}`}
+                            onClick={() => toggleColdAutoCompact.mutate(!compactIdleAuto)}
+                            className={clsx(
+                              'inline-flex h-6 items-center justify-center rounded-full border px-2 transition-colors disabled:opacity-50',
+                              compactIdleAuto
+                                ? 'border-accent/45 bg-accent/15 text-accent'
+                                : 'border-line/70 bg-bg-soft/75 text-ink-muted hover:text-ink',
+                            )}
+                          >
+                            <Snowflake size={12} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            data-anti-compact-settings-btn
+                            aria-label="压缩设置"
+                            aria-expanded={false}
+                            title="压缩设置"
+                            onClick={() => {
+                              setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
+                              setCompactCacheMinutesInput(String(compactIdleMinutes))
+                              setCompactColdMinutesInput(String(compactColdMinutes))
+                              const initialK = Math.max(
+                                1,
+                                Math.round(
+                                  (parsePositiveTokensOrNull(compactIdleMinTokens) ?? DEFAULT_COMPACT_WINDOW_K * 1000) / 1000,
+                                ),
+                              )
+                              setCompactColdWindowInput(String(initialK))
+                              setCompactSettingsOpen(true)
+                            }}
+                            className={clsx(
+                              'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors',
+                              configuredIdleCompactFamily
+                                ? 'border-accent/40 bg-accent/10 text-accent'
+                                : 'border-transparent text-ink-muted hover:bg-bg-soft hover:text-ink',
+                            )}
+                          >
+                            <Settings2 size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                      <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
+                        <div
                           className={clsx(
-                            'mt-2 rounded-md px-2 py-1 text-[10px] leading-snug',
-                            willAutoPreCompact || willUseIdleModel
-                              ? 'bg-accent/10 text-accent'
-                              : 'bg-bg-soft/70 text-ink-faint',
+                            'h-full rounded-full transition-all duration-300',
+                            isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
                           )}
-                        >
-                          {willAutoPreCompact
-                            ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 续聊自动用 ${configuredIdleCompactFamily.name} 预压缩`
-                            : compactIdleAuto
-                              ? `静默 ≥${compactIdleMinutes} 分钟且 ≥${compactIdleMinTokens} 时自动用 ${configuredIdleCompactFamily.name} 预压缩`
-                              : willUseIdleModel
-                                ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 将用 ${configuredIdleCompactFamily.name} 压缩`
-                                : `静默 ≥${compactIdleMinutes} 分钟时将用 ${configuredIdleCompactFamily.name} 压缩`}
-                        </p>
-                      )}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
+                        {formatKTokens(contextWindow.used)} / {formatKTokens(contextWindow.size)}
+                      </p>
                       <button
                         type="button"
                         data-anti-context-compact-btn
@@ -3762,11 +3775,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             {activePolicy.mode === 'plan' && (
               <div
                 data-anti-plan-notice
-                className="mb-1.5 flex items-start gap-2 rounded-lg border border-line/70 bg-bg-soft/80 px-2.5 py-2 text-[11px] text-ink-muted"
+                className="mb-1.5 flex items-center gap-2 rounded-lg border border-line/70 bg-bg-soft/80 px-2.5 py-1.5 text-[11px] text-ink-muted"
               >
                 <PolicyModeIcon policyId="plan" size={14} />
                 <span className="leading-snug">
-                  当前处于 <strong className="font-semibold text-ink">Plan</strong> 只读规划模式（由 <code className="font-mono">/plan</code> 触发）；选择下方模式可切回执行。
+                  当前为 <strong className="font-semibold text-ink">Plan</strong> 只读模式，选择下方模式切回执行
                 </span>
               </div>
             )}
@@ -3805,9 +3818,6 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 )
               })}
             </div>
-            <p className="mt-1 px-2 text-[11px] leading-snug text-ink-faint">
-              需要只读规划时可直接输入 <code className="font-mono text-ink-muted">/plan</code>
-            </p>
             {grants.length > 0 && (
               <div
                 data-anti-session-grants
@@ -3869,7 +3879,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 <p className="mt-1 text-[11px] text-ink-faint">正在读取永久白名单…</p>
               ) : allowlistRules.length === 0 ? (
                 <p className="mt-1 text-[11px] leading-snug text-ink-faint">
-                  暂无永久放行规则；审批时点「永久写入白名单」即可沉淀常用命令
+                  暂无规则
                 </p>
               ) : (
                 <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
@@ -3906,14 +3916,15 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     allowlistRules,
     clearGrants.isPending,
     clearGrants.mutate,
-    compactAutoInput,
+    compactCacheMinutesInput,
+    compactColdMinutes,
+    compactColdMinutesInput,
+    compactColdWindowInput,
     compactContext.isPending,
     compactContext.mutate,
     compactIdleAuto,
     compactIdleMinTokens,
     compactIdleMinutes,
-    compactMinTokensInput,
-    compactMinutesInput,
     compactModelInput,
     compactSettingsOpen,
     configuredIdleCompactFamily,
@@ -3925,14 +3936,14 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     legalCompactFamilies,
     persistSessionPreferences,
     policyOpen,
-    rawContextSize,
     removeAllowRule.isPending,
     removeAllowRule.mutate,
     saveCompactSettings.isPending,
     saveCompactSettings.mutate,
-    sessionLastActivityMs,
     setMode,
     setPermissionMode,
+    toggleColdAutoCompact.isPending,
+    toggleColdAutoCompact.mutate,
   ])
   const runsCount = runs.length
   const renderAntiTurn = useCallback((run: Run, runIndex: number, meta: { isLast: boolean }) => {

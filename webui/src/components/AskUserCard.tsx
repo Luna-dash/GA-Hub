@@ -76,9 +76,6 @@ export function AskUserCard({
           </button>
         ))}
       </div>
-      {interactive && (
-        <p className="mt-2 text-[11px] leading-4 text-ink-faint">点击选项将填入输入框，也可直接输入回答。</p>
-      )}
     </section>
   )
 }

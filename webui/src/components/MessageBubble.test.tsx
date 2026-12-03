@@ -462,7 +462,7 @@ describe('MessageBubble render isolation', () => {
     const optionTexts = [...card!.querySelectorAll('button')].map((button) => button.textContent)
     expect(optionTexts.some((text) => text?.includes('继续'))).toBe(true)
     expect(optionTexts.some((text) => text?.includes('暂停'))).toBe(true)
-    expect(host.textContent).toContain('点击选项将填入输入框')
+    expect(host.textContent).toContain('待回答')
     expect(host.textContent).not.toContain('查看执行过程')
     expect(host.textContent).not.toContain('共 1 个 Turn')
     expect(host.textContent).not.toContain('🛠️ Tool:')
@@ -527,7 +527,7 @@ describe('MessageBubble render isolation', () => {
 
     expect(useDraftStore.getState().texts).toEqual({})
     expect(host.textContent).toContain('历史提问')
-    expect(host.textContent).not.toContain('点击选项将填入输入框')
+    expect(host.textContent).not.toContain('待回答')
   })
 
   it('copies only the conclusion, not the whole process, from a multi-turn card', async () => {
@@ -1002,4 +1002,5 @@ describe('MessageBubble render isolation', () => {
     })
     expect(onLoadProcess).toHaveBeenCalledWith(42)
   })
+
 })

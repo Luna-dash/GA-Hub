@@ -29,7 +29,7 @@ afterEach(() => { act(() => root.unmount()); host.remove() })
 describe('Nova embedded settings', () => {
   it('keeps the introduction concise and moves secondary guidance into collapsed details', async () => {
     await act(async () => root.render(<NovaSettingsPanel />))
-    expect(host.querySelector('header p')?.textContent).toBe('关联账号后，即可通过 Nova 远程访问这台电脑。')
+    expect(host.querySelector('header p')).toBeNull()
     const details = host.querySelector('details')!
     expect(details.open).toBe(false)
     expect(details.querySelector('summary')?.textContent).toBe('连接与安全说明')

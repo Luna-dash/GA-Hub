@@ -52,12 +52,7 @@ export function ThemeAppearancePanel() {
   return (
     <div className="ga-paper-card p-5 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-sm font-semibold text-ink">主题风格</div>
-          <div className="text-[11px] text-ink-faint mt-0.5">
-            提升纸面与正文对比度，切换后实时生效并持久保存
-          </div>
-        </div>
+        <div className="text-sm font-semibold text-ink">主题风格</div>
         <button
           type="button"
           onClick={handleReset}
@@ -125,11 +120,11 @@ export function ThemeAppearancePanel() {
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div className="text-sm font-semibold text-ink">纸面纹理</div>
-          <span className="text-[11px] text-ink-faint">
-            {theme === 'dark-forest'
-              ? '深色主题下自动关闭浅色纸纹；切回浅色主题后立即生效'
-              : '静态无缝平铺纹理，滚动零重绘负担'}
-          </span>
+          {theme === 'dark-forest' && (
+            <span className="text-[11px] text-ink-faint">
+              深色主题下自动关闭浅色纸纹
+            </span>
+          )}
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {PAPER_TEXTURE_OPTIONS.map((option) => {

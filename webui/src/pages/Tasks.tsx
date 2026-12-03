@@ -119,7 +119,6 @@ export default function Tasks() {
       }
     >
       <div className="ga-page-board">
-        <p className="text-xs text-ink-muted">Gyra 需保持运行；退出或关机期间错过的触发不会补跑。</p>
         {core.data?.ok === false && core.data.status !== 'not_probed' && (
           <p role="status" className="ga-paper-card p-3 text-sm text-status-warning">
             GA 核心不可用。Agent 任务触发时会被拒绝并记录原因；已注册的本地动作不依赖 GA 核心。
@@ -147,7 +146,6 @@ export default function Tasks() {
                   <Calendar className="h-5 w-5" aria-hidden="true" />
                 </span>
                 <div className="text-sm font-medium text-ink">尚无定时任务</div>
-                <p className="text-xs text-ink-faint">可配置按 Cron 时间点或间隔周期自动执行任务，结果将在运行历史中记录。</p>
                 <button
                   type="button"
                   onClick={() => setEditor({ type: 'cron', enabled: true, cron: '0 8 * * *', name: '' })}

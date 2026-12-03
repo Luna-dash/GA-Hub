@@ -968,7 +968,6 @@ it('supports Edit mode switching, permission policy selection, and interactive A
       expect.stringContaining('Auto'),
       expect.stringContaining('Turbo'),
     ])
-    expect(host.querySelector('[role="dialog"][aria-label="执行与审批模式面板"]')?.textContent).toContain('/plan')
     const autoAcceptOpt = policyOptions.find(b => b.textContent?.includes('Auto'))!
     await act(async () => { autoAcceptOpt.click() })
     await flush()
@@ -5255,9 +5254,8 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       await flush()
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')
       expect(ctxRing).not.toBeNull()
-      expect(ctxRing?.title).toContain('上下文 80%')
-      expect(ctxRing?.title).toContain('410k / 512k')
-      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410k / 512k')
+      expect(ctxRing?.getAttribute('title')).toBeNull()
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410K / 512K')
       expect(host.querySelector('[data-anti-turn="0"] [data-anti-subagent-strip]')).toBeNull()
       expect(host.querySelector('[data-anti-turn="1"] [data-chat-box-chrome] [data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
       expect(host.querySelector('[data-anti-dock-tray]')).toBeNull()
@@ -5289,9 +5287,11 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     const ctxRingBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')!
     await act(async () => { ctxRingBtn.click() })
     await flush()
-    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')
+    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文占用详情"]')
+    expect(ctxDialog?.textContent).toContain('上下文占用')
     expect(ctxDialog?.textContent).toContain('80%')
-    expect(ctxDialog?.textContent).toContain('410,000 / 512,000 tokens')
+    expect(ctxDialog?.textContent).toContain('410K / 512K')
+    expect(ctxDialog?.textContent).not.toContain('模型窗口')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()
@@ -5392,7 +5392,6 @@ it('shows question skip button and routes main composer custom reply through can
       const dock = host.querySelector('[data-anti-approval-dock]')
       expect(dock).not.toBeNull()
       expect(dock?.textContent).toContain('跳过提问')
-      expect(dock?.textContent).toContain('或直接在下方输入框输入自定义回答')
       expect(host.querySelector('button[aria-label="自定义回复"]')).not.toBeNull()
     })
 
@@ -5590,7 +5589,7 @@ it('lists and removes persisted workspace permission allowlist rules inside poli
     await vi.waitFor(async () => {
       await flush()
       const sec = host.querySelector('[data-anti-allowlist-section]')
-      expect(sec?.textContent).toContain('暂无永久放行规则')
+      expect(sec?.textContent).toContain('暂无规则')
       expect(deleteCalls).toHaveLength(2)
     })
   } finally {
@@ -5984,6 +5983,7 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
     // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
     expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs] ul')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="28"]')?.className).not.toContain('content-visibility:auto')
     expect(host.querySelector('[data-anti-turn="0"]')).toBeNull()
 
     // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed old progress,
@@ -6107,9 +6107,10 @@ it('aligns context ring denominator with absolute threshold and configures idle-
     effective_auto_compact_override: '400K',
     auto_compact_env_override: false,
     compact_idle_minutes: 30,
+    compact_cold_minutes: 45,
     compact_idle_model: null as string | null,
     compact_idle_auto: false,
-    compact_idle_min_tokens: '150K',
+    compact_idle_min_tokens: '256K',
   }
   const session = {
     id: 's-idle-compact',
@@ -6164,6 +6165,7 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       acpCfg = {
         ...acpCfg,
         ...(typeof patch.compact_idle_minutes === 'number' ? { compact_idle_minutes: patch.compact_idle_minutes } : {}),
+        ...(typeof patch.compact_cold_minutes === 'number' ? { compact_cold_minutes: patch.compact_cold_minutes } : {}),
         ...(typeof patch.compact_idle_model === 'string' ? { compact_idle_model: patch.compact_idle_model || null } : {}),
         ...(typeof patch.compact_idle_auto === 'boolean' ? { compact_idle_auto: patch.compact_idle_auto } : {}),
         ...(typeof patch.compact_idle_min_tokens === 'string' ? { compact_idle_min_tokens: patch.compact_idle_min_tokens } : {}),
@@ -6218,30 +6220,53 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       await flush()
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')
       expect(ctxRing).not.toBeNull()
-      // 200,000 / 400,000 = 50% (aligned with effective_auto_compact_override=400K instead of 512K)
-      expect(ctxRing?.title).toContain('上下文 50%')
-      expect(ctxRing?.title).toContain('200k / 400k')
+      // 200,000 / 400,000 = 50% (single custom tooltip, no duplicate native title)
+      expect(ctxRing?.getAttribute('title')).toBeNull()
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 50% · 200K / 400K')
     })
 
-    // Open compact popover -> click small settings icon -> pick legal model -> save
+    // Open compact popover -> compact overview with 2-state cold auto-compact pill
     const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')!
     await act(async () => { ctxRing.click() })
     await flush()
-    expect(host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')?.textContent).toContain('200,000 / 400,000 tokens')
+    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文占用详情"]')!
+    expect(ctxDialog.textContent).toContain('上下文占用')
+    expect(ctxDialog.textContent).toContain('200K / 400K')
+    expect(ctxDialog.textContent).not.toContain('模型窗口')
+    expect(host.querySelector('[data-anti-compact-idle-hint]')).toBeNull()
 
+    // Toggle cold auto-compact directly via 2-state icon pill (independent of uncached model)
+    const coldToggle = host.querySelector<HTMLButtonElement>('[data-anti-cold-auto-compact-toggle]')!
+    expect(coldToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(coldToggle.title).toContain('冷启动自动压缩')
+    await act(async () => { coldToggle.click() })
+    await vi.waitFor(() => {
+      expect(savedPatches).toContainEqual({ compact_idle_auto: true })
+    })
+    await flush()
+    expect(host.querySelector('[data-anti-cold-auto-compact-toggle]')?.getAttribute('aria-pressed')).toBe('true')
+
+    // Open settings -> outer compact overview is hidden, only settings inputs show
     const settingsBtn = host.querySelector<HTMLButtonElement>('[data-anti-compact-settings-btn]')!
     await act(async () => { settingsBtn.click() })
     await flush()
+    expect(host.querySelector('[data-anti-context-compact-btn]')).toBeNull()
 
     const panel = host.querySelector('[data-anti-compact-settings-panel]')!
     expect(panel).not.toBeNull()
-    const select = panel.querySelector<HTMLSelectElement>('select[aria-label="超时压缩模型"]')!
+    const select = panel.querySelector<HTMLSelectElement>('select[aria-label="无缓压缩模型"]')!
     const optionValues = Array.from(select.options).map(o => o.value)
     expect(optionValues).toContain('gemini-4-hydrogen')
     expect(optionValues).toContain('gemini-3.8-flash')
     expect(optionValues).not.toContain('gemini-pro-orchestrator')
 
-    const minutesInput = panel.querySelector<HTMLInputElement>('input[aria-label="静默超时分钟"]')!
+    const cacheInput = panel.querySelector<HTMLInputElement>('input[aria-label="缓存超时"]')!
+    const coldInput = panel.querySelector<HTMLInputElement>('input[aria-label="冷启动超时"]')!
+    const windowInput = panel.querySelector<HTMLInputElement>('input[aria-label="冷启动窗口"]')!
+    expect(cacheInput.value).toBe('30')
+    expect(coldInput.value).toBe('45')
+    expect(windowInput.value).toBe('256')
+
     const setNative = (el: HTMLInputElement | HTMLSelectElement, val: string) => {
       const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
@@ -6249,36 +6274,43 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       el.dispatchEvent(new Event('input', { bubbles: true }))
       el.dispatchEvent(new Event('change', { bubbles: true }))
     }
+
+    // Rejects cold window exceeding total compact threshold (400K) and highlights red
     await act(async () => {
-      setNative(minutesInput, '20')
+      setNative(windowInput, '450')
+    })
+    expect(windowInput.getAttribute('aria-invalid')).toBe('true')
+    expect(windowInput.className).toContain('text-status-danger')
+    const patchCountBeforeInvalid = savedPatches.length
+    await act(async () => {
+      panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await flush()
+    })
+    expect(savedPatches).toHaveLength(patchCountBeforeInvalid)
+
+    await act(async () => {
       setNative(select, 'gemini-4-hydrogen')
+      setNative(cacheInput, '20')
+      setNative(coldInput, '50')
+      setNative(windowInput, '180')
     })
-    await flush()
-    const autoCheckbox = panel.querySelector<HTMLInputElement>('input[aria-label="续聊自动预压缩"]')!
-    expect(autoCheckbox.disabled).toBe(false)
-    await act(async () => { autoCheckbox.click() })
-    await flush()
-    const minTokensInput = panel.querySelector<HTMLInputElement>('input[aria-label="自动预压缩最小阈值"]')!
-    expect(minTokensInput).not.toBeNull()
-    await act(async () => {
-      setNative(minTokensInput, '180K')
-    })
+    expect(windowInput.getAttribute('aria-invalid')).toBeNull()
     await act(async () => {
       panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await flush()
     })
     await vi.waitFor(() => {
       expect(savedPatches).toContainEqual({
-        compact_idle_minutes: 20,
         compact_idle_model: 'gemini-4-hydrogen',
-        compact_idle_auto: true,
+        compact_idle_minutes: 20,
+        compact_cold_minutes: 50,
         compact_idle_min_tokens: '180K',
       })
     })
     await flush()
 
-    // Session has been idle 45min >= 20min and 200K >= 180K -> hint shows auto pre-compact & clicking compact uses it
-    expect(host.querySelector('[data-anti-compact-idle-hint]')?.textContent).toContain('自动用 Gemini 4 Hydrogen 预压缩')
+    // Outer popover restored with no idle hint line; manual compact uses uncached model when idle >= 20m
+    expect(host.querySelector('[data-anti-compact-idle-hint]')).toBeNull()
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()

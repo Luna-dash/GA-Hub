@@ -216,9 +216,6 @@ export function StorageSettingsPanel({ active = true }: { active?: boolean } = {
                 </span>
               )}
             </div>
-            <div className="text-xs text-ink-faint mt-0.5">
-              活跃主会话核心与聊天上传文件受保护；L0~L2 次要/重复存档支持空闲定时自动清理，L3 需手动确认或主动开启。
-            </div>
           </div>
         </div>
         <div className="flex items-center gap-2 flex-wrap">

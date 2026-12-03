@@ -47,7 +47,7 @@ describe('AskUserCard', () => {
     expect(buttons).toHaveLength(2)
     expect(buttons[0].textContent).toContain('方案 A')
     expect(buttons[1].textContent).toContain('方案 B')
-    expect(host.textContent).toContain('点击选项将填入输入框')
+    expect(host.textContent).toContain('待回答')
   })
 
   it('fills the draft store when an option is picked and marks it as filled', () => {
@@ -97,7 +97,6 @@ describe('AskUserCard', () => {
     expect(host.textContent).toContain('历史提问')
     expect(host.textContent).not.toContain('待回答')
     expect(host.textContent).not.toContain('已填入')
-    expect(host.textContent).not.toContain('点击选项将填入输入框')
   })
 
   it('never writes the draft store without a draft key', () => {

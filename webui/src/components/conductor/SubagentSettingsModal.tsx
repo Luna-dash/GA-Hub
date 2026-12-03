@@ -134,9 +134,6 @@ export function SubagentSettingsModal({ llms, value, locked, autoAccept, engineS
                 a daily control. 放弃任务 (task level) stays on the composer. */}
             <div className="border-t border-line/70 pt-4">
               <p className="text-sm font-medium text-ink">引擎</p>
-              <p className="mt-1 text-xs text-ink-muted">
-                进入页面或发送任务时会自动启动引擎；停止后可随时重新触发。
-              </p>
               <button
                 type="button"
                 className="ga-btn-danger mt-3"

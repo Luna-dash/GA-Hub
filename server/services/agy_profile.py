@@ -43,9 +43,10 @@ _UNSET: Any = object()
 _AUTO_COMPACT_INT_RE = re.compile(r"^\d+$")
 _AUTO_COMPACT_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmM])$")
 DEFAULT_COMPACT_IDLE_MINUTES = 30
+DEFAULT_COMPACT_COLD_MINUTES = 45
 MIN_COMPACT_IDLE_MINUTES = 1
 MAX_COMPACT_IDLE_MINUTES = 1440
-DEFAULT_COMPACT_IDLE_MIN_TOKENS = "150K"
+DEFAULT_COMPACT_IDLE_MIN_TOKENS = "256K"
 _COMPACT_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
@@ -774,21 +775,21 @@ def normalize_auto_compact_override(raw: str | None) -> str | None:
     raise AgyProfileError(400, "自动压缩阈值格式无效，仅支持绝对值如 400K、512K、0.8M 或 700000（留空恢复默认）")
 
 
-def normalize_compact_idle_minutes(raw: Any) -> int:
-    """Validate manual-compact idle timeout in minutes."""
+def normalize_compact_idle_minutes(raw: Any, *, label: str = "缓存超时") -> int:
+    """Validate compact idle/cold timeout in positive integer minutes."""
     if raw is None or isinstance(raw, bool):
-        raise AgyProfileError(400, f"静默超时分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数")
+        raise AgyProfileError(400, f"{label}分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数")
     try:
         val = int(raw)
     except (TypeError, ValueError) as exc:
-        raise AgyProfileError(400, f"静默超时分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数") from exc
+        raise AgyProfileError(400, f"{label}分钟数须为 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 的整数") from exc
     if val < MIN_COMPACT_IDLE_MINUTES or val > MAX_COMPACT_IDLE_MINUTES:
-        raise AgyProfileError(400, f"静默超时分钟数须在 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 之间")
+        raise AgyProfileError(400, f"{label}分钟数须在 {MIN_COMPACT_IDLE_MINUTES}–{MAX_COMPACT_IDLE_MINUTES} 之间")
     return val
 
 
 def normalize_compact_idle_model(raw: str | None) -> str | None:
-    """Validate optional model ID used for manual /compact after idle timeout."""
+    """Validate optional uncached model ID used for idle/cold compaction."""
     if raw is None:
         return None
     text = str(raw).strip()
@@ -796,9 +797,9 @@ def normalize_compact_idle_model(raw: str | None) -> str | None:
         return None
     lower = text.lower()
     if lower.startswith("orch-preset:") or lower.startswith("gemini-pro-orchestrator"):
-        raise AgyProfileError(400, "超时压缩模型必须选择具体的非编排器模型")
+        raise AgyProfileError(400, "无缓压缩模型必须选择具体的非编排器模型")
     if not _COMPACT_MODEL_ID_RE.match(text):
-        raise AgyProfileError(400, "超时压缩模型 ID 格式无效")
+        raise AgyProfileError(400, "无缓压缩模型 ID 格式无效")
     return text
 
 
@@ -807,9 +808,19 @@ def _saved_compact_idle_minutes() -> int:
     if raw is None:
         return DEFAULT_COMPACT_IDLE_MINUTES
     try:
-        return normalize_compact_idle_minutes(raw)
+        return normalize_compact_idle_minutes(raw, label="缓存超时")
     except AgyProfileError:
         return DEFAULT_COMPACT_IDLE_MINUTES
+
+
+def _saved_compact_cold_minutes() -> int:
+    raw = _paths.load_config().get("agy_compact_cold_minutes")
+    if raw is None:
+        return DEFAULT_COMPACT_COLD_MINUTES
+    try:
+        return normalize_compact_idle_minutes(raw, label="冷启动超时")
+    except AgyProfileError:
+        return DEFAULT_COMPACT_COLD_MINUTES
 
 
 def _saved_compact_idle_model() -> str | None:
@@ -878,14 +889,15 @@ def _saved_compact_idle_min_tokens() -> str:
 
 
 def get_compact_idle_policy() -> dict[str, Any]:
-    """Return normalized idle-compaction policy for backend runtime use."""
+    """Return normalized idle/cold-compaction policy for backend runtime use."""
     min_tokens_str = _saved_compact_idle_min_tokens()
     return {
         "auto": _saved_compact_idle_auto(),
         "idle_minutes": _saved_compact_idle_minutes(),
+        "cold_minutes": _saved_compact_cold_minutes(),
         "model": _saved_compact_idle_model(),
         "min_tokens_str": min_tokens_str,
-        "min_tokens": parse_token_threshold(min_tokens_str) or 150_000,
+        "min_tokens": parse_token_threshold(min_tokens_str) or 256_000,
     }
 
 
@@ -1158,6 +1170,7 @@ def get_agy_acp_config(*, probe: bool = True) -> dict[str, Any]:
         "effective_auto_compact_override": effective_auto_compact,
         "auto_compact_env_override": auto_compact_source == "env",
         "compact_idle_minutes": _saved_compact_idle_minutes(),
+        "compact_cold_minutes": _saved_compact_cold_minutes(),
         "compact_idle_model": _saved_compact_idle_model(),
         "compact_idle_auto": _saved_compact_idle_auto(),
         "compact_idle_min_tokens": _saved_compact_idle_min_tokens(),
@@ -1169,6 +1182,7 @@ def save_agy_acp_config(
     *,
     auto_compact_override: str | None = _UNSET,
     compact_idle_minutes: int | None = _UNSET,
+    compact_cold_minutes: int | None = _UNSET,
     compact_idle_model: str | None = _UNSET,
     compact_idle_auto: bool | None = _UNSET,
     compact_idle_min_tokens: str | None = _UNSET,
@@ -1185,7 +1199,16 @@ def save_agy_acp_config(
         normalized_idle_minutes = (
             DEFAULT_COMPACT_IDLE_MINUTES
             if compact_idle_minutes is None
-            else normalize_compact_idle_minutes(compact_idle_minutes)
+            else normalize_compact_idle_minutes(compact_idle_minutes, label="缓存超时")
+        )
+
+    normalized_cold_minutes: int | None = None
+    update_cold_minutes = compact_cold_minutes is not _UNSET
+    if update_cold_minutes:
+        normalized_cold_minutes = (
+            DEFAULT_COMPACT_COLD_MINUTES
+            if compact_cold_minutes is None
+            else normalize_compact_idle_minutes(compact_cold_minutes, label="冷启动超时")
         )
 
     normalized_idle_model: str | None = None
@@ -1234,12 +1257,11 @@ def save_agy_acp_config(
                 cfg["agy_auto_compact_override"] = normalized_compact
         if update_idle_minutes:
             cfg["agy_compact_idle_minutes"] = normalized_idle_minutes
+        if update_cold_minutes:
+            cfg["agy_compact_cold_minutes"] = normalized_cold_minutes
         if update_idle_model:
             if normalized_idle_model is None:
                 cfg.pop("agy_compact_idle_model", None)
-                # Disabling the idle compact model also turns off auto pre-compact cleanly.
-                if not update_idle_auto:
-                    cfg["agy_compact_idle_auto"] = False
             else:
                 cfg["agy_compact_idle_model"] = normalized_idle_model
         if update_idle_auto:
@@ -1247,7 +1269,7 @@ def save_agy_acp_config(
         if update_idle_min_tokens and normalized_idle_min_tokens is not None:
             cfg["agy_compact_idle_min_tokens"] = normalized_idle_min_tokens
 
-    if update_path or update_compact or update_idle_minutes or update_idle_model or update_idle_auto or update_idle_min_tokens:
+    if update_path or update_compact or update_idle_minutes or update_cold_minutes or update_idle_model or update_idle_auto or update_idle_min_tokens:
         _paths.update_config(_apply)
     return get_agy_acp_config(probe=not (update_path and bool(raw_path)))
 

@@ -2586,6 +2586,7 @@ class AntiSessions:
         operation: str,
         prompt: str,
         model: str,
+        effort: str = "high",
         orchestrator_planner: str | None,
         profile_id: str,
         consume_queued_id: str | None,
@@ -2600,10 +2601,10 @@ class AntiSessions:
             return None
 
         policy = agy_profile.get_compact_idle_policy()
-        if not policy.get("auto") or not policy.get("model"):
+        if not policy.get("auto"):
             return None
-        min_tokens = int(policy.get("min_tokens") or 150_000)
-        idle_minutes = int(policy.get("idle_minutes") or 30)
+        min_tokens = int(policy.get("min_tokens") or 256_000)
+        cold_minutes = int(policy.get("cold_minutes") or agy_profile.DEFAULT_COMPACT_COLD_MINUTES)
 
         context_used = int(session.get("context_used") or 0)
         if context_used < min_tokens:
@@ -2637,7 +2638,7 @@ class AntiSessions:
             last_ts = self._parse_iso_utc(session.get("updated_at"))
         if last_ts is None:
             return None
-        if (datetime.now(timezone.utc) - last_ts).total_seconds() < idle_minutes * 60:
+        if (datetime.now(timezone.utc) - last_ts).total_seconds() < cold_minutes * 60:
             return None
 
         # Never interrupt active subagent background watch or pending approvals.
@@ -2666,20 +2667,25 @@ class AntiSessions:
             if "compact" not in cmds:
                 return None
 
-        resolved = self._resolve_legal_compact_model(str(policy["model"]), profile_id=profile_id)
-        if resolved is None:
-            return None
-        compact_model, compact_effort = resolved
-
-        # Monotonic cheaper check: only auto pre-compact when compact_model input rate < main model input rate.
-        main_pricing_id = (orchestrator_planner or model or DEFAULT_MODEL).strip()
-        try:
-            compact_rate = agy_pricing.resolve_model_rates(compact_model).tier_for_context(context_used).input
-            main_rate = agy_pricing.resolve_model_rates(main_pricing_id).tier_for_context(context_used).input
-            if compact_rate >= main_rate:
+        configured_model = policy.get("model")
+        if configured_model:
+            resolved = self._resolve_legal_compact_model(str(configured_model), profile_id=profile_id)
+            if resolved is None:
                 return None
-        except Exception:
-            log.debug("Auto idle compact rate comparison skipped", exc_info=True)
+            compact_model, compact_effort = resolved
+
+            # Monotonic cheaper check: only auto pre-compact when compact_model input rate < main model input rate.
+            main_pricing_id = (orchestrator_planner or model or DEFAULT_MODEL).strip()
+            try:
+                compact_rate = agy_pricing.resolve_model_rates(compact_model).tier_for_context(context_used).input
+                main_rate = agy_pricing.resolve_model_rates(main_pricing_id).tier_for_context(context_used).input
+                if compact_rate >= main_rate:
+                    return None
+            except Exception:
+                log.debug("Auto idle compact rate comparison skipped", exc_info=True)
+        else:
+            compact_model = (model or DEFAULT_MODEL).strip()
+            compact_effort = (effort or "high").strip() or "high"
 
         allowed, _ = self.ledger.check_run_allowed(compact_model, profile_id=profile_id, conn=db)
         if not allowed:
@@ -2771,6 +2777,7 @@ class AntiSessions:
                     operation=operation,
                     prompt=prompt,
                     model=model,
+                    effort=effort,
                     orchestrator_planner=orchestrator_planner,
                     profile_id=profile_id,
                     consume_queued_id=consume_queued_id,

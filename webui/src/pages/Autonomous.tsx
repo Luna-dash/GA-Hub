@@ -147,7 +147,6 @@ export default function Autonomous() {
                   <Sparkles className="h-5 w-5" aria-hidden="true" />
                 </span>
                 <div className="text-sm font-medium text-ink">尚无自主进化计划</div>
-                <p className="text-xs text-ink-faint">可按系统空闲时间、Cron 定时或固定间隔周期触发 Agent 执行反思与知识整理。</p>
                 <button
                   type="button"
                   onClick={() => setEditor({ type: 'idle', enabled: true, name: '' })}
@@ -231,7 +230,6 @@ export default function Autonomous() {
               <h2 className="text-sm font-semibold text-ink">进化报告</h2>
               <span className="text-[11px] tabular-nums text-ink-faint">{reports.length} 份归档</span>
             </div>
-            {reports.length > 0 && <span className="text-[11px] text-ink-faint">点击报告在右侧抽屉预览</span>}
           </div>
           {!reportsQuery.data && (reportsQuery.isLoading || reportsQuery.isError) ? (
             <QueryLoadState query={reportsQuery} label="进化报告" />
