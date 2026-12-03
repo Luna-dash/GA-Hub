@@ -143,7 +143,9 @@ class AutonomousScheduler(SchedulerDomainBase):
         self._idle_wakeup.set()
 
     def _on_stop_requested(self) -> None:
-        self._idle_wakeup.set()
+        wakeup = getattr(self, "_idle_wakeup", None)
+        if wakeup is not None:
+            wakeup.set()
 
     def _start_idle(self) -> None:
         if not self._idle_thread or not self._idle_thread.is_alive():
