@@ -93,4 +93,20 @@ describe('transcriptViewport pure helpers', () => {
     // threshold = 100 + 400 = 500 => index 4
     expect(getFirstVisibleDomItemIndex(scroller, '[data-anti-turn]', 400)).toBe(4)
   })
+
+  it('preserves positive intra-item offsetPx in normalizeSavedScrollPosition', () => {
+    expect(normalizeSavedScrollPosition({ key: 'run-5', stuck: false, offsetPx: 342.6 })).toEqual({
+      key: 'run-5',
+      stuck: false,
+      offsetPx: 343,
+    })
+    expect(normalizeSavedScrollPosition({ key: 'run-5', stuck: false, offsetPx: 0 })).toEqual({
+      key: 'run-5',
+      stuck: false,
+    })
+    expect(normalizeSavedScrollPosition({ key: 'run-5', stuck: true, offsetPx: -10 })).toEqual({
+      key: 'run-5',
+      stuck: true,
+    })
+  })
 })

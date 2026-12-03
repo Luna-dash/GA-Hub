@@ -342,7 +342,7 @@ export const ConversationTurnMinimap = memo(function ConversationTurnMinimap({
         aria-label={`打开对话目录（当前第 ${clampedActive + 1} 轮，共 ${items.length} 轮）`}
         aria-haspopup="dialog"
         aria-expanded={directoryOpen}
-        title={`第 ${clampedActive + 1} / ${items.length} 轮（点击打开目录）`}
+        title={`第 ${clampedActive + 1} / ${items.length} 轮`}
         onClick={() => {
           setHoveredIdx(null)
           setDirectoryOpen((prev) => {

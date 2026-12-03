@@ -2081,6 +2081,9 @@ def test_p0_context_window_artifacts_file_line_fragment_and_mcp_bridge(tmp_path,
     assert (dest_gemini / "config" / "plugins" / "demo-plugin").is_dir()
 
     # 3. Context window persistence + Artifacts listing & safe preview endpoint
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", tmp_path / "admin" / "config.json")
+    agy_profile._paths.reset_config_cache()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     db = tmp_path / "anti_p0.sqlite"
@@ -2622,3 +2625,89 @@ def test_events_stream_uses_async_wait_and_emits_keepalive(tmp_path, monkeypatch
     assert "done-after-wait" in stream
     # Idle SSE wait must use _EVENT_BUS.wait_async, never blocking asyncio.to_thread on _EVENT_BUS.wait.
     assert engine._EVENT_BUS.wait not in to_thread_targets
+
+
+def test_resolve_post_compact_context_and_compact_session_updates_context_used(tmp_path, monkeypatch):
+    # Unit cases for post-compaction estimation vs real upstream shrunk context.update.
+    assert engine._resolve_post_compact_context(
+        prev_used=360_000,
+        prev_size=1_000_000,
+        latest_context=None,
+        fallback_context=(360_000, 1_000_000),
+        usage={"input_tokens": 360_000, "output_tokens": 5_000},
+        answer="compressed summary",
+    ) == (5_000 + engine._POST_COMPACT_BASE_OVERHEAD_TOKENS, 1_000_000)
+
+    # Pre-compaction context.update emitted during compact must NOT keep stale 360k.
+    assert engine._resolve_post_compact_context(
+        prev_used=360_000,
+        prev_size=1_000_000,
+        latest_context=(358_000, 1_000_000),
+        fallback_context=None,
+        usage={"input_tokens": 358_000, "output_tokens": 4_200},
+        answer="compressed summary",
+    ) == (4_200 + engine._POST_COMPACT_BASE_OVERHEAD_TOKENS, 1_000_000)
+
+    # Genuinely shrunk post-compaction context.update from ACP is preserved verbatim.
+    assert engine._resolve_post_compact_context(
+        prev_used=360_000,
+        prev_size=1_000_000,
+        latest_context=(22_000, 1_000_000),
+        fallback_context=None,
+        usage={"input_tokens": 360_000, "output_tokens": 5_000},
+        answer="compressed summary",
+    ) == (22_000, 1_000_000)
+
+    # End-to-end /compact endpoint lowers session.context_used immediately and stays unchanged on failure.
+    workspace = tmp_path / "project"
+    workspace.mkdir(parents=True)
+    db = tmp_path / "anti_compact_ctx.db"
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    phase = {"step": "normal"}
+
+    def compact_run_turn(self, *, on_event, **kwargs):
+        if phase["step"] == "normal":
+            on_event({"seq": 1, "type": "context.update", "used": 250_000, "size": 1_000_000})
+            return {"status": "success", "conversation_id": "conv-cmp", "answer": "done", "usage": {}}
+        if phase["step"] == "compact_ok":
+            return {
+                "status": "success",
+                "conversation_id": "conv-cmp",
+                "answer": "保留的关键上下文",
+                "usage": {"input_tokens": 250_000, "output_tokens": 4_500},
+            }
+        return {
+            "status": "cli_error",
+            "conversation_id": "conv-cmp",
+            "error": "compact failed",
+            "usage": {},
+        }
+
+    monkeypatch.setattr(FakeWorker, "run_turn", compact_run_turn)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, FakeRuntime()))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sid = client.post("/api/anti/sessions", json={"project": "project", "title": "Compact Ctx"}).json()["id"]
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-1", "prompt": "hello"}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")["status"] == "success"
+        sess_before = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess_before["context_used"] == 250_000
+
+        # Failing compact preserves existing context_used
+        phase["step"] = "compact_fail"
+        c_fail = client.post(f"/api/anti/sessions/{sid}/compact", json={}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{c_fail['id']}")["status"] == "cli_error"
+        sess_after_fail = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess_after_fail["context_used"] == 250_000
+
+        # Succeeding compact updates context_used to estimated post-compaction footprint
+        phase["step"] = "compact_ok"
+        c_ok = client.post(f"/api/anti/sessions/{sid}/compact", json={}).json()
+        assert _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{c_ok['id']}")["status"] == "success"
+        sess_after_ok = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
+        assert sess_after_ok["context_used"] == 4_500 + engine._POST_COMPACT_BASE_OVERHEAD_TOKENS
+        assert sess_after_ok["context_size"] == 1_000_000

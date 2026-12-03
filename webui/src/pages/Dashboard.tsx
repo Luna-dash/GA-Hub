@@ -90,13 +90,13 @@ export default function Dashboard() {
 
         {attention.length > 0 && (
           <section>
-            <SectionTitle title="需要处理" hint="异常或已停止的模块" />
+            <SectionTitle title="需要处理" />
             <div className="space-y-2">{attention.map((service) => <ActionRow key={service.id} service={service} />)}</div>
           </section>
         )}
 
         <section>
-          <SectionTitle title="当前活动" hint="正在运行的模块" />
+          <SectionTitle title="当前活动" />
           {active.length > 0 ? (
             <div className="flex flex-wrap gap-2">{active.map((service) => (
               <ServiceSurface key={service.id} service={service} className="ga-paper-card inline-flex items-center border-status-info-line/85 px-3 py-2">
@@ -107,7 +107,7 @@ export default function Dashboard() {
         </section>
 
         <section>
-          <SectionTitle title="全部模块" hint="所有功能模块" />
+          <SectionTitle title="全部模块" />
           <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-2.5">
             {services.map((service) => <ServiceRow key={service.id} service={service} />)}
           </div>
@@ -132,12 +132,12 @@ export default function Dashboard() {
   )
 }
 
-function SectionTitle({ title, hint, link }: { title: string; hint: string; link?: string }) {
+function SectionTitle({ title, hint, link }: { title: string; hint?: string; link?: string }) {
   return (
     <div className="flex items-baseline justify-between gap-3 mb-2.5">
       <div className="flex items-baseline gap-2 min-w-0">
         <h2 className="text-sm font-semibold text-ink">{title}</h2>
-        <span className="text-[11px] text-ink-faint truncate">{hint}</span>
+        {hint && <span className="text-[11px] text-ink-faint truncate">{hint}</span>}
       </div>
       {link && (
         <GuardedLink to={link} className="ga-btn-link shrink-0">

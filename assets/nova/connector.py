@@ -63,6 +63,7 @@ CAPABILITIES = (
     'image_previews',
     'agy_stream',
     'agy_acp_v2',
+    'agy_acp_v3',
     'control_events',
     'token_rotate',
     'graceful_drain',
@@ -170,17 +171,45 @@ def release_instance_lock(handle):
             handle.close()
 
 
-_STEP_KEYS = ('index', 'kind', 'state', 'tool', 'duration_seconds', 'text_delta', 'detail', 'command', 'exit_code', 'diff')
+_STEP_KEYS = (
+    'index', 'kind', 'state', 'tool', 'duration_seconds', 'text_delta', 'detail',
+    'command', 'output', 'exit_code', 'diff', 'diff_omitted', 'wait_kind', 'wait_until',
+)
 _RUN_KEYS = (
     'id', 'status', 'operation', 'prompt', 'answer', 'error', 'error_detail',
     'model', 'effort', 'effective_model', 'fallback_notice', 'mode',
     'permission_mode', 'created_at', 'started_at', 'finished_at',
 )
-_USAGE_KEYS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'model_calls', 'generation_ms')
-_SESSION_KEYS = ('id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id', 'last_outcome', 'acp_connected', 'has_conversation')
-_APPROVAL_KEYS = ('id', 'title', 'details', 'diff', 'prompt_type', 'allow_always', 'security_warning', 'question')
-_QUOTA_KEYS = ('model_group', 'display_name', 'status', 'cooldown_remaining_seconds',
-               'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct')
+_USAGE_KEYS = (
+    'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
+    'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'estimated_cost_usd',
+)
+_SESSION_KEYS = (
+    'id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id',
+    'last_outcome', 'acp_connected', 'has_conversation', 'profile_id',
+    'model', 'effort', 'mode', 'permission_mode', 'queued_count',
+    'subagent_state', 'subagent_count', 'background_watching',
+    'task_focus', 'context_used', 'context_size',
+)
+_APPROVAL_KEYS = (
+    'id', 'title', 'details', 'diff', 'prompt_type', 'tool_kind', 'allow_always',
+    'security_warning', 'command', 'question', 'source_subagent_id', 'source_subagent_label',
+)
+_QUOTA_KEYS = (
+    'model_group', 'display_name', 'status', 'cooldown_remaining_seconds',
+    'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct', 'estimated_cost_7d_usd',
+)
+_TASK_STEP_KEYS = ('title', 'status')
+_SUBAGENT_KEYS = ('conversation_id', 'role', 'type_name', 'state', 'blocked_reason', 'depth', 'latest_activity')
+_ARTIFACT_KEYS = ('name', 'size', 'updated_at')
+_QUEUED_KEYS = ('id', 'session_id', 'position', 'prompt', 'model', 'effort', 'mode', 'permission_mode', 'created_at')
+_MODEL_KEYS = ('id', 'display_name', 'efforts', 'default_effort', 'is_default', 'is_orchestrator')
+_DAEMON_KEYS = ('state', 'managed', 'active_count', 'auth_state', 'agy_available', 'version', 'supports_steering', 'max_concurrency')
+_AGY_MODES = ('plan', 'accept-edits')
+_AGY_PERMISSION_MODES = ('approval-required', 'auto-accept-edits', 'full-access')
+_AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+_AGY_APPROVAL_DECISIONS = ('allow', 'allow_always', 'reject', 'cancel')
+_AGY_PROMPT_MAX = 24000
 
 
 _SAFE_ANTI_DETAIL_PREFIXES = (
@@ -224,21 +253,71 @@ def _public_dict(raw, keys):
     return {k: raw[k] for k in keys if k in raw} if isinstance(raw, dict) else None
 
 
+def _public_list(raw, keys):
+    if not isinstance(raw, list):
+        return []
+    return [_public_dict(item, keys) for item in raw if isinstance(item, dict)]
+
+
 def _public_agy_event(row):
     if not isinstance(row, dict):
         return None
-    out = {k: row[k] for k in ('seq', 'type', 'text', 'status', 'error') if k in row}
+    out = {k: row[k] for k in ('seq', 'type', 'text', 'status', 'error', 'focus', 'used', 'size') if k in row}
     step = _public_dict(row.get('step'), _STEP_KEYS)
     if step:
         out['step'] = step
     approval = _public_dict(row.get('approval'), _APPROVAL_KEYS)
     if approval:
         out['approval'] = approval
+    if isinstance(row.get('approvals'), list):
+        out['approvals'] = _public_list(row['approvals'], _APPROVAL_KEYS)
+    if isinstance(row.get('steps'), list):
+        out['steps'] = _public_list(row['steps'], _TASK_STEP_KEYS)
     return out
 
 
 def _public_session(row):
-    return {k: row.get(k) for k in _SESSION_KEYS if k in row or k in ('id', 'project', 'title', 'updated_at', 'active_run_id')}
+    out = {k: row.get(k) for k in _SESSION_KEYS if k in row or k in ('id', 'project', 'title', 'updated_at', 'active_run_id')}
+    if isinstance(row.get('pending_approvals'), list):
+        out['pending_approvals'] = _public_list(row['pending_approvals'], _APPROVAL_KEYS)
+    if isinstance(row.get('task_steps'), list):
+        out['task_steps'] = _public_list(row['task_steps'], _TASK_STEP_KEYS)
+    if isinstance(row.get('active_subagents'), list):
+        out['active_subagents'] = _public_list(row['active_subagents'], _SUBAGENT_KEYS)
+    if isinstance(row.get('artifacts'), list):
+        out['artifacts'] = _public_list(row['artifacts'], _ARTIFACT_KEYS)
+    return out
+
+
+def _public_run(row, *, include_approval=False):
+    if not isinstance(row, dict):
+        return {}
+    out = {k: row[k] for k in _RUN_KEYS if k in row}
+    if isinstance(row.get('progress_messages'), list):
+        msgs = [m for m in row['progress_messages'] if isinstance(m, str) and m.strip()]
+        if msgs:
+            out['progress_messages'] = msgs
+    usage = _public_dict(row.get('usage'), _USAGE_KEYS)
+    if usage:
+        out['usage'] = usage
+    if isinstance(row.get('artifacts'), list):
+        arts = _public_list(row['artifacts'], _ARTIFACT_KEYS)
+        if arts:
+            out['artifacts'] = arts
+    if include_approval and isinstance(row.get('approval'), dict):
+        out['approval'] = _public_dict(row['approval'], _APPROVAL_KEYS)
+    return out
+
+
+def _public_queue(row):
+    if not isinstance(row, dict):
+        return {'items': [], 'paused': False, 'pause_reason': None}
+    reason = row.get('pause_reason')
+    return {
+        'items': _public_list(row.get('items'), _QUEUED_KEYS),
+        'paused': bool(row.get('paused')),
+        'pause_reason': reason if isinstance(reason, str) else None,
+    }
 
 
 def _public_profile(row):
@@ -249,10 +328,16 @@ def _public_profile(row):
         'has_credentials': bool(row.get('has_credentials')),
         'auth_state': row.get('auth_state'),
     }
+    if isinstance(row.get('account_tier'), str) and row['account_tier']:
+        out['account_tier'] = row['account_tier']
+    if isinstance(row.get('account_tier_name'), str) and row['account_tier_name']:
+        out['account_tier_name'] = row['account_tier_name']
     if isinstance(row.get('cooldown_seconds'), int) and row['cooldown_seconds'] > 0:
         out['cooldown_seconds'] = row['cooldown_seconds']
     if isinstance(usage.get('min_remaining_pct'), (int, float)):
         out['min_remaining_pct'] = usage['min_remaining_pct']
+    if isinstance(usage.get('rows'), list):
+        out['usage_rows'] = _public_list(usage['rows'], ('model', 'limit', 'remaining_pct', 'resets_at'))
     return out
 
 
@@ -477,55 +562,145 @@ class LocalGateway(gateway.Gateway):
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             raise web.HTTPBadGateway(text='本机 Agy 请求未确认')
 
+    @staticmethod
+    def _validate_agy_prefs(body):
+        out = {}
+        if 'mode' in body and body['mode'] is not None:
+            if body['mode'] not in _AGY_MODES:
+                raise web.HTTPBadRequest(text='Agy 模式无效')
+            out['mode'] = body['mode']
+        if 'permission_mode' in body and body['permission_mode'] is not None:
+            if body['permission_mode'] not in _AGY_PERMISSION_MODES:
+                raise web.HTTPBadRequest(text='Agy 权限策略无效')
+            out['permission_mode'] = body['permission_mode']
+        if 'model' in body and body['model'] is not None:
+            model = body['model']
+            if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}', model):
+                raise web.HTTPBadRequest(text='模型无效')
+            out['model'] = model
+        if 'effort' in body and body['effort'] is not None:
+            effort = body['effort']
+            if effort not in _AGY_EFFORTS:
+                raise web.HTTPBadRequest(text='推理强度无效')
+            out['effort'] = effort
+        return out
+
+    def _resolve_agy_uploads(self, request, sid, ids):
+        if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(x, str) for x in ids) or len(set(ids)) != len(ids):
+            raise web.HTTPBadRequest(text='附件列表无效')
+        if not ids:
+            return []
+        now, owner = time.monotonic(), request.cookies.get(gateway.COOKIE)
+        refs = []
+        for uid in ids:
+            entry = self.uploads.get((('agy', sid), uid))
+            if not owner or not entry or now - entry[0] >= gateway.TTL or entry[1] != owner:
+                raise web.HTTPBadRequest(text='附件已过期或不属于此会话，请重新上传')
+            refs.append(entry[2])
+        return refs
+
+    @staticmethod
+    def _parse_force_query(request):
+        if not request.query_string:
+            return ''
+        if request.query_string in ('force=true', 'force=1'):
+            return '?force=true'
+        if request.query_string in ('force=false', 'force=0'):
+            return ''
+        raise web.HTTPForbidden()
+
     async def handle_agy(self, request):
         path = request.path.removeprefix('/api/agy')
         method = request.method
-        agy_chunked = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})/upload/chunked(/.*)', path)
-        if agy_chunked and not request.headers.get('Upgrade'):
-            return await self.handle_chunked_upload(request, agy_chunked.group(2), scope=('agy', agy_chunked.group(1)))
-        event_query = (method == 'GET' and re.fullmatch(r'/sessions/[A-Za-z0-9_-]{1,128}/runs/[A-Za-z0-9_-]{1,128}/events', path)
-                       and re.fullmatch(r'after=[0-9]{1,15}', request.query_string))
-        compact = (method == 'GET' and request.query_string == 'view=compact&limit=40'
-                   and re.fullmatch(r'/sessions/[A-Za-z0-9_-]{1,128}/runs', path))
-        if (request.query_string and not (event_query or compact)) or request.headers.get('Upgrade'):
+        if request.headers.get('Upgrade'):
             raise web.HTTPForbidden()
-        if (method, path) in {('GET', '/daemon'), ('POST', '/daemon/start'), ('POST', '/daemon/stop')}:
+        agy_chunked = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})/upload/chunked(/.*)', path)
+        if agy_chunked:
+            return await self.handle_chunked_upload(request, agy_chunked.group(2), scope=('agy', agy_chunked.group(1)))
+
+        if (method, path) in {('GET', '/daemon'), ('POST', '/daemon/start'), ('POST', '/daemon/stop'), ('POST', '/daemon/restart')}:
             if request.can_read_body:
                 raise web.HTTPBadRequest(text='Agy 启停接口不接受请求正文')
+            force_qs = self._parse_force_query(request) if path in ('/daemon/stop', '/daemon/restart') else (
+                '' if not request.query_string else None
+            )
+            if force_qs is None:
+                raise web.HTTPForbidden()
             target, action = {
                 '/daemon': ('/status', None),
                 '/daemon/start': ('/start', 'start-anti'),
-                '/daemon/stop': ('/stop', 'stop-anti'),
+                '/daemon/stop': ('/stop' + force_qs, 'stop-anti'),
+                '/daemon/restart': ('/restart' + force_qs, 'restart-anti'),
             }[path]
             result = await self.anti_json(method, target, action=action)
-            return web.json_response({key: result.get(key) for key in ('state', 'managed', 'active_count')})
+            return web.json_response({key: result.get(key) for key in _DAEMON_KEYS if key in result or key in ('state', 'managed', 'active_count')})
+
         if method == 'GET' and path == '/models':
+            if request.query_string:
+                raise web.HTTPForbidden()
             result = await self.anti_json('GET', path)
-            return web.json_response({'items': [{k: row[k] for k in ('id', 'display_name')} for row in result['items']]})
+            out = {
+                'items': [_public_dict(row, _MODEL_KEYS) for row in result.get('items', []) if isinstance(row, dict) and 'id' in row],
+            }
+            for k in ('default_model', 'default_effort'):
+                if isinstance(result.get(k), str) and result[k]:
+                    out[k] = result[k]
+            try:
+                cfg = await self.anti_json('GET', '/models/config')
+                if isinstance(cfg, dict) and isinstance(cfg.get('hidden_models'), list):
+                    hidden = [m for m in cfg['hidden_models'] if isinstance(m, str) and m.strip()]
+                    if hidden:
+                        out['hidden_models'] = hidden
+            except (web.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                pass
+            return web.json_response(out)
+
+        if method == 'GET' and path == '/commands':
+            if request.query_string:
+                raise web.HTTPForbidden()
+            result = await self.anti_json('GET', '/commands')
+            items = _public_list(result.get('items') if isinstance(result, dict) else [], ('name', 'description', 'hint'))
+            return web.json_response({'items': items})
+
         if method == 'GET' and path == '/profiles':
+            if request.query_string:
+                raise web.HTTPForbidden()
             result = await self.anti_json('GET', '/profiles')
             return web.json_response({
                 'active': result.get('active'),
                 'profiles': [_public_profile(row) for row in result.get('profiles', []) if isinstance(row, dict)],
             })
+
         if method == 'GET' and path == '/quota':
+            if request.query_string:
+                raise web.HTTPForbidden()
             rows = await self.anti_json('GET', '/quota')
             return web.json_response([_public_dict(row, _QUOTA_KEYS) for row in rows if isinstance(row, dict)])
+
         if method == 'GET' and path == '/projects':
+            if request.query_string:
+                raise web.HTTPForbidden()
             try:
                 catalog = await self.project_catalog()
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 raise web.HTTPBadGateway(text='项目列表读取失败')
             return web.json_response({'items': [{'id': k, 'name': v['label']} for k, v in catalog.items()]})
+
         if path == '/sessions' and method == 'GET':
+            if request.query_string:
+                raise web.HTTPForbidden()
             rows = await self.anti_json('GET', path)
             return web.json_response([_public_session(row) for row in rows])
+
         if method == 'POST' and path == '/sessions':
-            body = await self.agy_body(request, {'project_id', 'request_id'})
+            if request.query_string:
+                raise web.HTTPForbidden()
+            body = await self.agy_body(request, {'project_id', 'request_id'}, {'model', 'effort', 'mode', 'permission_mode'})
             catalog = await self.project_catalog()
             project = catalog.get(body['project_id']) if isinstance(body['project_id'], str) else None
             if not project:
                 raise web.HTTPBadRequest(text='请选择已登记项目')
+            create_payload = {'project': project['name'], **self._validate_agy_prefs(body)}
             # Coalesce an uncertain response within the lifetime of this connector
             # without sharing Gateway.submissions' 3-tuple chat submission schema.
             now = time.monotonic()
@@ -537,7 +712,7 @@ class LocalGateway(gateway.Gateway):
             if key not in self.agy_creations:
                 if len(self.agy_creations) >= 512:
                     self.agy_creations.pop(next(iter(self.agy_creations)))
-                task = asyncio.create_task(self.anti_json('POST', path, {'project': project['name']}))
+                task = asyncio.create_task(self.anti_json('POST', path, create_payload))
                 self.agy_creations[key] = (now, body['project_id'], task)
             _, project_id, task = self.agy_creations[key]
             if project_id != body['project_id']:
@@ -549,16 +724,92 @@ class LocalGateway(gateway.Gateway):
                     self.agy_creations.pop(key, None)
                 raise
             return web.json_response({'id': row['id']})
-        session = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})(/upload|/reset)?', path)
+
+        session = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})(/upload|/reset|/preferences|/compact|/approvals(?:/([a-f0-9]{32}))?|/queue(?:/dispatch|/([A-Za-z0-9_-]{1,128})(?:/(move|steer))?)?|/artifacts/([A-Za-z0-9][A-Za-z0-9._-]{0,199}))?', path)
         if session:
-            sid, suffix = session.groups()
+            sid, suffix, approval_id, queue_id, queue_act, artifact_name = session.groups()
             if suffix == '/upload' and method == 'POST':
+                if request.query_string:
+                    raise web.HTTPForbidden()
                 return await self.upload(request, scope=('agy', sid))
             if suffix == '/reset' and method == 'POST':
                 if request.can_read_body:
                     raise web.HTTPBadRequest(text='Agy 重连接口不接受请求正文')
-                row = await self.anti_json('POST', path)
+                force_qs = self._parse_force_query(request)
+                row = await self.anti_json('POST', path + force_qs)
                 return web.json_response(_public_session(row))
+            if request.query_string:
+                raise web.HTTPForbidden()
+            if suffix == '/preferences' and method == 'PATCH':
+                body = await self.agy_body(request, set(), {'model', 'effort', 'mode', 'permission_mode'})
+                prefs = self._validate_agy_prefs(body)
+                if not prefs:
+                    raise web.HTTPBadRequest(text='至少需要更新一项会话偏好')
+                row = await self.anti_json('PATCH', path, prefs)
+                return web.json_response(_public_session(row))
+            if suffix == '/compact' and method == 'POST':
+                body = await self.agy_body(request, set(), {'model', 'effort', 'mode', 'permission_mode'}, allow_empty=True)
+                prefs = self._validate_agy_prefs(body)
+                row = await self.anti_json('POST', path, prefs or {})
+                return web.json_response(_public_run(row, include_approval=True))
+            if suffix == '/approvals' and method == 'GET':
+                rows = await self.anti_json('GET', path)
+                return web.json_response(_public_list(rows, _APPROVAL_KEYS))
+            if approval_id and method == 'POST':
+                body = await self.agy_body(request, {'decision'}, {'option_id'})
+                if body['decision'] not in _AGY_APPROVAL_DECISIONS:
+                    raise web.HTTPBadRequest(text='审批参数无效')
+                ap_payload = {'decision': body['decision']}
+                if 'option_id' in body:
+                    opt = body['option_id']
+                    if not isinstance(opt, str) or not 1 <= len(opt) <= 256 or any(ord(c) < 32 for c in opt):
+                        raise web.HTTPBadRequest(text='审批选项无效')
+                    ap_payload['option_id'] = opt
+                rows = await self.anti_json('POST', path, ap_payload, action='approve-agy')
+                return web.json_response(_public_list(rows, _APPROVAL_KEYS))
+            if suffix == '/queue':
+                if method == 'GET':
+                    return web.json_response(_public_queue(await self.anti_json('GET', path)))
+                if method == 'POST':
+                    body = await self.agy_body(request, {'text'}, {'upload_ids', 'model', 'effort', 'mode', 'permission_mode'})
+                    text, ids = body['text'], body.get('upload_ids', [])
+                    refs = self._resolve_agy_uploads(request, sid, ids)
+                    if not isinstance(text, str) or len(text) > _AGY_PROMPT_MAX or not (text.strip() or refs):
+                        raise web.HTTPBadRequest(text=f'请输入指令（最多 {_AGY_PROMPT_MAX} 字）或添加附件')
+                    q_payload = {'prompt': text, **self._validate_agy_prefs(body)}
+                    if refs:
+                        q_payload['attachments'] = refs
+                    return web.json_response(_public_queue(await self.anti_json('POST', path, q_payload)))
+                if method == 'DELETE':
+                    return web.json_response(_public_queue(await self.anti_json('DELETE', path)))
+            if suffix == '/queue/dispatch' and method == 'POST':
+                body = await self.agy_body(request, set(), {'item_id'}, allow_empty=True)
+                d_payload = {}
+                if 'item_id' in body and body['item_id'] is not None:
+                    item_id = body['item_id']
+                    if not isinstance(item_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', item_id):
+                        raise web.HTTPBadRequest(text='排队项无效')
+                    d_payload['item_id'] = item_id
+                res = await self.anti_json('POST', path, d_payload)
+                return web.json_response({'run': _public_run(res.get('run'), include_approval=True), 'queue': _public_queue(res.get('queue'))})
+            if queue_id:
+                if not queue_act and method == 'DELETE':
+                    return web.json_response(_public_queue(await self.anti_json('DELETE', path)))
+                if queue_act == 'move' and method == 'POST':
+                    body = await self.agy_body(request, {'direction'})
+                    if body['direction'] not in ('up', 'down', 'top'):
+                        raise web.HTTPBadRequest(text='移动方向无效')
+                    return web.json_response(_public_queue(await self.anti_json('POST', path, {'direction': body['direction']})))
+                if queue_act == 'steer' and method == 'POST':
+                    if request.can_read_body:
+                        raise web.HTTPBadRequest(text='插队指令不接受请求正文')
+                    res = await self.anti_json('POST', path)
+                    return web.json_response({'run': _public_run(res.get('run'), include_approval=True), 'queue': _public_queue(res.get('queue'))})
+            if artifact_name and method == 'GET':
+                if '..' in artifact_name:
+                    raise web.HTTPForbidden()
+                res = await self.anti_json('GET', path)
+                return web.json_response({k: res.get(k) for k in ('name', 'content', 'truncated', 'updated_at') if k in res})
             if not suffix and method == 'PATCH':
                 body = await self.agy_body(request, {'title'})
                 title = body['title']
@@ -570,50 +821,74 @@ class LocalGateway(gateway.Gateway):
                 await self.anti_json('DELETE', path)
                 return web.Response(status=204)
             raise web.HTTPForbidden()
-        match = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})/runs(?:/([A-Za-z0-9_-]{1,128})(/events|/cancel|/approval)?)?', path)
+
+        win_match = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})/runs/window', path)
+        if win_match and method == 'GET':
+            params = []
+            allowed_keys = {'before', 'start', 'limit', 'include_outline'}
+            if not set(request.query.keys()) <= allowed_keys:
+                raise web.HTTPForbidden()
+            for int_key, lo, hi in (('before', 0, 1_000_000), ('start', 0, 1_000_000), ('limit', 1, 200)):
+                if int_key in request.query:
+                    raw_v = request.query[int_key]
+                    if not re.fullmatch(r'[0-9]{1,7}', raw_v) or not lo <= int(raw_v) <= hi:
+                        raise web.HTTPBadRequest(text='分页参数无效')
+                    params.append(f'{int_key}={int(raw_v)}')
+            if 'include_outline' in request.query:
+                raw_o = request.query['include_outline'].lower()
+                if raw_o not in ('true', 'false', '1', '0'):
+                    raise web.HTTPBadRequest(text='分页参数无效')
+                params.append('include_outline=' + ('true' if raw_o in ('true', '1') else 'false'))
+            qs = ('?' + '&'.join(params)) if params else ''
+            res = await self.anti_json('GET', path + qs)
+            out = {
+                'total': res.get('total', 0),
+                'start': res.get('start', 0),
+                'end': res.get('end', 0),
+                'has_more_before': bool(res.get('has_more_before')),
+                'has_more_after': bool(res.get('has_more_after')),
+                'runs': [_public_run(row, include_approval=True) for row in res.get('runs', []) if isinstance(row, dict)],
+            }
+            if isinstance(res.get('outline'), list):
+                out['outline'] = _public_list(res['outline'], ('index', 'id', 'prompt_snippet', 'status', 'started_at'))
+            return web.json_response(out)
+
+        event_query = (method == 'GET' and re.fullmatch(r'/sessions/[A-Za-z0-9_-]{1,128}/runs/[A-Za-z0-9_-]{1,128}/events', path)
+                       and re.fullmatch(r'after=[0-9]{1,15}', request.query_string))
+        compact = (method == 'GET' and request.query_string == 'view=compact&limit=40'
+                   and re.fullmatch(r'/sessions/[A-Za-z0-9_-]{1,128}/runs', path))
+        match = re.fullmatch(r'/sessions/([A-Za-z0-9_-]{1,128})/runs(?:/([A-Za-z0-9_-]{1,128})(/events|/cancel|/approval|/steer)?)?', path)
         if not match:
             raise web.HTTPForbidden()
         sid, rid, action = match.groups()
+        force_qs = ''
+        if method == 'POST' and action == '/cancel':
+            force_qs = self._parse_force_query(request)
+        elif request.query_string and not (event_query or compact):
+            raise web.HTTPForbidden()
         payload = None
         if method == 'POST' and not rid:
             body = await self.agy_body(request, {'text', 'request_id'}, {'upload_ids', 'model', 'effort', 'mode', 'permission_mode'})
             text, ids = body['text'], body.get('upload_ids', [])
-            if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(x, str) for x in ids) or len(set(ids)) != len(ids):
-                raise web.HTTPBadRequest(text='附件列表无效')
-            if not isinstance(text, str) or len(text) > 6000 or not (text.strip() or ids):
-                raise web.HTTPBadRequest(text='请输入指令（最多 6000 字）或添加附件')
-            payload = {'prompt': text, 'operation': body['request_id']}
-            if 'mode' in body:
-                if body['mode'] not in ('plan', 'accept-edits'):
-                    raise web.HTTPBadRequest(text='Agy 模式无效')
-                payload['mode'] = body['mode']
-            if 'permission_mode' in body:
-                if body['permission_mode'] not in ('approval-required', 'auto-accept-edits', 'auto', 'full-access'):
-                    raise web.HTTPBadRequest(text='Agy 权限策略无效')
-                payload['permission_mode'] = body['permission_mode']
-            if 'model' in body:
-                model = body['model']
-                if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}', model):
-                    raise web.HTTPBadRequest(text='模型无效')
-                payload['model'] = model
-            if 'effort' in body:
-                effort = body['effort']
-                if effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
-                    raise web.HTTPBadRequest(text='推理强度无效')
-                payload['effort'] = effort
-            if ids:
-                now, owner = time.monotonic(), request.cookies.get(gateway.COOKIE)
-                refs = []
-                for uid in ids:
-                    entry = self.uploads.get((('agy', sid), uid))
-                    if not owner or not entry or now - entry[0] >= gateway.TTL or entry[1] != owner:
-                        raise web.HTTPBadRequest(text='附件已过期或不属于此会话，请重新上传')
-                    refs.append(entry[2])
+            refs = self._resolve_agy_uploads(request, sid, ids)
+            if not isinstance(text, str) or len(text) > _AGY_PROMPT_MAX or not (text.strip() or refs):
+                raise web.HTTPBadRequest(text=f'请输入指令（最多 {_AGY_PROMPT_MAX} 字）或添加附件')
+            payload = {'prompt': text, 'operation': body['request_id'], **self._validate_agy_prefs(body)}
+            if refs:
+                payload['attachments'] = refs
+        elif method == 'POST' and action == '/steer':
+            body = await self.agy_body(request, {'text'}, {'upload_ids'})
+            text, ids = body['text'], body.get('upload_ids', [])
+            refs = self._resolve_agy_uploads(request, sid, ids)
+            if not isinstance(text, str) or len(text) > _AGY_PROMPT_MAX or not (text.strip() or refs):
+                raise web.HTTPBadRequest(text=f'请输入插话内容（最多 {_AGY_PROMPT_MAX} 字）或添加附件')
+            payload = {'prompt': text}
+            if refs:
                 payload['attachments'] = refs
         elif method == 'POST' and action == '/approval':
             body = await self.agy_body(request, {'approval_id', 'decision'}, {'option_id'})
             if (not isinstance(body['approval_id'], str) or not re.fullmatch(r'[a-f0-9]{32}', body['approval_id'])
-                    or body['decision'] not in ('allow', 'allow_always', 'reject')):
+                    or body['decision'] not in _AGY_APPROVAL_DECISIONS):
                 raise web.HTTPBadRequest(text='审批参数无效')
             payload = {'approval_id': body['approval_id'], 'decision': body['decision']}
             if 'option_id' in body:
@@ -621,34 +896,26 @@ class LocalGateway(gateway.Gateway):
                 if not isinstance(opt, str) or not 1 <= len(opt) <= 256 or any(ord(c) < 32 for c in opt):
                     raise web.HTTPBadRequest(text='审批选项无效')
                 payload['option_id'] = opt
-        elif not (method == 'GET' and action not in ('/cancel', '/approval') or method == 'POST' and action == '/cancel'):
+        elif not (method == 'GET' and action not in ('/cancel', '/approval', '/steer') or method == 'POST' and action == '/cancel'):
             raise web.HTTPForbidden()
-        upstream = path + '?' + request.query_string if event_query else path
+        upstream = (path + '?' + request.query_string) if event_query else (path + force_qs)
         data = await self.anti_json(method, upstream, payload, **({"action": "approve-agy"} if action == "/approval" else {}))
 
-        def public_run(row):
-            out = {k: row[k] for k in _RUN_KEYS if k in row}
-            if isinstance(row.get('progress_messages'), list):
-                msgs = [m for m in row['progress_messages'] if isinstance(m, str) and m.strip()]
-                if msgs:
-                    out['progress_messages'] = msgs
-            usage = _public_dict(row.get('usage'), _USAGE_KEYS)
-            if usage:
-                out['usage'] = usage
-            if rid and isinstance(row.get('approval'), dict):
-                out['approval'] = _public_dict(row['approval'], _APPROVAL_KEYS)
-            return out
-
-        public = _public_agy_event if action == '/events' else public_run
+        public = _public_agy_event if action == '/events' else (lambda row: _public_run(row, include_approval=bool(rid)))
         if compact:
             offset = max(0, len(data) - 40)
             return web.json_response({'items': [public(row) for row in data[offset:]], 'offset': offset})
         return web.json_response([public(row) for row in data] if isinstance(data, list) else public(data))
 
     @staticmethod
-    async def agy_body(request, keys, optional=frozenset()):
+    async def agy_body(request, keys, optional=frozenset(), *, allow_empty=False):
         try:
-            raw = await request.content.readexactly(request.content_length or 0) if 0 < (request.content_length or 0) <= 32768 else b''
+            length = request.content_length or 0
+            if allow_empty and length == 0 and not request.can_read_body:
+                return {}
+            raw = await request.content.readexactly(length) if 0 < length <= 131072 else b''
+            if allow_empty and not raw:
+                return {}
             data = json.loads(raw)
             if request.content_type != 'application/json' or not isinstance(data, dict) or not keys <= data.keys() <= keys | optional:
                 raise ValueError()
@@ -832,10 +1099,33 @@ def _sanitize_control_event(msg):
         ('run_id', 128),
         ('completed_run_id', 128),
         ('outcome', 32),
+        ('event_kind', 32),
+        ('mode', 32),
+        ('permission_mode', 32),
+        ('subagent_state', 32),
+        ('task_focus', 200),
+        ('title', 160),
     ):
         val = payload.get(key)
         if isinstance(val, str) and 1 <= len(val) <= limit and not any(ord(c) < 32 for c in val):
             clean[key] = val
+    for int_key in ('queued_count', 'context_used', 'context_size', 'subagent_count'):
+        val = payload.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            clean[int_key] = val
+    if isinstance(payload.get('background_watching'), bool):
+        clean['background_watching'] = payload['background_watching']
+    raw_steps = payload.get('task_steps')
+    if isinstance(raw_steps, list):
+        steps = []
+        for item in raw_steps[:16]:
+            if isinstance(item, dict):
+                st_title = item.get('title')
+                st_status = item.get('status')
+                if (isinstance(st_title, str) and 1 <= len(st_title) <= 160 and not any(ord(c) < 32 for c in st_title)
+                        and st_status in ('pending', 'in_progress', 'done', 'skipped', 'failed')):
+                    steps.append({'title': st_title, 'status': st_status})
+        clean['task_steps'] = steps
     prompt_type = payload.get('prompt_type')
     if prompt_type in ('question', 'approval'):
         clean['prompt_type'] = prompt_type

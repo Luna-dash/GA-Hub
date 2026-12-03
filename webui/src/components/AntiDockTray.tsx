@@ -283,7 +283,7 @@ export function AntiDockTray({
                       ? 'border-accent/55 bg-accent-soft/55 text-accent hover:bg-accent-soft/80'
                       : 'border-status-warning-line bg-status-warning-soft/80 text-status-warning hover:bg-status-warning-soft',
                   )}
-                  title={`${approval.title}（点击展开处理）`}
+                  title={approval.title}
                 >
                   <span
                     aria-hidden="true"
@@ -315,7 +315,7 @@ export function AntiDockTray({
                       ? 'border-status-warning-line/85 bg-status-warning-soft/60 text-status-warning hover:bg-status-warning-soft'
                       : 'border-accent/35 bg-bg-card text-ink hover:border-accent/60 hover:bg-accent-soft/25',
                   )}
-                  title={queuePaused ? (queuePauseReason || '待发队列已暂停（点击展开）') : '点击展开待发队列'}
+                  title={queuePaused ? (queuePauseReason || '待发队列已暂停') : '待发队列'}
                 >
                   {queuePaused
                     ? <PauseCircle size={12} className="shrink-0 text-status-warning" aria-hidden="true" />

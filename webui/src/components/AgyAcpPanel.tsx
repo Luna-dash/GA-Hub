@@ -125,7 +125,7 @@ export function AgyAcpPanel() {
       await applyConfigUpdate(saved)
       toast.success(
         saved.auto_compact_override
-          ? `已保存自动压缩阈值：${saved.auto_compact_override}（已同步至进度环分母，新会话与空闲会话自动应用）`
+          ? `已保存自动压缩阈值：${saved.auto_compact_override}`
           : '已恢复 Agy 官方默认自动压缩阈值',
       )
     } catch (e: unknown) {
@@ -175,9 +175,6 @@ export function AgyAcpPanel() {
                 {badge.label}
               </span>
             )}
-          </div>
-          <div className="text-xs text-ink-faint mt-0.5">
-            自动扫描或手动指定官方 <code className="font-mono">agy</code> CLI，并把路径与版本记录到本机配置。
           </div>
         </div>
         <button
@@ -361,10 +358,7 @@ export function AgyAcpPanel() {
                     </span>
                   </div>
                   <div className="text-xs text-ink-faint mt-0.5">
-                    设置启动 <code className="font-mono">agy acp</code> 时注入的{' '}
-                    <code className="font-mono">AGY_CLI_AUTO_COMPACT_OVERRIDE</code>（需 agy v1.5.15+）。
-                    仅支持绝对 token 数，如 <code className="font-mono">400K</code>、<code className="font-mono">512K</code>、{' '}
-                    <code className="font-mono">0.8M</code> 或纯数字（如 <code className="font-mono">700000</code>）；该阈值同步对应聊天页上下文进度环的分母（不超过当前模型物理窗口）。
+                    支持绝对 token 数（如 <code className="font-mono">400K</code>、<code className="font-mono">0.8M</code> 或纯数字），同步控制上下文上限。
                   </div>
                 </div>
               </div>
@@ -434,10 +428,6 @@ export function AgyAcpPanel() {
                     </button>
                   )
                 })}
-              </div>
-
-              <div className="text-[11px] text-ink-faint">
-                保存后会自动回收当前空闲的 Agy 进程，运行中或带有后台子代理的会话会在闲置后下次启动时生效。
               </div>
             </div>
           </div>

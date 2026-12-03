@@ -930,9 +930,6 @@ export default function Conversations() {
                   <History size={20} strokeWidth={1.85} aria-hidden="true" />
                 </div>
                 <p className="text-sm font-medium text-ink">选择左侧会话查看详情</p>
-                <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-                  支持按轮次梳理过程摘要与结论，或切换完整对话流；也可一键恢复到实时对话继续协作。
-                </p>
               </div>
             </div>
           )}

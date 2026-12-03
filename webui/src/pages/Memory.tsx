@@ -304,7 +304,6 @@ function SopList({ active, q, setQ, selectSop, onDirtyChange }: {
                 <FileText className="h-5 w-5" aria-hidden="true" />
               </span>
               <p className="text-sm font-medium text-ink">选择左侧文档以查看或编辑</p>
-              <p className="text-xs text-ink-faint">支持版本冲突检测与本地草稿保护。</p>
             </div>
           </div>
         )}
@@ -392,7 +391,6 @@ function SkillList() {
                 <FileCode2 className="h-5 w-5" aria-hidden="true" />
               </span>
               <p className="text-sm font-medium text-ink">选择左侧脚本以查看内容</p>
-              <p className="text-xs text-ink-faint">支持只读源码预览与一键复制。</p>
             </div>
           </div>
         )}

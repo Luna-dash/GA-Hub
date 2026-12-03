@@ -111,6 +111,68 @@ def test_per_step_long_context_tier_and_anthropic_cache_write(tmp_path, monkeypa
     assert non_orch["model_breakdown"][0]["role"] == "model"
     assert non_orch["model_breakdown"][0]["model"] == "gemini-4-hydrogen"
 
+    # Non-orchestrator /compact (CHECKPOINT without step model or prior parent step)
+    # must attribute to the run's actual model rather than a saved orchestrator planner.
+    non_orch_compact = agy_pricing.calculate_run_cost(
+        model="gemini-4-hydrogen-medium",
+        orchestrator_planner="gemini-4-carbon-high",
+        orchestrator_executor="gemini-4-hydrogen-high",
+        usage={"input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 10_000, "model_calls": 1},
+        step_usages=[
+            {
+                "kind": "CHECKPOINT",
+                "step_index": 7993,
+                "model": "",
+                "input_tokens": 1_000_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 10_000,
+            },
+        ],
+    )
+    assert len(non_orch_compact["model_breakdown"]) == 1
+    assert non_orch_compact["model_breakdown"][0]["model"] == "gemini-4-hydrogen"
+    assert non_orch_compact["model_breakdown"][0]["role"] == "compaction"
+    assert non_orch_compact["model_breakdown"][0]["calls"] == 1
+
+    # Orchestrator /compact without prior step still falls back to orchestrator planner
+    orch_compact = agy_pricing.calculate_run_cost(
+        model="gemini-pro-orchestrator-neon",
+        orchestrator_planner="gemini-4-neon-high",
+        orchestrator_executor="gemini-4-hydrogen-high",
+        usage={"input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 1_000, "model_calls": 1},
+        step_usages=[
+            {
+                "kind": "CHECKPOINT",
+                "step_index": 1,
+                "model": "",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 1_000,
+            },
+        ],
+    )
+    assert orch_compact["model_breakdown"][0]["model"] == "gemini-4-neon"
+    assert orch_compact["model_breakdown"][0]["role"] == "compaction"
+
+    # Explicit model on CHECKPOINT preserves role="compaction" and uses the step's model
+    explicit_compact = agy_pricing.calculate_run_cost(
+        model="gemini-4-neon",
+        orchestrator_planner="gemini-4-carbon-high",
+        usage={"input_tokens": 100_000, "cache_read_tokens": 0, "output_tokens": 1_000, "model_calls": 1},
+        step_usages=[
+            {
+                "kind": "CHECKPOINT",
+                "step_index": 2,
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 1_000,
+            },
+        ],
+    )
+    assert explicit_compact["model_breakdown"][0]["model"] == "gemini-4-hydrogen"
+    assert explicit_compact["model_breakdown"][0]["role"] == "compaction"
+
 
 def test_orchestrator_per_call_split_and_reconciliation(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)

@@ -677,7 +677,7 @@ export function AntiAgyProfiles({
               </>
             ) : (
               <p className="text-[11px] text-ink-muted">
-                尚未查询额度，点击「查询额度」按需获取。
+                尚未查询额度
               </p>
             )}
           </div>
@@ -926,7 +926,7 @@ export function AntiAgyProfiles({
 
         {!isActive && profile.id !== 'default' && (
           <div className="flex items-center justify-between gap-2 rounded-xl border border-line/70 bg-bg-card px-3 py-2.5">
-            <span className="text-xs text-ink-muted">删除后将移除此账号的本地凭据与记录。</span>
+            <span className="text-xs font-medium text-ink">移除此账号</span>
             <button
               type="button"
               className="ga-btn-sm-danger shrink-0 px-2 text-[11px]"
@@ -946,10 +946,7 @@ export function AntiAgyProfiles({
   const renderAddAccount = () => {
     return (
       <form onSubmit={add} data-account-add-view className="space-y-2.5 rounded-xl border border-line/70 bg-bg-card p-3">
-        <div className="flex items-baseline justify-between gap-2">
-          <label htmlFor="agy-profile-name" className="text-xs font-semibold text-ink">账号备注</label>
-          <span id="agy-add-help" className="text-[11px] text-ink-muted">新建空白账号或复制当前登录</span>
-        </div>
+        <label htmlFor="agy-profile-name" className="block text-xs font-semibold text-ink">账号备注</label>
         <input
           id="agy-profile-name"
           value={name}
@@ -957,7 +954,6 @@ export function AntiAgyProfiles({
           onChange={event => setName(event.target.value)}
           disabled={disabled}
           aria-label="账号备注"
-          aria-describedby="agy-add-help"
           placeholder="输入备注，如：工作账号"
           className="ga-input-sm h-8 w-full px-2.5"
         />
@@ -1165,7 +1161,6 @@ export function AntiAgyProfiles({
                   <div className="rounded-lg border border-line/60 bg-bg-soft/45 px-2.5 py-1.5 text-[11px] text-ink-muted">
                     当前仍使用系统默认登录态
                     {(selected?.cooldown_seconds ?? 0) > 0 ? `（风控冷却 ${selected!.cooldown_seconds}s）` : ''}
-                    {orderedProfiles.length > 0 ? '，点击下方账号即可切换管理。' : '，可点击右上角「添加账号」新建或另存账号。'}
                   </div>
                 )}
 

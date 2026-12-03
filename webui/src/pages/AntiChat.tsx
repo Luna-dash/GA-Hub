@@ -4,11 +4,11 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, Check, ChevronDown, ClipboardList, Clock, RefreshCw, Settings2, ShieldAlert, ShieldCheck, X, Zap } from 'lucide-react'
+import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState, type AntiTaskProgressMeta } from './AntiTaskProgress'
+import { AlertCircle, AlertTriangle, ArrowRight, Check, ChevronDown, ClipboardList, Clock, HelpCircle, ListTree, MessageSquareText, Minimize2, Play, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Snowflake, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
-import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
+import { ConversationCollapseControl, ConversationCollapseProvider, useConversationCollapse } from '@/components/ConversationCollapse'
 import { ConversationTurnMinimap } from '@/components/ConversationTurnMinimap'
 import { TranscriptNavDock } from '@/components/TranscriptNavDock'
 import { VirtualMessageList, type VirtualMessageListHandle } from '@/components/VirtualMessageList'
@@ -56,7 +56,7 @@ import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { deletePageStateByPrefix, usePageState } from '@/utils/pageState'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
-import { formatRunUsage } from '@/utils/antiUsage'
+import { formatRunUsage, mergeAntiRunUsage } from '@/utils/antiUsage'
 import { extractErrorMessage, markErrorHandled } from '@/utils/errors'
 import { antiSessionToRuntime, sessionActivity } from '@/utils/sessionUi'
 import { markSessionRead } from '@/stores/sessionUnreadStore'
@@ -89,10 +89,49 @@ const EMPTY_QUEUED_ITEMS: AntiQueuedPromptItem[] = []
 const EMPTY_ARTIFACTS: AntiArtifactItem[] = []
 const EMPTY_SUBAGENTS: AntiSubagentItem[] = []
 const EMPTY_RUNS: Run[] = []
-const RECENT_EXPANDED_PROGRESS_TURNS = 2
+
+interface AntiDisplayTurnEntry {
+  run: Run
+  sourceIndex: number
+  preCompact?: Run
+  postCompact?: Run
+  hostedQueuedPrompt?: AntiQueuedPromptItem
+}
+
+interface AutoCompactDraftHint {
+  runId: string
+  prompt: string
+  attachments?: AntiAttachmentRef[]
+}
+
+const isPostAutoCompactRun = (run: Run) =>
+  !run.__placeholder && Boolean(run.operation?.startsWith('auto_compact_post_'))
+
+const isThresholdPreAutoCompactRun = (run: Run) =>
+  !run.__placeholder && Boolean(run.operation?.startsWith('auto_compact_threshold_'))
+
+const isPreAutoCompactRun = (run: Run) =>
+  !run.__placeholder && Boolean(run.operation?.startsWith('auto_compact_')) && !isPostAutoCompactRun(run)
+
+const isAutoCompactRun = (run: Run) =>
+  !run.__placeholder && Boolean(run.operation?.startsWith('auto_compact_'))
+
+const isAutoCompactQueuedPrompt = (item: AntiQueuedPromptItem) =>
+  item.id.startsWith('q_ac_')
+
+const canPairFollowingRunAfterPreCompact = (preCompact: Run, next?: Run) => {
+  if (!next || next.__placeholder) return false
+  if (next.operation?.startsWith('compact_') || next.operation?.startsWith('auto_compact_')) return false
+  if (next.operation?.startsWith('q_q_ac_')) return true
+  return !isCancelledStatus(preCompact.status)
+}
 
 function antiRunKey(run: Run): string {
   return run.__placeholder ? `${run.id}:placeholder` : run.id
+}
+
+function antiDisplayEntryKey(entry: AntiDisplayTurnEntry): string {
+  return antiRunKey(entry.run)
 }
 
 function estimateAntiTurnSize(run: Run): number {
@@ -105,9 +144,13 @@ function estimateAntiTurnSize(run: Run): number {
   const hasProgress = (run.progress_messages?.length ?? 0) > 0
   const assistantHeight = Math.min(
     540,
-    92 + (hasProgress ? 40 : 0) + Math.ceil(Math.min(answerLen, 4000) / 85) * 22,
+    58 + (hasProgress && answerLen === 0 ? 40 : 0) + Math.ceil(Math.min(answerLen, 4000) / 85) * 22,
   )
   return promptHeight + assistantHeight + 24
+}
+
+function estimateAntiDisplayEntrySize(entry: AntiDisplayTurnEntry): number {
+  return estimateAntiTurnSize(entry.run)
 }
 
 type AntiEffort = NonNullable<AntiSession['effort']>
@@ -280,27 +323,36 @@ function PolicyModeIcon({ policyId, size = 15 }: { policyId: string; size?: numb
 
 const AGY_BUILTIN_CONTEXT_SIZE = 512_000
 const DEFAULT_COMPACT_IDLE_MINUTES = 30
-const DEFAULT_COMPACT_IDLE_MIN_TOKENS = '150K'
+const DEFAULT_COMPACT_COLD_MINUTES = 45
+const DEFAULT_COMPACT_WINDOW_K = 256
+const DEFAULT_COMPACT_IDLE_MIN_TOKENS = '256K'
 
-function parseAutoCompactThresholdTokens(
-  raw: string | null | undefined,
-  physicalSize: number,
-): number {
-  const fallback = AGY_BUILTIN_CONTEXT_SIZE
-  if (!raw || typeof raw !== 'string') return fallback
+function parsePositiveTokensOrNull(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null
   const text = raw.trim()
-  if (!text) return fallback
+  if (!text) return null
   if (/^\d+$/.test(text)) {
     const val = Number.parseInt(text, 10)
-    return Number.isFinite(val) && val > 0 ? val : fallback
+    return Number.isFinite(val) && val > 0 ? val : null
   }
   const unitMatch = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(text)
   if (unitMatch) {
     const num = Number.parseFloat(unitMatch[1])
     const factor = unitMatch[2].toLowerCase() === 'm' ? 1_000_000 : 1_000
     const val = Math.round(num * factor)
-    return Number.isFinite(val) && val > 0 ? val : fallback
+    return Number.isFinite(val) && val > 0 ? val : null
   }
+  return null
+}
+
+function parseAutoCompactThresholdTokens(
+  raw: string | null | undefined,
+  physicalSize: number,
+): number {
+  const fallback = AGY_BUILTIN_CONTEXT_SIZE
+  const absVal = parsePositiveTokensOrNull(raw)
+  if (absVal !== null) return absVal
+  const text = (raw || '').trim()
   const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(text)
   if (pctMatch && physicalSize > 0) {
     const pct = Number.parseFloat(pctMatch[1])
@@ -322,10 +374,17 @@ function normalizeAntiContextWindow(
   }
 }
 
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
-  return String(tokens)
+function formatKTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0K'
+  if (tokens < 1000) return `${(tokens / 1000).toFixed(1)}K`
+  return `${Math.round(tokens / 1000)}K`
+}
+
+function parsePositiveIntInput(raw: string): number | null {
+  const t = raw.trim()
+  if (!/^[1-9]\d*$/.test(t)) return null
+  const n = Number.parseInt(t, 10)
+  return Number.isSafeInteger(n) && n >= 1 ? n : null
 }
 
 const EMPTY_ATTACHMENTS: PasteAttachment[] = []
@@ -887,7 +946,6 @@ export default function AntiChat() {
         create.mutate({ projectName: selectedProject.name, preferences: inheritedPreferences })
       }}>
         <h2 id="anti-create-session-title" className="text-base font-semibold text-ink">新建会话</h2>
-        <p className="text-sm text-ink-muted">为这次 Agy 会话选择项目。创建后，会话会归入该项目。</p>
         <ProjectSelect standalone aria-label="项目目录" placeholder="选择项目目录" value={project ?? ''} onChange={setProject}
           options={available.map(item => ({ key: item.name, name: item.display_name ?? item.name }))} />
         {selectedProject && <p className="break-all text-xs text-ink-muted">{selectedProject.path}</p>}
@@ -924,18 +982,27 @@ const AntiTurnCard = memo(function AntiTurnCard({
   sid,
   project,
   run,
+  preCompact,
+  postCompact,
+  hostedQueuedPrompt,
+  autoCompactDraftHint,
   liveRun,
+  livePostCompact,
   runIndex,
   runModelLabel,
+  preCompactModelLabel,
+  postCompactModelLabel,
   fontScale,
   messageFontStyle,
   antiFileLinkContext,
   antiTransferContext,
   fallbackChecklist,
   subagentPill,
-  defaultProgressCollapsed = false,
   canRetryTurn,
+  continuePending = false,
   onRetryTurn,
+  onContinueAfterPreCompact,
+  onRemoveHostedQueueItem,
   onEventsChanged,
   onTurnApprovalRequested,
   onTurnStreamEnded,
@@ -946,18 +1013,27 @@ const AntiTurnCard = memo(function AntiTurnCard({
   sid: string
   project: string
   run: Run
+  preCompact?: Run
+  postCompact?: Run
+  hostedQueuedPrompt?: AntiQueuedPromptItem
+  autoCompactDraftHint?: AutoCompactDraftHint | null
   liveRun?: Run
+  livePostCompact?: Run
   runIndex: number
   runModelLabel: string | null
+  preCompactModelLabel?: string | null
+  postCompactModelLabel?: string | null
   fontScale: number
   messageFontStyle: CSSProperties
   antiFileLinkContext: { sessionId: string; projectPath: string; project: string; engine: 'anti' }
   antiTransferContext: { engine: 'anti'; sessionId: string; project: string }
   fallbackChecklist: AntiTaskChecklistState | null
   subagentPill?: AntiSubagentStripProps | null
-  defaultProgressCollapsed?: boolean
   canRetryTurn: boolean
+  continuePending?: boolean
   onRetryTurn: (displayRun: Run) => void
+  onContinueAfterPreCompact?: (queuedItem: AntiQueuedPromptItem) => void
+  onRemoveHostedQueueItem?: (queuedItemId: string) => void
   onEventsChanged: () => void
   onTurnApprovalRequested: (rid: string) => void
   onTurnStreamEnded: (rid: string) => void
@@ -967,35 +1043,178 @@ const AntiTurnCard = memo(function AntiTurnCard({
 }) {
   const displayRun = liveRun ?? run
   const isRunActive = active(displayRun)
-  const [progressExpanded, setProgressExpanded] = useState(!defaultProgressCollapsed)
+  const isPreCompactOnly = Boolean(preCompact && preCompact.id === displayRun.id)
+  const isPostCompactOnly = Boolean(postCompact && postCompact.id === displayRun.id)
+  const effectivePreCompact = isPreCompactOnly ? displayRun : preCompact
+  const effectivePostCompact = isPostCompactOnly ? displayRun : (livePostCompact ?? postCompact)
+  const isPostCompactActive = Boolean(effectivePostCompact && !isPostCompactOnly && active(effectivePostCompact))
+  const [processOpen, setProcessOpen] = useState(false)
+  const [processMeta, setProcessMeta] = useState<AntiTaskProgressMeta>({
+    stepCount: 0,
+    loaded: false,
+    isError: false,
+    liveProgressCount: 0,
+  })
+  const [progressExpanded, setProgressExpanded] = useState(isRunActive)
+  const [compactInlineExpanded, setCompactInlineExpanded] = useState(false)
   const userToggledProgressRef = useRef(false)
   useEffect(() => {
     if (isRunActive) {
       setProgressExpanded(true)
     } else if (!userToggledProgressRef.current) {
-      setProgressExpanded(!defaultProgressCollapsed)
+      setProgressExpanded(false)
     }
-  }, [defaultProgressCollapsed, isRunActive])
+  }, [isRunActive])
+  const collapseProgress = useCallback(() => {
+    userToggledProgressRef.current = true
+    setProgressExpanded(false)
+  }, [])
+  const persistedProgressCount = displayRun.progress_messages?.length ?? 0
+  const headerProgressCount = persistedProgressCount > 0 ? persistedProgressCount : processMeta.liveProgressCount
+  const hasPersistedFinalAnswer = !isRunActive && Boolean((displayRun.answer ?? '').trim())
+  const showProcessPill = !isRunActive && (processOpen || !processMeta.loaded || processMeta.stepCount > 0 || processMeta.isError)
+  const showProgressPill = hasPersistedFinalAnswer && headerProgressCount > 0
+  const hasHeaderPills = Boolean(subagentPill || showProcessPill || showProgressPill)
+  useConversationCollapse(showProgressPill && progressExpanded, collapseProgress)
+  const hintForThisPreCompact = isPreCompactOnly && autoCompactDraftHint?.runId === displayRun.id
+    ? autoCompactDraftHint
+    : null
+  const displayUserPrompt = isPreCompactOnly
+    ? (hostedQueuedPrompt?.prompt ?? hintForThisPreCompact?.prompt ?? '')
+    : isPostCompactOnly
+      ? ''
+      : displayRun.prompt
+  const rawAttachmentList = isPreCompactOnly
+    ? (hostedQueuedPrompt?.attachments ?? hintForThisPreCompact?.attachments)
+    : isPostCompactOnly
+      ? undefined
+      : run.attachments
+  const rawAttachmentSourceId = isPreCompactOnly
+    ? (hostedQueuedPrompt?.id ?? run.id)
+    : run.id
   const userAttachments = useMemo(
-    () => toUserAttachments(run.id, run.attachments),
-    [run.id, run.attachments],
+    () => toUserAttachments(rawAttachmentSourceId, rawAttachmentList),
+    [rawAttachmentList, rawAttachmentSourceId],
   )
   const approval: AntiApprovalPrompt | null | undefined = liveRun?.approval ?? run.approval
   const startedMs = parseIsoMs(displayRun.started_at)
   const finishedMs = parseIsoMs(displayRun.finished_at)
-  const userTimeLabel = formatRunTime(startedMs)
+  const preCompactStartedMs = effectivePreCompact ? parseIsoMs(effectivePreCompact.started_at) : null
+  const preCompactFinishedMs = effectivePreCompact ? parseIsoMs(effectivePreCompact.finished_at) : null
+  const preCompactDurationMs = (!isPreCompactOnly && preCompactStartedMs !== null && preCompactFinishedMs !== null)
+    ? Math.max(0, preCompactFinishedMs - preCompactStartedMs)
+    : 0
+  const postCompactStartedMs = effectivePostCompact ? parseIsoMs(effectivePostCompact.started_at) : null
+  const userStartMs = preCompactStartedMs ?? startedMs
+  const userTimeLabel = formatRunTime(userStartMs)
   const assistantTimeLabel = formatRunTime(finishedMs ?? startedMs)
+  const liveStartedMs = startedMs !== null ? startedMs - preCompactDurationMs : null
   const durationNode = startedMs !== null
-    ? (isRunActive
-      ? <LiveRunElapsed startedMs={startedMs} />
+    ? (isRunActive && liveStartedMs !== null
+      ? <LiveRunElapsed startedMs={liveStartedMs} />
       : finishedMs !== null
-        ? `用时 ${formatDuration(Math.max(0, finishedMs - startedMs))}`
+        ? `用时 ${formatDuration(Math.max(0, finishedMs - startedMs) + preCompactDurationMs)}`
         : null)
     : null
   const policyLabel = displayRun.mode === 'accept-edits'
     ? (permissionLabels[displayRun.permission_mode] ?? displayRun.permission_mode)
     : 'Plan'
-  const usageInfo = formatRunUsage(displayRun.usage)
+  const pairedCompletedPreCompact = effectivePreCompact && !isPreCompactOnly && !active(effectivePreCompact)
+    ? effectivePreCompact
+    : null
+  const pairedCompletedPostCompact = effectivePostCompact && !isPostCompactOnly && !active(effectivePostCompact)
+    ? effectivePostCompact
+    : null
+  const mergedUsage = useMemo(() => {
+    if (!pairedCompletedPreCompact && !pairedCompletedPostCompact) return displayRun.usage
+    return mergeAntiRunUsage([
+      pairedCompletedPreCompact
+        ? {
+            usage: pairedCompletedPreCompact.usage,
+            model: pairedCompletedPreCompact.effective_model || pairedCompletedPreCompact.model,
+            displayName: preCompactModelLabel,
+            role: 'compaction',
+          }
+        : null,
+      {
+        usage: displayRun.usage,
+        model: displayRun.effective_model || displayRun.model,
+        displayName: runModelLabel,
+        role: 'model',
+      },
+      pairedCompletedPostCompact
+        ? {
+            usage: pairedCompletedPostCompact.usage,
+            model: pairedCompletedPostCompact.effective_model || pairedCompletedPostCompact.model,
+            displayName: postCompactModelLabel,
+            role: 'compaction',
+          }
+        : null,
+    ])
+  }, [
+    displayRun.effective_model,
+    displayRun.model,
+    displayRun.usage,
+    pairedCompletedPostCompact,
+    pairedCompletedPreCompact,
+    postCompactModelLabel,
+    preCompactModelLabel,
+    runModelLabel,
+  ])
+  const usageInfo = formatRunUsage(mergedUsage)
+  const completedCompactItems = useMemo(() => {
+    const items: Array<{
+      run: Run
+      succeeded: boolean
+      statusLabel: string
+      inlineText: string
+      usageTitle?: string
+    }> = []
+    const pushItem = (compactRun: Run, kind: 'pre' | 'post', modelLabel?: string | null) => {
+      const succeeded = compactRun.status === 'success'
+      const cancelled = isCancelledStatus(compactRun.status)
+      const isThresholdPre = kind === 'pre' && isThresholdPreAutoCompactRun(compactRun)
+      const baseLabel = kind === 'post'
+        ? '后压缩'
+        : isThresholdPre
+          ? '阈值预压缩'
+          : '预压缩'
+      const statusLabel = succeeded
+        ? baseLabel
+        : kind === 'pre'
+          ? `${baseLabel}未成功(已直发)`
+          : cancelled
+            ? `${baseLabel}已取消`
+            : `${baseLabel}未成功`
+      const sMs = parseIsoMs(compactRun.started_at)
+      const fMs = parseIsoMs(compactRun.finished_at)
+      const elapsedText = sMs !== null && fMs !== null ? formatDuration(Math.max(0, fMs - sMs)) : null
+      const formattedUsage = formatRunUsage(compactRun.usage)
+      const errSnippet = !succeeded && !cancelled
+        ? (compactRun.error_detail || compactRun.error || '').trim()
+        : ''
+      const segments = [
+        modelLabel ? `${statusLabel} ${modelLabel}` : statusLabel,
+        elapsedText,
+        formattedUsage?.text ?? null,
+        errSnippet || null,
+      ].filter(Boolean)
+      items.push({
+        run: compactRun,
+        succeeded,
+        statusLabel,
+        inlineText: segments.join(' · '),
+        usageTitle: formattedUsage?.title,
+      })
+    }
+    if (pairedCompletedPreCompact) pushItem(pairedCompletedPreCompact, 'pre', preCompactModelLabel)
+    if (pairedCompletedPostCompact) pushItem(pairedCompletedPostCompact, 'post', postCompactModelLabel)
+    return items
+  }, [pairedCompletedPostCompact, pairedCompletedPreCompact, postCompactModelLabel, preCompactModelLabel])
+  const anyCompactFailed = completedCompactItems.some(item => !item.succeeded)
+  const compactToggleTitle = completedCompactItems.length > 0
+    ? `${completedCompactItems.map(item => item.statusLabel).join(' / ')}（点击${compactInlineExpanded ? '收起' : '展开'}压缩消耗）`
+    : ''
   const timeAndDurationNode = (assistantTimeLabel || durationNode)
     ? <>{assistantTimeLabel}{assistantTimeLabel && durationNode ? ' · ' : ''}{durationNode}</>
     : null
@@ -1005,7 +1224,11 @@ const AntiTurnCard = memo(function AntiTurnCard({
     policyLabel,
   ].filter(Boolean)
   const isSubagentWakeup = Boolean(displayRun.operation?.startsWith('subagent_wakeup'))
-  const showUserRow = !isSubagentWakeup || Boolean(displayRun.prompt) || userAttachments.length > 0
+  const showUserRow = isPreCompactOnly
+    ? (Boolean(displayUserPrompt) || userAttachments.length > 0)
+    : isPostCompactOnly
+      ? false
+      : (!isSubagentWakeup || Boolean(displayUserPrompt) || userAttachments.length > 0)
   const loadEvents = useCallback(
     (signal: AbortSignal) => antiApi.runEvents<AntiEvent[]>(sid, run.id, signal),
     [sid, run.id],
@@ -1024,7 +1247,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
 
   return (
     <article
-      className={clsx('space-y-2', !isRunActive && !subagentPill && '[content-visibility:auto] [contain-intrinsic-size:auto_220px]')}
+      className="space-y-2"
       data-anti-turn={runIndex}
       data-anti-subagent-wakeup={isSubagentWakeup ? 'true' : undefined}
     >
@@ -1033,9 +1256,9 @@ const AntiTurnCard = memo(function AntiTurnCard({
           <div className="max-w-[80%] flex items-end gap-1.5">
             <div className="min-w-0 flex flex-col items-start gap-2">
               {userAttachments.length > 0 && <UserAttachments atts={userAttachments} />}
-              {displayRun.prompt && (
+              {displayUserPrompt && (
                 <div data-chat-box className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`} style={messageFontStyle}>
-                  <UserPromptContent content={displayRun.prompt} fontScalePercent={chatFontPercent(fontScale)} />
+                  <UserPromptContent content={displayUserPrompt} fontScalePercent={chatFontPercent(fontScale)} />
                 </div>
               )}
             </div>
@@ -1048,34 +1271,97 @@ const AntiTurnCard = memo(function AntiTurnCard({
         </div>
       )}
       <div className="flex justify-start">
-        <div className={clsx('max-w-full min-w-0 flex flex-col items-start gap-1.5', isRunActive && 'w-full')}>
+        <div className="max-w-full min-w-0 flex flex-col items-start gap-1.5">
           <FileLinkContext.Provider value={antiFileLinkContext}>
             <div
               data-chat-box
               className={clsx(
-                isRunActive && 'w-full',
                 'group/msg min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
                 bubbleTone('assistant').surfaceClass,
               )}
             >
-              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-ink-muted">
-                <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="inline-flex shrink-0 items-center gap-2">
-                    <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-                    Agy Agent
-                    {isSubagentWakeup && (
-                      <span
-                        data-anti-subagent-wakeup-badge
-                        className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium text-accent"
-                      >
-                        子代理自动汇总
-                      </span>
-                    )}
-                  </span>
-                  {subagentPill && <AntiSubagentStrip {...subagentPill} />}
-                </div>
-                {!isRunActive && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
-                  <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px] font-medium text-ink-muted">
+                <span className="inline-flex shrink-0 items-center gap-1.5">
+                  <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                  <span>Agy Agent</span>
+                  {isSubagentWakeup && (
+                    <span
+                      data-anti-subagent-wakeup-badge
+                      className="rounded bg-accent-soft/60 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent"
+                    >
+                      子代理自动汇总
+                    </span>
+                  )}
+                </span>
+                {hasHeaderPills && (
+                  <>
+                    <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line/70" />
+                    <div data-anti-header-pills className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                      {subagentPill && <AntiSubagentStrip {...subagentPill} />}
+                      {showProcessPill && (
+                        <button
+                          type="button"
+                          data-anti-process-toggle
+                          aria-expanded={processOpen}
+                          aria-label={processOpen ? '收起执行记录' : '展开执行记录'}
+                          title={processOpen ? '收起执行记录' : '查看执行记录'}
+                          onClick={() => setProcessOpen(prev => !prev)}
+                          className={clsx(
+                            'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
+                            processOpen
+                              ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
+                              : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
+                          )}
+                        >
+                          <ListTree size={11} className="shrink-0" aria-hidden="true" />
+                          <span className="whitespace-nowrap">执行记录</span>
+                          {processMeta.stepCount > 0 && (
+                            <span className={clsx('tabular-nums text-[10px]', processOpen ? 'text-accent/85' : 'text-ink-faint')}>
+                              {processMeta.stepCount}
+                            </span>
+                          )}
+                          <ChevronDown
+                            size={11}
+                            aria-hidden="true"
+                            className={clsx('shrink-0 opacity-75 transition-transform duration-150', processOpen && 'rotate-180')}
+                          />
+                        </button>
+                      )}
+                      {showProgressPill && (
+                        <button
+                          type="button"
+                          data-anti-progress-toggle
+                          aria-expanded={progressExpanded}
+                          aria-label={progressExpanded ? '收起过程输出' : '展开过程输出'}
+                          title={progressExpanded ? '收起过程输出' : `查看过程输出（${headerProgressCount} 条）`}
+                          onClick={() => {
+                            userToggledProgressRef.current = true
+                            setProgressExpanded(prev => !prev)
+                          }}
+                          className={clsx(
+                            'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
+                            progressExpanded
+                              ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
+                              : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
+                          )}
+                        >
+                          <MessageSquareText size={11} className="shrink-0" aria-hidden="true" />
+                          <span className="whitespace-nowrap">过程输出</span>
+                          <span className={clsx('tabular-nums text-[10px]', progressExpanded ? 'text-accent/85' : 'text-ink-faint')}>
+                            {headerProgressCount}
+                          </span>
+                          <ChevronDown
+                            size={11}
+                            aria-hidden="true"
+                            className={clsx('shrink-0 opacity-75 transition-transform duration-150', progressExpanded && 'rotate-180')}
+                          />
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+                {!isRunActive && !isPreCompactOnly && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
+                  <div className="ml-auto pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
                       <button
                         type="button"
@@ -1094,7 +1380,70 @@ const AntiTurnCard = memo(function AntiTurnCard({
                   </div>
                 )}
               </div>
-              {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && !isCancelledStatus(displayRun.status) && (
+              {isPreCompactOnly && (() => {
+                const isThresholdPre = isThresholdPreAutoCompactRun(displayRun)
+                return (
+                  <div
+                    data-anti-precompact-stepper
+                    className={clsx(
+                      'mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]',
+                      isCancelledStatus(displayRun.status)
+                        ? 'border-status-warning-line/70 bg-status-warning-soft/55 text-status-warning'
+                        : isRunActive
+                          ? 'border-accent/30 bg-accent-soft/35 text-ink'
+                          : 'border-line/65 bg-bg-soft/65 text-ink-muted',
+                    )}
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {isThresholdPre
+                        ? <Minimize2 size={12} className={clsx('shrink-0', isRunActive ? 'animate-pulse text-accent' : '')} aria-hidden="true" />
+                        : <Snowflake size={12} className={clsx('shrink-0', isRunActive ? 'animate-spin text-accent' : '')} aria-hidden="true" />}
+                      <span>
+                        ① {isThresholdPre ? '超阈值自动压缩' : '冷启动预压缩'}{preCompactModelLabel ? ` (${preCompactModelLabel})` : ''}
+                      </span>
+                      <span className="rounded bg-bg-panel/80 px-1.5 py-0.5 text-[10px] leading-none text-ink-muted">
+                        {isRunActive
+                          ? '进行中'
+                          : isCancelledStatus(displayRun.status)
+                            ? '已取消'
+                            : '未成功'}
+                      </span>
+                    </span>
+                    <ArrowRight size={12} className="shrink-0 text-ink-faint" aria-hidden="true" />
+                    <span className="text-ink-faint">
+                      ② {hostedQueuedPrompt ? '回答原提问' : '原提问'}
+                    </span>
+                  </div>
+                )
+              })()}
+              {isPostCompactOnly && (
+                <div
+                  data-anti-postcompact-status
+                  className={clsx(
+                    'mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]',
+                    isCancelledStatus(displayRun.status) || (!isRunActive && displayRun.status !== 'success')
+                      ? 'border-status-warning-line/70 bg-status-warning-soft/55 text-status-warning'
+                      : isRunActive
+                        ? 'border-accent/30 bg-accent-soft/35 text-ink'
+                        : 'border-line/65 bg-bg-soft/65 text-ink-muted',
+                  )}
+                >
+                  <Minimize2 size={12} className={clsx('shrink-0', isRunActive ? 'animate-pulse text-accent' : '')} aria-hidden="true" />
+                  <span className="font-medium">
+                    超阈值自动压缩{postCompactModelLabel ? ` (${postCompactModelLabel})` : ''}
+                  </span>
+                  <span className="rounded bg-bg-panel/80 px-1.5 py-0.5 text-[10px] leading-none text-ink-muted">
+                    {isRunActive
+                      ? '进行中'
+                      : displayRun.status === 'success'
+                        ? '已完成'
+                        : isCancelledStatus(displayRun.status)
+                          ? '已取消'
+                          : '未成功'}
+                  </span>
+                </div>
+              )}
+              {(!isRunActive || Boolean(displayRun.error || displayRun.error_detail)) && displayRun.status !== 'success' && !isCancelledStatus(displayRun.status) && !(isPreCompactOnly && hostedQueuedPrompt) && (
                 <p role="status" className="mb-2 text-xs text-ink-muted">
                   {formatRunStatusLabel(displayRun.status)}{displayRun.error ? ` · ${displayRun.error}` : ''}
                   {displayRun.error_detail && <span className="mt-1 block text-sm text-ink">{displayRun.error_detail}</span>}
@@ -1106,13 +1455,17 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 </p>
               )}
               <div style={messageFontStyle}>
-                <FileTransferConclusion.Provider value={!isRunActive && displayRun.status === 'success' ? antiTransferContext : null}>
+                <FileTransferConclusion.Provider value={!isRunActive && !isPreCompactOnly && displayRun.status === 'success' ? antiTransferContext : null}>
                   <AntiTaskProgress
                     active={isRunActive}
                     loadEvents={loadEvents}
                     streamUrl={isRunActive ? resolveApiUrl(`/api/anti/sessions/${sid}/runs/${run.id}/events/stream`) : undefined}
                     runKey={`${sid}/${run.id}`}
                     fallbackChecklist={fallbackChecklist}
+                    processOpen={processOpen}
+                    onProcessOpenChange={setProcessOpen}
+                    hideProcessSummary={!isRunActive}
+                    onProcessMetaChange={setProcessMeta}
                     onEventsChanged={onEventsChanged}
                     onApprovalRequested={handleApprovalRequested}
                     onWaitStateChange={isRunActive ? onWaitStateChange : undefined}
@@ -1139,7 +1492,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                         : null
                     }}
                   >
-                    {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
+                    {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps, hasVisibleChecklist) => {
                       const persistedProgress = displayRun.progress_messages ?? []
                       const liveTrailing = isRunActive && partial.trim() ? partial : ''
                       const progressMessages = isRunActive
@@ -1150,6 +1503,9 @@ const AntiTurnCard = memo(function AntiTurnCard({
                       const isSuccess = displayRun.status === 'success'
                       const showFinal = !isRunActive && Boolean(finalAnswer.trim())
                       const liveOutputActive = isRunActive && Boolean(liveTrailing) && !approval
+                      const canCollapseProgress = hasPersistedFinalAnswer
+                      const showProgressSection = hasProgress && (!canCollapseProgress || progressExpanded)
+                      const hasVisibleProcessContent = showProgressSection || (!isRunActive && processOpen) || hasVisibleChecklist
                       const { wait: bannerWait, placement } = resolveBannerPlacement({
                         isRunActive,
                         hasApproval: Boolean(approval),
@@ -1161,84 +1517,63 @@ const AntiTurnCard = memo(function AntiTurnCard({
                         hasPartial: Boolean(partial.trim()),
                       })
                       return <>
-                        {hasProgress && (() => {
-                          const canCollapseProgress = !isRunActive && showFinal
-                          const showProgressList = !canCollapseProgress || progressExpanded
-                          return (
-                            <section
-                              data-anti-progress-outputs
-                              data-anti-progress-collapsed={showProgressList ? undefined : 'true'}
-                              aria-label="过程阶段输出"
-                              className={clsx(
-                                showFinal ? 'mb-3' : 'mb-1',
-                                'rounded-lg border border-line/65 bg-bg-soft/65 shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]',
-                                showProgressList ? 'px-3 py-2.5' : 'px-3 py-1.5',
-                              )}
-                            >
+                        {showProgressSection && (
+                          <section
+                            data-anti-progress-outputs
+                            aria-label="过程阶段输出"
+                            className={clsx(
+                              showFinal ? 'mb-3' : 'mb-1',
+                              'rounded-lg border border-line/65 bg-bg-soft/65 px-3 py-2.5 shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]',
+                            )}
+                          >
+                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>过程输出</span>
+                                {liveOutputActive && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
+                                    <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                                    实时输出
+                                  </span>
+                                )}
+                                {canCollapseProgress && (
+                                  <span className="tabular-nums">· {progressMessages.length} 条</span>
+                                )}
+                              </span>
                               {canCollapseProgress ? (
                                 <button
                                   type="button"
-                                  data-anti-progress-toggle
-                                  aria-expanded={showProgressList}
-                                  onClick={() => {
-                                    userToggledProgressRef.current = true
-                                    setProgressExpanded(prev => !prev)
-                                  }}
-                                  className={clsx(
-                                    'flex w-full items-center justify-between gap-2 text-left text-[11px] font-medium text-ink-faint transition-colors hover:text-ink',
-                                    showProgressList && 'mb-1.5',
-                                  )}
+                                  onClick={collapseProgress}
+                                  className="ga-btn-link text-[11px] text-ink-faint hover:text-ink"
                                 >
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <ChevronDown
-                                      size={12}
-                                      aria-hidden="true"
-                                      className={clsx('shrink-0 transition-transform', !showProgressList && '-rotate-90')}
-                                    />
-                                    <span>过程输出</span>
-                                  </span>
-                                  <span className="tabular-nums">{progressMessages.length} 条</span>
+                                  收起
                                 </button>
                               ) : (
-                                <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <span>过程输出</span>
-                                    {liveOutputActive && (
-                                      <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft/75 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
-                                        <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                                        实时输出
-                                      </span>
+                                <span className="tabular-nums">{progressMessages.length} 条</span>
+                              )}
+                            </div>
+                            <ul className="list-disc space-y-1.5 pl-4 text-ink-muted marker:text-accent/65">
+                              {progressMessages.map((msg, idx) => {
+                                const isLiveItem = isRunActive && Boolean(liveTrailing) && idx === progressMessages.length - 1
+                                return (
+                                  <li
+                                    key={idx}
+                                    data-anti-progress-live={isLiveItem ? 'true' : undefined}
+                                    className={clsx(
+                                      'anti-progress-item min-w-0',
+                                      isLiveItem && 'anti-progress-item-live',
+                                      isLiveItem && !approval && 'cursor-blink',
                                     )}
-                                  </span>
-                                  <span className="tabular-nums">{progressMessages.length} 条</span>
-                                </div>
-                              )}
-                              {showProgressList && (
-                                <ul className="list-disc space-y-1.5 pl-4 text-ink-muted marker:text-accent/65">
-                                  {progressMessages.map((msg, idx) => {
-                                    const isLiveItem = isRunActive && Boolean(liveTrailing) && idx === progressMessages.length - 1
-                                    return (
-                                      <li
-                                        key={idx}
-                                        data-anti-progress-live={isLiveItem ? 'true' : undefined}
-                                        className={clsx(
-                                          'anti-progress-item min-w-0',
-                                          isLiveItem && 'anti-progress-item-live',
-                                          isLiveItem && !approval && 'cursor-blink',
-                                        )}
-                                      >
-                                        <MessageContent format="markdown" content={msg} cache={!isLiveItem} />
-                                      </li>
-                                    )
-                                  })}
-                                </ul>
-                              )}
-                            </section>
-                          )
-                        })()}
+                                  >
+                                    <MessageContent format="markdown" content={msg} cache={!isLiveItem} />
+                                  </li>
+                                )
+                              })}
+                            </ul>
+                          </section>
+                        )}
                         {showFinal && (
-                          <div data-anti-final-answer className="pt-0.5">
-                            {isSuccess && <FinalConclusionDivider />}
+                          <div data-anti-final-answer className={clsx(hasVisibleProcessContent && 'pt-0.5')}>
+                            {isSuccess && hasVisibleProcessContent && <FinalConclusionDivider />}
                             <MessageContent format="markdown" content={finalAnswer} cache />
                           </div>
                         )}
@@ -1251,6 +1586,43 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 </FileTransferConclusion.Provider>
               </div>
               <AntiArtifactBar sessionId={sid} artifacts={artifacts} />
+              {isPreCompactOnly && !isRunActive && hostedQueuedPrompt && (
+                <div
+                  data-anti-precompact-paused-actions
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning-line/70 bg-status-warning-soft/55 px-3 py-2 text-xs text-ink"
+                >
+                  <span className="text-[11px] text-ink-muted">
+                    {isCancelledStatus(displayRun.status)
+                      ? '预压缩已取消，原提问尚未发送。'
+                      : '预压缩未完成，可直接发送原提问。'}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onRemoveHostedQueueItem && (
+                      <button
+                        type="button"
+                        data-anti-precompact-discard
+                        disabled={continuePending}
+                        onClick={() => onRemoveHostedQueueItem(hostedQueuedPrompt.id)}
+                        className="ga-btn-link text-[11px] text-ink-faint hover:text-ink disabled:opacity-50"
+                      >
+                        取消发送
+                      </button>
+                    )}
+                    {onContinueAfterPreCompact && (
+                      <button
+                        type="button"
+                        data-anti-precompact-continue
+                        disabled={continuePending}
+                        onClick={() => onContinueAfterPreCompact(hostedQueuedPrompt)}
+                        className="ga-btn ga-btn-primary inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                      >
+                        <Play size={10} className="fill-current" aria-hidden="true" />
+                        <span>继续发送</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               {isRunActive && approval && (
                 <div
                   data-anti-approval-inline-hint
@@ -1272,7 +1644,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                   </button>
                 </div>
               )}
-              {isCancelledStatus(displayRun.status) && (
+              {isCancelledStatus(displayRun.status) && !(isPreCompactOnly && hostedQueuedPrompt) && (
                 <p className="mt-2 flex items-center gap-1.5 text-xs italic leading-5 text-status-warning-muted">
                   <Square size={10} className="shrink-0 fill-current" aria-hidden="true" />
                   <span>任务中止</span>
@@ -1280,7 +1652,24 @@ const AntiTurnCard = memo(function AntiTurnCard({
               )}
             </div>
           </FileLinkContext.Provider>
-          {(metaParts.length > 0 || usageInfo) && (
+          {isPostCompactActive && (
+            <div
+              data-anti-postcompact-status
+              className="flex flex-wrap items-center gap-1.5 rounded-md border border-accent/25 bg-accent-soft/25 px-2.5 py-1 text-[11px] text-ink-muted"
+            >
+              <Minimize2 size={12} className="shrink-0 animate-pulse text-accent" aria-hidden="true" />
+              <span>
+                热缓存自动压缩中{postCompactModelLabel ? ` (${postCompactModelLabel})` : ''}
+              </span>
+              {postCompactStartedMs !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <LiveRunElapsed startedMs={postCompactStartedMs} />
+                </>
+              )}
+            </div>
+          )}
+          {(metaParts.length > 0 || usageInfo || completedCompactItems.length > 0) && (
             <div className="flex select-none flex-wrap items-center gap-x-1.5 gap-y-0.5 px-0.5 text-[10px] leading-4 tabular-nums text-ink-faint">
               {metaParts.length > 0 && (
                 <span>
@@ -1294,6 +1683,48 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 <span data-anti-run-usage title={usageInfo.title} className="cursor-help">
                   {usageInfo.text}
                 </span>
+              )}
+              {completedCompactItems.length > 0 && (
+                <>
+                  {(metaParts.length > 0 || usageInfo) && <span aria-hidden="true">·</span>}
+                  <span data-anti-compact-inline className="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5">
+                    <button
+                      type="button"
+                      data-anti-compact-toggle
+                      data-anti-compact-status={anyCompactFailed ? 'warning' : 'success'}
+                      aria-expanded={compactInlineExpanded}
+                      aria-label={compactToggleTitle}
+                      title={compactToggleTitle}
+                      onClick={() => setCompactInlineExpanded(prev => !prev)}
+                      className={clsx(
+                        'inline-flex items-center gap-0.5 rounded px-1 py-0.5 align-middle transition-colors',
+                        anyCompactFailed
+                          ? 'text-status-warning hover:bg-status-warning-soft/60'
+                          : compactInlineExpanded
+                            ? 'bg-accent-soft/50 text-accent'
+                            : 'text-ink-faint hover:bg-bg-soft hover:text-ink',
+                      )}
+                    >
+                      <Minimize2 size={11} aria-hidden="true" />
+                    </button>
+                    {compactInlineExpanded && (
+                      <span
+                        data-anti-compact-inline-details
+                        className={clsx(
+                          'inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5',
+                          anyCompactFailed ? 'text-status-warning' : 'text-ink-muted',
+                        )}
+                      >
+                        {completedCompactItems.map((item, idx) => (
+                          <Fragment key={item.run.id}>
+                            {idx > 0 && <span aria-hidden="true">;</span>}
+                            <span title={item.usageTitle}>{item.inlineText}</span>
+                          </Fragment>
+                        ))}
+                      </span>
+                    )}
+                  </span>
+                </>
               )}
             </div>
           )}
@@ -2121,14 +2552,20 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [family, familyKey, isOrchestratorSelected, persistSessionPreferences, resolvedFamilyKey, setEffort])
   const key = ['anti-runs', sid]
   const queueKey = ['anti-queue', sid]
-  const [outlineMeta, setOutlineMeta] = useState<{ sid: string; outline: AntiRunOutlineItem[]; total: number } | null>(null)
-  const [extraRunsState, setExtraRunsState] = useState<{ sid: string; byId: Record<string, Run> }>({ sid, byId: {} })
+  const outlineCacheKey = useMemo(() => ['anti-runs-outline', sid] as const, [sid])
+  const extraRunsCacheKey = useMemo(() => ['anti-runs-extra', sid] as const, [sid])
+  const [outlineMeta, setOutlineMeta] = useState<{ sid: string; outline: AntiRunOutlineItem[]; total: number } | null>(
+    () => cache.getQueryData<{ sid: string; outline: AntiRunOutlineItem[]; total: number }>(outlineCacheKey) ?? null,
+  )
+  const [extraRunsState, setExtraRunsState] = useState<{ sid: string; byId: Record<string, Run> }>(
+    () => cache.getQueryData<{ sid: string; byId: Record<string, Run> }>(extraRunsCacheKey) ?? { sid, byId: {} },
+  )
   const inFlightAntiWindowsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     inFlightAntiWindowsRef.current.clear()
-    setOutlineMeta((prev) => (prev?.sid === sid ? prev : null))
-    setExtraRunsState((prev) => (prev.sid === sid ? prev : { sid, byId: {} }))
-  }, [sid])
+    setOutlineMeta((prev) => (prev?.sid === sid ? prev : (cache.getQueryData<{ sid: string; outline: AntiRunOutlineItem[]; total: number }>(outlineCacheKey) ?? null)))
+    setExtraRunsState((prev) => (prev.sid === sid ? prev : (cache.getQueryData<{ sid: string; byId: Record<string, Run> }>(extraRunsCacheKey) ?? { sid, byId: {} })))
+  }, [cache, extraRunsCacheKey, outlineCacheKey, sid])
   const history = useQuery({
     queryKey: key,
     queryFn: async ({ signal }) => {
@@ -2136,7 +2573,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         try {
           const win = await antiApi.runsWindow(sid, { limit: 80, includeOutline: true, signal })
           if (typeof win?.total === 'number' && Array.isArray(win?.runs)) {
-            setOutlineMeta({ sid, outline: win.outline ?? [], total: win.total })
+            const nextMeta = { sid, outline: win.outline ?? [], total: win.total }
+            cache.setQueryData(outlineCacheKey, nextMeta)
+            setOutlineMeta(nextMeta)
             return win.runs
           }
         } catch (err) {
@@ -2162,11 +2601,15 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     },
     refetchIntervalInBackground: false,
   })
+  const [autoCompactDraftHint, setAutoCompactDraftHint] = useState<AutoCompactDraftHint | null>(null)
   const queueItems = Array.isArray(queueQuery.data?.items) ? queueQuery.data.items : EMPTY_QUEUED_ITEMS
   const queuePauseReason = queueQuery.data?.pause_reason ?? null
-  const queuePaused = Boolean(
-    !current && queueItems.length > 0 && (queueQuery.data?.paused || Boolean(queuePauseReason)),
-  )
+  useEffect(() => {
+    setAutoCompactDraftHint((prev) => (prev && queueItems.some(isAutoCompactQueuedPrompt) ? null : prev))
+  }, [queueItems])
+  useEffect(() => {
+    setAutoCompactDraftHint(null)
+  }, [sid])
   useEffect(() => {
     if (pendingEditItem && !queueItems.some(item => item.id === pendingEditItem.id)) {
       setPendingEditItem(null)
@@ -2203,14 +2646,18 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [history.data, pending])
   const send = useMutation({
     mutationFn: (body: Submission) => antiApi.submitRun(sid, body),
-    onSuccess: run => {
+    onSuccess: (run, body) => {
       setLastRateLimitedInput(null)
       setRateLimitDismissed(false)
       cache.setQueryData<Run[]>(key, old => [...(old ?? []).filter(row => row.id !== run.id), run])
       setPending(undefined)
-      if (run.operation?.startsWith('auto_compact_')) {
+      if (run.operation?.startsWith('auto_compact_') && !run.operation.startsWith('auto_compact_post_')) {
+        setAutoCompactDraftHint({
+          runId: run.id,
+          prompt: body.prompt,
+          attachments: body.attachments,
+        })
         void cache.invalidateQueries({ queryKey: queueKey })
-        toast.info('会话已静默超时，正在先用低价模型自动预压缩，完成后自动执行原消息')
       }
       if (pendingCancelRequestedRef.current) {
         pendingCancelRequestedRef.current = false
@@ -2263,15 +2710,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
   const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
-  const [compactMinutesInput, setCompactMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactCacheMinutesInput, setCompactCacheMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactColdMinutesInput, setCompactColdMinutesInput] = useState(String(DEFAULT_COMPACT_COLD_MINUTES))
   const [compactModelInput, setCompactModelInput] = useState('')
-  const [compactAutoInput, setCompactAutoInput] = useState(false)
-  const [compactMinTokensInput, setCompactMinTokensInput] = useState(DEFAULT_COMPACT_IDLE_MIN_TOKENS)
+  const [compactColdWindowInput, setCompactColdWindowInput] = useState(String(DEFAULT_COMPACT_WINDOW_K))
   useEffect(() => {
     setLiveContext(null)
   }, [sid, activeRunId])
   const effectiveAutoCompactOverride = acpConfigQuery.data?.effective_auto_compact_override ?? null
   const compactIdleMinutes = acpConfigQuery.data?.compact_idle_minutes ?? DEFAULT_COMPACT_IDLE_MINUTES
+  const compactColdMinutes = acpConfigQuery.data?.compact_cold_minutes ?? DEFAULT_COMPACT_COLD_MINUTES
   const savedCompactIdleModel = acpConfigQuery.data?.compact_idle_model ?? ''
   const compactIdleAuto = Boolean(acpConfigQuery.data?.compact_idle_auto)
   const compactIdleMinTokens = acpConfigQuery.data?.compact_idle_min_tokens || DEFAULT_COMPACT_IDLE_MIN_TOKENS
@@ -2299,11 +2747,6 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return latest
   }, [history.data, session.updated_at])
-  const rawContextSize = useMemo<number | null>(() => {
-    if (liveContext && liveContext.size > 0) return liveContext.size
-    if (typeof session.context_size === 'number' && session.context_size > 0) return session.context_size
-    return null
-  }, [liveContext, session.context_size])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
     if (liveContext && liveContext.size > 0) {
       return normalizeAntiContextWindow(liveContext, effectiveAutoCompactOverride)
@@ -2316,23 +2759,27 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return null
   }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
+  const toggleColdAutoCompact = useMutation({
+    mutationFn: (enabled: boolean) => antiApi.saveAcpConfig({ compact_idle_auto: enabled }),
+    onSuccess: (saved) => {
+      cache.setQueryData(queryKeys.anti.acpConfig, saved)
+      toast.success(saved.compact_idle_auto ? '已开启冷启动自动压缩' : '已关闭冷启动自动压缩')
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '切换冷启动自动压缩失败'))
+    },
+  })
   const saveCompactSettings = useMutation({
     mutationFn: (payload: {
       compact_idle_minutes: number
+      compact_cold_minutes: number
       compact_idle_model: string
-      compact_idle_auto: boolean
       compact_idle_min_tokens: string
     }) => antiApi.saveAcpConfig(payload),
     onSuccess: (saved) => {
       cache.setQueryData(queryKeys.anti.acpConfig, saved)
       setCompactSettingsOpen(false)
-      toast.success(
-        saved.compact_idle_model && saved.compact_idle_auto
-          ? `已开启自动预压缩（静默 ≥${saved.compact_idle_minutes} 分钟且 ≥${saved.compact_idle_min_tokens}）`
-          : saved.compact_idle_model
-            ? `已保存超时压缩设置（静默 ≥${saved.compact_idle_minutes} 分钟手动切换模型）`
-            : '已保存压缩设置（沿用当前模型）',
-      )
+      toast.success('已保存压缩设置')
     },
     onError: (error) => {
       toast.error(extractErrorMessage(error, '保存压缩设置失败'))
@@ -2531,12 +2978,94 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     return slots
   }, [outlineMeta, extraRunsState, sid, tailRuns])
 
+  const { displayEntries, hostedQueueItemIds } = useMemo(() => {
+    const qAcItems = queueItems.filter(isAutoCompactQueuedPrompt)
+    const entries: AntiDisplayTurnEntry[] = []
+    const hosted = new Set<string>()
+
+    let trailingAutoCompactIdx = -1
+    for (let i = runs.length - 1; i >= 0; i -= 1) {
+      const r = runs[i]
+      if (r.__placeholder) continue
+      if (isPreAutoCompactRun(r)) {
+        if (!canPairFollowingRunAfterPreCompact(r, runs[i + 1])) {
+          trailingAutoCompactIdx = i
+        }
+        break
+      }
+      if (!r.operation?.startsWith('compact_') && !isPostAutoCompactRun(r)) break
+    }
+
+    for (let i = 0; i < runs.length; i += 1) {
+      const run = runs[i]
+      if (isPostAutoCompactRun(run)) {
+        const prevEntry = entries[entries.length - 1]
+        if (
+          prevEntry
+          && !prevEntry.run.__placeholder
+          && !prevEntry.postCompact
+          && !isAutoCompactRun(prevEntry.run)
+        ) {
+          prevEntry.postCompact = run
+          continue
+        }
+        entries.push({ run, sourceIndex: i, postCompact: run })
+        continue
+      }
+      if (isPreAutoCompactRun(run)) {
+        const next = runs[i + 1]
+        if (canPairFollowingRunAfterPreCompact(run, next)) {
+          entries.push({ run: next, sourceIndex: i, preCompact: run })
+          i += 1
+          continue
+        }
+        if (i === trailingAutoCompactIdx && qAcItems.length > 0) {
+          const pairedQac = qAcItems[0]
+          hosted.add(pairedQac.id)
+          entries.push({
+            run,
+            sourceIndex: i,
+            preCompact: run,
+            hostedQueuedPrompt: pairedQac,
+          })
+          continue
+        }
+        entries.push({ run, sourceIndex: i, preCompact: run })
+        continue
+      }
+      entries.push({ run, sourceIndex: i })
+    }
+    return { displayEntries: entries, hostedQueueItemIds: hosted }
+  }, [queueItems, runs])
+
+  const dockQueueItems = useMemo(
+    () => (hostedQueueItemIds.size > 0
+      ? queueItems.filter(item => !hostedQueueItemIds.has(item.id))
+      : queueItems),
+    [hostedQueueItemIds, queueItems],
+  )
+  const dockQueuePaused = Boolean(
+    !current && dockQueueItems.length > 0 && (queueQuery.data?.paused || Boolean(queuePauseReason)),
+  )
+
+  useEffect(() => {
+    if (!autoCompactDraftHint) return
+    const target = runs.find(r => r.id === autoCompactDraftHint.runId)
+    if (!target || !active(target)) {
+      setAutoCompactDraftHint(null)
+    }
+  }, [autoCompactDraftHint, runs])
+
   const ensureAntiRangeLoaded = useCallback((startIdx: number, endIdx: number) => {
     if (typeof antiApi.runsWindow !== 'function') return
     const meta = outlineMeta?.sid === sid ? outlineMeta : null
-    if (!meta || meta.outline.length === 0) return
-    const lo = Math.max(0, startIdx - 6)
-    const hi = Math.min(runs.length - 1, endIdx + 6)
+    if (!meta || meta.outline.length === 0 || displayEntries.length === 0) return
+    const clampedStart = Math.max(0, Math.min(displayEntries.length - 1, startIdx))
+    const clampedEnd = Math.max(clampedStart, Math.min(displayEntries.length - 1, endIdx))
+    const rawStart = displayEntries[clampedStart]?.sourceIndex ?? 0
+    const rawEnd = displayEntries[clampedEnd]?.sourceIndex ?? (runs.length - 1)
+    const lo = Math.max(0, rawStart - 6)
+    const hi = Math.min(runs.length - 1, rawEnd + 6)
     let firstMissing = -1
     for (let i = lo; i <= hi; i += 1) {
       if (runs[i]?.__placeholder) {
@@ -2559,21 +3088,28 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         const base = prev.sid === targetSid ? prev.byId : {}
         const next = { ...base }
         for (const r of (win.runs ?? [])) next[r.id] = r
-        return { sid: targetSid, byId: next }
+        const nextState = { sid: targetSid, byId: next }
+        cache.setQueryData(['anti-runs-extra', targetSid], nextState)
+        return nextState
       })
     }).catch(() => {
       // Ignore transient range failures; scrolling retries naturally.
     }).finally(() => {
       inFlightAntiWindowsRef.current.delete(reqKey)
     })
-  }, [outlineMeta, runs, sid])
+  }, [cache, displayEntries, outlineMeta, runs, sid])
 
   const virtualListRef = useRef<VirtualMessageListHandle>(null)
-  const pinnedRunKeys = useMemo(
-    () => (current?.id ? new Set([current.id]) : undefined),
-    [current?.id],
-  )
-  const turnItemIndexes = useMemo(() => runs.map((_, index) => index), [runs.length])
+  const pinnedRunKeys = useMemo(() => {
+    if (!current?.id) return undefined
+    const keys = new Set([current.id])
+    const owner = displayEntries.find(
+      entry => entry.preCompact?.id === current.id || entry.postCompact?.id === current.id,
+    )
+    if (owner) keys.add(antiDisplayEntryKey(owner))
+    return keys
+  }, [current?.id, displayEntries])
+  const turnItemIndexes = useMemo(() => displayEntries.map((_, index) => index), [displayEntries.length])
   const {
     stuckBottom,
     unread: unreadRuns,
@@ -2589,34 +3125,46 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     storageKey: 'antiChat.scrollPositions',
     scrollRef: transcript,
     utilityRailRef,
-    hasUtilityRail: runs.length > 0,
+    hasUtilityRail: displayEntries.length > 0,
     resumePolicy: 'restore-position',
     hydration: history.isError ? 'failed' : history.isSuccess ? 'ready' : 'loading-history',
-    contentRevision: runs,
-    unreadTotalCount: runs.length,
+    contentRevision: displayEntries,
+    unreadTotalCount: displayEntries.length,
     unreadMode: 'delta',
-    deferInitialLanding: runs.length >= 6,
+    deferInitialLanding: displayEntries.length >= 6,
     adapter: {
-      itemCount: runs.length,
-      getItemKey: (index) => runs[index]?.id ?? '',
-      findIndexByKey: (key) => runs.findIndex((run) => run.id === key),
+      itemCount: displayEntries.length,
+      getItemKey: (index) => (displayEntries[index] ? antiDisplayEntryKey(displayEntries[index]) : ''),
+      findIndexByKey: (key) => displayEntries.findIndex((entry) => antiDisplayEntryKey(entry) === key),
       turnItemIndexes,
       getFirstVisibleIndex: (offsetPx = 48) => virtualListRef.current?.getFirstVisibleIndex(offsetPx) ?? 0,
+      getVisibleAnchor: (offsetPx = 48) => virtualListRef.current?.getVisibleAnchor?.(offsetPx) ?? null,
       scrollToItem: (index, options) => virtualListRef.current?.scrollToIndex(index, options),
     },
   })
 
   const minimapTurns = useMemo(
-    () => runs.map((run, idx) => {
-      const raw = (run.prompt || '').replace(/\s+/g, ' ').trim()
+    () => displayEntries.map((entry, idx) => {
+      const isPreCompactOnly = Boolean(entry.preCompact && entry.preCompact.id === entry.run.id)
+      const isPostCompactOnly = Boolean(entry.postCompact && entry.postCompact.id === entry.run.id)
+      const effectivePrompt = entry.hostedQueuedPrompt?.prompt
+        ?? (isPreCompactOnly && autoCompactDraftHint?.runId === entry.run.id ? autoCompactDraftHint.prompt : undefined)
+        ?? (isPreCompactOnly || isPostCompactOnly ? '' : entry.run.prompt)
+      const raw = (effectivePrompt || '').replace(/\s+/g, ' ').trim()
       const snippet = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
       return {
-        id: run.id,
+        id: entry.run.id,
         index: idx + 1,
-        label: snippet || (run.attachments?.length ? '（附件消息）' : `第 ${idx + 1} 轮`),
+        label: snippet || (
+          isPostCompactOnly
+            ? '超阈值自动压缩'
+            : isPreCompactOnly
+              ? (isThresholdPreAutoCompactRun(entry.run) ? '超阈值自动压缩' : '冷启动预压缩')
+              : (entry.run.attachments?.length ? '（附件消息）' : `第 ${idx + 1} 轮`)
+        ),
       }
     }),
-    [runs],
+    [autoCompactDraftHint, displayEntries],
   )
 
   const handleEventsChanged = useCallback(() => {
@@ -3372,17 +3920,17 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         const radius = 10
         const circumference = 2 * Math.PI * radius
         const strokeOffset = circumference * (1 - ratio)
-        const contextSummary = `上下文 ${pct}% · ${formatCompactTokens(contextWindow.used)} / ${formatCompactTokens(contextWindow.size)}`
+        const contextSummary = `上下文 ${pct}% · ${formatKTokens(contextWindow.used)} / ${formatKTokens(contextWindow.size)}`
+        const maxColdWindowK = Math.max(1, Math.floor(contextWindow.size / 1000))
         return (
           <div ref={contextAnchorRef} className="group/ctx relative shrink-0">
             <button
               ref={contextTriggerRef}
               type="button"
               data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
-              aria-label={`上下文窗口使用率 ${pct}%`}
+              aria-label={`上下文占用 ${pct}%`}
               aria-haspopup="dialog"
               aria-expanded={contextOpen}
-              title={`${contextSummary}（${contextWindow.used.toLocaleString()} / ${contextWindow.size.toLocaleString()} tokens）`}
               onClick={() => {
                 setPolicyOpen(false)
                 setContextOpen(v => !v)
@@ -3443,156 +3991,80 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               </div>
             )}
             {contextOpen && (() => {
-              const idleMinutes = sessionLastActivityMs !== null
-                ? Math.max(0, (Date.now() - sessionLastActivityMs) / 60_000)
-                : 0
-              const willUseIdleModel = Boolean(
-                configuredIdleCompactFamily && sessionLastActivityMs !== null && idleMinutes >= compactIdleMinutes,
-              )
-              const autoMinThresholdTokens = parseAutoCompactThresholdTokens(
-                compactIdleMinTokens,
-                rawContextSize ?? contextWindow.size,
-              )
-              const willAutoPreCompact = Boolean(
-                willUseIdleModel && compactIdleAuto && contextWindow.used >= autoMinThresholdTokens,
-              )
+              const cacheMinutesVal = parsePositiveIntInput(compactCacheMinutesInput)
+              const coldMinutesVal = parsePositiveIntInput(compactColdMinutesInput)
+              const coldWindowKVal = parsePositiveIntInput(compactColdWindowInput)
+              const cacheMinutesInvalid = cacheMinutesVal === null || cacheMinutesVal > 1440
+              const coldMinutesInvalid = coldMinutesVal === null || coldMinutesVal > 1440
+              const coldWindowInvalid = coldWindowKVal === null || coldWindowKVal > maxColdWindowK
+              const timeoutDiffTooltip = '缓存超时：手动点「压缩上下文」超此时长切换无缓压缩模型；冷启动超时：提问前静默超此时长且达冷启动窗口时自动先压缩'
+              const coldWindowTooltip = `提问触发冷启动自动压缩的最小上下文占用（上限 ${maxColdWindowK}K）`
+
               return (
                 <div
                   ref={contextMenuRef}
                   role="dialog"
-                  aria-label="上下文窗口详情"
+                  aria-label="上下文占用详情"
                   style={{ zIndex: Z_LAYERS.contextMenu }}
-                  className={clsx(
-                    'ga-paper-popover absolute right-0 bottom-full mb-2 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink',
-                    compactSettingsOpen ? 'w-72' : 'w-64',
-                  )}
+                  className="ga-paper-popover absolute right-0 bottom-full mb-2 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl p-3 text-xs text-ink"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold">上下文窗口</span>
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={clsx(
-                          'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
-                          isDanger
-                            ? 'bg-status-danger-soft text-status-danger'
-                            : isWarn
-                              ? 'bg-status-warning-soft text-status-warning'
-                              : 'bg-bg-soft text-ink-muted',
-                        )}
-                      >
-                        {pct}%
-                      </span>
-                      <button
-                        type="button"
-                        data-anti-compact-settings-btn
-                        aria-label="压缩设置"
-                        aria-expanded={compactSettingsOpen}
-                        title="超时压缩设置"
-                        onClick={() => {
-                          setCompactSettingsOpen(open => {
-                            const next = !open
-                            if (next) {
-                              setCompactMinutesInput(String(compactIdleMinutes))
-                              setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
-                              setCompactAutoInput(Boolean(compactIdleAuto && configuredIdleCompactFamily))
-                              setCompactMinTokensInput(compactIdleMinTokens)
-                            }
-                            return next
-                          })
-                        }}
-                        className={clsx(
-                          'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors',
-                          compactSettingsOpen || configuredIdleCompactFamily
-                            ? 'border-accent/40 bg-accent/10 text-accent'
-                            : 'border-transparent text-ink-muted hover:bg-bg-soft hover:text-ink',
-                        )}
-                      >
-                        <Settings2 size={13} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                  <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
-                    <div
-                      className={clsx(
-                        'h-full rounded-full transition-all duration-300',
-                        isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
-                      )}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                  <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
-                    {contextWindow.used.toLocaleString()} / {contextWindow.size.toLocaleString()} tokens
-                  </p>
-                  {rawContextSize !== null && rawContextSize > contextWindow.size && (
-                    <p className="mt-0.5 text-[10px] text-ink-faint tabular-nums">
-                      模型窗口 {formatCompactTokens(rawContextSize)}（当前按阈值 {formatCompactTokens(contextWindow.size)} 计算）
-                    </p>
-                  )}
                   {compactSettingsOpen ? (
                     <form
                       data-anti-compact-settings-panel
-                      className="mt-2.5 space-y-2 border-t border-line/60 pt-2.5"
+                      className="space-y-2"
                       onSubmit={(e) => {
                         e.preventDefault()
-                        const parsed = Number.parseInt(compactMinutesInput.trim(), 10)
-                        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
-                          toast.error('静默时间须为 1–1440 之间的整数（分钟）')
+                        if (cacheMinutesInvalid) {
+                          toast.error('缓存超时须为 1–1440 的正整数（分）')
+                          return
+                        }
+                        if (coldMinutesInvalid) {
+                          toast.error('冷启动超时须为 1–1440 的正整数（分）')
+                          return
+                        }
+                        if (coldWindowInvalid) {
+                          toast.error(`冷启动窗口须为 1–${maxColdWindowK} 的正整数（K）`)
                           return
                         }
                         if (compactModelInput && !legalCompactFamilies.some(item => item.key === compactModelInput)) {
-                          toast.error('请从合法模型列表中选择超时压缩模型')
-                          return
-                        }
-                        const trimmedMinTokens = compactMinTokensInput.trim() || DEFAULT_COMPACT_IDLE_MIN_TOKENS
-                        if (!/^(?:\d+|\d+(?:\.\d+)?[kKmM])$/.test(trimmedMinTokens)) {
-                          toast.error('自动预压缩最小阈值仅支持绝对 token 数（如 150K、200K 或 150000）')
+                          toast.error('请从合法模型列表中选择无缓压缩模型')
                           return
                         }
                         saveCompactSettings.mutate({
-                          compact_idle_minutes: parsed,
                           compact_idle_model: compactModelInput,
-                          compact_idle_auto: Boolean(compactModelInput && compactAutoInput),
-                          compact_idle_min_tokens: trimmedMinTokens,
+                          compact_idle_minutes: cacheMinutesVal,
+                          compact_cold_minutes: coldMinutesVal,
+                          compact_idle_min_tokens: `${coldWindowKVal}K`,
                         })
                       }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <label htmlFor="anti-compact-idle-minutes" className="text-[11px] text-ink-muted shrink-0">
-                          静默超时
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            id="anti-compact-idle-minutes"
-                            type="number"
-                            min={1}
-                            max={1440}
-                            step={1}
-                            aria-label="静默超时分钟"
-                            value={compactMinutesInput}
-                            onChange={(e) => setCompactMinutesInput(e.target.value)}
-                            disabled={saveCompactSettings.isPending}
-                            className="ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums"
-                          />
-                          <span className="text-[11px] text-ink-faint">分钟</span>
-                        </div>
+                      <div className="flex items-center justify-between gap-2 pb-0.5">
+                        <span className="font-semibold">压缩设置</span>
+                        <button
+                          type="button"
+                          data-anti-compact-settings-btn
+                          aria-label="返回上下文占用"
+                          aria-expanded={true}
+                          title="返回"
+                          onClick={() => setCompactSettingsOpen(false)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-accent/40 bg-accent/10 text-accent transition-colors"
+                        >
+                          <Settings2 size={13} aria-hidden="true" />
+                        </button>
                       </div>
                       <div className="space-y-1">
                         <label htmlFor="anti-compact-idle-model" className="block text-[11px] text-ink-muted">
-                          超时压缩模型
+                          无缓压缩模型
                         </label>
                         <select
                           id="anti-compact-idle-model"
-                          aria-label="超时压缩模型"
+                          aria-label="无缓压缩模型"
                           value={compactModelInput}
-                          onChange={(e) => {
-                            const val = e.target.value
-                            setCompactModelInput(val)
-                            if (!val) setCompactAutoInput(false)
-                          }}
+                          onChange={(e) => setCompactModelInput(e.target.value)}
                           disabled={saveCompactSettings.isPending}
                           className="ga-input h-7 w-full px-2 py-0 text-[11px]"
                         >
-                          <option value="">沿用当前模型（不切换）</option>
+                          <option value="">沿用当前模型</option>
                           {legalCompactFamilies.map(item => (
                             <option key={item.key} value={item.key}>
                               {item.name}
@@ -3600,65 +4072,82 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                           ))}
                         </select>
                       </div>
-                      <label
-                        className={clsx(
-                          'flex items-center justify-between gap-2 rounded-lg border border-line/60 px-2 py-1.5 text-[11px]',
-                          compactModelInput ? 'cursor-pointer text-ink' : 'cursor-not-allowed opacity-55 text-ink-muted',
-                        )}
-                      >
-                        <span>续聊时自动预压缩</span>
-                        <input
-                          type="checkbox"
-                          aria-label="续聊自动预压缩"
-                          checked={Boolean(compactModelInput && compactAutoInput)}
-                          disabled={!compactModelInput || saveCompactSettings.isPending}
-                          onChange={(e) => setCompactAutoInput(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-[var(--c-accent)]"
-                        />
-                      </label>
-                      {Boolean(compactModelInput && compactAutoInput) && (
-                        <div className="space-y-1.5 rounded-lg bg-bg-soft/60 p-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <label htmlFor="anti-compact-min-tokens" className="text-[11px] text-ink-muted shrink-0">
-                              最小触发阈值
-                            </label>
-                            <input
-                              id="anti-compact-min-tokens"
-                              type="text"
-                              aria-label="自动预压缩最小阈值"
-                              placeholder="如 150K"
-                              value={compactMinTokensInput}
-                              onChange={(e) => setCompactMinTokensInput(e.target.value)}
-                              disabled={saveCompactSettings.isPending}
-                              className="ga-input h-7 w-24 px-2 py-0 text-right font-mono text-[11px]"
-                            />
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                            {(['100K', '150K', '200K', '300K'] as const).map(preset => (
-                              <button
-                                key={preset}
-                                type="button"
-                                disabled={saveCompactSettings.isPending}
-                                onClick={() => setCompactMinTokensInput(preset)}
-                                className={clsx(
-                                  'rounded border px-1.5 py-0.5 font-mono transition-colors',
-                                  compactMinTokensInput.trim().toUpperCase() === preset
-                                    ? 'border-accent/60 bg-accent/10 text-accent'
-                                    : 'border-line/60 bg-bg-card text-ink-muted hover:text-ink',
-                                )}
-                              >
-                                {preset}
-                              </button>
-                            ))}
-                          </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cache-minutes" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>缓存超时</span>
+                          <span title={timeoutDiffTooltip} aria-label="缓存超时与冷启动超时说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cache-minutes"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="缓存超时"
+                            aria-invalid={cacheMinutesInvalid || undefined}
+                            value={compactCacheMinutesInput}
+                            onChange={(e) => setCompactCacheMinutesInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              cacheMinutesInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">分</span>
                         </div>
-                      )}
-                      <p className="text-[10px] leading-snug text-ink-faint">
-                        {compactModelInput && compactAutoInput
-                          ? '静默超时且上下文达到最小阈值时，发送新消息会自动先用低价模型压缩，再继续执行原任务（失败自动直发）。'
-                          : '距上次活动超过静默时间后，手动压缩将临时切换至所选低价模型以节省冷缓存消耗。'}
-                      </p>
-                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cold-minutes" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>冷启动超时</span>
+                          <span title={timeoutDiffTooltip} aria-label="缓存超时与冷启动超时说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cold-minutes"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="冷启动超时"
+                            aria-invalid={coldMinutesInvalid || undefined}
+                            value={compactColdMinutesInput}
+                            onChange={(e) => setCompactColdMinutesInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              coldMinutesInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">分</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor="anti-compact-cold-window" className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0">
+                          <span>冷启动窗口</span>
+                          <span title={coldWindowTooltip} aria-label="冷启动窗口说明" className="inline-flex text-ink-faint hover:text-ink cursor-help">
+                            <HelpCircle size={12} aria-hidden="true" />
+                          </span>
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            id="anti-compact-cold-window"
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="冷启动窗口"
+                            aria-invalid={coldWindowInvalid || undefined}
+                            value={compactColdWindowInput}
+                            onChange={(e) => setCompactColdWindowInput(e.target.value)}
+                            disabled={saveCompactSettings.isPending}
+                            className={clsx(
+                              'ga-input h-7 w-16 px-2 py-0 text-right font-mono text-[11px] tabular-nums',
+                              coldWindowInvalid && 'border-status-danger text-status-danger focus:border-status-danger',
+                            )}
+                          />
+                          <span className="w-4 text-[11px] text-ink-faint">K</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5 pt-1">
                         <button
                           type="button"
                           disabled={saveCompactSettings.isPending}
@@ -3678,25 +4167,82 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                     </form>
                   ) : (
                     <>
-                      {configuredIdleCompactFamily && (
-                        <p
-                          data-anti-compact-idle-hint
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="font-semibold">上下文占用</span>
+                          <span
+                            className={clsx(
+                              'rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums',
+                              isDanger
+                                ? 'bg-status-danger-soft text-status-danger'
+                                : isWarn
+                                  ? 'bg-status-warning-soft text-status-warning'
+                                  : 'bg-bg-soft text-ink-muted',
+                            )}
+                          >
+                            {pct}%
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            data-anti-cold-auto-compact-toggle
+                            aria-label="冷启动自动压缩"
+                            aria-pressed={compactIdleAuto}
+                            disabled={toggleColdAutoCompact.isPending}
+                            title={`冷启动自动压缩：${compactIdleAuto ? '已开启' : '已关闭'}`}
+                            onClick={() => toggleColdAutoCompact.mutate(!compactIdleAuto)}
+                            className={clsx(
+                              'inline-flex h-6 items-center justify-center rounded-full border px-2 transition-colors disabled:opacity-50',
+                              compactIdleAuto
+                                ? 'border-accent/45 bg-accent/15 text-accent'
+                                : 'border-line/70 bg-bg-soft/75 text-ink-muted hover:text-ink',
+                            )}
+                          >
+                            <Snowflake size={12} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            data-anti-compact-settings-btn
+                            aria-label="压缩设置"
+                            aria-expanded={false}
+                            title="压缩设置"
+                            onClick={() => {
+                              setCompactModelInput(configuredIdleCompactFamily?.key ?? '')
+                              setCompactCacheMinutesInput(String(compactIdleMinutes))
+                              setCompactColdMinutesInput(String(compactColdMinutes))
+                              const initialK = Math.max(
+                                1,
+                                Math.round(
+                                  (parsePositiveTokensOrNull(compactIdleMinTokens) ?? DEFAULT_COMPACT_WINDOW_K * 1000) / 1000,
+                                ),
+                              )
+                              setCompactColdWindowInput(String(initialK))
+                              setCompactSettingsOpen(true)
+                            }}
+                            className={clsx(
+                              'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors',
+                              configuredIdleCompactFamily
+                                ? 'border-accent/40 bg-accent/10 text-accent'
+                                : 'border-transparent text-ink-muted hover:bg-bg-soft hover:text-ink',
+                            )}
+                          >
+                            <Settings2 size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                      <div aria-hidden="true" className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-soft">
+                        <div
                           className={clsx(
-                            'mt-2 rounded-md px-2 py-1 text-[10px] leading-snug',
-                            willAutoPreCompact || willUseIdleModel
-                              ? 'bg-accent/10 text-accent'
-                              : 'bg-bg-soft/70 text-ink-faint',
+                            'h-full rounded-full transition-all duration-300',
+                            isDanger ? 'bg-status-danger' : isWarn ? 'bg-status-warning' : 'bg-accent/80',
                           )}
-                        >
-                          {willAutoPreCompact
-                            ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 续聊自动用 ${configuredIdleCompactFamily.name} 预压缩`
-                            : compactIdleAuto
-                              ? `静默 ≥${compactIdleMinutes} 分钟且 ≥${compactIdleMinTokens} 时自动用 ${configuredIdleCompactFamily.name} 预压缩`
-                              : willUseIdleModel
-                                ? `已静默 ${Math.floor(idleMinutes)} 分钟 · 将用 ${configuredIdleCompactFamily.name} 压缩`
-                                : `静默 ≥${compactIdleMinutes} 分钟时将用 ${configuredIdleCompactFamily.name} 压缩`}
-                        </p>
-                      )}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-ink-muted tabular-nums">
+                        {formatKTokens(contextWindow.used)} / {formatKTokens(contextWindow.size)}
+                      </p>
                       <button
                         type="button"
                         data-anti-context-compact-btn
@@ -3762,11 +4308,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             {activePolicy.mode === 'plan' && (
               <div
                 data-anti-plan-notice
-                className="mb-1.5 flex items-start gap-2 rounded-lg border border-line/70 bg-bg-soft/80 px-2.5 py-2 text-[11px] text-ink-muted"
+                className="mb-1.5 flex items-center gap-2 rounded-lg border border-line/70 bg-bg-soft/80 px-2.5 py-1.5 text-[11px] text-ink-muted"
               >
                 <PolicyModeIcon policyId="plan" size={14} />
                 <span className="leading-snug">
-                  当前处于 <strong className="font-semibold text-ink">Plan</strong> 只读规划模式（由 <code className="font-mono">/plan</code> 触发）；选择下方模式可切回执行。
+                  当前为 <strong className="font-semibold text-ink">Plan</strong> 只读模式，选择下方模式切回执行
                 </span>
               </div>
             )}
@@ -3805,9 +4351,6 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 )
               })}
             </div>
-            <p className="mt-1 px-2 text-[11px] leading-snug text-ink-faint">
-              需要只读规划时可直接输入 <code className="font-mono text-ink-muted">/plan</code>
-            </p>
             {grants.length > 0 && (
               <div
                 data-anti-session-grants
@@ -3869,7 +4412,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                 <p className="mt-1 text-[11px] text-ink-faint">正在读取永久白名单…</p>
               ) : allowlistRules.length === 0 ? (
                 <p className="mt-1 text-[11px] leading-snug text-ink-faint">
-                  暂无永久放行规则；审批时点「永久写入白名单」即可沉淀常用命令
+                  暂无规则
                 </p>
               ) : (
                 <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-0.5">
@@ -3906,14 +4449,15 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     allowlistRules,
     clearGrants.isPending,
     clearGrants.mutate,
-    compactAutoInput,
+    compactCacheMinutesInput,
+    compactColdMinutes,
+    compactColdMinutesInput,
+    compactColdWindowInput,
     compactContext.isPending,
     compactContext.mutate,
     compactIdleAuto,
     compactIdleMinTokens,
     compactIdleMinutes,
-    compactMinTokensInput,
-    compactMinutesInput,
     compactModelInput,
     compactSettingsOpen,
     configuredIdleCompactFamily,
@@ -3925,17 +4469,23 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     legalCompactFamilies,
     persistSessionPreferences,
     policyOpen,
-    rawContextSize,
     removeAllowRule.isPending,
     removeAllowRule.mutate,
     saveCompactSettings.isPending,
     saveCompactSettings.mutate,
-    sessionLastActivityMs,
     setMode,
     setPermissionMode,
+    toggleColdAutoCompact.isPending,
+    toggleColdAutoCompact.mutate,
   ])
-  const runsCount = runs.length
-  const renderAntiTurn = useCallback((run: Run, runIndex: number, meta: { isLast: boolean }) => {
+  const handleContinueAfterPreCompact = useCallback((queuedItem: AntiQueuedPromptItem) => {
+    dispatchQueued.mutate(queuedItem.id)
+  }, [dispatchQueued])
+  const handleRemoveHostedQueueItem = useCallback((queuedItemId: string) => {
+    removeQueued.mutate(queuedItemId)
+  }, [removeQueued])
+  const renderAntiTurn = useCallback((entry: AntiDisplayTurnEntry, runIndex: number, meta: { isLast: boolean }) => {
+    const { run, preCompact, postCompact, hostedQueuedPrompt } = entry
     if (run.__placeholder) {
       return (
         <article className="space-y-2 rounded-lg border border-dashed border-line/65 bg-bg-soft/50 p-3 opacity-85" data-anti-turn={runIndex} data-anti-placeholder="true">
@@ -3947,29 +4497,47 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       )
     }
     const liveRun = current?.id === run.id ? live.data : undefined
+    const livePostCompact = postCompact && current?.id === postCompact.id ? (live.data ?? current) : undefined
     const displayRun = liveRun ?? run
     const rawRunModel = displayRun.effective_model || displayRun.model
     const runModelLabel = rawRunModel
       ? (modelDisplayById.get(rawRunModel) ?? rawRunModel)
       : null
-    const defaultProgressCollapsed = runIndex < runsCount - RECENT_EXPANDED_PROGRESS_TURNS
+    const rawPreCompactModel = preCompact ? (preCompact.effective_model || preCompact.model) : null
+    const preCompactModelLabel = rawPreCompactModel
+      ? (modelDisplayById.get(rawPreCompactModel) ?? rawPreCompactModel)
+      : null
+    const effectivePostCompactRun = livePostCompact ?? postCompact
+    const rawPostCompactModel = effectivePostCompactRun ? (effectivePostCompactRun.effective_model || effectivePostCompactRun.model) : null
+    const postCompactModelLabel = rawPostCompactModel
+      ? (modelDisplayById.get(rawPostCompactModel) ?? rawPostCompactModel)
+      : null
     return (
       <AntiTurnCard
         sid={sid}
         project={project}
         run={run}
+        preCompact={preCompact}
+        postCompact={postCompact}
+        hostedQueuedPrompt={hostedQueuedPrompt}
+        autoCompactDraftHint={autoCompactDraftHint}
         liveRun={liveRun}
+        livePostCompact={livePostCompact}
         runIndex={runIndex}
         runModelLabel={runModelLabel}
+        preCompactModelLabel={preCompactModelLabel}
+        postCompactModelLabel={postCompactModelLabel}
         fontScale={fontScale}
         messageFontStyle={messageFontStyle}
         antiFileLinkContext={antiFileLinkContext}
         antiTransferContext={antiTransferContext}
         fallbackChecklist={meta.isLast ? lastRunFallbackChecklist : null}
         subagentPill={run.id === subagentHostRunId ? turnSubagentProps : null}
-        defaultProgressCollapsed={defaultProgressCollapsed}
         canRetryTurn={canRetryTurn}
+        continuePending={dispatchQueued.isPending || removeQueued.isPending}
         onRetryTurn={handleRetryTurn}
+        onContinueAfterPreCompact={handleContinueAfterPreCompact}
+        onRemoveHostedQueueItem={handleRemoveHostedQueueItem}
         onEventsChanged={handleEventsChanged}
         onTurnApprovalRequested={handleTurnApprovalRequested}
         onTurnStreamEnded={handleTurnStreamEnded}
@@ -3981,11 +4549,15 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [
     antiFileLinkContext,
     antiTransferContext,
+    autoCompactDraftHint,
     canRetryTurn,
-    current?.id,
+    current,
+    dispatchQueued.isPending,
     fontScale,
+    handleContinueAfterPreCompact,
     handleEventsChanged,
     handleJumpToApproval,
+    handleRemoveHostedQueueItem,
     handleRetryTurn,
     handleTurnApprovalRequested,
     handleTurnStreamEnded,
@@ -3994,7 +4566,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     messageFontStyle,
     modelDisplayById,
     project,
-    runsCount,
+    removeQueued.isPending,
     sid,
     subagentHostRunId,
     turnSubagentProps,
@@ -4016,7 +4588,8 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       />
       {models.error && <button type="button" className="ga-btn-icon h-[35px] w-[35px] rounded-[9px]" title="重试加载模型" aria-label="重试加载模型" onClick={() => void models.refetch()}><RotateCw size={16} aria-hidden="true" /></button>}
     </>, headerActions)}
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
         <ChatUtilityDock fileTransfer={{
         canInsert: !current && !pending && !send.isPending && transferCount < 8,
@@ -4045,15 +4618,15 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
           }])
         },
       }}>
-        {runs.length > 0 && (
+        {displayEntries.length > 0 && (
           <TranscriptUtilityRail
             railRef={utilityRailRef}
             className="pointer-events-auto hidden min-h-0 w-14 flex-1 flex-col items-center gap-2 sm:flex"
             onPointerDown={(event) => focusChatScrollFromUtilityRail(event, transcript.current)}
-            minimap={runs.length > 1 ? (
+            minimap={displayEntries.length > 1 ? (
               <ConversationTurnMinimap
                 items={minimapTurns}
-                activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, runs.length - 1) : 0)}
+                activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, displayEntries.length - 1) : 0)}
                 onSelect={(index) => {
                   jumpToTurnIndex(index)
                   ensureAntiRangeLoaded(index, index)
@@ -4064,7 +4637,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               <TranscriptNavDock
                 stuckBottom={stuckBottom}
                 canPrev={activeTurn > 0}
-                canNext={activeTurn >= 0 && activeTurn < runs.length - 1}
+                canNext={activeTurn >= 0 && activeTurn < displayEntries.length - 1}
                 unread={unreadRuns}
                 onJumpToBottom={jumpToBottom}
                 onPrev={() => jumpToTurn(-1)}
@@ -4080,11 +4653,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
           <AntiIcon className="h-11 w-11 text-accent" />
           {history.isPending ? '正在加载 Agy 会话…' : '想让 Agy 为这个项目做什么？'}
         </div>}
-        {runs.length > 0 && (
+        {displayEntries.length > 0 && (
           <VirtualMessageList
             key={sid}
             ref={virtualListRef}
-            items={runs}
+            items={displayEntries}
             scrollRef={transcript}
             pinnedToBottom={stuckBottom}
             virtualizationThreshold={24}
@@ -4092,18 +4665,18 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             rowGap="0.75rem"
             pinnedKeys={pinnedRunKeys}
             cacheScope={`anti:${sid}`}
-            itemKey={antiRunKey}
-            estimateSize={estimateAntiTurnSize}
+            itemKey={antiDisplayEntryKey}
+            estimateSize={estimateAntiDisplayEntrySize}
             renderItem={renderAntiTurn}
             onVisibleRangeChange={(range) => ensureAntiRangeLoaded(range.start, range.end)}
           />
         )}
         {showOptimisticPending && pending && (
-          <div className={runs.length > 0 ? 'mt-3' : undefined}>
+          <div className={displayEntries.length > 0 ? 'mt-3' : undefined}>
             <article
               className="space-y-2"
               key={`pending-${pending.body.operation}`}
-              data-anti-turn={runs.length}
+              data-anti-turn={displayEntries.length}
               data-anti-pending-turn="true"
             >
               {(pending.rawPrompt || pending.rawAttachments.length > 0) && (
@@ -4178,9 +4751,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       }}
       approvalDockRef={approvalDockRef}
       focusApprovalNonce={focusApprovalNonce}
-      queueItems={queueItems}
-      queuePaused={queuePaused}
-      queuePauseReason={queuePauseReason}
+      queueItems={dockQueueItems}
+      queuePaused={dockQueuePaused}
+      queuePauseReason={dockQueueItems.length > 0 ? queuePauseReason : null}
       canNativeSteer={canNativeSteer}
       queueSubagentWaiting={
         (session.background_watching || hasLiveSubagents)
@@ -4208,8 +4781,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       }}
       onCancelPendingEdit={() => setPendingEditItem(null)}
     />
+      </div>
     <div ref={composerWrapRef}>
-      <ChatComposerFrame className="sm:pr-[76px]">
+      <ChatComposerFrame>
         <AntiComposerBanners
           current={current}
           activeApprovalId={activeApprovalId}

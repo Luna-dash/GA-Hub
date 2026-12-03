@@ -34,6 +34,25 @@ import {
 // prior run are ignored for that initial landing, while intra-run switches
 // restore each session's saved anchor.
 const freshLaunchPendingScopes = new Set<string>(['liveChat.scrollPositions'])
+const PROGRAMMATIC_SCROLL_SUPPRESS_MS = 120
+
+function readSavedScrollPosition(storageKey: string, sessionId: string): SavedScrollPosition | null {
+  const map = readPageState<Record<string, SavedScrollPosition>>(storageKey, {})
+  return normalizeSavedScrollPosition(map[sessionId])
+}
+
+function writeSavedScrollPosition(storageKey: string, sessionId: string, next: SavedScrollPosition): void {
+  const current = readPageState<Record<string, SavedScrollPosition>>(storageKey, {})
+  const prev = normalizeSavedScrollPosition(current[sessionId])
+  if (
+    prev?.key === next.key
+    && prev?.stuck === next.stuck
+    && (prev?.offsetPx ?? 0) === (next.offsetPx ?? 0)
+  ) {
+    return
+  }
+  writePageState(storageKey, trimScrollPositions({ ...current, [sessionId]: next }))
+}
 
 export interface TranscriptViewportAdapter {
   itemCount: number
@@ -43,7 +62,8 @@ export interface TranscriptViewportAdapter {
   /** Target item index when landing in `'open-latest'` mode (defaults to last item). */
   openLatestItemIndex?: number
   getFirstVisibleIndex: (offsetPx?: number) => number
-  scrollToItem: (index: number, options: { behavior: ScrollBehavior; align: 'start' | 'end' }) => void
+  getVisibleAnchor?: (offsetPx?: number) => { index: number; offsetPx: number } | null
+  scrollToItem: (index: number, options: { behavior: ScrollBehavior; align: 'start' | 'end'; offsetPx?: number }) => void
   hasPrependAnchor?: () => boolean
   releasePrependAnchor?: () => void
   /** Guard async landing/capture against stale session closures. */
@@ -120,17 +140,15 @@ export function useTranscriptViewport({
   const navigationTargetRef = useRef<number | null>(null)
   const navigationLockUntilRef = useRef(0)
   const jumpingToBottomUntilRef = useRef(0)
+  const landingBottomGuardUntilRef = useRef(0)
   const initialLandingPendingRef = useRef(false)
   const lastObservedScrollRef = useRef<ScrollSnapshot>({ top: 0, height: 0, clientHeight: 0 })
   const lastUserGestureAtRef = useRef(0)
+  const hasUserScrolledRef = useRef(false)
   const viewportIntentVersionRef = useRef(0)
   const aimDeadlineRef = useRef(0)
   const restoredSessionsRef = useRef<Set<string>>(new Set())
   const seenUnreadTotalRef = useRef(0)
-
-  const scrollPositionsRef = useRef<Record<string, SavedScrollPosition>>(
-    readPageState(storageKey, {}),
-  )
 
   const adapterRef = useRef(adapter)
   adapterRef.current = adapter
@@ -159,22 +177,31 @@ export function useTranscriptViewport({
     return guard ? guard() : true
   }, [])
 
-  const capturePosition = useCallback((knownFirstVisible?: number) => {
+  const capturePosition = useCallback((knownFirstVisible?: number, options?: { fromUnmount?: boolean }) => {
     const el = scrollRef.current
     const currentAdapter = adapterRef.current
     if (!sessionId || !el || !el.isConnected || currentAdapter.itemCount === 0) return
     if (!isCurrentSession(sessionId)) return
-    if (!restoredSessionsRef.current.has(sessionId)) return
-    const gestureAt = lastUserGestureAtRef.current
-    if (gestureAt === 0 || lastProgrammaticScrollAt() > gestureAt) return
-    const index = knownFirstVisible ?? currentAdapter.getFirstVisibleIndex(48)
+    if (!restoredSessionsRef.current.has(sessionId) || initialLandingPendingRef.current) return
+    if (!hasUserScrolledRef.current) return
+    const now = performance.now()
+    if (options?.fromUnmount) {
+      if (now < jumpingToBottomUntilRef.current || now < navigationLockUntilRef.current) return
+    } else {
+      const gestureAt = lastUserGestureAtRef.current
+      const progAt = lastProgrammaticScrollAt()
+      if (gestureAt === 0 || (progAt > gestureAt && now - progAt < PROGRAMMATIC_SCROLL_SUPPRESS_MS)) return
+    }
+    const anchor = currentAdapter.getVisibleAnchor?.(48)
+    const index = anchor ? anchor.index : (knownFirstVisible ?? currentAdapter.getFirstVisibleIndex(48))
     const nextKey = currentAdapter.getItemKey(index)
     if (!nextKey) return
     const nextStuck = isNearBottom(el.scrollTop, el.scrollHeight, el.clientHeight)
-    const previous = normalizeSavedScrollPosition(scrollPositionsRef.current[sessionId])
-    if (previous?.key === nextKey && previous?.stuck === nextStuck) return
-    scrollPositionsRef.current[sessionId] = { key: nextKey, stuck: nextStuck }
-    writePageState(storageKey, trimScrollPositions(scrollPositionsRef.current))
+    const offsetPx = !nextStuck && anchor && anchor.offsetPx > 0 ? anchor.offsetPx : undefined
+    const nextSaved: SavedScrollPosition = offsetPx !== undefined
+      ? { key: nextKey, stuck: false, offsetPx }
+      : { key: nextKey, stuck: nextStuck }
+    writeSavedScrollPosition(storageKey, sessionId, nextSaved)
   }, [isCurrentSession, scrollRef, sessionId, storageKey])
 
   const capturePositionRef = useRef(capturePosition)
@@ -187,13 +214,13 @@ export function useTranscriptViewport({
     currentAdapter.releasePrependAnchor?.()
     initialLandingPendingRef.current = false
     lastUserGestureAtRef.current = 0
+    hasUserScrolledRef.current = false
     restoredSessionsRef.current.add(sessionId)
     freshLaunchPendingScopes.delete(storageKey)
     const el = scrollRef.current
     if (el) recordScrollSnapshot(el)
     const key = index >= 0 && index < currentAdapter.itemCount ? currentAdapter.getItemKey(index) : ''
-    scrollPositionsRef.current[sessionId] = { key, stuck }
-    writePageState(storageKey, trimScrollPositions(scrollPositionsRef.current))
+    writeSavedScrollPosition(storageKey, sessionId, { key, stuck })
     currentAdapter.onReadingStateChange?.(!stuck)
     setStuckState(stuck)
     setUnread(0)
@@ -201,6 +228,7 @@ export function useTranscriptViewport({
   }, [isCurrentSession, recordScrollSnapshot, scrollRef, sessionId, setStuckState, storageKey, unreadTotalCount])
 
   const followTail = useCallback(() => {
+    landingBottomGuardUntilRef.current = performance.now() + JUMP_TO_BOTTOM_LOCK_MS
     commitNavigation(adapterRef.current.itemCount - 1, true)
   }, [commitNavigation])
 
@@ -220,17 +248,20 @@ export function useTranscriptViewport({
   // Suppress tail-pinning during hydration when the user left this session mid-read.
   useEffect(() => {
     if (!sessionId) return
-    const saved = normalizeSavedScrollPosition(scrollPositionsRef.current[sessionId])
+    hasUserScrolledRef.current = false
+    const saved = readSavedScrollPosition(storageKey, sessionId)
     if (saved && !saved.stuck) setStuckState(false)
-  }, [sessionId, setStuckState])
+  }, [sessionId, setStuckState, storageKey])
 
-  // Persist reading position on leave/switch and clear session-scoped flags.
-  useEffect(() => {
+  // Persist reading position BEFORE React detaches the scroll DOM node on leave/switch.
+  useLayoutEffect(() => {
     if (!sessionId) return
     return () => {
-      capturePositionRef.current()
+      capturePositionRef.current(undefined, { fromUnmount: true })
       viewportIntentVersionRef.current += 1
       initialLandingPendingRef.current = false
+      landingBottomGuardUntilRef.current = 0
+      hasUserScrolledRef.current = false
       lastObservedScrollRef.current = { top: 0, height: 0, clientHeight: 0 }
       restoredSessionsRef.current.delete(sessionId)
     }
@@ -258,6 +289,22 @@ export function useTranscriptViewport({
         recordScrollSnapshot(el)
       }
       return
+    }
+    if (landingBottomGuardUntilRef.current > now) {
+      const scrolledUpward = prevSnapshot.height > 0 && nextSnapshot.top < prevSnapshot.top - 4
+      if (scrolledUpward) {
+        landingBottomGuardUntilRef.current = 0
+      } else if (
+        !at
+        && prevSnapshot.height > 0
+        && prevSnapshot.clientHeight > 0
+        && nextSnapshot.height > prevSnapshot.height + 1
+      ) {
+        markProgrammaticScroll()
+        el.scrollTop = el.scrollHeight
+        recordScrollSnapshot(el)
+        return
+      }
     }
     if (stuckBottomRef.current && !at && grewAtBottom) {
       markProgrammaticScroll()
@@ -305,7 +352,9 @@ export function useTranscriptViewport({
     navigationTargetRef.current = null
     navigationLockUntilRef.current = 0
     jumpingToBottomUntilRef.current = 0
+    landingBottomGuardUntilRef.current = 0
     viewportIntentVersionRef.current += 1
+    hasUserScrolledRef.current = true
     lastUserGestureAtRef.current = performance.now()
   }, [])
 
@@ -399,6 +448,7 @@ export function useTranscriptViewport({
     session: string,
     version: number,
     onSettled?: () => void,
+    offsetPx = 0,
   ) => {
     const currentAdapter = adapterRef.current
     if (!isCurrentSession(session) || viewportIntentVersionRef.current !== version) return
@@ -408,7 +458,11 @@ export function useTranscriptViewport({
       : Math.max(0, Math.min(currentAdapter.itemCount - 1, fallbackIndex))
     if (resolved < 0) return
     markProgrammaticScroll()
-    currentAdapter.scrollToItem(resolved, { behavior: 'auto', align: 'start' })
+    currentAdapter.scrollToItem(resolved, {
+      behavior: 'auto',
+      align: 'start',
+      ...(offsetPx > 0 ? { offsetPx } : {}),
+    })
     if (attempt >= 12) {
       onSettled?.()
       return
@@ -416,9 +470,11 @@ export function useTranscriptViewport({
     const verify = () => {
       if (!isCurrentSession(session) || viewportIntentVersionRef.current !== version) return
       const latestAdapter = adapterRef.current
-      const first = latestAdapter.getFirstVisibleIndex(48)
+      const liveAnchor = latestAdapter.getVisibleAnchor?.(48)
+      const first = liveAnchor ? liveAnchor.index : latestAdapter.getFirstVisibleIndex(48)
       const firstKey = first >= 0 && first < latestAdapter.itemCount ? latestAdapter.getItemKey(first) : ''
-      const anchored = anchorKey !== null && firstKey === anchorKey
+      const offsetAligned = offsetPx <= 0 || !liveAnchor || Math.abs(liveAnchor.offsetPx - offsetPx) <= 24
+      const anchored = anchorKey !== null && firstKey === anchorKey && offsetAligned
       const el = scrollRef.current
       const clamped = Boolean(
         el
@@ -426,24 +482,32 @@ export function useTranscriptViewport({
         && first >= 0
         && first <= resolved,
       )
-      const landed = (anchorKey !== null ? anchored : first === resolved) || (attempt >= 1 && clamped)
+      const landed = (anchorKey !== null ? anchored : (first === resolved && offsetAligned)) || (attempt >= 1 && clamped)
       if (landed) {
         onSettled?.()
         if (anchorKey !== null && Date.now() < aimDeadlineRef.current && attempt < 12) {
           setTimeout(() => {
             if (!isCurrentSession(session) || viewportIntentVersionRef.current !== version) return
             const checkAdapter = adapterRef.current
-            const latestFirst = checkAdapter.getFirstVisibleIndex(48)
+            const checkAnchor = checkAdapter.getVisibleAnchor?.(48)
+            const latestFirst = checkAnchor ? checkAnchor.index : checkAdapter.getFirstVisibleIndex(48)
             const latestKey = latestFirst >= 0 && latestFirst < checkAdapter.itemCount
               ? checkAdapter.getItemKey(latestFirst)
               : ''
-            if (latestKey === anchorKey) return
-            aimAtAnchor(anchorKey, fallbackIndex, attempt + 1, session, version, onSettled)
+            const latestOffsetOk = offsetPx <= 0 || !checkAnchor || Math.abs(checkAnchor.offsetPx - offsetPx) <= 24
+            const latestClamped = Boolean(
+              scrollRef.current
+              && isBottomClamped(scrollRef.current.scrollTop, scrollRef.current.scrollHeight, scrollRef.current.clientHeight)
+              && latestFirst >= 0
+              && latestFirst <= resolved,
+            )
+            if ((latestKey === anchorKey && latestOffsetOk) || latestClamped) return
+            aimAtAnchor(anchorKey, fallbackIndex, attempt + 1, session, version, onSettled, offsetPx)
           }, 250)
         }
         return
       }
-      aimAtAnchor(anchorKey, fallbackIndex, attempt + 1, session, version, onSettled)
+      aimAtAnchor(anchorKey, fallbackIndex, attempt + 1, session, version, onSettled, offsetPx)
     }
     if (attempt < 3) {
       requestAnimationFrame(() => requestAnimationFrame(verify))
@@ -467,7 +531,7 @@ export function useTranscriptViewport({
     const ignoreSaved = ignoreSavedOnFreshLaunch && freshLaunchPendingScopes.has(storageKey)
     const saved = ignoreSaved
       ? null
-      : normalizeSavedScrollPosition(scrollPositionsRef.current[sessionId])
+      : readSavedScrollPosition(storageKey, sessionId)
     if (ignoreSavedOnFreshLaunch) freshLaunchPendingScopes.delete(storageKey)
 
     const version = viewportIntentVersionRef.current
@@ -477,14 +541,34 @@ export function useTranscriptViewport({
     const landAtBottom = (lastIndex: number) => {
       if (!isCurrentSession(sessionId) || viewportIntentVersionRef.current !== version) return
       initialLandingPendingRef.current = false
+      landingBottomGuardUntilRef.current = performance.now() + JUMP_TO_BOTTOM_LOCK_MS
       markProgrammaticScroll()
       adapterRef.current.scrollToItem(lastIndex, { behavior: 'auto', align: 'end' })
       const el = scrollRef.current
-      if (el) recordScrollSnapshot(el)
+      if (el) {
+        el.scrollTop = el.scrollHeight
+        recordScrollSnapshot(el)
+      }
       setStuckState(true)
       setUnread(0)
       seenUnreadTotalRef.current = unreadTotalCount
       updateActiveTurn(adapterRef.current.turnItemIndexes.length - 1)
+      requestAnimationFrame(() => {
+        if (
+          !isCurrentSession(sessionId)
+          || viewportIntentVersionRef.current !== version
+          || landingBottomGuardUntilRef.current <= performance.now()
+        ) {
+          return
+        }
+        const liveEl = scrollRef.current
+        if (!liveEl) return
+        if (!isNearBottom(liveEl.scrollTop, liveEl.scrollHeight, liveEl.clientHeight, 2)) {
+          markProgrammaticScroll()
+          liveEl.scrollTop = liveEl.scrollHeight
+          recordScrollSnapshot(liveEl)
+        }
+      })
     }
 
     if (action === 'follow-latest' || (action === 'restore-position' && (!saved || saved.stuck))) {
@@ -503,7 +587,7 @@ export function useTranscriptViewport({
         const index = currentAdapter.findIndexByKey(saved.key)
         if (index >= 0) {
           initialLandingPendingRef.current = false
-          aimAtAnchor(saved.key, index, 0, sessionId, version)
+          aimAtAnchor(saved.key, index, 0, sessionId, version, undefined, saved.offsetPx ?? 0)
           currentAdapter.onReadingStateChange?.(true)
           setStuckState(false)
           return

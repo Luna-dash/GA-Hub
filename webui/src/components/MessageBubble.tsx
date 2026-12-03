@@ -75,7 +75,7 @@ interface Props {
   /** Summary-first projection fields (view=summary): render conclusion directly and load turns lazily. */
   summaryMode?: boolean
   finalAskUser?: { question: string; candidates?: string[] } | null
-  processTurns?: readonly { turn: number; summary: string; content: string; rawContent?: string | null }[]
+  processTurns?: readonly { turn: number; summary: string; content?: string | null; rawContent?: string | null }[]
   processTurnCount?: number
   processOrdinal?: number
   onLoadProcess?: (ordinal?: number) => Promise<AssistantTranscriptTurn[]>
@@ -289,7 +289,7 @@ export const MessageBubble = memo(function MessageBubble({
       turns: (processTurns ?? []).map((t) => ({
         turn: t.turn,
         summary: t.summary,
-        content: t.content,
+        content: t.content ?? '',
         rawContent: t.rawContent ?? undefined,
       })),
       finalBody: content,
@@ -633,7 +633,7 @@ export function LazyProcessFold({
   const needsRemoteLoad = Boolean(
     onLoadProcess
     && loadedTurns === null
-    && (activeTurns.length === 0 || activeTurns.some((t) => !(t.rawContent ?? t.content).trim())),
+    && (activeTurns.length === 0 || activeTurns.some((t) => !(t.rawContent ?? t.content ?? '').trim())),
   )
   const fetchProcess = () => {
     if (!onLoadProcess || loading) return
@@ -694,8 +694,9 @@ export function LazyProcessFold({
 
 function LazyTranscriptTurn({ turn, onOpenChange }: { turn: AssistantTranscriptTurn; onOpenChange: (open: boolean) => void }) {
   const [open, setOpen] = useState(false)
-  const title = runningTurnTitle(turn.summary, turn.rawContent ?? turn.content)
-  if (!(turn.rawContent ?? turn.content).trim()) {
+  const turnContent = turn.rawContent ?? turn.content ?? ''
+  const title = runningTurnTitle(turn.summary, turnContent)
+  if (!turnContent.trim()) {
     return (
       <div className="flex min-w-0 gap-2 py-2 text-xs leading-5 text-ink-muted">
         <span className="shrink-0 font-medium text-ink-faint">Turn {turn.turn}</span>
@@ -716,7 +717,7 @@ function LazyTranscriptTurn({ turn, onOpenChange }: { turn: AssistantTranscriptT
       </summary>
       {open && (
         <div className="pb-3 pl-5">
-          <TranscriptRecordContent content={turn.rawContent ?? turn.content} />
+          <TranscriptRecordContent content={turnContent} />
         </div>
       )}
     </details>

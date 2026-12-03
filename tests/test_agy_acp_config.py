@@ -191,7 +191,9 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
             assert cfg["effective_auto_compact_override"] == expected
             assert cfg["auto_compact_env_override"] is False
             assert cfg["compact_idle_minutes"] == 30
+            assert cfg["compact_cold_minutes"] == 45
             assert cfg["compact_idle_model"] is None
+            assert cfg["compact_idle_min_tokens"] == "256K"
 
         # 2. Invalid formats (including percentages) are rejected with HTTP 400 cleanly via route & service
         req = _make_request(headers={"X-GA-Hub-Action": "manage-anti-gateway"})
@@ -205,14 +207,16 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
         with mock.patch.object(daemon, "invalidate_runtime_config") as no_recycle_mock:
             res_idle = anti.update_acp_config(
                 anti.AgyAcpConfigUpdateReq(
-                    compact_idle_minutes=45,
+                    compact_idle_minutes=20,
+                    compact_cold_minutes=60,
                     compact_idle_model="gemini-3.8-flash",
                     compact_idle_auto=True,
                     compact_idle_min_tokens="200k",
                 ),
                 req,
             )
-            assert res_idle["compact_idle_minutes"] == 45
+            assert res_idle["compact_idle_minutes"] == 20
+            assert res_idle["compact_cold_minutes"] == 60
             assert res_idle["compact_idle_model"] == "gemini-3.8-flash"
             assert res_idle["compact_idle_auto"] is True
             assert res_idle["compact_idle_min_tokens"] == "200K"
@@ -223,9 +227,10 @@ def test_auto_compact_override_validation_persistence_env_and_recycle(tmp_path, 
                 anti.AgyAcpConfigUpdateReq(compact_idle_model=""),
                 req,
             )
-            assert res_clear_model["compact_idle_minutes"] == 45
+            assert res_clear_model["compact_idle_minutes"] == 20
+            assert res_clear_model["compact_cold_minutes"] == 60
             assert res_clear_model["compact_idle_model"] is None
-            assert res_clear_model["compact_idle_auto"] is False
+            assert res_clear_model["compact_idle_auto"] is True
             no_recycle_mock.assert_not_called()
 
         for bad_min in ("80%", "0", "-50K", "invalid"):
@@ -548,6 +553,7 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
     from server.services import anti_engine
     from server.services.anti_engine import AntiSessions
 
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
     config_file = tmp_path / "config.json"
     config_file.write_text('{"ga_root": "D:/ga"}', encoding="utf-8")
     monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", config_file)
@@ -601,10 +607,28 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
     try:
         agy_profile.save_agy_acp_config(
             compact_idle_minutes=30,
+            compact_cold_minutes=45,
             compact_idle_model="gemini-4-hydrogen",
             compact_idle_auto=True,
             compact_idle_min_tokens="150K",
         )
+
+        # 0. Idle 35m (>= 30m cache timeout, < 45m cold timeout) -> skips cold auto pre-compact
+        mid_iso = (datetime.now(timezone.utc) - timedelta(minutes=35)).isoformat()
+        with svc.connect() as db, db:
+            db.execute(
+                """INSERT INTO sessions (id, project, workspace, title, conversation, updated_at, model, effort, mode, permission_mode, context_used, context_size)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("s-mid-idle", "demo", str(workspace), "Title", "conv-mid", mid_iso, "gemini-4-neon-high", "high", "accept-edits", "auto-accept-edits", 200_000, 1_048_576),
+            )
+            db.execute(
+                """INSERT INTO runs (id, session_id, operation, prompt, status, model, effort, started_at, finished_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("prev-s-mid-idle", "s-mid-idle", "op-prev-mid", "work", "success", "gemini-4-neon-high", "high", mid_iso, mid_iso),
+            )
+        run_mid = svc.submit("s-mid-idle", "op-mid-1", "未满冷启动超时直接发", "gemini-4-neon-high", "high")
+        assert run_mid["operation"] == "op-mid-1"
+        assert run_mid["prompt"] == "未满冷启动超时直接发"
 
         # 1. Cold + heavy (>=150K) + strictly cheaper compact model -> auto pre-compact & atomic queue
         _seed_session("s-cold-heavy", context_used=200_000)
@@ -692,5 +716,305 @@ def test_auto_idle_pre_compact_threshold_guards_and_failure_fallback(tmp_path, m
         assert len(launched) == launched_before_cancel + 1
         assert launched[-1]["prompt_text"] == "取消压缩后需保留原提问"
         assert launched[-1]["model"] == "gemini-4-neon-high"
+        # 7. Cold auto pre-compact also works when compact_idle_model is None (uses current model)
+        agy_profile.save_agy_acp_config(compact_idle_model="", compact_idle_auto=True, compact_idle_min_tokens="150K")
+        _seed_session("s-cold-no-model", context_used=200_000)
+        run_nomodel = svc.submit("s-cold-no-model", "op-nomodel", "用原模型冷启动压缩", "gemini-4-neon-high", "high")
+        assert run_nomodel["operation"] == "auto_compact_op-nomodel"
+        assert run_nomodel["prompt"] == "/compact"
+        assert run_nomodel["model"] == "gemini-4-neon-high"
+    finally:
+        agy_profile._paths.reset_config_cache()
+
+
+def test_auto_threshold_95pct_pre_turn_compact(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from server.services import anti_engine
+    from server.services.anti_engine import AntiSessions
+
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"ga_root": "D:/ga"}', encoding="utf-8")
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", config_file)
+    agy_profile._paths.reset_config_cache()
+
+    workspace = tmp_path / "ws"
+    artifacts = tmp_path / "art"
+    workspace.mkdir()
+    artifacts.mkdir()
+    monkeypatch.setattr(anti_engine, "project", lambda _name: (workspace, artifacts))
+
+    class _FakeRuntime:
+        def models(self, profile_id=None):  # noqa: ARG002
+            return [
+                {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-4-hydrogen-medium", "display_name": "Gemini 4 Hydrogen (Medium)", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-3-flash-low", "display_name": "Gemini 3 Flash (Low)", "efforts": ["low", "medium"]},
+            ]
+
+        def has_cached_commands(self, profile_id=None):  # noqa: ARG002
+            return False
+
+        def workers(self):
+            return []
+
+        def session_pending_approvals(self, db_key, sid):  # noqa: ARG002
+            return []
+
+    launched: list[dict] = []
+
+    def _capture_bg(self, **kwargs):  # noqa: ARG001
+        launched.append(dict(kwargs))
+
+    monkeypatch.setattr(AntiSessions, "_run_background", _capture_bg)
+    svc = AntiSessions(db=tmp_path / "anti.sqlite3", runtime=_FakeRuntime())
+
+    def _seed(sid: str, *, context_used: int, idle_min: int, last_prompt: str = "earlier work", model: str = "gemini-4-neon-high"):
+        ts = (datetime.now(timezone.utc) - timedelta(minutes=idle_min)).isoformat()
+        with svc.connect() as db, db:
+            db.execute(
+                """INSERT INTO sessions (id, project, workspace, title, conversation, updated_at, model, effort, mode, permission_mode, context_used, context_size)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, "demo", str(workspace), "Title", f"conv-{sid}", ts, model, "high", "accept-edits", "auto-accept-edits", context_used, 1_048_576),
+            )
+            db.execute(
+                """INSERT INTO runs (id, session_id, operation, prompt, status, model, effort, started_at, finished_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (f"prev-{sid}", sid, f"op-prev-{sid}", last_prompt, "success", model, "high", ts, ts),
+            )
+        return ts
+
+    try:
+        # Unset threshold returns None
+        assert agy_profile.resolve_auto_compact_trigger_tokens() is None
+
+        # Configure 400K threshold -> 95% trigger is exactly 380_000; keep cold auto-compact OFF
+        agy_profile.save_agy_acp_config(
+            auto_compact_override="400K",
+            compact_idle_minutes=30,
+            compact_cold_minutes=45,
+            compact_idle_model="gemini-4-hydrogen",
+            compact_idle_auto=False,
+        )
+        assert agy_profile.resolve_auto_compact_trigger_tokens() == 380_000
+
+        # 1. Just below 95% (379_999 < 380_000) -> runs directly without auto-compact
+        _seed("s-below-95", context_used=379_999, idle_min=2)
+        run_below = svc.submit("s-below-95", "op-below", "继续调整样式", "gemini-4-neon-high", "high")
+        assert run_below["operation"] == "op-below"
+        assert run_below["prompt"] == "继续调整样式"
+        assert svc.queue_state("s-below-95")["items"] == []
+
+        # 2. Exact 95% (380_000) while prompt cache is warm (idle 2m < 30m) -> compacts using CURRENT model
+        _seed("s-hot-95", context_used=380_000, idle_min=2)
+        run_hot = svc.submit("s-hot-95", "op-hot", "继续调整按钮", "gemini-4-neon-high", "high")
+        assert run_hot["operation"] == "auto_compact_threshold_op-hot"
+        assert run_hot["prompt"] == "/compact"
+        assert run_hot["model"] == "gemini-4-neon-high"
+        assert run_hot["effort"] == "high"
+        # Idempotent retry returns the same threshold auto-compact run without double-queuing
+        assert svc.submit("s-hot-95", "op-hot", "继续调整按钮", "gemini-4-neon-high", "high")["id"] == run_hot["id"]
+        q_hot = svc.queue_state("s-hot-95")["items"]
+        assert len(q_hot) == 1
+        assert q_hot[0]["id"].startswith("q_ac_")
+        assert q_hot[0]["prompt"] == "继续调整按钮"
+
+        # 3. >=95% AND cache expired (idle 35m >= 30m) -> compacts using cheaper configured idle model
+        _seed("s-expired-95", context_used=440_000, idle_min=35)
+        run_exp = svc.submit("s-expired-95", "op-exp", "继续排查", "gemini-4-neon-high", "high")
+        assert run_exp["operation"] == "auto_compact_threshold_op-exp"
+        assert run_exp["prompt"] == "/compact"
+        assert run_exp["model"] == "gemini-4-hydrogen-medium"
+        assert run_exp["effort"] == "medium"
+
+        # 4. >=95% AND cache expired, but current model is ALREADY cheaper than idle model -> still compacts on current model!
+        _seed("s-cheap-95", context_used=440_000, idle_min=35, model="gemini-3-flash-low")
+        run_cheap = svc.submit("s-cheap-95", "op-cheap-95", "继续处理", "gemini-3-flash-low", "low")
+        assert run_cheap["operation"] == "auto_compact_threshold_op-cheap-95"
+        assert run_cheap["prompt"] == "/compact"
+        assert run_cheap["model"] == "gemini-3-flash-low"
+        assert run_cheap["effort"] == "low"
+
+        # 5. Anti-double-compact guard & slash command guard still hold above 95%
+        _seed("s-after-compact", context_used=440_000, idle_min=1, last_prompt="/compact")
+        run_after = svc.submit("s-after-compact", "op-after", "压缩后继续", "gemini-4-neon-high", "high")
+        assert run_after["operation"] == "op-after"
+        assert run_after["prompt"] == "压缩后继续"
+
+        _seed("s-slash-95", context_used=440_000, idle_min=1)
+        run_slash = svc.submit("s-slash-95", "op-slash", "/compact", "gemini-4-neon-high", "high")
+        assert run_slash["operation"] == "op-slash"
+        assert run_slash["prompt"] == "/compact"
+
+        # 6. Queued prompt dispatch after a turn pushed context past 95% inserts q_ac_* strictly before later queued prompts
+        ts_q = _seed("s-queued-95", context_used=415_000, idle_min=1)
+        svc.enqueue("s-queued-95", "排队第一条", "gemini-4-neon-high", "high")
+        svc.enqueue("s-queued-95", "排队第二条", "gemini-4-neon-high", "high")
+        svc._handle_queue_after_run(
+            "s-queued-95",
+            status="success",
+            error=None,
+            fallback_profile_id="default",
+            is_auto_compact=False,
+        )
+        assert launched[-1]["prompt_text"] == "/compact"
+        assert launched[-1]["model"] == "gemini-4-neon-high"
+        q_items = svc.queue_state("s-queued-95")["items"]
+        assert [it["prompt"] for it in q_items] == ["排队第一条", "排队第二条"]
+        assert q_items[0]["id"].startswith("q_ac_")
+
+        # After auto_compact finishes, 排队第一条 dispatches first without re-compacting, keeping 排队第二条 queued
+        with svc.connect() as db, db:
+            db.execute("UPDATE runs SET status='success', finished_at=? WHERE session_id=? AND status='running'", (ts_q, "s-queued-95"))
+        svc._handle_queue_after_run(
+            "s-queued-95",
+            status="success",
+            error=None,
+            fallback_profile_id="default",
+            is_auto_compact=True,
+        )
+        assert launched[-1]["prompt_text"] == "排队第一条"
+        assert [it["prompt"] for it in svc.queue_state("s-queued-95")["items"]] == ["排队第二条"]
+    finally:
+        agy_profile._paths.reset_config_cache()
+
+
+def test_auto_threshold_95pct_post_turn_compact(tmp_path, monkeypatch):
+    import time
+    from contextlib import nullcontext
+    from server.services import anti_engine
+    from server.services.anti_engine import AntiSessions
+
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"ga_root": "D:/ga"}', encoding="utf-8")
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", config_file)
+    agy_profile._paths.reset_config_cache()
+
+    workspace = tmp_path / "ws"
+    artifacts = tmp_path / "art"
+    workspace.mkdir()
+    artifacts.mkdir()
+    monkeypatch.setattr(anti_engine, "project", lambda _name: (workspace, artifacts))
+
+    turn_calls: list[dict] = []
+    scenario: dict[str, dict] = {}
+
+    class _FakeWorker:
+        def __init__(self, sid: str):
+            self.session_id = sid
+
+        def run_turn(self, *, run_id, prompt_text, model, effort, on_event, **kwargs):  # noqa: ARG002
+            turn_calls.append({"sid": self.session_id, "run_id": run_id, "prompt": prompt_text, "model": model, "effort": effort})
+            cfg = scenario[self.session_id]
+            used = cfg.get("used_after_compact", cfg["used"]) if prompt_text == "/compact" else cfg["used"]
+            on_event({"seq": 1, "type": "context.update", "used": used, "size": 1_048_576})
+            return {
+                "status": "success" if prompt_text == "/compact" else cfg.get("status", "success"),
+                "conversation_id": f"conv-{self.session_id}",
+                "answer": "compacted" if prompt_text == "/compact" else "done",
+                "handoff_to_background": False if prompt_text == "/compact" else bool(cfg.get("handoff", False)),
+                "usage": {},
+            }
+
+        def arm_watch_wakeup(self):
+            return True
+
+        def cancel_watch_mode(self):
+            return None
+
+    class _FakeRuntime:
+        def get_worker(self, db_key, profile_id, sid, ws):  # noqa: ARG002
+            return _FakeWorker(sid)
+
+        def register_turn(self, db_path, run_id, worker):  # noqa: ARG002
+            return None
+
+        def unregister_turn(self, db_path, run_id):  # noqa: ARG002
+            return None
+
+        def submission(self):
+            return nullcontext("default")
+
+        def has_cached_commands(self, profile_id=None):  # noqa: ARG002
+            return False
+
+        def workers(self):
+            return []
+
+        def session_pending_approvals(self, db_key, sid):  # noqa: ARG002
+            return []
+
+    svc = AntiSessions(db=tmp_path / "anti_post.sqlite3", runtime=_FakeRuntime())
+
+    def _seed_empty(sid: str):
+        with svc.connect() as db, db:
+            db.execute(
+                """INSERT INTO sessions (id, project, workspace, title, conversation, updated_at, model, effort, mode, permission_mode, context_used, context_size)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (sid, "demo", str(workspace), "Title", f"conv-{sid}", "2026-12-03T05:00:00+00:00", "gemini-4-neon-high", "high", "accept-edits", "auto-accept-edits", 100_000, 1_048_576),
+            )
+
+    def _wait_idle(sid: str, *, min_runs: int = 1, timeout: float = 3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with svc.connect() as db:
+                rows = db.execute("SELECT operation, prompt, status, model, effort FROM runs WHERE session_id=? ORDER BY rowid ASC", (sid,)).fetchall()
+            if len(rows) >= min_runs and all(r["status"] not in anti_engine.ACTIVE for r in rows):
+                time.sleep(0.05)
+                with svc.connect() as db:
+                    rows2 = db.execute("SELECT operation, prompt, status, model, effort FROM runs WHERE session_id=? ORDER BY rowid ASC", (sid,)).fetchall()
+                if len(rows2) == len(rows) and all(r["status"] not in anti_engine.ACTIVE for r in rows2):
+                    return [dict(r) for r in rows2]
+            time.sleep(0.02)
+        raise AssertionError(f"Timed out waiting for session {sid} to settle")
+
+    try:
+        agy_profile.save_agy_acp_config(
+            auto_compact_override="400K",
+            compact_idle_model="gemini-4-hydrogen",
+            compact_idle_auto=False,
+        )
+
+        # 1. Turn crosses 95% (385_000 >= 380_000) -> immediately fires post-turn /compact on SAME warm-cache model, then stops (even if still >= 380K)
+        _seed_empty("s-post-hit")
+        scenario["s-post-hit"] = {"used": 385_000, "used_after_compact": 390_000}
+        svc.submit("s-post-hit", "op-post-1", "重型分析任务", "gemini-4-neon-high", "high")
+        runs_hit = _wait_idle("s-post-hit", min_runs=2)
+        assert len(runs_hit) == 2
+        assert runs_hit[0]["operation"] == "op-post-1"
+        assert runs_hit[1]["operation"].startswith("auto_compact_post_")
+        assert runs_hit[1]["prompt"] == "/compact"
+        assert runs_hit[1]["model"] == "gemini-4-neon-high"
+        assert runs_hit[1]["effort"] == "high"
+        assert runs_hit[1]["status"] == "success"
+
+        # 2. Turn stays below 95% (379_999 < 380_000) -> no post-turn compact
+        _seed_empty("s-post-below")
+        scenario["s-post-below"] = {"used": 379_999}
+        svc.submit("s-post-below", "op-post-2", "常规任务", "gemini-4-neon-high", "high")
+        runs_below = _wait_idle("s-post-below", min_runs=1)
+        assert len(runs_below) == 1
+
+        # 3. Failed turn above 95% -> no post-turn compact
+        _seed_empty("s-post-fail")
+        scenario["s-post-fail"] = {"used": 420_000, "status": "cli_error"}
+        svc.submit("s-post-fail", "op-post-3", "失败任务", "gemini-4-neon-high", "high")
+        runs_fail = _wait_idle("s-post-fail", min_runs=1)
+        assert len(runs_fail) == 1
+
+        # 4. Background subagent handoff above 95% -> no post-turn compact
+        _seed_empty("s-post-handoff")
+        scenario["s-post-handoff"] = {"used": 420_000, "handoff": True}
+        svc.submit("s-post-handoff", "op-post-4", "派生子代理", "gemini-4-neon-high", "high")
+        runs_handoff = _wait_idle("s-post-handoff", min_runs=1)
+        assert len(runs_handoff) == 1
+
+        # 5. Manual /compact finishing still above 95% -> no recursive post-turn compact
+        _seed_empty("s-post-manual-compact")
+        scenario["s-post-manual-compact"] = {"used": 420_000, "used_after_compact": 420_000}
+        svc.submit("s-post-manual-compact", "compact_manual_1", "/compact", "gemini-4-neon-high", "high")
+        runs_manual = _wait_idle("s-post-manual-compact", min_runs=1)
+        assert len(runs_manual) == 1
     finally:
         agy_profile._paths.reset_config_cache()

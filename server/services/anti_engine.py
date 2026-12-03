@@ -37,6 +37,43 @@ TERMINAL = frozenset({"success", "rejected", "timeout", "rate_limited", "cli_err
 DEFAULT_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_EFFORT = "high"
 EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# Empirically measured across 62 local Agy CHECKPOINT -> next PLANNER_RESPONSE steps
+# (median base system+tools prompt overhead ~12.5k, median compact summary output ~5.5k).
+_POST_COMPACT_BASE_OVERHEAD_TOKENS = 12_500
+_POST_COMPACT_FALLBACK_SUMMARY_TOKENS = 5_500
+
+
+def _resolve_post_compact_context(
+    *,
+    prev_used: int,
+    prev_size: int,
+    latest_context: tuple[int, int] | None,
+    fallback_context: tuple[int, int] | None,
+    usage: dict[str, Any],
+    answer: str | None,
+) -> tuple[int, int]:
+    """Return shrunk `(context_used, context_size)` after a successful `/compact` run."""
+    baseline_before = prev_used if prev_used > 0 else int(usage.get("input_tokens") or 0)
+    if latest_context is not None and (
+        baseline_before <= 0 or latest_context[0] < max(1, int(baseline_before * 0.6))
+    ):
+        return latest_context
+
+    summary_tokens = int(usage.get("output_tokens") or 0)
+    if summary_tokens <= 0 and isinstance(answer, str) and answer.strip():
+        summary_tokens = max(1_000, len(answer.strip()) // 3)
+    if summary_tokens <= 0:
+        summary_tokens = _POST_COMPACT_FALLBACK_SUMMARY_TOKENS
+    est_used = summary_tokens + _POST_COMPACT_BASE_OVERHEAD_TOKENS
+    if prev_used > 0 and est_used >= prev_used:
+        est_used = max(1_000, min(prev_used - 1, summary_tokens)) if prev_used > 1_000 else prev_used
+    est_size = (
+        (latest_context[1] if latest_context and latest_context[1] > 0 else 0)
+        or prev_size
+        or (fallback_context[1] if fallback_context and fallback_context[1] > 0 else 0)
+        or 1_000_000
+    )
+    return (est_used, est_size)
 
 
 def project(name: str) -> tuple[Path, Path]:
@@ -2038,6 +2075,58 @@ class AntiSessions:
                         )
                 # Always persist live checklist & context metadata (even if force-cancelled before
                 # _run_background returned) so restarts never revert progress.
+                finished_operation = ""
+                finished_prompt = ""
+                finished_model: str | None = None
+                finished_effort: str | None = None
+                finished_mode: str | None = None
+                finished_permission_mode: str | None = None
+                is_auto_compact_run = False
+                if updated:
+                    op_row = db.execute(
+                        "SELECT operation, prompt, model, effort, mode, permission_mode FROM runs WHERE id=?",
+                        (rid,),
+                    ).fetchone()
+                    if op_row is not None:
+                        finished_operation = str(op_row["operation"] or "")
+                        finished_prompt = str(op_row["prompt"] or "")
+                        finished_model = op_row["model"]
+                        finished_effort = op_row["effort"]
+                        finished_mode = op_row["mode"]
+                        finished_permission_mode = op_row["permission_mode"]
+                    is_auto_compact_run = finished_operation.startswith("auto_compact_")
+                    is_compact_run = (
+                        status == "success"
+                        and (
+                            finished_operation.startswith(("compact_", "auto_compact_"))
+                            or finished_prompt.strip().lower().startswith("/compact")
+                        )
+                    )
+                    if is_compact_run:
+                        sess_ctx_row = db.execute(
+                            "SELECT context_used, context_size FROM sessions WHERE id=?",
+                            (sid,),
+                        ).fetchone()
+                        prev_used = (
+                            int(sess_ctx_row["context_used"] or 0)
+                            if sess_ctx_row is not None and sess_ctx_row["context_used"] is not None
+                            else 0
+                        )
+                        prev_size = (
+                            int(sess_ctx_row["context_size"] or 0)
+                            if sess_ctx_row is not None and sess_ctx_row["context_size"] is not None
+                            else 0
+                        )
+                        live_context_to_persist = _resolve_post_compact_context(
+                            prev_used=prev_used,
+                            prev_size=prev_size,
+                            latest_context=latest_context,
+                            fallback_context=live_context_to_persist,
+                            usage=usage,
+                            answer=answer,
+                        )
+                        with self._local_lock:
+                            self._session_contexts[(self._db_key, sid)] = live_context_to_persist
                 self._persist_session_live_meta(
                     db,
                     sid,
@@ -2045,9 +2134,6 @@ class AntiSessions:
                     context=live_context_to_persist,
                 )
                 if updated:
-                    op_row = db.execute("SELECT operation FROM runs WHERE id=?", (rid,)).fetchone()
-                    finished_operation = str(op_row[0] or "") if op_row else ""
-                    is_auto_compact_run = finished_operation.startswith("auto_compact_")
                     had_queued_at_finish = db.execute(
                         "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
                         (sid,),
@@ -2061,7 +2147,7 @@ class AntiSessions:
                                 # Auto pre-compact failure falls back immediately to the queued user prompt.
                                 atomic_pause_reason = None
                             elif is_auto_compact_run and status == "cancelled":
-                                atomic_pause_reason = "已中止冷会话自动压缩，可点击队列立即发送原消息"
+                                atomic_pause_reason = "已中止自动压缩，可点击队列立即发送原消息"
                             elif status == "cancelled":
                                 atomic_pause_reason = "上一轮任务已中止，已暂停自动发送排队消息"
                             elif status == "rate_limited":
@@ -2151,6 +2237,14 @@ class AntiSessions:
                 "pending_approval_count": len(final_pending_approvals),
                 "pending_approvals": final_pending_approvals,
                 "artifacts": final_artifacts,
+                **(
+                    {
+                        "context_used": live_context_to_persist[0],
+                        "context_size": live_context_to_persist[1],
+                    }
+                    if live_context_to_persist is not None
+                    else {}
+                ),
             })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
@@ -2177,6 +2271,125 @@ class AntiSessions:
                 handoff_to_background=handoff_to_background,
                 is_auto_compact=is_auto_compact_run,
             )
+        elif (
+            updated
+            and not had_queued_at_finish
+            and status == "success"
+            and not thread_broken
+            and not handoff_to_background
+            and not final_pending_approvals
+            and not is_auto_compact_run
+            and not finished_operation.startswith(("compact_", "auto_compact_"))
+            and not finished_prompt.strip().lower().startswith("/compact")
+        ):
+            self._maybe_post_turn_auto_compact(
+                sid,
+                source_run_id=rid,
+                model=finished_model,
+                effort=finished_effort,
+                mode=finished_mode,
+                permission_mode=finished_permission_mode,
+                orchestrator_planner=eff_planner,
+                orchestrator_executor=eff_executor,
+                fallback_profile_id=profile_id,
+            )
+
+    def _maybe_post_turn_auto_compact(
+        self,
+        sid: str,
+        *,
+        source_run_id: str,
+        model: str | None,
+        effort: str | None,
+        mode: str | None,
+        permission_mode: str | None,
+        orchestrator_planner: str | None,
+        orchestrator_executor: str | None,
+        fallback_profile_id: str,
+    ) -> None:
+        """Immediately compact using the warm prompt cache right after a turn crosses 95% of threshold."""
+        threshold_trigger = agy_profile.resolve_auto_compact_trigger_tokens()
+        if threshold_trigger is None:
+            return
+        submission_fn = getattr(self.runtime, "submission", None)
+        submission_ctx = submission_fn if callable(submission_fn) else (lambda: nullcontext(fallback_profile_id))
+        try:
+            with submission_ctx() as active_profile_id:
+                eff_profile_id = str(active_profile_id or fallback_profile_id)
+                with self._local_lock:
+                    with self.connect() as db:
+                        session_row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+                        if session_row is None:
+                            return
+                        context_used = int(session_row["context_used"] or 0)
+                        if context_used < threshold_trigger:
+                            return
+                        has_conv = bool(session_row["conversation"])
+                        if not has_conv:
+                            has_conv = db.execute(
+                                "SELECT 1 FROM profile_conversations WHERE session_id=? LIMIT 1",
+                                (sid,),
+                            ).fetchone() is not None
+                        if not has_conv:
+                            return
+                        if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
+                            return
+                        pending_fn = getattr(self.runtime, "session_pending_approvals", None)
+                        if callable(pending_fn):
+                            try:
+                                if pending_fn(str(self._db_key), sid):
+                                    return
+                            except Exception:
+                                pass
+                        workers_fn = getattr(self.runtime, "workers", None)
+                        if callable(workers_fn):
+                            try:
+                                for w in workers_fn() or []:
+                                    if str(w.get("session_id") or "") == sid and (
+                                        w.get("background_watching")
+                                        or w.get("subagent_state") in ("working", "blocked")
+                                    ):
+                                        return
+                            except Exception:
+                                pass
+                        has_cached_fn = getattr(self.runtime, "has_cached_commands", None)
+                        if callable(has_cached_fn) and has_cached_fn(eff_profile_id):
+                            cmds = {str(c.get("name") or "") for c in self.commands(profile_id=eff_profile_id).get("items", [])}
+                            if "compact" not in cmds:
+                                return
+                        compact_model = str(model or session_row["model"] or DEFAULT_MODEL).strip()
+                        compact_effort = str(effort or session_row["effort"] or DEFAULT_EFFORT).strip() or DEFAULT_EFFORT
+                        eff_mode = mode if mode in {"plan", "accept-edits"} else session_row["mode"]
+                        eff_perm = permission_mode or session_row["permission_mode"]
+                        allowed, _ = self.ledger.check_run_allowed(compact_model, profile_id=eff_profile_id, conn=db)
+                        if not allowed:
+                            return
+                    log.info(
+                        "Auto post-turn compact triggered for session %s after run %s (used=%d >= trigger=%d, model=%s)",
+                        sid,
+                        source_run_id,
+                        context_used,
+                        threshold_trigger,
+                        compact_model,
+                    )
+                    self.submit(
+                        sid,
+                        f"auto_compact_post_{source_run_id[-12:]}",
+                        "/compact",
+                        compact_model,
+                        compact_effort,
+                        [],
+                        eff_profile_id,
+                        [],
+                        eff_mode,
+                        eff_perm,
+                        orchestrator_planner=orchestrator_planner,
+                        orchestrator_executor=orchestrator_executor,
+                    )
+        except AntiError as exc:
+            log.debug("Skipped post-turn auto-compact for session %s: %s", sid, exc)
+        except Exception:
+            log.warning("Failed to trigger post-turn auto-compact for session %s", sid, exc_info=True)
 
     def _handle_worker_async_wakeup(self, worker: Any, ctx: dict[str, Any]) -> None:
         sid = str(getattr(worker, "session_id", "") or "")
@@ -2577,7 +2790,7 @@ class AntiSessions:
         m_first = re.search(r"-(low|medium|high|xhigh|max)$", first_id, flags=re.IGNORECASE)
         return first_id, (m_first.group(1).lower() if m_first else DEFAULT_EFFORT)
 
-    def _resolve_auto_idle_compact(
+    def _resolve_auto_pre_compact(
         self,
         db: sqlite3.Connection,
         session: dict[str, Any],
@@ -2586,12 +2799,24 @@ class AntiSessions:
         operation: str,
         prompt: str,
         model: str,
+        effort: str = "high",
         orchestrator_planner: str | None,
+        orchestrator_executor: str | None,
         profile_id: str,
         consume_queued_id: str | None,
-    ) -> tuple[str, str] | None:
-        """Return `(compact_model, compact_effort)` when cold+heavy pre-compaction should run first."""
-        if consume_queued_id is not None:
+    ) -> tuple[str, str, str, str | None, str | None] | None:
+        """Return `(trigger_kind, compact_model, compact_effort, planner, executor)` when pre-turn compaction should run first.
+
+        Triggers in two cases:
+        1. Threshold guard (`trigger_kind='threshold'`): configured `auto_compact_override` is set and
+           `context_used >= 95%` of that threshold (needed because `agy acp` does not read
+           `AGY_CLI_AUTO_COMPACT_OVERRIDE`). Keeps the session's current model while prompt cache is warm;
+           uses the configured cheaper idle model only if cache has expired.
+        2. Cold-session pre-compaction (`trigger_kind='cold'`): `compact_idle_auto` is enabled,
+           `context_used >= compact_idle_min_tokens`, and the session has been idle for at least
+           `compact_cold_minutes`.
+        """
+        if consume_queued_id is not None and consume_queued_id.startswith("q_ac_"):
             return None
         if operation.startswith(("compact_", "auto_compact_")):
             return None
@@ -2599,14 +2824,20 @@ class AntiSessions:
         if not stripped or stripped.startswith("/"):
             return None
 
-        policy = agy_profile.get_compact_idle_policy()
-        if not policy.get("auto") or not policy.get("model"):
-            return None
-        min_tokens = int(policy.get("min_tokens") or 150_000)
-        idle_minutes = int(policy.get("idle_minutes") or 30)
-
         context_used = int(session.get("context_used") or 0)
-        if context_used < min_tokens:
+        threshold_trigger = agy_profile.resolve_auto_compact_trigger_tokens()
+        threshold_hit = threshold_trigger is not None and context_used >= threshold_trigger
+
+        policy = agy_profile.get_compact_idle_policy()
+        min_tokens = int(policy.get("min_tokens") or 256_000)
+        idle_minutes = int(policy.get("idle_minutes") or agy_profile.DEFAULT_COMPACT_IDLE_MINUTES)
+        cold_minutes = int(policy.get("cold_minutes") or agy_profile.DEFAULT_COMPACT_COLD_MINUTES)
+        cold_eligible = (
+            consume_queued_id is None
+            and bool(policy.get("auto"))
+            and context_used >= min_tokens
+        )
+        if not threshold_hit and not cold_eligible:
             return None
 
         has_conv = bool(session.get("conversation"))
@@ -2618,7 +2849,9 @@ class AntiSessions:
         if not has_conv:
             return None
 
-        if db.execute("SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1", (sid,)).fetchone() is not None:
+        if consume_queued_id is None and (
+            db.execute("SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1", (sid,)).fetchone() is not None
+        ):
             return None
 
         last_run = db.execute(
@@ -2635,9 +2868,10 @@ class AntiSessions:
             last_ts = None
         if last_ts is None:
             last_ts = self._parse_iso_utc(session.get("updated_at"))
-        if last_ts is None:
-            return None
-        if (datetime.now(timezone.utc) - last_ts).total_seconds() < idle_minutes * 60:
+
+        idle_seconds = (datetime.now(timezone.utc) - last_ts).total_seconds() if last_ts is not None else 0.0
+        cold_hit = cold_eligible and last_ts is not None and idle_seconds >= cold_minutes * 60
+        if not threshold_hit and not cold_hit:
             return None
 
         # Never interrupt active subagent background watch or pending approvals.
@@ -2666,25 +2900,65 @@ class AntiSessions:
             if "compact" not in cmds:
                 return None
 
-        resolved = self._resolve_legal_compact_model(str(policy["model"]), profile_id=profile_id)
-        if resolved is None:
-            return None
-        compact_model, compact_effort = resolved
-
-        # Monotonic cheaper check: only auto pre-compact when compact_model input rate < main model input rate.
-        main_pricing_id = (orchestrator_planner or model or DEFAULT_MODEL).strip()
-        try:
-            compact_rate = agy_pricing.resolve_model_rates(compact_model).tier_for_context(context_used).input
-            main_rate = agy_pricing.resolve_model_rates(main_pricing_id).tier_for_context(context_used).input
-            if compact_rate >= main_rate:
+        def _try_cheaper_idle_model() -> tuple[str, str, str | None, str | None] | None:
+            configured_model = policy.get("model")
+            if not configured_model:
                 return None
-        except Exception:
-            log.debug("Auto idle compact rate comparison skipped", exc_info=True)
+            resolved = self._resolve_legal_compact_model(str(configured_model), profile_id=profile_id)
+            if resolved is None:
+                return None
+            cand_model, cand_effort = resolved
+            # Monotonic cheaper check: only switch when compact_model input rate < main model input rate.
+            main_pricing_id = (orchestrator_planner or model or DEFAULT_MODEL).strip()
+            try:
+                compact_rate = agy_pricing.resolve_model_rates(cand_model).tier_for_context(context_used).input
+                main_rate = agy_pricing.resolve_model_rates(main_pricing_id).tier_for_context(context_used).input
+                if compact_rate >= main_rate:
+                    return None
+            except Exception:
+                log.debug("Auto compact rate comparison skipped", exc_info=True)
+            allowed, _ = self.ledger.check_run_allowed(cand_model, profile_id=profile_id, conn=db)
+            if not allowed:
+                return None
+            return cand_model, cand_effort, None, None
 
-        allowed, _ = self.ledger.check_run_allowed(compact_model, profile_id=profile_id, conn=db)
+        if threshold_hit:
+            cache_expired = last_ts is not None and idle_seconds >= idle_minutes * 60
+            if cache_expired:
+                cheaper = _try_cheaper_idle_model()
+                if cheaper is not None:
+                    log.info(
+                        "Auto threshold pre-compact triggered for session %s (used=%d >= trigger=%d, cache expired -> %s)",
+                        sid,
+                        context_used,
+                        threshold_trigger,
+                        cheaper[0],
+                    )
+                    return ("threshold", *cheaper)
+            keep_model = (model or DEFAULT_MODEL).strip()
+            keep_effort = (effort or "high").strip() or "high"
+            allowed, _ = self.ledger.check_run_allowed(keep_model, profile_id=profile_id, conn=db)
+            if not allowed:
+                return None
+            log.info(
+                "Auto threshold pre-compact triggered for session %s (used=%d >= trigger=%d, keeping model=%s)",
+                sid,
+                context_used,
+                threshold_trigger,
+                keep_model,
+            )
+            return ("threshold", keep_model, keep_effort, orchestrator_planner, orchestrator_executor)
+
+        # Cold-session auto pre-compaction path.
+        if policy.get("model"):
+            cheaper = _try_cheaper_idle_model()
+            return ("cold", *cheaper) if cheaper is not None else None
+        keep_model = (model or DEFAULT_MODEL).strip()
+        keep_effort = (effort or "high").strip() or "high"
+        allowed, _ = self.ledger.check_run_allowed(keep_model, profile_id=profile_id, conn=db)
         if not allowed:
             return None
-        return compact_model, compact_effort
+        return ("cold", keep_model, keep_effort, orchestrator_planner, orchestrator_executor)
 
     def submit(
         self,
@@ -2731,14 +3005,15 @@ class AntiSessions:
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                auto_compact_op = f"auto_compact_{operation}"
+                auto_compact_cold_op = f"auto_compact_{operation}"
+                auto_compact_threshold_op = f"auto_compact_threshold_{operation}"
                 existing = db.execute(
-                    "SELECT * FROM runs WHERE session_id=? AND operation IN (?, ?)",
-                    (sid, operation, auto_compact_op),
+                    "SELECT * FROM runs WHERE session_id=? AND operation IN (?, ?, ?)",
+                    (sid, operation, auto_compact_cold_op, auto_compact_threshold_op),
                 ).fetchone()
                 if existing is not None:
                     decoded = self._decode_run(existing)
-                    if existing["operation"] == auto_compact_op:
+                    if existing["operation"] in (auto_compact_cold_op, auto_compact_threshold_op):
                         return decoded
                     if (
                         decoded["prompt"] != prompt
@@ -2764,21 +3039,28 @@ class AntiSessions:
                 if not allowed:
                     raise AntiError(429, blocked_reason or "当前账号处于风控冷却中，请稍后重试。")
 
-                auto_compact = self._resolve_auto_idle_compact(
+                auto_compact = self._resolve_auto_pre_compact(
                     db,
                     session,
                     sid=sid,
                     operation=operation,
                     prompt=prompt,
                     model=model,
+                    effort=effort,
                     orchestrator_planner=orchestrator_planner,
+                    orchestrator_executor=orchestrator_executor,
                     profile_id=profile_id,
                     consume_queued_id=consume_queued_id,
                 )
                 if auto_compact is not None:
-                    compact_model, compact_effort = auto_compact
+                    trigger_kind, compact_model, compact_effort, compact_planner, compact_executor = auto_compact
                     queued_id = f"q_ac_{uuid4().hex[:12]}"
                     created_at = _now()
+                    min_pos_row = db.execute(
+                        "SELECT MIN(position) FROM queued_prompts WHERE session_id=?",
+                        (sid,),
+                    ).fetchone()
+                    head_pos = (int(min_pos_row[0]) - 1) if (min_pos_row and min_pos_row[0] is not None) else 0
                     db.execute(
                         """
                         INSERT INTO queued_prompts (
@@ -2788,12 +3070,12 @@ class AntiSessions:
                         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
-                            queued_id, sid, 0, prompt, model, effort,
+                            queued_id, sid, head_pos, prompt, model, effort,
                             refs_json, attachments_json, mode, resolved_permission,
                             orchestrator_planner, orchestrator_executor, created_at,
                         ),
                     )
-                    operation = auto_compact_op
+                    operation = auto_compact_threshold_op if trigger_kind == "threshold" else auto_compact_cold_op
                     prompt = "/compact"
                     model = compact_model
                     effort = compact_effort
@@ -2801,8 +3083,8 @@ class AntiSessions:
                     attachments = []
                     refs_json = "[]"
                     attachments_json = "[]"
-                    orchestrator_planner = None
-                    orchestrator_executor = None
+                    orchestrator_planner = compact_planner
+                    orchestrator_executor = compact_executor
 
                 rid = f"run_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{uuid4().hex}"
                 staging = artifacts / "references" / rid
@@ -3961,7 +4243,7 @@ class AntiSessions:
         auto_compact_fallback = is_auto_compact and status != "success" and status != "cancelled"
         if status != "success" and not auto_compact_fallback:
             if is_auto_compact and status == "cancelled":
-                reason = "已中止冷会话自动压缩，可点击队列立即发送原消息"
+                reason = "已中止自动压缩，可点击队列立即发送原消息"
             elif status == "cancelled":
                 reason = "上一轮任务已中止，已暂停自动发送排队消息"
             elif status == "rate_limited":
@@ -3992,11 +4274,11 @@ class AntiSessions:
                     if candidate is None:
                         return
                     if auto_compact_fallback and not str(candidate["id"]).startswith("q_ac_"):
-                        self._set_queue_pause_reason_if_nonempty(sid, "冷会话自动压缩未成功，已暂停自动发送排队消息")
+                        self._set_queue_pause_reason_if_nonempty(sid, "自动压缩未成功，已暂停自动发送排队消息")
                         return
                     if auto_compact_fallback:
                         log.info(
-                            "Auto idle pre-compact ended with status=%s for session %s; falling back to queued prompt %s",
+                            "Auto pre-compact ended with status=%s for session %s; falling back to queued prompt %s",
                             status,
                             sid,
                             candidate["id"],

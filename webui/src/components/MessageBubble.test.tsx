@@ -462,7 +462,7 @@ describe('MessageBubble render isolation', () => {
     const optionTexts = [...card!.querySelectorAll('button')].map((button) => button.textContent)
     expect(optionTexts.some((text) => text?.includes('继续'))).toBe(true)
     expect(optionTexts.some((text) => text?.includes('暂停'))).toBe(true)
-    expect(host.textContent).toContain('点击选项将填入输入框')
+    expect(host.textContent).toContain('待回答')
     expect(host.textContent).not.toContain('查看执行过程')
     expect(host.textContent).not.toContain('共 1 个 Turn')
     expect(host.textContent).not.toContain('🛠️ Tool:')
@@ -527,7 +527,7 @@ describe('MessageBubble render isolation', () => {
 
     expect(useDraftStore.getState().texts).toEqual({})
     expect(host.textContent).toContain('历史提问')
-    expect(host.textContent).not.toContain('点击选项将填入输入框')
+    expect(host.textContent).not.toContain('待回答')
   })
 
   it('copies only the conclusion, not the whole process, from a multi-turn card', async () => {
@@ -1001,5 +1001,37 @@ describe('MessageBubble render isolation', () => {
       await Promise.resolve()
     })
     expect(onLoadProcess).toHaveBeenCalledWith(42)
+  })
+
+  it('renders Layer 1 summary processTurns without content/rawContent and loads details on expand', async () => {
+    const layer1Turns = [{ turn: 1, summary: '步骤一' }]
+    const onLoadProcess = vi.fn().mockResolvedValue([
+      { turn: 1, summary: '步骤一', content: 'loaded detail trace' },
+    ])
+
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="最终结论。"
+        streaming={false}
+        summaryMode
+        processTurns={layer1Turns}
+        processTurnCount={1}
+        processOrdinal={7}
+        onLoadProcess={onLoadProcess}
+      />,
+    ))
+
+    expect(host.textContent).toContain('查看执行过程')
+    expect(host.textContent).toContain('共 1 个 Turn')
+
+    const foldBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('查看执行过程'))!
+    await act(async () => {
+      foldBtn.click()
+      await Promise.resolve()
+    })
+
+    expect(onLoadProcess).toHaveBeenCalledWith(7)
+    expect(host.textContent).toContain('步骤一')
   })
 })

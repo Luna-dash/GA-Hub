@@ -326,16 +326,17 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
             'text': 'go',
             'request_id': '11111111-1111-1111-1111-111111111111',
             'mode': 'accept-edits',
-            'permission_mode': 'auto',
+            'permission_mode': 'auto-accept-edits',
         }))
-        self.assertEqual(json.loads(r_run.text)['permission_mode'], 'auto')
+        self.assertEqual(json.loads(r_run.text)['permission_mode'], 'auto-accept-edits')
 
-        with self.assertRaises(web.HTTPBadRequest):
-            await gw.handle_agy(stream_req('POST', '/api/agy/sessions/s1/runs', {
-                'text': 'go',
-                'request_id': '22222222-2222-2222-2222-222222222222',
-                'permission_mode': 'invalid-perm',
-            }))
+        for bad_perm in ('invalid-perm', 'auto'):
+            with self.assertRaises(web.HTTPBadRequest):
+                await gw.handle_agy(stream_req('POST', '/api/agy/sessions/s1/runs', {
+                    'text': 'go',
+                    'request_id': '22222222-2222-2222-2222-222222222222',
+                    'permission_mode': bad_perm,
+                }))
 
         await gw.handle_agy(stream_req('POST', '/api/agy/sessions/s1/runs/r1/approval', {
             'approval_id': 'a' * 32,
@@ -358,6 +359,152 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item['operation'], 'op-1')
         self.assertEqual(item['usage'], {'input_tokens': 10, 'output_tokens': 5, 'model_calls': 2, 'generation_ms': 4000})
         self.assertNotIn('secret_workspace', item)
+
+    async def test_agy_v3_preferences_approvals_queue_steer_compact_window_and_artifacts(self):
+        from aiohttp import streams, web
+        from aiohttp.test_utils import make_mocked_request
+
+        connector_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'nova')
+        remote_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'remote_access')
+        sys.path.insert(0, connector_dir)
+        sys.path.insert(0, remote_dir)
+        try:
+            import connector
+        finally:
+            if connector_dir in sys.path:
+                sys.path.remove(connector_dir)
+            if remote_dir in sys.path:
+                sys.path.remove(remote_dir)
+
+        gw = connector.LocalGateway()
+        calls = []
+
+        async def fake_anti(method, path, payload=None, *, action=None):
+            calls.append((method, path, payload, action))
+            if path == '/models':
+                return {
+                    'items': [
+                        {'id': 'g4-pro', 'display_name': 'Gemini 4 Pro', 'efforts': ['low', 'high'], 'default_effort': 'high', 'is_default': True},
+                        {'id': 'orch-1', 'display_name': 'Orchestrator', 'is_orchestrator': True},
+                    ],
+                    'default_model': 'g4-pro',
+                    'default_effort': 'high',
+                }
+            if path == '/models/config':
+                return {'hidden_models': ['legacy-x']}
+            if path == '/commands':
+                return {'items': [{'name': 'compact', 'description': '压缩上下文', 'hint': None}]}
+            if path == '/restart?force=true':
+                return {'state': 'running', 'managed': True, 'active_count': 0, 'supports_steering': True, 'auth_state': 'authenticated'}
+            if path == '/sessions/s1/preferences':
+                return {
+                    'id': 's1', 'project': 'demo', 'title': 'Demo', 'model': payload.get('model'),
+                    'effort': payload.get('effort'), 'mode': payload.get('mode'), 'permission_mode': payload.get('permission_mode'),
+                    'task_steps': [{'title': 'Step 1', 'status': 'in_progress'}],
+                    'artifacts': [{'name': 'plan.md', 'path': 'C:/secret/plan.md', 'size': 42, 'updated_at': '2026-12-01T00:00:00Z'}],
+                }
+            if path == '/sessions/s1/approvals' and method == 'GET':
+                return [{'id': 'b' * 32, 'title': 'Run cmd', 'details': 'rm', 'command': 'rm -rf x', 'source_subagent_label': 'Helper', 'persistable_rule': 'Bash(rm)'}]
+            if path == '/sessions/s1/approvals/' + 'b' * 32 and method == 'POST':
+                return []
+            if path == '/sessions/s1/queue' and method == 'POST':
+                return {'items': [{'id': 'q1', 'session_id': 's1', 'position': 0, 'prompt': payload['prompt'], 'created_at': '2026-12-01T00:00:00Z'}], 'paused': False}
+            if path == '/sessions/s1/queue/q1/steer' and method == 'POST':
+                return {'run': {'id': 'r1', 'status': 'running', 'prompt': 'next'}, 'queue': {'items': [], 'paused': False}}
+            if path == '/sessions/s1/runs/r1/steer' and method == 'POST':
+                return {'id': 'r1', 'status': 'running', 'prompt': 'hi'}
+            if path == '/sessions/s1/runs/r1/cancel?force=true' and method == 'POST':
+                return {'id': 'r1', 'status': 'cancelled', 'prompt': 'hi'}
+            if path == '/sessions/s1/compact' and method == 'POST':
+                return {'id': 'r2', 'status': 'running', 'prompt': '/compact'}
+            if path.startswith('/sessions/s1/runs/window'):
+                return {'total': 2, 'start': 1, 'end': 2, 'has_more_before': True, 'has_more_after': False, 'runs': [{'id': 'r2', 'status': 'success', 'prompt': 'ok'}]}
+            if path == '/sessions/s1/artifacts/plan.md':
+                return {'name': 'plan.md', 'path': 'C:/secret/plan.md', 'content': '# Plan', 'truncated': False, 'updated_at': '2026-12-01T00:00:00Z'}
+            raise AssertionError((method, path))
+
+        gw.anti_json = fake_anti
+        headers = {'Origin': 'https://' + connector.gateway.PUBLIC}
+
+        def json_req(method, path, body):
+            raw = json.dumps(body).encode()
+            protocol = type('Proto', (), {'_reading_paused': False, 'pause_reading': lambda self: None, 'resume_reading': lambda self: None})()
+            reader = streams.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+            reader.feed_data(raw)
+            reader.feed_eof()
+            return make_mocked_request(method, path, headers={**headers, 'Content-Type': 'application/json', 'Content-Length': str(len(raw))}, payload=reader)
+
+        r_models = await gw.handle_agy(make_mocked_request('GET', '/api/agy/models', headers=headers))
+        m_body = json.loads(r_models.text)
+        self.assertEqual(m_body['default_model'], 'g4-pro')
+        self.assertEqual(m_body['hidden_models'], ['legacy-x'])
+        self.assertTrue(m_body['items'][1]['is_orchestrator'])
+
+        r_cmds = await gw.handle_agy(make_mocked_request('GET', '/api/agy/commands', headers=headers))
+        self.assertEqual(json.loads(r_cmds.text)['items'][0]['name'], 'compact')
+
+        r_restart = await gw.handle_agy(make_mocked_request('POST', '/api/agy/daemon/restart?force=true', headers=headers))
+        self.assertTrue(json.loads(r_restart.text)['supports_steering'])
+        self.assertEqual(calls[-1][3], 'restart-anti')
+
+        r_prefs = await gw.handle_agy(json_req('PATCH', '/api/agy/sessions/s1/preferences', {
+            'model': 'g4-pro', 'effort': 'high', 'mode': 'accept-edits', 'permission_mode': 'auto-accept-edits',
+        }))
+        p_body = json.loads(r_prefs.text)
+        self.assertEqual(p_body['permission_mode'], 'auto-accept-edits')
+        self.assertEqual(p_body['task_steps'][0]['title'], 'Step 1')
+        self.assertNotIn('path', p_body['artifacts'][0])
+
+        r_ap_list = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/approvals', headers=headers))
+        ap_list = json.loads(r_ap_list.text)
+        self.assertEqual(ap_list[0]['command'], 'rm -rf x')
+        self.assertEqual(ap_list[0]['source_subagent_label'], 'Helper')
+        self.assertNotIn('persistable_rule', ap_list[0])
+
+        # Persistent allowlist flag must be rejected from cloud
+        with self.assertRaises(web.HTTPBadRequest):
+            await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/approvals/' + 'b' * 32, {'decision': 'allow', 'persist': True}))
+
+        r_ap_dec = await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/approvals/' + 'b' * 32, {'decision': 'cancel'}))
+        self.assertEqual(json.loads(r_ap_dec.text), [])
+
+        r_q = await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/queue', {'text': 'a' * 12000}))
+        self.assertEqual(len(json.loads(r_q.text)['items']), 1)
+
+        r_q_steer = await gw.handle_agy(make_mocked_request('POST', '/api/agy/sessions/s1/queue/q1/steer', headers=headers))
+        self.assertEqual(json.loads(r_q_steer.text)['run']['id'], 'r1')
+
+        r_steer = await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/runs/r1/steer', {'text': 'adjust'}))
+        self.assertEqual(json.loads(r_steer.text)['status'], 'running')
+
+        r_force_cancel = await gw.handle_agy(make_mocked_request('POST', '/api/agy/sessions/s1/runs/r1/cancel?force=true', headers=headers))
+        self.assertEqual(json.loads(r_force_cancel.text)['status'], 'cancelled')
+
+        r_compact = await gw.handle_agy(make_mocked_request('POST', '/api/agy/sessions/s1/compact', headers=headers))
+        self.assertEqual(json.loads(r_compact.text)['id'], 'r2')
+
+        r_win = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/runs/window?limit=40&include_outline=false', headers=headers))
+        w_body = json.loads(r_win.text)
+        self.assertTrue(w_body['has_more_before'])
+        self.assertEqual(w_body['runs'][0]['id'], 'r2')
+
+        r_art = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/artifacts/plan.md', headers=headers))
+        art_body = json.loads(r_art.text)
+        self.assertEqual(art_body['content'], '# Plan')
+        self.assertNotIn('path', art_body)
+
+        # Path traversal on artifact filename must be forbidden
+        with self.assertRaises(web.HTTPForbidden):
+            await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/artifacts/..secret', headers=headers))
+
+        # Event sanitization preserves steps.update, context.update, and approval.queue_updated
+        ev_steps = connector._public_agy_event({'seq': 2, 'type': 'steps.update', 'focus': 'Testing', 'steps': [{'title': 'Run', 'status': 'in_progress'}]})
+        self.assertEqual(ev_steps['focus'], 'Testing')
+        self.assertEqual(ev_steps['steps'][0]['status'], 'in_progress')
+        ev_ctx = connector._public_agy_event({'seq': 3, 'type': 'context.update', 'used': 12000, 'size': 1000000})
+        self.assertEqual(ev_ctx['used'], 12000)
+        ev_q = connector._public_agy_event({'seq': 0, 'type': 'approval.queue_updated', 'approvals': []})
+        self.assertEqual(ev_q['approvals'], [])
 
     async def test_agy_session_create_does_not_poison_chat_submit_on_same_connector(self):
         from aiohttp import streams, web

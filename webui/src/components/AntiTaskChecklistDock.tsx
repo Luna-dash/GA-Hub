@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Circle, ListChecks, Minimize2, MinusCircle } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronUp, Flag, ListChecks, Minimize2, Minus, X } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiTaskStep } from '@/api/client'
 
@@ -42,7 +42,7 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
   embedded = false,
   onMinimize,
 }: AntiTaskChecklistDockProps) {
-  const { total, doneCount, failedStep, activeStep, allCompleted, pct, headline, statusTag } = summarizeChecklist(steps, focus)
+  const { total, doneCount, failedStep, activeStep, allCompleted, statusTag } = summarizeChecklist(steps, focus)
 
   const [collapsed, setCollapsed] = useState(allCompleted && !running)
   const [userToggled, setUserToggled] = useState(false)
@@ -87,70 +87,88 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
     setCollapsed(prev => !prev)
   }
 
+  const headerTitle = failedStep ? '任务异常' : allCompleted ? '任务已完成' : '任务进度'
+  const segWidthClass = total > 12 ? 'w-2' : total > 7 ? 'w-2.5' : 'w-3.5'
+
   return (
     <section
       role="region"
       aria-label="任务进度清单"
       data-anti-task-checklist={statusTag}
       className={clsx(
-        'flex w-full flex-col rounded-xl border bg-bg-card shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
-        !embedded && 'mx-auto mb-1.5 max-w-4xl',
+        'flex w-fit max-w-full flex-col rounded-xl border shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
+        !embedded && 'mx-auto mb-1.5',
         failedStep
-          ? 'border-status-danger-line/80'
+          ? 'border-status-danger-line/80 bg-status-danger-soft/25'
           : allCompleted
-            ? 'border-line/80'
-            : 'border-accent/35',
+            ? 'border-status-success-line bg-status-success-soft/35'
+            : 'border-accent/35 bg-bg-card',
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          {failedStep ? (
-            <AlertCircle size={14} className="shrink-0 text-status-danger" aria-hidden="true" />
-          ) : allCompleted ? (
-            <CheckCircle2 size={14} className="shrink-0 text-status-success" aria-hidden="true" />
-          ) : activeStep && running ? (
-            <span
-              aria-hidden="true"
-              className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-accent"
-            />
-          ) : (
-            <ListChecks size={14} className="shrink-0 text-accent" aria-hidden="true" />
-          )}
-          <span className="shrink-0 font-semibold text-ink">任务进度</span>
+      <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1 px-3 py-1.5 text-xs">
+        <div className="flex min-w-0 flex-auto items-center gap-2">
           <span
-            className={clsx(
-              'min-w-0 truncate text-[11px]',
-              failedStep ? 'text-status-danger' : allCompleted ? 'text-ink-muted' : 'text-ink',
-            )}
-            title={headline}
-          >
-            {headline}
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          <div
             aria-hidden="true"
-            className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-bg-soft sm:block"
-          >
-            <div
-              className={clsx(
-                'h-full rounded-full transition-all duration-300',
-                failedStep ? 'bg-status-danger' : allCompleted ? 'bg-status-success' : 'bg-accent',
-              )}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <span
-            data-anti-checklist-counter
             className={clsx(
-              'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums',
+              'inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px]',
               failedStep
                 ? 'bg-status-danger-soft text-status-danger'
                 : allCompleted
                   ? 'bg-status-success-soft text-status-success'
-                  : 'bg-accent-soft/80 text-accent',
+                  : 'bg-accent-soft/75 text-accent',
             )}
+          >
+            {failedStep ? (
+              <AlertCircle size={11} />
+            ) : allCompleted ? (
+              <Flag size={11} />
+            ) : (
+              <ListChecks size={11} />
+            )}
+          </span>
+          <span className="shrink-0 font-semibold text-ink">{headerTitle}</span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <div
+            data-anti-checklist-bar
+            aria-hidden="true"
+            className="hidden items-center gap-[3px] sm:inline-flex"
+          >
+            {steps.map((step, idx) => {
+              const isDone = step.status === 'done'
+              const isInProgress = step.status === 'in_progress'
+              const isFailed = step.status === 'failed'
+              const isSkipped = step.status === 'skipped'
+              return (
+                <span
+                  key={`${idx}-${step.title}`}
+                  data-anti-checklist-seg={step.status}
+                  className={clsx(
+                    segWidthClass,
+                    'h-[6px] rounded-[2px] transition-colors duration-200',
+                    isDone && 'bg-status-success',
+                    isFailed && 'bg-status-danger',
+                    isSkipped && 'bg-ink-faint/35',
+                    isInProgress && running && 'animate-pulse',
+                    !isDone && !isFailed && !isSkipped && !isInProgress && 'bg-line/50',
+                  )}
+                  style={
+                    isInProgress
+                      ? {
+                          backgroundColor: 'rgb(var(--c-accent-rgb) / 0.14)',
+                          backgroundImage:
+                            'repeating-linear-gradient(-45deg, rgb(var(--c-accent-rgb) / 0.56) 0px, rgb(var(--c-accent-rgb) / 0.56) 2px, transparent 2px, transparent 4.5px)',
+                        }
+                      : undefined
+                  }
+                />
+              )
+            })}
+          </div>
+          <span
+            data-anti-checklist-counter
+            className="shrink-0 text-[11px] font-semibold leading-none tabular-nums text-ink-muted"
           >
             {doneCount}/{total}
           </span>
@@ -180,7 +198,14 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
       {isExpanded && (
         <div
           data-anti-checklist-body
-          className="max-h-48 overflow-y-auto border-t border-line/45 px-3 py-2 text-xs"
+          className={clsx(
+            'max-h-48 overflow-y-auto px-3 py-2 text-xs',
+            allCompleted
+              ? 'border-t border-status-success-line/55'
+              : failedStep
+                ? 'border-t border-status-danger-line/55'
+                : 'border-t border-line/45',
+          )}
         >
           {focus && (
             <p className="mb-1.5 truncate text-[11px] text-ink-muted" title={focus}>
@@ -199,46 +224,51 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
                   data-anti-checklist-item={step.status}
                   className="flex items-start gap-2 leading-snug"
                 >
-                  <span className="mt-0.5 shrink-0" aria-hidden="true">
-                    {isDone ? (
-                      <CheckCircle2 size={13} className="text-status-success" />
-                    ) : isInProgress ? (
-                      <span className={clsx('mt-0.5 block h-2.5 w-2.5 rounded-full bg-accent', running && 'animate-pulse')} />
-                    ) : isFailed ? (
-                      <AlertCircle size={13} className="text-status-danger" />
-                    ) : isSkipped ? (
-                      <MinusCircle size={13} className="text-ink-faint" />
-                    ) : (
-                      <Circle size={13} className="text-ink-faint" />
-                    )}
-                  </span>
+                  {isDone ? (
+                    <span
+                      className="mt-0.5 inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-status-success/70 text-bg-card"
+                      aria-hidden="true"
+                    >
+                      <Check size={9.5} strokeWidth={2.75} />
+                    </span>
+                  ) : isInProgress ? (
+                    <span
+                      className="mt-0.5 inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full border-[1.5px] border-accent/80 bg-accent/15"
+                      aria-hidden="true"
+                    >
+                      <span className={clsx('h-1.5 w-1.5 rounded-full bg-accent', running && 'animate-pulse')} />
+                    </span>
+                  ) : isFailed ? (
+                    <span
+                      className="mt-0.5 inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full bg-status-danger/80 text-bg-card"
+                      aria-hidden="true"
+                    >
+                      <X size={9.5} strokeWidth={2.75} />
+                    </span>
+                  ) : isSkipped ? (
+                    <span
+                      className="mt-0.5 inline-flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded-full border border-ink-faint/45 text-ink-faint"
+                      aria-hidden="true"
+                    >
+                      <Minus size={9} strokeWidth={2.4} />
+                    </span>
+                  ) : (
+                    <span
+                      className="mt-0.5 inline-block h-[15px] w-[15px] shrink-0 rounded-full border-[1.5px] border-ink-faint/45"
+                      aria-hidden="true"
+                    />
+                  )}
                   <span
                     className={clsx(
-                      'min-w-0 flex-1 break-words text-[12px]',
-                      isDone && 'text-ink-muted line-through decoration-line',
-                      isInProgress && 'font-medium text-ink',
+                      'min-w-0 flex-auto break-words text-[12px]',
+                      isDone && 'text-ink/80',
+                      isInProgress && 'font-semibold text-ink',
                       isFailed && 'font-medium text-status-danger',
-                      isSkipped && 'text-ink-faint line-through',
-                      !isDone && !isInProgress && !isFailed && !isSkipped && 'text-ink-muted',
+                      !isDone && !isInProgress && !isFailed && 'text-ink-faint',
                     )}
                   >
                     {step.title}
                   </span>
-                  {isInProgress && (
-                    <span className="shrink-0 rounded-full bg-accent-soft/80 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
-                      进行中
-                    </span>
-                  )}
-                  {isFailed && (
-                    <span className="shrink-0 rounded-full bg-status-danger-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-danger">
-                      失败
-                    </span>
-                  )}
-                  {isSkipped && (
-                    <span className="shrink-0 rounded-full bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-faint">
-                      已跳过
-                    </span>
-                  )}
                 </li>
               )
             })}

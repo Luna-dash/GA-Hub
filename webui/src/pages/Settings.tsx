@@ -424,7 +424,7 @@ function NavManagementPanel() {
       <div className="flex items-center justify-between gap-2 mb-2.5">
         <div>
           <div className="text-sm font-semibold text-ink">导航栏</div>
-          <div className="text-[11px] text-ink-faint">勾选显示与排序（设置入口常驻）</div>
+          <div className="text-[11px] text-ink-faint">勾选显示与排序</div>
         </div>
         <button
           type="button"
@@ -644,9 +644,6 @@ function MyKeySyncPanel() {
                 </span>
               )}
             </div>
-            <div className="text-xs text-ink-faint mt-1">
-              直连自有同步服务端（不走代理），填写域名或完整 URL（如 https://sync.example.com）。
-            </div>
           </div>
           <button
             type="button"
@@ -726,18 +723,13 @@ function MyKeySyncPanel() {
 
       <div className="ga-paper-card p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2">
-              <div className="text-sm font-semibold text-ink">mykey 同步权限与密钥</div>
-              {keyStatus && (
-                <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${canUpload ? 'border-accent/45 bg-accent/10 text-accent' : keyConfigured ? 'border-line/60 bg-bg-soft text-ink' : 'border-status-warning-line bg-status-warning-soft text-status-warning'}`}>
-                  {canUpload ? '读写权限（可上传）' : keyConfigured ? '只读权限（仅下载）' : '未配置'}
-                </span>
-              )}
-            </div>
-            <div className="text-xs text-ink-faint mt-1">
-              同步密钥与上传口令在 Windows 上存入系统凭据管理器，不以明文写入配置文件。
-            </div>
+          <div className="flex items-center gap-2">
+            <div className="text-sm font-semibold text-ink">mykey 同步权限与密钥</div>
+            {keyStatus && (
+              <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${canUpload ? 'border-accent/45 bg-accent/10 text-accent' : keyConfigured ? 'border-line/60 bg-bg-soft text-ink' : 'border-status-warning-line bg-status-warning-soft text-status-warning'}`}>
+                {canUpload ? '读写权限（可上传）' : keyConfigured ? '只读权限（仅下载）' : '未配置'}
+              </span>
+            )}
           </div>
         </div>
 
@@ -800,15 +792,12 @@ function MyKeySyncPanel() {
                 <span className="text-xs font-medium text-ink">高级上传口令（仅主力发布设备）</span>
                 {keyStatus && (
                   <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${writeConfigured ? 'border-line/60 bg-bg-soft text-ink' : 'border-line/50 bg-bg-soft text-ink-faint'}`}>
-                    {writeConfigured ? `${syncKeySourceLabel(keyStatus.write_key_source)} · 自动显示上传按钮` : '未配置 · 自动隐藏上传按钮'}
+                    {writeConfigured ? syncKeySourceLabel(keyStatus.write_key_source) : '未配置'}
                   </span>
                 )}
                 {keyStatus?.write_key_preview && (
                   <span className="font-mono text-[11px] text-ink-faint">{keyStatus.write_key_preview}</span>
                 )}
-              </div>
-              <div className="text-xs text-ink-faint">
-                没有上传口令时，「LLM 管理」页会自动隐藏上传按钮，本机仅保留只读下载能力；配置后自动显示上传按钮。
               </div>
               <form
                 className="flex flex-wrap items-center gap-2"
@@ -853,12 +842,7 @@ function MyKeySyncPanel() {
 
       <div className="ga-paper-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-ink">新设备接入码</div>
-            <div className="text-xs text-ink-faint mt-1">
-              接入码仅包含「同步域名 + 只读同步密钥」（不含上传口令），新电脑粘贴一次即可完成只读同步配置。
-            </div>
-          </div>
+          <div className="text-sm font-semibold text-ink">新设备接入码</div>
           <button
             type="button"
             disabled={exportingCode || !configured || !keyConfigured}
@@ -907,12 +891,7 @@ function MyKeySyncPanel() {
 
       <div className="ga-paper-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-semibold text-ink">每日自动同步</div>
-            <div className="text-xs text-ink-faint mt-0.5">
-              每天 12:00 检查云端配置是否有更新（默认关闭）。
-            </div>
-          </div>
+          <div className="text-sm font-semibold text-ink">每日自动同步</div>
           <label className="inline-flex items-center gap-2 rounded-lg bg-bg-soft/75 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line/45 cursor-pointer">
             <input
               type="checkbox"
@@ -1222,14 +1201,9 @@ function NotifyPanel() {
   return (
     <div className="ga-paper-card p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <div className="text-sm font-semibold text-ink">桌面通知</div>
-            {backendName && <span className="rounded-full bg-bg-soft px-2 py-0.5 text-[11px] text-ink-faint ring-1 ring-line/45">{backendName}</span>}
-          </div>
-          <div className="text-xs text-ink-faint mt-0.5">
-            窗口失焦或最小化时以主题消息窗提醒，不展示输出细节。
-          </div>
+        <div className="flex items-center gap-2">
+          <div className="text-sm font-semibold text-ink">桌面通知</div>
+          {backendName && <span className="rounded-full bg-bg-soft px-2 py-0.5 text-[11px] text-ink-faint ring-1 ring-line/45">{backendName}</span>}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">

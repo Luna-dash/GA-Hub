@@ -968,7 +968,6 @@ it('supports Edit mode switching, permission policy selection, and interactive A
       expect.stringContaining('Auto'),
       expect.stringContaining('Turbo'),
     ])
-    expect(host.querySelector('[role="dialog"][aria-label="执行与审批模式面板"]')?.textContent).toContain('/plan')
     const autoAcceptOpt = policyOptions.find(b => b.textContent?.includes('Auto'))!
     await act(async () => { autoAcceptOpt.click() })
     await flush()
@@ -1597,42 +1596,42 @@ it('reveals a single conversation collapse control when process details expand a
       scrollTop: { configurable: true, writable: true, value: 100 },
     })
 
-    const detailsList = [...host.querySelectorAll<HTMLDetailsElement>('[data-anti-turn] details')]
-    expect(detailsList).toHaveLength(2)
+    expect(host.querySelector('[data-anti-turn] details')).toBeNull()
+    const processToggles = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-turn] [data-anti-process-toggle]')]
+    expect(processToggles).toHaveLength(2)
+    expect(processToggles[0].textContent).toContain('执行记录')
 
     await act(async () => {
-      detailsList[0].open = true
-      detailsList[0].dispatchEvent(new Event('toggle'))
-      detailsList[1].open = true
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
+      processToggles[1].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(2)
     expect(host.querySelectorAll('[data-conversation-collapse]')).toHaveLength(1)
     expect(host.querySelectorAll('[data-collapse-to-latest]')).toHaveLength(1)
 
     await act(async () => {
-      detailsList[0].open = false
-      detailsList[0].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(1)
     expect(host.querySelectorAll('[data-collapse-to-latest]')).toHaveLength(1)
 
     await act(async () => {
-      detailsList[1].open = false
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[1].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(0)
     expect(host.querySelector('[data-collapse-to-latest]')).toBeNull()
 
     await act(async () => {
-      detailsList[0].open = true
-      detailsList[0].dispatchEvent(new Event('toggle'))
-      detailsList[1].open = true
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
+      processToggles[1].click()
     })
     const collapseBtn = host.querySelector<HTMLButtonElement>('[data-collapse-to-latest]')!
     expect(collapseBtn).not.toBeNull()
 
     await act(async () => { collapseBtn.click() })
-    expect(detailsList[0].open).toBe(false)
-    expect(detailsList[1].open).toBe(false)
+    expect(processToggles[0].getAttribute('aria-expanded')).toBe('false')
+    expect(processToggles[1].getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(0)
     expect(host.querySelector('[data-collapse-to-latest]')).toBeNull()
     expect(scroller.scrollTop).toBe(2000)
   } finally {
@@ -1701,6 +1700,20 @@ it('renders framed unnumbered progress outputs separately from the final conclus
     })
 
     const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    // Completed turns collapse both 执行记录 and 过程输出 into Agy Agent header pills and omit the conclusion divider while collapsed.
+    expect(turn0.querySelector('details')).toBeNull()
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn0.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    const turn0Header = turn0.querySelector('[data-chat-box-chrome]')!
+    const turn0ProcessPill = turn0Header.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    const turn0ProgressPill = turn0Header.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    expect(turn0ProcessPill.textContent).toContain('执行记录')
+    expect(turn0ProgressPill.textContent).toContain('过程输出')
+    expect(turn0ProgressPill.textContent).toContain('2')
+
+    await act(async () => { turn0ProgressPill.click() })
+    await flush()
+
     const progressBox = turn0.querySelector('section[data-anti-progress-outputs]')!
     expect(progressBox).not.toBeNull()
     expect(progressBox.querySelector('ol')).toBeNull()
@@ -1710,7 +1723,7 @@ it('renders framed unnumbered progress outputs separately from the final conclus
     expect(progressItems).toEqual(['阶段一：检查结构', '阶段二：跑完测试'])
 
     const finalBox = turn0.querySelector('[data-anti-final-answer]')!
-    expect(finalBox.textContent).toContain('最终结论')
+    expect(finalBox.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
     expect(finalBox.textContent).toContain('最终已完成修改')
     expect(finalBox.textContent).not.toContain('阶段一：检查结构')
 
@@ -1721,8 +1734,15 @@ it('renders framed unnumbered progress outputs separately from the final conclus
 
     const turn1 = host.querySelector('[data-anti-turn="1"]')!
     expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-anti-progress-toggle]')).toBeNull()
     const turn1Final = turn1.querySelector('[data-anti-final-answer]')!
     expect(turn1Final.textContent).toContain('单段直接回复')
+    expect(turn1Final.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    // Expanding 执行记录 reveals the process panel and restores the final conclusion divider.
+    const turn1ProcessPill = turn1.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    await act(async () => { turn1ProcessPill.click() })
+    await flush()
+    expect(turn1.querySelector('[data-anti-process-panel]')).not.toBeNull()
     expect(turn1Final.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
   } finally {
     await act(async () => root.unmount())
@@ -1858,13 +1878,23 @@ it('streams active Agy segments in process outputs without premature final concl
     })
     await vi.waitFor(async () => {
       await flush()
-      const box = liveTurn.querySelector('section[data-anti-progress-outputs]')
-      expect(box?.textContent).toContain('阶段一说明')
-      expect(box?.querySelector('[data-anti-progress-live]')).toBeNull()
+      const progressPill = liveTurn.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')
+      expect(progressPill).not.toBeNull()
+      expect(progressPill?.getAttribute('aria-expanded')).toBe('false')
+      expect(progressPill?.textContent).toContain('过程输出')
+      expect(progressPill?.textContent).toContain('1')
+      expect(liveTurn.querySelector('section[data-anti-progress-outputs]')).toBeNull()
       const finalBox = liveTurn.querySelector('[data-anti-final-answer]')
-      expect(finalBox?.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+      expect(finalBox?.querySelector('[data-final-conclusion-divider]')).toBeNull()
       expect(finalBox?.textContent).toContain('最终总结正文')
     })
+    const settledProgressPill = liveTurn.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')!
+    await act(async () => { settledProgressPill.click() })
+    await flush()
+    const settledProgressBox = liveTurn.querySelector('section[data-anti-progress-outputs]')
+    expect(settledProgressBox?.textContent).toContain('阶段一说明')
+    expect(settledProgressBox?.querySelector('[data-anti-progress-live]')).toBeNull()
+    expect(liveTurn.querySelector('[data-anti-final-answer] [data-final-conclusion-divider]')?.textContent).toContain('最终结论')
   } finally {
     await act(async () => root.unmount())
     cache.clear()
@@ -5124,9 +5154,19 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const dock = host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist="in_progress"]')
+      const box = host.querySelector('[data-anti-turn="0"] .group\\/msg[data-chat-box]')
+      const dock = box?.querySelector('[data-anti-task-checklist="in_progress"]')
+      expect(box).not.toBeNull()
+      expect(box?.classList.contains('w-full')).toBe(false)
       expect(dock).not.toBeNull()
+      expect(dock?.classList.contains('w-fit')).toBe(true)
+      expect(dock?.classList.contains('max-w-full')).toBe(true)
+      expect(dock?.classList.contains('w-full')).toBe(false)
       expect(dock?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
+      expect(dock?.querySelectorAll('[data-anti-checklist-seg]').length).toBe(3)
+      expect(dock?.querySelector('[data-anti-checklist-seg="in_progress"]')?.getAttribute('style')).toContain('repeating-linear-gradient')
+      expect(dock?.textContent).toContain('任务进度')
+      expect(dock?.textContent).not.toContain('进行中')
       expect(dock?.textContent).toContain('实现清单小面板')
       expect(dock?.textContent).toContain('构建底部任务进度条')
       expect(dock?.querySelectorAll('[data-anti-checklist-item]').length).toBe(3)
@@ -5143,6 +5183,103 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     await act(async () => root.unmount())
     host.remove()
     cache.clear()
+  }
+})
+
+it('renders completed AntiTaskChecklistDock with soft green frame, black title, full solid segments, and no strikethrough', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-steps-done',
+    project: 'demo',
+    title: '完成清单卡片',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-03T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    task_steps: [
+      { title: '分析协议格式', status: 'done' },
+      { title: '重绘分格血条', status: 'done' },
+      { title: '跑通前端单测', status: 'done' },
+    ],
+    task_focus: null,
+    engine: 'anti',
+  }
+  const doneRun = {
+    id: 'run-steps-done',
+    session_id: session.id,
+    operation: 'op-steps-done',
+    prompt: '执行任务',
+    status: 'success',
+    answer: '已完成全部任务。',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-03T08:00:00Z',
+    finished_at: '2026-12-03T08:00:10Z',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [doneRun], outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([doneRun])
+    if (path.endsWith('/events')) {
+      return reply([{ seq: 1, type: 'steps.update', steps: session.task_steps, focus: null }])
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(r => setTimeout(r, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const dock = host.querySelector('[data-anti-task-checklist="done"]')
+      expect(dock).not.toBeNull()
+      expect(dock?.classList.contains('border-status-success-line')).toBe(true)
+      expect(dock?.classList.contains('w-fit')).toBe(true)
+      expect(dock?.querySelectorAll('[data-anti-checklist-seg="done"]').length).toBe(3)
+      expect(dock?.textContent).toContain('任务已完成')
+      expect(dock?.textContent).not.toContain('已完成全部')
+      const titleEl = [...dock!.querySelectorAll('span')].find(el => el.textContent === '任务已完成')!
+      expect(titleEl.classList.contains('text-ink')).toBe(true)
+      expect(titleEl.classList.contains('text-status-success')).toBe(false)
+    })
+
+    // Expand completed checklist and ensure no strikethrough & no trailing status badge text
+    const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开任务进度清单"]')!
+    await act(async () => { expandBtn.click() })
+    await flush()
+    const items = host.querySelectorAll('[data-anti-checklist-item="done"]')
+    expect(items).toHaveLength(3)
+    items.forEach((item) => {
+      expect(item.innerHTML).not.toContain('line-through')
+      expect(item.textContent).not.toContain('已完成')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+    vi.unstubAllGlobals()
   }
 })
 
@@ -5255,9 +5392,8 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
       await flush()
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')
       expect(ctxRing).not.toBeNull()
-      expect(ctxRing?.title).toContain('上下文 80%')
-      expect(ctxRing?.title).toContain('410k / 512k')
-      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410k / 512k')
+      expect(ctxRing?.getAttribute('title')).toBeNull()
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 80% · 410K / 512K')
       expect(host.querySelector('[data-anti-turn="0"] [data-anti-subagent-strip]')).toBeNull()
       expect(host.querySelector('[data-anti-turn="1"] [data-chat-box-chrome] [data-anti-grandchild-summary]')?.textContent).toContain('含 1 个孙代理')
       expect(host.querySelector('[data-anti-dock-tray]')).toBeNull()
@@ -5289,9 +5425,11 @@ it('renders P0 context window bar with compact trigger, grandchild subagent badg
     const ctxRingBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')!
     await act(async () => { ctxRingBtn.click() })
     await flush()
-    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')
+    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文占用详情"]')
+    expect(ctxDialog?.textContent).toContain('上下文占用')
     expect(ctxDialog?.textContent).toContain('80%')
-    expect(ctxDialog?.textContent).toContain('410,000 / 512,000 tokens')
+    expect(ctxDialog?.textContent).toContain('410K / 512K')
+    expect(ctxDialog?.textContent).not.toContain('模型窗口')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()
@@ -5392,7 +5530,6 @@ it('shows question skip button and routes main composer custom reply through can
       const dock = host.querySelector('[data-anti-approval-dock]')
       expect(dock).not.toBeNull()
       expect(dock?.textContent).toContain('跳过提问')
-      expect(dock?.textContent).toContain('或直接在下方输入框输入自定义回答')
       expect(host.querySelector('button[aria-label="自定义回复"]')).not.toBeNull()
     })
 
@@ -5590,7 +5727,7 @@ it('lists and removes persisted workspace permission allowlist rules inside poli
     await vi.waitFor(async () => {
       await flush()
       const sec = host.querySelector('[data-anti-allowlist-section]')
-      expect(sec?.textContent).toContain('暂无永久放行规则')
+      expect(sec?.textContent).toContain('暂无规则')
       expect(deleteCalls).toHaveLength(2)
     })
   } finally {
@@ -5675,8 +5812,8 @@ it('keeps right utility rail spanning the full conversation column beside approv
     const utilityRail = host.querySelector<HTMLElement>('aside[aria-label="对话功能区"]')!
     const pageSurfaceBody = host.querySelector<HTMLElement>('.ga-page-surface > div')!
 
-    // Utility dock shares the full-height conversation container with transcript, tray, and composer
-    // so approval / queue / composer growth never pushes the right utility rail upward.
+    // Utility dock shares the upper conversation column with transcript and dock tray,
+    // stopping cleanly at the composer divider so the composer spans edge-to-edge.
     const conversationRoot = transcriptEl.parentElement!
     expect(conversationRoot.className).toContain('overflow-hidden')
     expect(conversationRoot.contains(utilityRail)).toBe(true)
@@ -5685,7 +5822,8 @@ it('keeps right utility rail spanning the full conversation column beside approv
 
     const composerInput = host.querySelector<HTMLElement>('[data-file-composer]')!
     const composerOuterFrame = composerInput.closest('.border-t')!
-    expect(composerOuterFrame.className).toContain('sm:pr-[76px]')
+    expect(conversationRoot.contains(composerOuterFrame)).toBe(false)
+    expect(composerOuterFrame.className).not.toContain('sm:pr-[76px]')
 
     // Outer workspace body stays overflow-hidden so SessionRail cannot be scrolled off-screen.
     expect(pageSurfaceBody.className).toContain('overflow-hidden')
@@ -5983,10 +6121,12 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
 
     // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
-    expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs] ul')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="28"] [data-chat-box-chrome] [data-anti-progress-toggle]')?.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs]')).toBeNull()
+    expect(host.querySelector('[data-anti-turn="28"]')?.className).not.toContain('content-visibility:auto')
     expect(host.querySelector('[data-anti-turn="0"]')).toBeNull()
 
-    // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed old progress,
+    // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed header pills,
     // while active running turn 29 stays pinned in DOM so its SSE stream never disconnects.
     const minimapBtns = host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')
     expect(minimapBtns.length).toBeGreaterThanOrEqual(2)
@@ -5997,15 +6137,17 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
     })
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
 
-    // Old completed turn 0 collapses its progress_messages into a compact 1-line toggle until clicked.
-    const turn0Progress = host.querySelector('[data-anti-turn="0"] section[data-anti-progress-outputs]')!
-    expect(turn0Progress).not.toBeNull()
-    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBe('true')
-    expect(turn0Progress.querySelector('ul')).toBeNull()
-    const toggleBtn = turn0Progress.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    // Old completed turn 0 collapses its progress_messages into an Agy Agent header pill until clicked.
+    const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    const toggleBtn = turn0.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')!
+    expect(toggleBtn).not.toBeNull()
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
     await act(async () => { toggleBtn.click() })
     await flush()
-    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBeNull()
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+    const turn0Progress = turn0.querySelector('section[data-anti-progress-outputs]')!
+    expect(turn0Progress).not.toBeNull()
     expect(turn0Progress.textContent).toContain('远古阶段过程一')
   } finally {
     await act(async () => root.unmount())
@@ -6107,9 +6249,10 @@ it('aligns context ring denominator with absolute threshold and configures idle-
     effective_auto_compact_override: '400K',
     auto_compact_env_override: false,
     compact_idle_minutes: 30,
+    compact_cold_minutes: 45,
     compact_idle_model: null as string | null,
     compact_idle_auto: false,
-    compact_idle_min_tokens: '150K',
+    compact_idle_min_tokens: '256K',
   }
   const session = {
     id: 's-idle-compact',
@@ -6164,6 +6307,7 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       acpCfg = {
         ...acpCfg,
         ...(typeof patch.compact_idle_minutes === 'number' ? { compact_idle_minutes: patch.compact_idle_minutes } : {}),
+        ...(typeof patch.compact_cold_minutes === 'number' ? { compact_cold_minutes: patch.compact_cold_minutes } : {}),
         ...(typeof patch.compact_idle_model === 'string' ? { compact_idle_model: patch.compact_idle_model || null } : {}),
         ...(typeof patch.compact_idle_auto === 'boolean' ? { compact_idle_auto: patch.compact_idle_auto } : {}),
         ...(typeof patch.compact_idle_min_tokens === 'string' ? { compact_idle_min_tokens: patch.compact_idle_min_tokens } : {}),
@@ -6218,30 +6362,53 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       await flush()
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')
       expect(ctxRing).not.toBeNull()
-      // 200,000 / 400,000 = 50% (aligned with effective_auto_compact_override=400K instead of 512K)
-      expect(ctxRing?.title).toContain('上下文 50%')
-      expect(ctxRing?.title).toContain('200k / 400k')
+      // 200,000 / 400,000 = 50% (single custom tooltip, no duplicate native title)
+      expect(ctxRing?.getAttribute('title')).toBeNull()
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 50% · 200K / 400K')
     })
 
-    // Open compact popover -> click small settings icon -> pick legal model -> save
+    // Open compact popover -> compact overview with 2-state cold auto-compact pill
     const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')!
     await act(async () => { ctxRing.click() })
     await flush()
-    expect(host.querySelector('[role="dialog"][aria-label="上下文窗口详情"]')?.textContent).toContain('200,000 / 400,000 tokens')
+    const ctxDialog = host.querySelector('[role="dialog"][aria-label="上下文占用详情"]')!
+    expect(ctxDialog.textContent).toContain('上下文占用')
+    expect(ctxDialog.textContent).toContain('200K / 400K')
+    expect(ctxDialog.textContent).not.toContain('模型窗口')
+    expect(host.querySelector('[data-anti-compact-idle-hint]')).toBeNull()
 
+    // Toggle cold auto-compact directly via 2-state icon pill (independent of uncached model)
+    const coldToggle = host.querySelector<HTMLButtonElement>('[data-anti-cold-auto-compact-toggle]')!
+    expect(coldToggle.getAttribute('aria-pressed')).toBe('false')
+    expect(coldToggle.title).toContain('冷启动自动压缩')
+    await act(async () => { coldToggle.click() })
+    await vi.waitFor(() => {
+      expect(savedPatches).toContainEqual({ compact_idle_auto: true })
+    })
+    await flush()
+    expect(host.querySelector('[data-anti-cold-auto-compact-toggle]')?.getAttribute('aria-pressed')).toBe('true')
+
+    // Open settings -> outer compact overview is hidden, only settings inputs show
     const settingsBtn = host.querySelector<HTMLButtonElement>('[data-anti-compact-settings-btn]')!
     await act(async () => { settingsBtn.click() })
     await flush()
+    expect(host.querySelector('[data-anti-context-compact-btn]')).toBeNull()
 
     const panel = host.querySelector('[data-anti-compact-settings-panel]')!
     expect(panel).not.toBeNull()
-    const select = panel.querySelector<HTMLSelectElement>('select[aria-label="超时压缩模型"]')!
+    const select = panel.querySelector<HTMLSelectElement>('select[aria-label="无缓压缩模型"]')!
     const optionValues = Array.from(select.options).map(o => o.value)
     expect(optionValues).toContain('gemini-4-hydrogen')
     expect(optionValues).toContain('gemini-3.8-flash')
     expect(optionValues).not.toContain('gemini-pro-orchestrator')
 
-    const minutesInput = panel.querySelector<HTMLInputElement>('input[aria-label="静默超时分钟"]')!
+    const cacheInput = panel.querySelector<HTMLInputElement>('input[aria-label="缓存超时"]')!
+    const coldInput = panel.querySelector<HTMLInputElement>('input[aria-label="冷启动超时"]')!
+    const windowInput = panel.querySelector<HTMLInputElement>('input[aria-label="冷启动窗口"]')!
+    expect(cacheInput.value).toBe('30')
+    expect(coldInput.value).toBe('45')
+    expect(windowInput.value).toBe('256')
+
     const setNative = (el: HTMLInputElement | HTMLSelectElement, val: string) => {
       const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
@@ -6249,42 +6416,741 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       el.dispatchEvent(new Event('input', { bubbles: true }))
       el.dispatchEvent(new Event('change', { bubbles: true }))
     }
+
+    // Rejects cold window exceeding total compact threshold (400K) and highlights red
     await act(async () => {
-      setNative(minutesInput, '20')
+      setNative(windowInput, '450')
+    })
+    expect(windowInput.getAttribute('aria-invalid')).toBe('true')
+    expect(windowInput.className).toContain('text-status-danger')
+    const patchCountBeforeInvalid = savedPatches.length
+    await act(async () => {
+      panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await flush()
+    })
+    expect(savedPatches).toHaveLength(patchCountBeforeInvalid)
+
+    await act(async () => {
       setNative(select, 'gemini-4-hydrogen')
+      setNative(cacheInput, '20')
+      setNative(coldInput, '50')
+      setNative(windowInput, '180')
     })
-    await flush()
-    const autoCheckbox = panel.querySelector<HTMLInputElement>('input[aria-label="续聊自动预压缩"]')!
-    expect(autoCheckbox.disabled).toBe(false)
-    await act(async () => { autoCheckbox.click() })
-    await flush()
-    const minTokensInput = panel.querySelector<HTMLInputElement>('input[aria-label="自动预压缩最小阈值"]')!
-    expect(minTokensInput).not.toBeNull()
-    await act(async () => {
-      setNative(minTokensInput, '180K')
-    })
+    expect(windowInput.getAttribute('aria-invalid')).toBeNull()
     await act(async () => {
       panel.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await flush()
     })
     await vi.waitFor(() => {
       expect(savedPatches).toContainEqual({
-        compact_idle_minutes: 20,
         compact_idle_model: 'gemini-4-hydrogen',
-        compact_idle_auto: true,
+        compact_idle_minutes: 20,
+        compact_cold_minutes: 50,
         compact_idle_min_tokens: '180K',
       })
     })
     await flush()
 
-    // Session has been idle 45min >= 20min and 200K >= 180K -> hint shows auto pre-compact & clicking compact uses it
-    expect(host.querySelector('[data-anti-compact-idle-hint]')?.textContent).toContain('自动用 Gemini 4 Hydrogen 预压缩')
+    // Outer popover restored with no idle hint line; manual compact uses uncached model when idle >= 20m
+    expect(host.querySelector('[data-anti-compact-idle-hint]')).toBeNull()
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
     await act(async () => { compactBtn.click() })
     await flush()
     expect(compactBodies).toHaveLength(1)
     expect(compactBodies[0].model).toBe('gemini-4-hydrogen-medium')
     expect(compactBodies[0].effort).toBe('medium')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('hosts active pre-compact queued prompt inline without polluting AntiQueuedDock or firing toast', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-active',
+    title: 'Active Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    queued_count: 2,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const activeCompactRun = {
+    id: 'run-ac-1',
+    status: 'running',
+    operation: 'auto_compact_1234',
+    prompt: '/compact summarize prior context',
+    model: 'gemini-3-8-flash',
+    effective_model: 'gemini-3-8-flash',
+    mode: 'plan',
+    permission_mode: 'approval-required',
+    started_at: new Date().toISOString(),
+  }
+  const queueItems = [
+    {
+      id: 'q_ac_1',
+      session_id: session.id,
+      position: 0,
+      prompt: '帮我重构登录流程',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      created_at: new Date().toISOString(),
+    },
+    {
+      id: 'q_user_2',
+      session_id: session.id,
+      position: 1,
+      prompt: '顺便补充单测',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      created_at: new Date().toISOString(),
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-3-8-flash', display_name: 'Gemini 3.8 Flash', is_default: false },
+      { id: 'claude-sonnet-4-6-high', display_name: 'Claude Sonnet 4.6 (High)', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [activeCompactRun], outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply([activeCompactRun]))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeCompactRun.id}`) return Promise.resolve(reply(activeCompactRun))
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeCompactRun.id}/events`) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: queueItems, pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-precompact-stepper]')).not.toBeNull()
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(turns).toHaveLength(1)
+    expect(turns[0].textContent).toContain('帮我重构登录流程')
+    expect(turns[0].textContent).not.toContain('/compact summarize prior context')
+
+    const stepper = host.querySelector('[data-anti-precompact-stepper]')!
+    expect(stepper.textContent).toContain('冷启动预压缩 (Gemini 3.8 Flash)')
+    expect(stepper.textContent).toContain('回答原提问')
+
+    // Paired q_ac_1 is hidden from AntiQueuedDock while unrelated q_user_2 remains docked
+    const dock = host.querySelector('[data-anti-queued-dock]')!
+    expect(dock.textContent).not.toContain('帮我重构登录流程')
+    expect(dock.textContent).toContain('顺便补充单测')
+    expect(useToastStore.getState().items).toHaveLength(0)
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('merges completed auto-compact and fallback turns onto main run with collapsible pill and split cost summary', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-merged',
+    title: 'Merged Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const runsPayload = [
+    {
+      id: 'run-ac-ok',
+      status: 'success',
+      operation: 'auto_compact_111',
+      prompt: '/compact summarize',
+      answer: '压缩摘要：保留了鉴权上下文',
+      model: 'gemini-3-8-flash',
+      effective_model: 'gemini-3-8-flash',
+      mode: 'plan',
+      permission_mode: 'approval-required',
+      started_at: '2026-12-03T10:00:00.000Z',
+      finished_at: '2026-12-03T10:00:03.000Z',
+      usage: {
+        input_tokens: 10_000,
+        output_tokens: 1_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 1,
+        estimated_cost_usd: 0.002,
+      },
+    },
+    {
+      id: 'run-main-ok',
+      status: 'success',
+      operation: 'q_q_ac_1_abcd',
+      prompt: '帮我重构登录流程',
+      answer: '已完成登录流程重构。',
+      model: 'claude-sonnet-4-6-high',
+      effective_model: 'claude-sonnet-4-6-high',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:04.000Z',
+      finished_at: '2026-12-03T10:00:14.000Z',
+      usage: {
+        input_tokens: 50_000,
+        output_tokens: 2_000,
+        cache_read_tokens: 20_000,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 2,
+        estimated_cost_usd: 0.038,
+      },
+    },
+    {
+      id: 'run-ac-err',
+      status: 'error',
+      operation: 'auto_compact_222',
+      prompt: '/compact summarize',
+      error: 'compact timeout',
+      model: 'gemini-3-8-flash',
+      effective_model: 'gemini-3-8-flash',
+      mode: 'plan',
+      permission_mode: 'approval-required',
+      started_at: '2026-12-03T10:05:00.000Z',
+      finished_at: '2026-12-03T10:05:05.000Z',
+    },
+    {
+      id: 'run-main-fallback',
+      status: 'success',
+      operation: 'q_q_ac_2_efgh',
+      prompt: '第二个问题',
+      answer: '已直接回答。',
+      model: 'claude-sonnet-4-6-high',
+      effective_model: 'claude-sonnet-4-6-high',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:05:06.000Z',
+      finished_at: '2026-12-03T10:05:11.000Z',
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-3-8-flash', display_name: 'Gemini 3.8 Flash', is_default: false },
+      { id: 'claude-sonnet-4-6-high', display_name: 'Claude Sonnet 4.6 (High)', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: runsPayload.length, start: 0, end: runsPayload.length, has_more_before: false, has_more_after: false, runs: runsPayload, outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply(runsPayload))
+    }
+    if (path.endsWith('/events')) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(turns[0].textContent).toContain('帮我重构登录流程')
+    expect(turns[0].textContent).not.toContain('/compact summarize')
+    // Completed compaction does NOT render an extra pill inside the bubble
+    expect(turns[0].querySelector('[data-anti-precompact-pill]')).toBeNull()
+    expect(turns[0].querySelector('[data-anti-compact-inline-details]')).toBeNull()
+
+    // Expand inline compact icon at the end of the turn footer to inspect usage & cost
+    const toggleBtn = turns[0].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    expect(toggleBtn.dataset.antiCompactStatus).toBe('success')
+    await act(async () => { toggleBtn.click() })
+    const details = turns[0].querySelector('[data-anti-compact-inline-details]')!
+    expect(details.textContent).toContain('预压缩')
+    expect(details.textContent).toContain('Gemini 3.8 Flash')
+    expect(details.textContent).toContain('10k in · 1k out')
+    expect(details.textContent).toContain('~$0.002')
+    // Clicking again collapses inline details
+    await act(async () => { toggleBtn.click() })
+    expect(turns[0].querySelector('[data-anti-compact-inline-details]')).toBeNull()
+
+    // Combined cost & role-split hover tooltip on turn footer
+    const usageEl = turns[0].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usageEl.textContent).toContain('60k in · 3k out')
+    expect(usageEl.textContent).toContain('~$0.04')
+    expect(usageEl.title).toContain('分模型 Gemini 3.8 Flash(压缩)')
+    expect(usageEl.title).toContain('Claude Sonnet 4.6 (High)')
+
+    // Fallback turn shows warning compact icon in footer and expands failure reason inline
+    const errToggle = turns[1].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    expect(errToggle.dataset.antiCompactStatus).toBe('warning')
+    await act(async () => { errToggle.click() })
+    const errDetails = turns[1].querySelector('[data-anti-compact-inline-details]')!
+    expect(errDetails.textContent).toContain('预压缩未成功(已直发)')
+    expect(errDetails.textContent).toContain('compact timeout')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('attaches post-turn auto-compact to preceding turn with inline active row and footer icon without leaking into next turn', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-post',
+    title: 'Post Auto-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    model: 'gemini-4-hydrogen',
+  }
+  let runsPayload: Array<Record<string, unknown>> = [
+    {
+      id: 'run-main-1',
+      status: 'success',
+      operation: 'op-main-1',
+      prompt: '做一次深度UI审查',
+      answer: '已完成全部审查并给出清单。',
+      model: 'gemini-4-hydrogen',
+      effective_model: 'gemini-4-hydrogen',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:00.000Z',
+      finished_at: '2026-12-03T10:00:20.000Z',
+      usage: {
+        input_tokens: 400_000,
+        output_tokens: 4_000,
+        cache_read_tokens: 380_000,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 4,
+        estimated_cost_usd: 0.12,
+      },
+    },
+    {
+      id: 'run-post-1',
+      status: 'running',
+      operation: 'auto_compact_post_runmain1',
+      prompt: '/compact',
+      model: 'gemini-4-hydrogen',
+      effective_model: 'gemini-4-hydrogen',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:21.000Z',
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: runsPayload.length, start: 0, end: runsPayload.length, has_more_before: false, has_more_after: false, runs: runsPayload, outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply(runsPayload))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/run-post-1`) {
+      return Promise.resolve(reply(runsPayload[1]))
+    }
+    if (path.endsWith('/events')) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-postcompact-status]')).not.toBeNull()
+    })
+
+    // Active post-compact stays attached to Turn 1 (no extra empty bubble!)
+    expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(1)
+    const activeBanner = host.querySelector('[data-anti-postcompact-status]')!
+    expect(activeBanner.textContent).toContain('热缓存自动压缩中')
+    expect(activeBanner.textContent).toContain('Gemini 4 Hydrogen')
+    expect(host.querySelector('[data-anti-precompact-stepper]')).toBeNull()
+
+    // Now post-compact finishes AND user later sends an unrelated Turn 2
+    runsPayload = [
+      runsPayload[0],
+      {
+        ...runsPayload[1],
+        status: 'success',
+        answer: '压缩完成',
+        finished_at: '2026-12-03T10:00:25.000Z',
+        usage: {
+          input_tokens: 400_000,
+          output_tokens: 2_000,
+          cache_read_tokens: 396_000,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          estimated_cost_usd: 0.008,
+        },
+      },
+      {
+        id: 'run-main-2',
+        status: 'success',
+        operation: 'op-main-2',
+        prompt: '一小时后的新问题',
+        answer: '新问题的回答。',
+        model: 'gemini-4-hydrogen',
+        effective_model: 'gemini-4-hydrogen',
+        mode: 'accept-edits',
+        permission_mode: 'auto-accept-edits',
+        started_at: '2026-12-03T11:00:00.000Z',
+        finished_at: '2026-12-03T11:00:05.000Z',
+        usage: {
+          input_tokens: 30_000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          estimated_cost_usd: 0.01,
+        },
+      },
+    ]
+    await act(async () => { await cache.invalidateQueries() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(host.querySelector('[data-anti-postcompact-status]')).toBeNull()
+
+    // Turn 1 hosts merged usage (400k + 400k = 800k in, $0.12 + $0.008 = $0.128) + footer compact icon
+    const usage1 = turns[0].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usage1.textContent).toContain('800k in')
+    expect(usage1.textContent).toContain('~$0.13')
+    const toggle1 = turns[0].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    await act(async () => { toggle1.click() })
+    const details1 = turns[0].querySelector('[data-anti-compact-inline-details]')!
+    expect(details1.textContent).toContain('后压缩')
+    expect(details1.textContent).toContain('400k in · 2k out')
+    expect(details1.textContent).toContain('~$0.008')
+
+    // Turn 2 stays completely isolated — no leaked compact badge or merged usage from Turn 1!
+    expect(turns[1].querySelector('[data-anti-compact-toggle]')).toBeNull()
+    const usage2 = turns[1].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usage2.textContent).toContain('30k in')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('shows inline continue action when pre-compact is cancelled and dispatches hosted q_ac item', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-cancel',
+    title: 'Cancelled Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    queued_count: 1,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const cancelledRun = {
+    id: 'run-ac-cancelled',
+    status: 'cancelled',
+    operation: 'auto_compact_999',
+    prompt: '/compact summarize',
+    model: 'gemini-3-8-flash',
+    effective_model: 'gemini-3-8-flash',
+    mode: 'plan',
+    permission_mode: 'approval-required',
+    started_at: '2026-12-03T10:10:00.000Z',
+    finished_at: '2026-12-03T10:10:02.000Z',
+  }
+  const resumedRun = {
+    id: 'run-resumed-main',
+    status: 'running',
+    operation: 'q_q_ac_cancel_resumed',
+    prompt: '修复构建脚本',
+    model: 'claude-sonnet-4-6-high',
+    effective_model: 'claude-sonnet-4-6-high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-03T10:10:10.000Z',
+  }
+  let runsState: Record<string, unknown>[] = [cancelledRun]
+  let queueState: Record<string, unknown>[] = [{
+    id: 'q_ac_cancel',
+    session_id: session.id,
+    position: 0,
+    prompt: '修复构建脚本',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    created_at: '2026-12-03T10:10:00.000Z',
+  }]
+  const dispatchCalls: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url, 'http://localhost').pathname
+    const method = init?.method ?? 'GET'
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/sessions') return reply([{ ...session, queued_count: queueState.length }])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: runsState.length, start: 0, end: runsState.length, has_more_before: false, has_more_after: false, runs: runsState, outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return reply(runsState)
+    }
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue` && method === 'GET') {
+      return reply({ items: queueState, pause_reason: queueState.length ? 'cancelled' : null, paused: queueState.length > 0 })
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue/dispatch` && method === 'POST') {
+      dispatchCalls.push(init?.body ? JSON.parse(String(init.body)) : {})
+      queueState = []
+      runsState = [cancelledRun, resumedRun]
+      return reply({ run: resumedRun, queue: { items: [], pause_reason: null, paused: false } })
+    }
+    if (path.startsWith('/api/anti/models')) return reply({ items: [] })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-precompact-continue]')).not.toBeNull()
+    })
+
+    expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
+    expect(host.querySelector('[data-anti-turn]')?.textContent).toContain('修复构建脚本')
+    const continueBtn = host.querySelector<HTMLButtonElement>('[data-anti-precompact-continue]')!
+    await act(async () => { continueBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(dispatchCalls).toEqual([{ item_id: 'q_ac_cancel' }])
+      expect(host.querySelector('[data-anti-compact-toggle]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-precompact-pill]')).toBeNull()
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('coordinates Agy Agent header pills in unified order and keeps cancelled answer-less progress inline', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = {
+    id: 's-header-pills',
+    title: 'Header Pills',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    background_watching: true,
+    subagent_state: 'working',
+    subagent_count: 1,
+  }
+  const runs = [
+    {
+      id: 'run-cancelled-progress',
+      operation: 'op-cancel',
+      prompt: '半路中止的任务',
+      status: 'cancelled',
+      answer: '',
+      progress_messages: ['中止前已输出一段进展'],
+      started_at: '2026-12-03T07:00:00Z',
+      finished_at: '2026-12-03T07:00:05Z',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      attachments: [],
+    },
+    {
+      id: 'run-wakeup-full',
+      operation: 'subagent_wakeup_1',
+      prompt: '',
+      status: 'success',
+      answer: '汇总结论正文',
+      progress_messages: ['过程片段一', '过程片段二'],
+      started_at: '2026-12-03T07:01:00Z',
+      finished_at: '2026-12-03T07:01:12Z',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      attachments: [],
+    },
+  ]
+  const wakeupEvents = [
+    { seq: 1, type: 'step.update', step: { index: 1, kind: 'thought', state: 'DONE', text_delta: '汇总子代理结论' } },
+    { seq: 2, type: 'step.update', step: { index: 2, kind: 'tool_call', tool: 'view_file', state: 'DONE', detail: 'README.md' } },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const path = new URL(input, 'http://localhost').pathname
+    const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认' }] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply(runs)
+    if (path === `/api/anti/sessions/${session.id}/subagents`) {
+      return reply({
+        items: [{
+          conversation_id: 'sub-1',
+          role: 'Codebase Researcher',
+          type_name: 'research',
+          state: 'working',
+          depth: 1,
+        }],
+      })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/run-wakeup-full/events`) return reply(wakeupEvents)
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    // Turn 0: cancelled without final answer -> keeps progress outputs inline, no 过程输出 header pill, has 执行记录 pill.
+    const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    expect(turn0.querySelector('[data-chat-box-chrome] [data-anti-process-toggle]')?.textContent).toContain('执行记录')
+    expect(turn0.querySelector('[data-chat-box-chrome] [data-anti-progress-toggle]')).toBeNull()
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('中止前已输出一段进展')
+
+    // Turn 1: subagent_wakeup + background subagent + process + progress -> unified header ordering.
+    const turn1 = host.querySelector('[data-anti-turn="1"]')!
+    const header = turn1.querySelector('[data-chat-box-chrome]')!
+    const wakeupBadge = header.querySelector('[data-anti-subagent-wakeup-badge]')!
+    const pillGroup = header.querySelector('[data-anti-header-pills]')!
+    expect(wakeupBadge).not.toBeNull()
+    expect(Boolean(wakeupBadge.compareDocumentPosition(pillGroup) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+
+    const pillButtons = [...pillGroup.querySelectorAll<HTMLButtonElement>('button')]
+    expect(pillButtons.map(b => (
+      b.hasAttribute('data-anti-subagent-pill')
+        ? 'subagent'
+        : b.hasAttribute('data-anti-process-toggle')
+          ? 'process'
+          : b.hasAttribute('data-anti-progress-toggle')
+            ? 'progress'
+            : 'other'
+    ))).toEqual(['subagent', 'process', 'progress'])
+
+    // Collapsed by default: no process panel, no progress section, no final conclusion divider.
+    expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+
+    // Expand 执行记录 -> loads steps, updates pill count to 2, reveals conclusion divider.
+    const processBtn = pillGroup.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    await act(async () => { processBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(turn1.querySelector('[data-anti-process-panel] ol li')).not.toBeNull()
+      expect(processBtn.textContent).toContain('2')
+    })
+    expect(turn1.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+
+    // Collapse via panel's 收起 button -> hides panel and conclusion divider.
+    const collapseProcessBtn = [...turn1.querySelectorAll<HTMLButtonElement>('[data-anti-process-panel] button')].find(b => b.textContent === '收起')!
+    await act(async () => { collapseProcessBtn.click() })
+    await flush()
+    expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+
+    // Expand 过程输出 -> shows bulleted list and conclusion divider, then collapse via panel's 收起 button.
+    const progressBtn = pillGroup.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    await act(async () => { progressBtn.click() })
+    await flush()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('过程片段二')
+    expect(turn1.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+    const collapseProgressBtn = [...turn1.querySelectorAll<HTMLButtonElement>('section[data-anti-progress-outputs] button')].find(b => b.textContent === '收起')!
+    await act(async () => { collapseProgressBtn.click() })
+    await flush()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     cache.clear()

@@ -105,12 +105,7 @@ export function NetworkProxyPanel() {
             {/* System proxy summary */}
             <div className="ga-paper-card p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-semibold text-ink">系统代理状态</div>
-                  <div className="text-[11px] text-ink-faint">
-                    实时探测 Windows 系统代理或环境变量，供「强制 / 跟随系统」通道复用
-                  </div>
-                </div>
+                <div className="text-sm font-semibold text-ink">系统代理状态</div>
                 <button
                   type="button"
                   onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.network.proxy })}
@@ -159,9 +154,6 @@ export function NetworkProxyPanel() {
                         环境变量覆盖
                       </span>
                     )}
-                  </div>
-                  <div className="text-[11px] text-ink-faint mt-0.5">
-                    Agy 对话、额度检测与登录必须通过可用代理连接；启动前会主动检测代理开关与端口连通性，未开代理将直接报错并拒绝连接。
                   </div>
                 </div>
                 <button
@@ -238,12 +230,7 @@ export function NetworkProxyPanel() {
 
             {/* Optional update proxy & opt-in channels */}
             <div className="ga-paper-card p-4 space-y-3.5">
-              <div>
-                <div className="text-sm font-semibold text-ink">下载与直连服务策略</div>
-                <div className="text-[11px] text-ink-faint">
-                  GitHub 程序更新与海外字体回退支持可选专用代理；MyKey 同步与 Nova 远程默认直连，仅在直连不稳定时按需开启代理。
-                </div>
-              </div>
+              <div className="text-sm font-semibold text-ink">下载与直连服务策略</div>
 
               <div className="space-y-1.5">
                 <div className="text-xs font-medium text-ink">
@@ -320,12 +307,7 @@ export function NetworkProxyPanel() {
 
             {/* Channel matrix summary */}
             <div className="ga-paper-card p-4 space-y-2.5">
-              <div>
-                <div className="text-sm font-semibold text-ink">全应用出站通道总览</div>
-                <div className="text-[11px] text-ink-faint">
-                  各模块的实时生效策略：本机回环与国内字体镜像永久直连；GA Chat 对话 API 默认直连，如需代理请在「LLM 管理」中为单个模型单独设置。
-                </div>
-              </div>
+              <div className="text-sm font-semibold text-ink">全应用出站通道总览</div>
               <div className="space-y-2">
                 {(data.channels ?? []).map((ch) => {
                   const badge = REQUIREMENT_LABELS[ch.requirement] ?? {

@@ -348,10 +348,7 @@ export default function MyKey() {
       <div className="ga-page-board min-h-full flex flex-col">
         <section aria-label="云端自动同步" className="ga-paper-card p-4 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">云端自动同步</h2>
-              <p className="mt-0.5 text-xs text-ink-faint">每天 12:00 自动检查并同步云端配置。</p>
-            </div>
+            <h2 className="text-sm font-semibold text-ink">云端自动同步</h2>
             <label className="inline-flex items-center gap-2 rounded-lg bg-bg-soft/75 px-3 py-1.5 text-xs font-medium text-ink ring-1 ring-line/45 cursor-pointer">
               <input type="checkbox" aria-label="启用每日自动同步" checked={autoSync.data?.enabled ?? false}
                 disabled={!autoSync.data || autoSyncBusy} onChange={(e) => void toggleAutoSync(e.target.checked)} />

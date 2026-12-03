@@ -324,11 +324,11 @@ export function AntiOrchestratorModal({
               <h3 id="agy-models-orch-title" className="truncate text-sm font-semibold text-ink">
                 上游模型目录
               </h3>
-              <p className="mt-0.5 text-[11px] text-ink-muted">
-                {modelsQuery.data?.items
-                  ? `共 ${modelsQuery.data.items.length} 个模型${modelsQuery.data.filtered_legacy_count ? `（已隐藏 ${modelsQuery.data.filtered_legacy_count} 个旧模型）` : ''}${modelsQuery.data.source ? ` · ${modelsQuery.data.source.toUpperCase()}` : ''}${formatSyncTime(modelsQuery.data.synced_at) ? ` · 同步于 ${formatSyncTime(modelsQuery.data.synced_at)}` : ''}`
-                  : '默认每日 00/06/12/18 点自动同步上游目录'}
-              </p>
+              {modelsQuery.data?.items && (
+                <p className="mt-0.5 text-[11px] text-ink-muted">
+                  {`共 ${modelsQuery.data.items.length} 个模型${modelsQuery.data.filtered_legacy_count ? `（已隐藏 ${modelsQuery.data.filtered_legacy_count} 个旧模型）` : ''}${modelsQuery.data.source ? ` · ${modelsQuery.data.source.toUpperCase()}` : ''}${formatSyncTime(modelsQuery.data.synced_at) ? ` · 同步于 ${formatSyncTime(modelsQuery.data.synced_at)}` : ''}`}
+                </p>
+              )}
             </div>
             <button
               type="button"
@@ -342,7 +342,7 @@ export function AntiOrchestratorModal({
             </button>
           </div>
           <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-line/50 bg-bg-soft/35 px-2.5 py-1.5 text-[11px] text-ink">
-            <span>自动隐藏旧世代与已下线模型（对齐 IDE 活跃目录）</span>
+            <span>自动隐藏旧世代与已下线模型</span>
             <input
               type="checkbox"
               aria-label="自动隐藏旧世代模型"
@@ -392,7 +392,6 @@ export function AntiOrchestratorModal({
           <div data-anti-orchestrator-section className="space-y-2.5 border-t border-line/60 pt-2.5">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <span className="text-xs font-semibold text-ink">Orchestrator 预设搭配（2 套）</span>
-              <span className="text-[11px] text-ink-muted">仅保留官方支持的角色模型 · 全局共享</span>
             </div>
             <div className="space-y-2.5">
               {presetDrafts.map((preset, idx) => {
