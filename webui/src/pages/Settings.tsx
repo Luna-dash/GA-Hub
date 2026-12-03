@@ -377,7 +377,7 @@ function SettingsInner({
             <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" tabIndex={0} hidden={activeTab !== 'remote'}>
               {activeTab === 'remote' && <NovaSettingsPanel active={!inSetup && activeTab === 'remote'} />}
             </div>
-            <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'} className="space-y-4">
+            <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'} className="space-y-3">
               {activeTab === 'updates' && <>
                 <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />
                 <DownloadProxyCard />

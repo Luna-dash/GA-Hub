@@ -47,17 +47,15 @@ export function DownloadProxyCard() {
   const configured = Boolean(proxyQuery.data?.effective_proxy)
 
   return (
-    <div className="ga-paper-card p-4 space-y-3">
+    <div className="ga-paper-card p-4 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <div className="text-sm font-semibold text-ink">下载专属代理</div>
-            {proxyQuery.data && (
-              <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium border ${configured ? 'border-line/60 bg-bg-soft text-ink' : 'border-line/50 bg-bg-soft text-ink-faint'}`}>
-                {configured ? '已启用专属代理' : '跟随系统或环境'}
-              </span>
-            )}
-          </div>
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="text-sm font-semibold text-ink">下载专属代理</div>
+          {proxyQuery.data && (
+            <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium border ${configured ? 'border-line/60 bg-bg-soft text-ink' : 'border-line/50 bg-bg-soft text-ink-faint'}`}>
+              {configured ? '已启用专属代理' : '跟随系统或环境'}
+            </span>
+          )}
         </div>
       </div>
 
@@ -76,10 +74,10 @@ export function DownloadProxyCard() {
               dirtyRef.current = true
               setProxyInput(e.target.value)
             }}
-            placeholder="http://127.0.0.1:7890"
+            placeholder="http://127.0.0.1:7890（留空则跟随系统或环境代理）"
             aria-label="下载专属代理"
             disabled={saving}
-            className="ga-input min-w-[16rem] flex-1 font-mono text-sm"
+            className="ga-input min-w-0 flex-1 font-mono text-xs"
           />
           <button
             type="submit"

@@ -160,4 +160,40 @@ describe('UpdateSettingsPanel', () => {
     await act(async () => button('立即重启并更新').click())
     expect(host.querySelector('[role="alert"]')?.classList.contains('text-status-danger')).toBe(true)
   })
+
+  it('hides idle boilerplate, commit hashes, and redundant completed task banner while keeping up-to-date notes folded', async () => {
+    vi.mocked(updateApi.status).mockResolvedValue({
+      ...idle,
+      plan: { state: 'idle', commit: 'deadbeef1234567890' },
+    })
+    await act(async () => root.render(<UpdateSettingsPanel />))
+    expect(host.textContent).not.toContain('尚未准备更新')
+    expect(host.textContent).not.toContain('deadbeef1234567890')
+
+    vi.mocked(updateApi.release).mockResolvedValue({
+      repository: 'Luna-dash/GA-Hub',
+      current_version: '1.3.11',
+      version: '1.3.11',
+      tag: 'v1.3.11',
+      available: false,
+      name: 'GA-Hub-1.3.11-windows-x64.zip',
+      size: 10,
+      notes: 'Current changelog',
+      url: '',
+    })
+    await act(async () => button('检查正式版本').click())
+    expect(host.textContent).toContain('已是最新版本')
+    expect(host.textContent).toContain('查看当前版本说明')
+
+    vi.mocked(updateApi.status).mockResolvedValue({
+      ...idle,
+      download: { phase: 'succeeded', received_bytes: 10, total_bytes: 10 },
+      plan: { id: 'p2', state: 'prepared', version: '1.4.0', commit: 'cafebabe999' },
+    })
+    await act(async () => root.render(<UpdateSettingsPanel active={false} />))
+    await act(async () => root.render(<UpdateSettingsPanel active />))
+    expect(host.textContent).toContain('候选包已就绪 · 1.4.0')
+    expect(host.textContent).not.toContain('下载完成，候选包已准备')
+    expect(host.textContent).not.toContain('cafebabe999')
+  })
 })
