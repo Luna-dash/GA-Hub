@@ -7,9 +7,9 @@ export const RAIL_TITLE_BASELINE = 60
 export const railTitlePercent = (scale: number): number => RAIL_TITLE_BASELINE * scale / 100
 export const RAIL_TITLE_SCALE_EVENT = 'gahub:rail-title-scale'
 export const RAIL_TITLE_SCALE_DEFAULT = 100
-// Percent of the captured desktop title size; allow both smaller and larger.
+// Percent of the captured desktop title size; keep range practical for the sidebar.
 export const RAIL_TITLE_SCALE_MIN = 75
-export const RAIL_TITLE_SCALE_MAX = 200
+export const RAIL_TITLE_SCALE_MAX = 135
 export const RAIL_TITLE_SCALE_STEP = 5
 
 export function clampRailTitleScale(value: number): number {

@@ -8,7 +8,7 @@ export const chatFontPercent = (scale: number): number => CHAT_FONT_BASELINE * s
 export const CHAT_FONT_SCALE_EVENT = 'gahub:chat-font-scale'
 export const CHAT_FONT_SCALE_DEFAULT = 100
 export const CHAT_FONT_SCALE_MIN = 75
-export const CHAT_FONT_SCALE_MAX = 200
+export const CHAT_FONT_SCALE_MAX = 135
 export const CHAT_FONT_SCALE_STEP = 5
 
 export function clampChatFontScale(value: number): number {

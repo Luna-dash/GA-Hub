@@ -278,6 +278,18 @@ describe('Settings functional tabs', () => {
     expect(document.documentElement.dataset.paperTexture).toBe('fiber')
     expect(localStorage.getItem('gahub.uiTheme.v1')).toBe('crisp-green-soft')
     expect(localStorage.getItem('gahub.uiPaperTexture.v1')).toBe('fiber')
+
+    // Compact cards move long prose into tooltips and keep font scale sliders within 75%–135%.
+    expect(brownBtn.querySelector('p')).toBeNull()
+    expect(brownBtn.getAttribute('title')).toBeTruthy()
+    expect(cottonBtn.querySelector('p')).toBeNull()
+    expect(cottonBtn.getAttribute('title')).toBeTruthy()
+    const chatRange = p.querySelector<HTMLInputElement>('input[aria-label="会话字体缩放"]')!
+    const railRange = p.querySelector<HTMLInputElement>('input[aria-label="会话管理栏标题字号缩放"]')!
+    expect(chatRange.min).toBe('75')
+    expect(chatRange.max).toBe('135')
+    expect(railRange.min).toBe('75')
+    expect(railRange.max).toBe('135')
   })
 
   it('requires danger confirmation before removing an installed font pack', async () => {

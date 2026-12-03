@@ -359,7 +359,7 @@ function SettingsInner({
             {!inSetup && activeTab === 'general' && <AgyAcpPanel />}
           </div>
           {!inSetup && <>
-            <div id="settings-panel-display" role="tabpanel" aria-labelledby="settings-tab-display" tabIndex={0} hidden={activeTab !== 'display'} className="space-y-4">
+            <div id="settings-panel-display" role="tabpanel" aria-labelledby="settings-tab-display" tabIndex={0} hidden={activeTab !== 'display'} className="space-y-3">
               {activeTab === 'display' && <>
                 <ThemeAppearancePanel />
                 <ChatAppearancePanel />
@@ -943,74 +943,85 @@ function ChatAppearancePanel() {
   const updateScale = (value: number) => setScale(setChatFontScale(value))
   const updateTitleScale = (value: number) => setTitleScale(setRailTitleScale(value))
 
+  const items = [
+    {
+      label: '会话字体',
+      ariaLabel: '会话字体缩放',
+      value: scale,
+      min: CHAT_FONT_SCALE_MIN,
+      max: CHAT_FONT_SCALE_MAX,
+      step: CHAT_FONT_SCALE_STEP,
+      def: CHAT_FONT_SCALE_DEFAULT,
+      percent: chatFontPercent(scale),
+      preview: '预览：GA 会话输出示例',
+      previewClass: 'text-ink',
+      onChange: updateScale,
+    },
+    {
+      label: '栏目标题',
+      ariaLabel: '会话管理栏标题字号缩放',
+      value: titleScale,
+      min: RAIL_TITLE_SCALE_MIN,
+      max: RAIL_TITLE_SCALE_MAX,
+      step: RAIL_TITLE_SCALE_STEP,
+      def: RAIL_TITLE_SCALE_DEFAULT,
+      percent: railTitlePercent(titleScale),
+      preview: '预览：会话管理栏条目标题',
+      previewClass: 'font-medium text-ink',
+      onChange: updateTitleScale,
+    },
+  ] as const
+
   return (
-    <div className="ga-paper-card p-5 space-y-4">
+    <div className="ga-paper-card p-4 space-y-2.5">
       <div className="flex items-baseline justify-between gap-2">
         <div className="text-sm font-semibold text-ink">会话显示</div>
-        <span className="text-[11px] text-ink-faint">按本机桌面基准百分比调整</span>
+        <span className="text-[11px] font-mono tabular-nums text-ink-faint">
+          {CHAT_FONT_SCALE_MIN}%–{CHAT_FONT_SCALE_MAX}%
+        </span>
       </div>
-      <div className="space-y-4">
-        <div className="rounded-xl border border-line/70 bg-bg-soft/55 p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-            <span className="text-sm font-medium text-ink">会话字体</span>
-            <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-md sm:flex-1">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        {items.map((item) => (
+          <div key={item.label} className="rounded-lg border border-line/65 bg-bg-soft/45 px-3 py-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-ink">{item.label}</span>
+              <div className="flex items-center gap-1.5">
+                <output className="w-10 text-right text-xs font-mono font-medium tabular-nums text-accent">
+                  {Math.round(item.value)}%
+                </output>
+                <button
+                  type="button"
+                  onClick={() => item.onChange(item.def)}
+                  disabled={item.value === item.def}
+                  className="ga-btn-sm px-2 py-0.5 text-[11px] shrink-0"
+                  title={`恢复默认 (${item.def}%)`}
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <span>默认</span>
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-mono tabular-nums text-ink-faint">{item.min}%</span>
               <input
                 type="range"
-                min={CHAT_FONT_SCALE_MIN}
-                max={CHAT_FONT_SCALE_MAX}
-                step={CHAT_FONT_SCALE_STEP}
-                value={scale}
-                onChange={(e) => updateScale(Number(e.target.value))}
-                aria-label="会话字体缩放"
+                min={item.min}
+                max={item.max}
+                step={item.step}
+                value={item.value}
+                onChange={(e) => item.onChange(Number(e.target.value))}
+                aria-label={item.ariaLabel}
                 className="w-0 min-w-0 flex-1 accent-accent"
               />
-              <output className="w-12 shrink-0 text-right text-sm font-mono font-medium tabular-nums text-accent">{Math.round(scale)}%</output>
+              <span className="text-[10px] font-mono tabular-nums text-ink-faint">{item.max}%</span>
             </div>
-            <button
-              type="button"
-              onClick={() => updateScale(CHAT_FONT_SCALE_DEFAULT)}
-              disabled={scale === CHAT_FONT_SCALE_DEFAULT}
-              className="ga-btn-sm shrink-0"
-            >
-              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-              <span>恢复默认</span>
-            </button>
-          </div>
-          <div className="rounded-lg border border-line/65 bg-bg-card px-3 py-2 text-ink truncate" style={{ fontSize: `${chatFontPercent(scale)}%` }}>
-            预览：GA 会话输出示例
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-line/70 bg-bg-soft/55 p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-            <span className="text-sm font-medium text-ink">栏目标题</span>
-            <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-md sm:flex-1">
-              <input
-                type="range"
-                min={RAIL_TITLE_SCALE_MIN}
-                max={RAIL_TITLE_SCALE_MAX}
-                step={RAIL_TITLE_SCALE_STEP}
-                value={titleScale}
-                onChange={(e) => updateTitleScale(Number(e.target.value))}
-                aria-label="会话管理栏标题字号缩放"
-                className="w-0 min-w-0 flex-1 accent-accent"
-              />
-              <output className="w-12 shrink-0 text-right text-sm font-mono font-medium tabular-nums text-accent">{Math.round(titleScale)}%</output>
+            <div className="flex h-9 items-center overflow-hidden rounded-md border border-line/60 bg-bg-card px-2.5">
+              <span className={`truncate ${item.previewClass}`} style={{ fontSize: `${item.percent}%` }}>
+                {item.preview}
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={() => updateTitleScale(RAIL_TITLE_SCALE_DEFAULT)}
-              disabled={titleScale === RAIL_TITLE_SCALE_DEFAULT}
-              className="ga-btn-sm shrink-0"
-            >
-              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-              <span>恢复默认</span>
-            </button>
           </div>
-          <div className="rounded-lg border border-line/65 bg-bg-card px-3 py-2 font-medium text-ink truncate" style={{ fontSize: `${railTitlePercent(titleScale)}%` }}>
-            预览：会话管理栏条目标题
-          </div>
-        </div>
+        ))}
       </div>
     </div>
   )

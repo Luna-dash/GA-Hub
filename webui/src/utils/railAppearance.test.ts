@@ -17,7 +17,8 @@ describe('railAppearance', () => {
     expect(clampRailTitleScale(52)).toBe(75)
     expect(clampRailTitleScale(72)).toBe(75)
     expect(clampRailTitleScale(103)).toBe(105)
-    expect(clampRailTitleScale(253)).toBe(200)
+    expect(clampRailTitleScale(140)).toBe(135)
+    expect(clampRailTitleScale(253)).toBe(135)
     expect(clampRailTitleScale(Number.NaN)).toBe(RAIL_TITLE_SCALE_DEFAULT)
   })
 

@@ -30,23 +30,23 @@ describe('desktop font baseline', () => {
 
   it('preserves non-default legacy preferences exactly, without slider rounding', () => {
     localStorage.setItem(storageKeys.chatFontScale, '100')
-    localStorage.setItem(storageKeys.railTitleScale, '100')
+    localStorage.setItem(storageKeys.railTitleScale, '70')
     expect(chatFontPercent(getChatFontScale())).toBeCloseTo(100)
-    expect(railTitlePercent(getRailTitleScale())).toBeCloseTo(100)
+    expect(railTitlePercent(getRailTitleScale())).toBeCloseTo(70)
   })
 
-  it('preserves the full legacy range after rebasing', () => {
+  it('clamps oversized legacy preferences into the practical desktop scale cap', () => {
     localStorage.setItem(storageKeys.chatFontScale, '150')
     localStorage.setItem(storageKeys.railTitleScale, '120')
-    expect(chatFontPercent(getChatFontScale())).toBeCloseTo(150)
-    expect(railTitlePercent(getRailTitleScale())).toBe(120)
+    expect(getChatFontScale()).toBe(135)
+    expect(getRailTitleScale()).toBe(135)
   })
 
   it('supports smaller/larger sizes and restores the captured default', () => {
     expect(chatFontPercent(setChatFontScale(75))).toBe(67.5)
-    expect(chatFontPercent(setChatFontScale(150))).toBe(135)
+    expect(chatFontPercent(setChatFontScale(135))).toBeCloseTo(121.5)
     expect(railTitlePercent(setRailTitleScale(75))).toBe(45)
-    expect(railTitlePercent(setRailTitleScale(200))).toBe(120)
+    expect(railTitlePercent(setRailTitleScale(135))).toBe(81)
     setChatFontScale(100)
     setRailTitleScale(100)
     expect(chatFontPercent(getChatFontScale())).toBe(90)
