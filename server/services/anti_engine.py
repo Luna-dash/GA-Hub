@@ -37,6 +37,43 @@ TERMINAL = frozenset({"success", "rejected", "timeout", "rate_limited", "cli_err
 DEFAULT_MODEL = "gemini-4-hydrogen-high"
 DEFAULT_EFFORT = "high"
 EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# Empirically measured across 62 local Agy CHECKPOINT -> next PLANNER_RESPONSE steps
+# (median base system+tools prompt overhead ~12.5k, median compact summary output ~5.5k).
+_POST_COMPACT_BASE_OVERHEAD_TOKENS = 12_500
+_POST_COMPACT_FALLBACK_SUMMARY_TOKENS = 5_500
+
+
+def _resolve_post_compact_context(
+    *,
+    prev_used: int,
+    prev_size: int,
+    latest_context: tuple[int, int] | None,
+    fallback_context: tuple[int, int] | None,
+    usage: dict[str, Any],
+    answer: str | None,
+) -> tuple[int, int]:
+    """Return shrunk `(context_used, context_size)` after a successful `/compact` run."""
+    baseline_before = prev_used if prev_used > 0 else int(usage.get("input_tokens") or 0)
+    if latest_context is not None and (
+        baseline_before <= 0 or latest_context[0] < max(1, int(baseline_before * 0.6))
+    ):
+        return latest_context
+
+    summary_tokens = int(usage.get("output_tokens") or 0)
+    if summary_tokens <= 0 and isinstance(answer, str) and answer.strip():
+        summary_tokens = max(1_000, len(answer.strip()) // 3)
+    if summary_tokens <= 0:
+        summary_tokens = _POST_COMPACT_FALLBACK_SUMMARY_TOKENS
+    est_used = summary_tokens + _POST_COMPACT_BASE_OVERHEAD_TOKENS
+    if prev_used > 0 and est_used >= prev_used:
+        est_used = max(1_000, min(prev_used - 1, summary_tokens)) if prev_used > 1_000 else prev_used
+    est_size = (
+        (latest_context[1] if latest_context and latest_context[1] > 0 else 0)
+        or prev_size
+        or (fallback_context[1] if fallback_context and fallback_context[1] > 0 else 0)
+        or 1_000_000
+    )
+    return (est_used, est_size)
 
 
 def project(name: str) -> tuple[Path, Path]:
@@ -2038,12 +2075,6 @@ class AntiSessions:
                         )
                 # Always persist live checklist & context metadata (even if force-cancelled before
                 # _run_background returned) so restarts never revert progress.
-                self._persist_session_live_meta(
-                    db,
-                    sid,
-                    checklist=live_checklist_to_persist,
-                    context=live_context_to_persist,
-                )
                 finished_operation = ""
                 finished_prompt = ""
                 finished_model: str | None = None
@@ -2064,6 +2095,45 @@ class AntiSessions:
                         finished_mode = op_row["mode"]
                         finished_permission_mode = op_row["permission_mode"]
                     is_auto_compact_run = finished_operation.startswith("auto_compact_")
+                    is_compact_run = (
+                        status == "success"
+                        and (
+                            finished_operation.startswith(("compact_", "auto_compact_"))
+                            or finished_prompt.strip().lower().startswith("/compact")
+                        )
+                    )
+                    if is_compact_run:
+                        sess_ctx_row = db.execute(
+                            "SELECT context_used, context_size FROM sessions WHERE id=?",
+                            (sid,),
+                        ).fetchone()
+                        prev_used = (
+                            int(sess_ctx_row["context_used"] or 0)
+                            if sess_ctx_row is not None and sess_ctx_row["context_used"] is not None
+                            else 0
+                        )
+                        prev_size = (
+                            int(sess_ctx_row["context_size"] or 0)
+                            if sess_ctx_row is not None and sess_ctx_row["context_size"] is not None
+                            else 0
+                        )
+                        live_context_to_persist = _resolve_post_compact_context(
+                            prev_used=prev_used,
+                            prev_size=prev_size,
+                            latest_context=latest_context,
+                            fallback_context=live_context_to_persist,
+                            usage=usage,
+                            answer=answer,
+                        )
+                        with self._local_lock:
+                            self._session_contexts[(self._db_key, sid)] = live_context_to_persist
+                self._persist_session_live_meta(
+                    db,
+                    sid,
+                    checklist=live_checklist_to_persist,
+                    context=live_context_to_persist,
+                )
+                if updated:
                     had_queued_at_finish = db.execute(
                         "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
                         (sid,),
@@ -2167,6 +2237,14 @@ class AntiSessions:
                 "pending_approval_count": len(final_pending_approvals),
                 "pending_approvals": final_pending_approvals,
                 "artifacts": final_artifacts,
+                **(
+                    {
+                        "context_used": live_context_to_persist[0],
+                        "context_size": live_context_to_persist[1],
+                    }
+                    if live_context_to_persist is not None
+                    else {}
+                ),
             })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
