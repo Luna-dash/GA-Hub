@@ -13,6 +13,12 @@ type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
 export type AntiTaskChecklistState = { steps: AntiTaskStep[]; focus: string | null }
 export type AntiContextWindowState = { used: number; size: number }
+export interface AntiTaskProgressMeta {
+  stepCount: number
+  loaded: boolean
+  isError: boolean
+  liveProgressCount: number
+}
 export type AntiEvent =
   | (Omit<components['schemas']['AntiMessageDelta'], 'step'> & { step?: Step | null })
   | (Omit<components['schemas']['AntiStepUpdate'], 'step'> & { step: Step })
@@ -420,12 +426,26 @@ function sameChecklist(a: AntiTaskChecklistState | null, b: AntiTaskChecklistSta
   return true
 }
 
-export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
+function sameProcessMeta(a: AntiTaskProgressMeta | null, b: AntiTaskProgressMeta): boolean {
+  if (!a) return false
+  return (
+    a.stepCount === b.stepCount
+    && a.loaded === b.loaded
+    && a.isError === b.isError
+    && a.liveProgressCount === b.liveProgressCount
+  )
+}
+
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
   streamUrl?: string
   fallbackChecklist?: AntiTaskChecklistState | null
+  processOpen?: boolean
+  onProcessOpenChange?: (open: boolean) => void
+  hideProcessSummary?: boolean
+  onProcessMetaChange?: (meta: AntiTaskProgressMeta) => void
   onEventsChanged: () => void
   onApprovalRequested?: () => void
   onStreamEnded?: () => void
@@ -445,9 +465,18 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     liveWait: AntiLiveWaitState | null,
     awaitingFirstActivity: boolean,
     hasVisibleSteps: boolean,
+    hasVisibleChecklist: boolean,
   ) => ReactNode
 }) {
-  const [open, setOpen] = useState(false)
+  const [internalOpen, setInternalOpen] = useState(false)
+  const isControlledOpen = processOpen !== undefined
+  const open = isControlledOpen ? processOpen : internalOpen
+  const onProcessOpenChangeRef = useRef(onProcessOpenChange)
+  onProcessOpenChangeRef.current = onProcessOpenChange
+  const setOpen = useCallback((next: boolean) => {
+    if (!isControlledOpen) setInternalOpen(next)
+    onProcessOpenChangeRef.current?.(next)
+  }, [isControlledOpen])
   const [collapseVersion, setCollapseVersion] = useState(0)
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const latestRef = useRef<HTMLDivElement>(null)
@@ -455,7 +484,12 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     if (detailsRef.current) detailsRef.current.open = false
     setOpen(false)
     setCollapseVersion(value => value + 1)
-  }, [])
+  }, [setOpen])
+  useEffect(() => {
+    if (!hideProcessSummary && detailsRef.current && detailsRef.current.open !== open) {
+      detailsRef.current.open = open
+    }
+  }, [hideProcessSummary, open])
   const conversationManaged = useConversationCollapse(open, collapseProcess)
   useLayoutEffect(() => {
     if (collapseVersion && !conversationManaged) {
@@ -472,6 +506,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const lastEmittedChecklistRef = useRef<AntiTaskChecklistState | null>(null)
   const lastEmittedContextRef = useRef<AntiContextWindowState | null>(null)
   const lastEmittedWaitRef = useRef<AntiLiveWaitState | null>(null)
+  const lastEmittedMetaRef = useRef<AntiTaskProgressMeta | null>(null)
   useEffect(() => {
     setExpandedCodeSteps({})
     setExpandedDiffSteps({})
@@ -481,6 +516,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       lastEmittedChecklistRef.current = null
       lastEmittedContextRef.current = null
       lastEmittedWaitRef.current = null
+      lastEmittedMetaRef.current = null
       setStreamEvents([])
       setStreamConnected(false)
     }
@@ -497,12 +533,14 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const onWaitStateChangeRef = useRef(onWaitStateChange)
   const onChecklistChangeRef = useRef(onChecklistChange)
   const onContextChangeRef = useRef(onContextChange)
+  const onProcessMetaChangeRef = useRef(onProcessMetaChange)
   onEventsChangedRef.current = onEventsChanged
   onApprovalRequestedRef.current = onApprovalRequested
   onStreamEndedRef.current = onStreamEnded
   onWaitStateChangeRef.current = onWaitStateChange
   onChecklistChangeRef.current = onChecklistChange
   onContextChangeRef.current = onContextChange
+  onProcessMetaChangeRef.current = onProcessMetaChange
 
   useEffect(() => {
     setStreamConnected(false)
@@ -718,142 +756,186 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const hasVisibleSteps = visibleSteps.length > 0
   const latest = visibleSteps.at(-1)
   const effectiveChecklist = checklist ?? ((!isPending && data !== undefined) ? null : (fallbackChecklist ?? null))
+  const hasVisibleChecklist = Boolean(effectiveChecklist && effectiveChecklist.steps.length > 0)
+  const stepsLoaded = Boolean(!isPending && (data !== undefined || lastEventsRef.current !== undefined))
+
+  useEffect(() => {
+    const nextMeta: AntiTaskProgressMeta = {
+      stepCount: visibleSteps.length,
+      loaded: stepsLoaded,
+      isError,
+      liveProgressCount: progressMessages.length,
+    }
+    if (!sameProcessMeta(lastEmittedMetaRef.current, nextMeta)) {
+      lastEmittedMetaRef.current = nextMeta
+      onProcessMetaChangeRef.current?.(nextMeta)
+    }
+  }, [visibleSteps.length, stepsLoaded, isError, progressMessages.length])
+
+  const stepsBody = open ? (
+    <>
+      {isError && <p role="alert">执行记录加载失败。<button type="button" className="ga-btn-link ml-2" onClick={() => void refetch()}>重试</button></p>}
+      {visibleSteps.length > 0 ? <ol className="space-y-2" aria-label="任务步骤">
+        {visibleSteps.map(step => {
+          const label = stepLabel(step)
+          const isNotice = step.tool === 'runtime_notice'
+          const isSteer = step.kind === 'user_steer'
+          const isLiveOutput = step.state === 'ACTIVE' && Boolean(step.output)
+          const hasCodeBlock = Boolean(step.command || step.output)
+          const codeOpen = Boolean(expandedCodeSteps[step.index])
+          const hasDiffPreview = Boolean(step.diff || step.diff_omitted)
+          const diffOpen = Boolean(expandedDiffSteps[step.index])
+          const showDetail = Boolean(
+            step.detail
+            && !(step.image_path && step.detail === step.image_path)
+            && (isNotice || (!step.command && !isRedundantDetail(label, step.detail))),
+          )
+          const descriptionParagraphs = step.description ? splitDescriptionParagraphs(step.description) : []
+          return <li
+            key={step.index}
+            data-step-kind={step.kind}
+            className={clsx(
+              'pl-2.5 [overflow-wrap:anywhere]',
+              isSteer ? 'rounded-r-lg border-l-2 border-accent bg-accent-soft/25 py-1 pr-2' : 'border-l-2 border-accent/25',
+            )}
+          >
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              {hasCodeBlock && (
+                <button
+                  type="button"
+                  data-step-code-toggle
+                  aria-expanded={codeOpen}
+                  aria-label={codeOpen ? `收起${label}代码框` : `展开${label}代码框`}
+                  title={codeOpen ? '收起代码框' : '展开代码框'}
+                  onClick={() => toggleStepCode(step.index)}
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-soft hover:text-ink"
+                >
+                  <ChevronRight
+                    size={12}
+                    className={clsx('transition-transform duration-150', codeOpen && 'rotate-90')}
+                    aria-hidden="true"
+                  />
+                </button>
+              )}
+              <span className="font-medium text-ink" title={step.command || step.detail || step.tool || undefined}>{label}</span>
+              {step.state && <span>{stepStatus(step.state)}</span>}
+              {isLiveOutput && (
+                <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                  实时输出
+                </span>
+              )}
+              {hasDiffPreview && (
+                <button
+                  type="button"
+                  data-step-diff-toggle
+                  aria-expanded={diffOpen}
+                  onClick={() => toggleStepDiff(step.index)}
+                  className="rounded border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium text-ink-muted transition-colors hover:border-accent/45 hover:text-ink"
+                >
+                  {diffOpen ? '收起 Diff' : '查看 Diff'}
+                </button>
+              )}
+              {typeof step.exit_code === 'number' && <span className={step.exit_code === 0 ? 'text-status-success' : 'text-status-danger'}>exit {step.exit_code}</span>}
+              {typeof step.duration_seconds === 'number' && <span>{step.duration_seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} 秒</span>}
+            </div>
+            {codeOpen && step.command && (
+              <div data-step-command className="mt-1 rounded bg-bg-soft px-2 py-1 font-mono text-[11px] text-ink">
+                {step.cwd && (
+                  <div data-step-cwd className="mb-0.5 truncate text-[10px] text-ink-faint" title={step.cwd}>
+                    cwd: {step.cwd}
+                  </div>
+                )}
+                <div>{step.command}</div>
+              </div>
+            )}
+            {showDetail && !isSteer && (
+              <div
+                data-step-detail
+                className={clsx('mt-0.5 text-[11px]', isNotice ? 'text-status-warning' : 'text-ink-muted')}
+              >
+                {step.detail}
+              </div>
+            )}
+            {step.image_path && (
+              <div
+                data-step-image-path
+                className="mt-0.5 font-mono text-[11px] text-ink-muted"
+              >
+                图片路径：<PathLink path={step.image_path} display={step.image_path} />
+              </div>
+            )}
+            {descriptionParagraphs.length > 0 && (
+              <div
+                data-step-description
+                className={clsx(
+                  'mt-1 text-ink',
+                  step.kind === 'thought' ? 'space-y-1 leading-snug' : 'space-y-1 leading-relaxed',
+                )}
+              >
+                {descriptionParagraphs.map((paragraph, idx) => (
+                  <p key={idx} className="whitespace-pre-wrap">{paragraph}</p>
+                ))}
+              </div>
+            )}
+            {diffOpen && step.diff && (
+              <div data-step-diff className="mt-1">
+                <AntiDiffView diff={step.diff} maxHeightClass="max-h-56" />
+              </div>
+            )}
+            {diffOpen && !step.diff && step.diff_omitted && (
+              <p data-step-diff-omitted className="mt-1 text-[11px] italic text-ink-faint">
+                修改内容过大或被截断，已省略 Diff 预览。
+              </p>
+            )}
+            {codeOpen && step.output && (
+              <TerminalOutputPre output={step.output} active={isLiveOutput} />
+            )}
+          </li>
+        })}
+      </ol> : !isError && <p>{isPending ? '正在加载执行记录…' : active ? '等待步骤事件…' : '此轮没有执行记录。'}</p>}
+    </>
+  ) : null
 
   return <>
     {renderBeforeProcess?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
-    <details ref={detailsRef} className="group mb-2.5 text-xs text-ink-muted" onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
-        <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
-        <span className="shrink-0 whitespace-nowrap">{open ? '收起任务过程' : '查看任务过程'}</span>
-        {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : foregroundLiveWait ? foregroundLiveWait.title : '等待步骤事件…'}</span>}
-        {visibleSteps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {visibleSteps.length} 步</span>}
-        {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', visibleSteps.length === 0 && 'ml-auto')} />}
-      </summary>
-      {open && <div className="mt-1.5 space-y-2 px-1 py-1">
-        {isError && <p role="alert">过程记录加载失败。<button type="button" className="ga-btn-link ml-2" onClick={() => void refetch()}>重试</button></p>}
-        {visibleSteps.length > 0 ? <ol className="space-y-2" aria-label="任务步骤">
-          {visibleSteps.map(step => {
-            const label = stepLabel(step)
-            const isNotice = step.tool === 'runtime_notice'
-            const isSteer = step.kind === 'user_steer'
-            const isLiveOutput = step.state === 'ACTIVE' && Boolean(step.output)
-            const hasCodeBlock = Boolean(step.command || step.output)
-            const codeOpen = Boolean(expandedCodeSteps[step.index])
-            const hasDiffPreview = Boolean(step.diff || step.diff_omitted)
-            const diffOpen = Boolean(expandedDiffSteps[step.index])
-            const showDetail = Boolean(
-              step.detail
-              && !(step.image_path && step.detail === step.image_path)
-              && (isNotice || (!step.command && !isRedundantDetail(label, step.detail))),
-            )
-            const descriptionParagraphs = step.description ? splitDescriptionParagraphs(step.description) : []
-            return <li
-              key={step.index}
-              data-step-kind={step.kind}
-              className={clsx(
-                'pl-2.5 [overflow-wrap:anywhere]',
-                isSteer ? 'rounded-r-lg border-l-2 border-accent bg-accent-soft/25 py-1 pr-2' : 'border-l-2 border-accent/25',
-              )}
+    {hideProcessSummary ? (
+      open && (
+        <section
+          data-anti-process-panel
+          aria-label="执行记录"
+          className="mb-2.5 rounded-lg border border-line/65 bg-bg-soft/55 px-3 py-2 text-xs text-ink-muted shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]"
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
+            <span className="inline-flex items-center gap-1.5">
+              <span>执行记录</span>
+              {visibleSteps.length > 0 && <span className="tabular-nums">· 共 {visibleSteps.length} 步</span>}
+            </span>
+            <button
+              type="button"
+              onClick={collapseProcess}
+              className="ga-btn-link text-[11px] text-ink-faint hover:text-ink"
             >
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                {hasCodeBlock && (
-                  <button
-                    type="button"
-                    data-step-code-toggle
-                    aria-expanded={codeOpen}
-                    aria-label={codeOpen ? `收起${label}代码框` : `展开${label}代码框`}
-                    title={codeOpen ? '收起代码框' : '展开代码框'}
-                    onClick={() => toggleStepCode(step.index)}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-soft hover:text-ink"
-                  >
-                    <ChevronRight
-                      size={12}
-                      className={clsx('transition-transform duration-150', codeOpen && 'rotate-90')}
-                      aria-hidden="true"
-                    />
-                  </button>
-                )}
-                <span className="font-medium text-ink" title={step.command || step.detail || step.tool || undefined}>{label}</span>
-                {step.state && <span>{stepStatus(step.state)}</span>}
-                {isLiveOutput && (
-                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                    实时输出
-                  </span>
-                )}
-                {hasDiffPreview && (
-                  <button
-                    type="button"
-                    data-step-diff-toggle
-                    aria-expanded={diffOpen}
-                    onClick={() => toggleStepDiff(step.index)}
-                    className="rounded border border-line/70 bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium text-ink-muted transition-colors hover:border-accent/45 hover:text-ink"
-                  >
-                    {diffOpen ? '收起 Diff' : '查看 Diff'}
-                  </button>
-                )}
-                {typeof step.exit_code === 'number' && <span className={step.exit_code === 0 ? 'text-status-success' : 'text-status-danger'}>exit {step.exit_code}</span>}
-                {typeof step.duration_seconds === 'number' && <span>{step.duration_seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} 秒</span>}
-              </div>
-              {codeOpen && step.command && (
-                <div data-step-command className="mt-1 rounded bg-bg-soft px-2 py-1 font-mono text-[11px] text-ink">
-                  {step.cwd && (
-                    <div data-step-cwd className="mb-0.5 truncate text-[10px] text-ink-faint" title={step.cwd}>
-                      cwd: {step.cwd}
-                    </div>
-                  )}
-                  <div>{step.command}</div>
-                </div>
-              )}
-              {showDetail && !isSteer && (
-                <div
-                  data-step-detail
-                  className={clsx('mt-0.5 text-[11px]', isNotice ? 'text-status-warning' : 'text-ink-muted')}
-                >
-                  {step.detail}
-                </div>
-              )}
-              {step.image_path && (
-                <div
-                  data-step-image-path
-                  className="mt-0.5 font-mono text-[11px] text-ink-muted"
-                >
-                  图片路径：<PathLink path={step.image_path} display={step.image_path} />
-                </div>
-              )}
-              {descriptionParagraphs.length > 0 && (
-                <div
-                  data-step-description
-                  className={clsx(
-                    'mt-1 text-ink',
-                    step.kind === 'thought' ? 'space-y-1 leading-snug' : 'space-y-1 leading-relaxed',
-                  )}
-                >
-                  {descriptionParagraphs.map((paragraph, idx) => (
-                    <p key={idx} className="whitespace-pre-wrap">{paragraph}</p>
-                  ))}
-                </div>
-              )}
-              {diffOpen && step.diff && (
-                <div data-step-diff className="mt-1">
-                  <AntiDiffView diff={step.diff} maxHeightClass="max-h-56" />
-                </div>
-              )}
-              {diffOpen && !step.diff && step.diff_omitted && (
-                <p data-step-diff-omitted className="mt-1 text-[11px] italic text-ink-faint">
-                  修改内容过大或被截断，已省略 Diff 预览。
-                </p>
-              )}
-              {codeOpen && step.output && (
-                <TerminalOutputPre output={step.output} active={isLiveOutput} />
-              )}
-            </li>
-          })}
-        </ol> : !isError && <p>{isPending ? '正在加载过程…' : active ? '等待步骤事件…' : '此轮没有步骤记录。'}</p>}
-      </div>}
-    </details>
+              收起
+            </button>
+          </div>
+          <div className="space-y-2">{stepsBody}</div>
+        </section>
+      )
+    ) : (
+      <details ref={detailsRef} className="group mb-2.5 text-xs text-ink-muted" onToggle={event => setOpen(event.currentTarget.open)}>
+        <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
+          <span className="shrink-0 whitespace-nowrap">{open ? '收起执行记录' : '查看执行记录'}</span>
+          {active && <span className="min-w-0 truncate font-normal text-ink-faint">· {latest ? stepLabel(latest) : foregroundLiveWait ? foregroundLiveWait.title : '等待步骤事件…'}</span>}
+          {visibleSteps.length > 0 && <span className="ml-auto shrink-0 whitespace-nowrap tabular-nums text-ink-faint">共 {visibleSteps.length} 步</span>}
+          {active && <span aria-label="正在输出" className={clsx('h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent', visibleSteps.length === 0 && 'ml-auto')} />}
+        </summary>
+        {open && <div className="mt-1.5 space-y-2 px-1 py-1">{stepsBody}</div>}
+      </details>
+    )}
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {effectiveChecklist && effectiveChecklist.steps.length > 0 && (
+    {hasVisibleChecklist && effectiveChecklist && (
       <div className="mb-2.5">
         <AntiTaskChecklistDock
           steps={effectiveChecklist.steps}
@@ -864,6 +946,6 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         />
       </div>
     )}
-    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
+    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, hasVisibleChecklist)}
   </>
 })

@@ -460,7 +460,7 @@ describe('AntiTaskProgress SSE stability', () => {
       expect(host.querySelector('summary')?.textContent).toContain('Reading a very long file path')
     })
     const toggleSpan = [...host.querySelectorAll('summary > span')].find(el =>
-      el.textContent === '查看任务过程' || el.textContent === '收起任务过程',
+      el.textContent === '查看执行记录' || el.textContent === '收起执行记录',
     )
     expect(toggleSpan?.className).toContain('shrink-0')
     expect(toggleSpan?.className).toContain('whitespace-nowrap')

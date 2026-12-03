@@ -1596,42 +1596,42 @@ it('reveals a single conversation collapse control when process details expand a
       scrollTop: { configurable: true, writable: true, value: 100 },
     })
 
-    const detailsList = [...host.querySelectorAll<HTMLDetailsElement>('[data-anti-turn] details')]
-    expect(detailsList).toHaveLength(2)
+    expect(host.querySelector('[data-anti-turn] details')).toBeNull()
+    const processToggles = [...host.querySelectorAll<HTMLButtonElement>('[data-anti-turn] [data-anti-process-toggle]')]
+    expect(processToggles).toHaveLength(2)
+    expect(processToggles[0].textContent).toContain('执行记录')
 
     await act(async () => {
-      detailsList[0].open = true
-      detailsList[0].dispatchEvent(new Event('toggle'))
-      detailsList[1].open = true
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
+      processToggles[1].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(2)
     expect(host.querySelectorAll('[data-conversation-collapse]')).toHaveLength(1)
     expect(host.querySelectorAll('[data-collapse-to-latest]')).toHaveLength(1)
 
     await act(async () => {
-      detailsList[0].open = false
-      detailsList[0].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(1)
     expect(host.querySelectorAll('[data-collapse-to-latest]')).toHaveLength(1)
 
     await act(async () => {
-      detailsList[1].open = false
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[1].click()
     })
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(0)
     expect(host.querySelector('[data-collapse-to-latest]')).toBeNull()
 
     await act(async () => {
-      detailsList[0].open = true
-      detailsList[0].dispatchEvent(new Event('toggle'))
-      detailsList[1].open = true
-      detailsList[1].dispatchEvent(new Event('toggle'))
+      processToggles[0].click()
+      processToggles[1].click()
     })
     const collapseBtn = host.querySelector<HTMLButtonElement>('[data-collapse-to-latest]')!
     expect(collapseBtn).not.toBeNull()
 
     await act(async () => { collapseBtn.click() })
-    expect(detailsList[0].open).toBe(false)
-    expect(detailsList[1].open).toBe(false)
+    expect(processToggles[0].getAttribute('aria-expanded')).toBe('false')
+    expect(processToggles[1].getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelectorAll('[data-anti-process-panel]')).toHaveLength(0)
     expect(host.querySelector('[data-collapse-to-latest]')).toBeNull()
     expect(scroller.scrollTop).toBe(2000)
   } finally {
@@ -1700,6 +1700,20 @@ it('renders framed unnumbered progress outputs separately from the final conclus
     })
 
     const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    // Completed turns collapse both 执行记录 and 过程输出 into Agy Agent header pills and omit the conclusion divider while collapsed.
+    expect(turn0.querySelector('details')).toBeNull()
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn0.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    const turn0Header = turn0.querySelector('[data-chat-box-chrome]')!
+    const turn0ProcessPill = turn0Header.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    const turn0ProgressPill = turn0Header.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    expect(turn0ProcessPill.textContent).toContain('执行记录')
+    expect(turn0ProgressPill.textContent).toContain('过程输出')
+    expect(turn0ProgressPill.textContent).toContain('2')
+
+    await act(async () => { turn0ProgressPill.click() })
+    await flush()
+
     const progressBox = turn0.querySelector('section[data-anti-progress-outputs]')!
     expect(progressBox).not.toBeNull()
     expect(progressBox.querySelector('ol')).toBeNull()
@@ -1709,7 +1723,7 @@ it('renders framed unnumbered progress outputs separately from the final conclus
     expect(progressItems).toEqual(['阶段一：检查结构', '阶段二：跑完测试'])
 
     const finalBox = turn0.querySelector('[data-anti-final-answer]')!
-    expect(finalBox.textContent).toContain('最终结论')
+    expect(finalBox.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
     expect(finalBox.textContent).toContain('最终已完成修改')
     expect(finalBox.textContent).not.toContain('阶段一：检查结构')
 
@@ -1720,8 +1734,15 @@ it('renders framed unnumbered progress outputs separately from the final conclus
 
     const turn1 = host.querySelector('[data-anti-turn="1"]')!
     expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-anti-progress-toggle]')).toBeNull()
     const turn1Final = turn1.querySelector('[data-anti-final-answer]')!
     expect(turn1Final.textContent).toContain('单段直接回复')
+    expect(turn1Final.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    // Expanding 执行记录 reveals the process panel and restores the final conclusion divider.
+    const turn1ProcessPill = turn1.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    await act(async () => { turn1ProcessPill.click() })
+    await flush()
+    expect(turn1.querySelector('[data-anti-process-panel]')).not.toBeNull()
     expect(turn1Final.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
   } finally {
     await act(async () => root.unmount())
@@ -1857,13 +1878,23 @@ it('streams active Agy segments in process outputs without premature final concl
     })
     await vi.waitFor(async () => {
       await flush()
-      const box = liveTurn.querySelector('section[data-anti-progress-outputs]')
-      expect(box?.textContent).toContain('阶段一说明')
-      expect(box?.querySelector('[data-anti-progress-live]')).toBeNull()
+      const progressPill = liveTurn.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')
+      expect(progressPill).not.toBeNull()
+      expect(progressPill?.getAttribute('aria-expanded')).toBe('false')
+      expect(progressPill?.textContent).toContain('过程输出')
+      expect(progressPill?.textContent).toContain('1')
+      expect(liveTurn.querySelector('section[data-anti-progress-outputs]')).toBeNull()
       const finalBox = liveTurn.querySelector('[data-anti-final-answer]')
-      expect(finalBox?.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+      expect(finalBox?.querySelector('[data-final-conclusion-divider]')).toBeNull()
       expect(finalBox?.textContent).toContain('最终总结正文')
     })
+    const settledProgressPill = liveTurn.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')!
+    await act(async () => { settledProgressPill.click() })
+    await flush()
+    const settledProgressBox = liveTurn.querySelector('section[data-anti-progress-outputs]')
+    expect(settledProgressBox?.textContent).toContain('阶段一说明')
+    expect(settledProgressBox?.querySelector('[data-anti-progress-live]')).toBeNull()
+    expect(liveTurn.querySelector('[data-anti-final-answer] [data-final-conclusion-divider]')?.textContent).toContain('最终结论')
   } finally {
     await act(async () => root.unmount())
     cache.clear()
@@ -6090,11 +6121,12 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
 
     // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
-    expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs] ul')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="28"] [data-chat-box-chrome] [data-anti-progress-toggle]')?.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs]')).toBeNull()
     expect(host.querySelector('[data-anti-turn="28"]')?.className).not.toContain('content-visibility:auto')
     expect(host.querySelector('[data-anti-turn="0"]')).toBeNull()
 
-    // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed old progress,
+    // Jump to turn 0 via right-side minimap: turn 0 mounts with collapsed header pills,
     // while active running turn 29 stays pinned in DOM so its SSE stream never disconnects.
     const minimapBtns = host.querySelectorAll<HTMLButtonElement>('[aria-label="多轮会话选择器"] button')
     expect(minimapBtns.length).toBeGreaterThanOrEqual(2)
@@ -6105,15 +6137,17 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
     })
     expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
 
-    // Old completed turn 0 collapses its progress_messages into a compact 1-line toggle until clicked.
-    const turn0Progress = host.querySelector('[data-anti-turn="0"] section[data-anti-progress-outputs]')!
-    expect(turn0Progress).not.toBeNull()
-    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBe('true')
-    expect(turn0Progress.querySelector('ul')).toBeNull()
-    const toggleBtn = turn0Progress.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    // Old completed turn 0 collapses its progress_messages into an Agy Agent header pill until clicked.
+    const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    const toggleBtn = turn0.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')!
+    expect(toggleBtn).not.toBeNull()
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
     await act(async () => { toggleBtn.click() })
     await flush()
-    expect(turn0Progress.getAttribute('data-anti-progress-collapsed')).toBeNull()
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+    const turn0Progress = turn0.querySelector('section[data-anti-progress-outputs]')!
+    expect(turn0Progress).not.toBeNull()
     expect(turn0Progress.textContent).toContain('远古阶段过程一')
   } finally {
     await act(async () => root.unmount())
@@ -6967,6 +7001,156 @@ it('shows inline continue action when pre-compact is cancelled and dispatches ho
       expect(host.querySelector('[data-anti-compact-toggle]')).not.toBeNull()
       expect(host.querySelector('[data-anti-precompact-pill]')).toBeNull()
     })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('coordinates Agy Agent header pills in unified order and keeps cancelled answer-less progress inline', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = {
+    id: 's-header-pills',
+    title: 'Header Pills',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    background_watching: true,
+    subagent_state: 'working',
+    subagent_count: 1,
+  }
+  const runs = [
+    {
+      id: 'run-cancelled-progress',
+      operation: 'op-cancel',
+      prompt: '半路中止的任务',
+      status: 'cancelled',
+      answer: '',
+      progress_messages: ['中止前已输出一段进展'],
+      started_at: '2026-12-03T07:00:00Z',
+      finished_at: '2026-12-03T07:00:05Z',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      attachments: [],
+    },
+    {
+      id: 'run-wakeup-full',
+      operation: 'subagent_wakeup_1',
+      prompt: '',
+      status: 'success',
+      answer: '汇总结论正文',
+      progress_messages: ['过程片段一', '过程片段二'],
+      started_at: '2026-12-03T07:01:00Z',
+      finished_at: '2026-12-03T07:01:12Z',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      attachments: [],
+    },
+  ]
+  const wakeupEvents = [
+    { seq: 1, type: 'step.update', step: { index: 1, kind: 'thought', state: 'DONE', text_delta: '汇总子代理结论' } },
+    { seq: 2, type: 'step.update', step: { index: 2, kind: 'tool_call', tool: 'view_file', state: 'DONE', detail: 'README.md' } },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const path = new URL(input, 'http://localhost').pathname
+    const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认' }] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply(runs)
+    if (path === `/api/anti/sessions/${session.id}/subagents`) {
+      return reply({
+        items: [{
+          conversation_id: 'sub-1',
+          role: 'Codebase Researcher',
+          type_name: 'research',
+          state: 'working',
+          depth: 1,
+        }],
+      })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/run-wakeup-full/events`) return reply(wakeupEvents)
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    // Turn 0: cancelled without final answer -> keeps progress outputs inline, no 过程输出 header pill, has 执行记录 pill.
+    const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    expect(turn0.querySelector('[data-chat-box-chrome] [data-anti-process-toggle]')?.textContent).toContain('执行记录')
+    expect(turn0.querySelector('[data-chat-box-chrome] [data-anti-progress-toggle]')).toBeNull()
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('中止前已输出一段进展')
+
+    // Turn 1: subagent_wakeup + background subagent + process + progress -> unified header ordering.
+    const turn1 = host.querySelector('[data-anti-turn="1"]')!
+    const header = turn1.querySelector('[data-chat-box-chrome]')!
+    const wakeupBadge = header.querySelector('[data-anti-subagent-wakeup-badge]')!
+    const pillGroup = header.querySelector('[data-anti-header-pills]')!
+    expect(wakeupBadge).not.toBeNull()
+    expect(Boolean(wakeupBadge.compareDocumentPosition(pillGroup) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+
+    const pillButtons = [...pillGroup.querySelectorAll<HTMLButtonElement>('button')]
+    expect(pillButtons.map(b => (
+      b.hasAttribute('data-anti-subagent-pill')
+        ? 'subagent'
+        : b.hasAttribute('data-anti-process-toggle')
+          ? 'process'
+          : b.hasAttribute('data-anti-progress-toggle')
+            ? 'progress'
+            : 'other'
+    ))).toEqual(['subagent', 'process', 'progress'])
+
+    // Collapsed by default: no process panel, no progress section, no final conclusion divider.
+    expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+
+    // Expand 执行记录 -> loads steps, updates pill count to 2, reveals conclusion divider.
+    const processBtn = pillGroup.querySelector<HTMLButtonElement>('[data-anti-process-toggle]')!
+    await act(async () => { processBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(turn1.querySelector('[data-anti-process-panel] ol li')).not.toBeNull()
+      expect(processBtn.textContent).toContain('2')
+    })
+    expect(turn1.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+
+    // Collapse via panel's 收起 button -> hides panel and conclusion divider.
+    const collapseProcessBtn = [...turn1.querySelectorAll<HTMLButtonElement>('[data-anti-process-panel] button')].find(b => b.textContent === '收起')!
+    await act(async () => { collapseProcessBtn.click() })
+    await flush()
+    expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+
+    // Expand 过程输出 -> shows bulleted list and conclusion divider, then collapse via panel's 收起 button.
+    const progressBtn = pillGroup.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
+    await act(async () => { progressBtn.click() })
+    await flush()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('过程片段二')
+    expect(turn1.querySelector('[data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+    const collapseProgressBtn = [...turn1.querySelectorAll<HTMLButtonElement>('section[data-anti-progress-outputs] button')].find(b => b.textContent === '收起')!
+    await act(async () => { collapseProgressBtn.click() })
+    await flush()
+    expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     cache.clear()
