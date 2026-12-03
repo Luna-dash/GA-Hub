@@ -6307,3 +6307,116 @@ def test_approval_timeout_auto_cancels_with_explicit_runtime_notice(tmp_path, mo
     assert "审批等待超过" in notices[0]
     assert "已自动取消该操作" in notices[0]
     assert "git commit -m test" in notices[0]
+
+
+def test_run_turn_does_not_leak_loaded_orchestrator_into_non_orchestrator_compact(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    conv_id = "12121212-3434-5656-7878-909090909090"
+    transcript = app_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("", encoding="utf-8")
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-compact-leak",
+        workspace=tmp_path,
+        executable="agy",
+        version="1.5.2",
+    )
+    worker.loaded_orchestrator = ("gemini-4-carbon-high", "gemini-4-hydrogen-high")
+
+    class DummyProc:
+        pid = 997
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    worker.proc = DummyProc()
+    worker.acp_session_id = conv_id
+    worker.init_result = {"agentInfo": {"version": "1.5.2"}, "agentCapabilities": {"loadSession": True}}
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: conv_id)
+    monkeypatch.setattr(
+        worker,
+        "_apply_model_and_effort",
+        lambda turn, acp_sid, model, effort, allow_auto_fallback, notices: (model, None),
+    )
+
+    step_counter = [0]
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            step_counter[0] += 1
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "type": "CHECKPOINT",
+                    "step_index": step_counter[0],
+                    "input_tokens": 100_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 2_000,
+                }) + "\n")
+        if rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100_000, "outputTokens": 2_000},
+                }
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    # 1. Non-orchestrator /compact must ignore loaded_orchestrator in cursor and usage breakdown
+    cursors_non_orch: list[dict] = []
+    res_non_orch = worker.run_turn(
+        run_id="run-compact-non-orch",
+        prompt_text="/compact",
+        model="gemini-4-hydrogen-medium",
+        effort="medium",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+        on_turn_prepared=cursors_non_orch.append,
+    )
+    assert res_non_orch["status"] == "success"
+    assert len(cursors_non_orch) == 1
+    assert "orchestrator_planner" not in cursors_non_orch[0]
+    assert "orchestrator_executor" not in cursors_non_orch[0]
+    assert res_non_orch["usage"]["model_breakdown"][0]["model"] == "gemini-4-hydrogen"
+    assert res_non_orch["usage"]["model_breakdown"][0]["role"] == "compaction"
+
+    # 2. Orchestrator /compact still inherits loaded_orchestrator when model is an orchestrator
+    cursors_orch: list[dict] = []
+    res_orch = worker.run_turn(
+        run_id="run-compact-orch",
+        prompt_text="/compact",
+        model="gemini-pro-orchestrator",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+        on_turn_prepared=cursors_orch.append,
+    )
+    assert res_orch["status"] == "success"
+    assert len(cursors_orch) == 1
+    assert cursors_orch[0]["orchestrator_planner"] == "gemini-4-carbon-high"
+    assert cursors_orch[0]["orchestrator_executor"] == "gemini-4-hydrogen-high"
+    assert res_orch["usage"]["model_breakdown"][0]["model"] == "gemini-4-carbon"
+    assert res_orch["usage"]["model_breakdown"][0]["role"] == "compaction"

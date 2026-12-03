@@ -2118,12 +2118,17 @@ class AgySessionWorker:
                     "usage": {},
                 }
 
-            eff_planner = orchestrator_planner if orchestrator_planner is not None else (
-                self.loaded_orchestrator[0] if self.loaded_orchestrator else None
-            )
-            eff_executor = orchestrator_executor if orchestrator_executor is not None else (
-                self.loaded_orchestrator[1] if self.loaded_orchestrator else None
-            )
+            is_orch_model = agy_models.is_orchestrator_model(effective_model)
+            eff_planner = (
+                orchestrator_planner
+                if orchestrator_planner is not None
+                else (self.loaded_orchestrator[0] if self.loaded_orchestrator else None)
+            ) if is_orch_model else None
+            eff_executor = (
+                orchestrator_executor
+                if orchestrator_executor is not None
+                else (self.loaded_orchestrator[1] if self.loaded_orchestrator else None)
+            ) if is_orch_model else None
             app_data_dir = agy_profile.workspace_app_data_dir()
             outcome_watcher = PromptOutcomeWatcher(app_data_dir, acp_sid)
             outcome_watcher.prepare()
@@ -2952,8 +2957,9 @@ class AgySessionWorker:
         pending_watch_ctx: dict[str, Any] | None = None
         final_subagent_state: str | None = None
         notices: list[str] = []
-        eff_planner = orchestrator_planner
-        eff_executor = orchestrator_executor
+        is_orch_model = agy_models.is_orchestrator_model(model)
+        eff_planner = orchestrator_planner if is_orch_model else None
+        eff_executor = orchestrator_executor if is_orch_model else None
         pre_tok_fp = agy_usage.workspace_token_fingerprint()
         try:
             app_data_dir = agy_profile.workspace_app_data_dir()

@@ -479,9 +479,24 @@ def resolve_step_model_and_role(
 
     canon_executor = canonicalize_model_id(raw_executor, cat) if raw_executor else ""
 
-    if str(kind or "").strip().upper() == "CHECKPOINT" and not raw_step:
-        chosen = str(last_model or "").strip().lower() or canon_planner or canonicalize_model_id(raw_run, cat)
-        return (chosen, "compaction", chosen)
+    is_checkpoint = str(kind or "").strip().upper() == "CHECKPOINT"
+    if is_checkpoint:
+        if not raw_step:
+            last_clean = str(last_model or "").strip().lower()
+            if last_clean:
+                return (last_clean, "compaction", last_clean)
+            if is_orch and canon_planner:
+                lookup = raw_planner if (raw_planner and not _is_orchestrator_id(raw_planner, cat)) else (raw_run or canon_planner)
+                return (canon_planner, "compaction", lookup)
+            chosen = canonicalize_model_id(raw_run, cat)
+            return (chosen, "compaction", raw_run or chosen)
+        if _is_orchestrator_id(raw_step, cat):
+            if raw_planner and not _is_orchestrator_id(raw_planner, cat):
+                return (canon_planner, "compaction", raw_planner)
+            chosen = canonicalize_model_id(raw_step, cat)
+            return (chosen, "compaction", raw_step)
+        chosen = canonicalize_model_id(raw_step, cat)
+        return (chosen, "compaction", raw_step)
 
     if not raw_step:
         chosen = canonicalize_model_id(raw_run, cat)
