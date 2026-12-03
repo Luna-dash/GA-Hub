@@ -47,6 +47,7 @@ DEFAULT_COMPACT_COLD_MINUTES = 45
 MIN_COMPACT_IDLE_MINUTES = 1
 MAX_COMPACT_IDLE_MINUTES = 1440
 DEFAULT_COMPACT_IDLE_MIN_TOKENS = "256K"
+AUTO_COMPACT_PRE_TURN_RATIO_PCT = 95
 _COMPACT_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
@@ -923,6 +924,17 @@ def resolve_auto_compact_override(
     if saved:
         return saved, "config"
     return None, None
+
+
+def resolve_auto_compact_trigger_tokens(
+    *, base_env: dict[str, str] | None = None
+) -> int | None:
+    """Return the 95% pre-turn auto-compact trigger in tokens, or None when unset."""
+    effective, _ = resolve_auto_compact_override(base_env=base_env)
+    threshold = parse_token_threshold(effective)
+    if threshold is None or threshold <= 0:
+        return None
+    return max(1, (threshold * AUTO_COMPACT_PRE_TURN_RATIO_PCT) // 100)
 
 
 def _saved_agy_record() -> dict[str, Any] | None:

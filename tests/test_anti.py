@@ -2081,6 +2081,9 @@ def test_p0_context_window_artifacts_file_line_fragment_and_mcp_bridge(tmp_path,
     assert (dest_gemini / "config" / "plugins" / "demo-plugin").is_dir()
 
     # 3. Context window persistence + Artifacts listing & safe preview endpoint
+    monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+    monkeypatch.setattr(agy_profile._paths, "CONFIG_FILE", tmp_path / "admin" / "config.json")
+    agy_profile._paths.reset_config_cache()
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     db = tmp_path / "anti_p0.sqlite"
