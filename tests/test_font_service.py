@@ -33,14 +33,56 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
     assert r.status_code == 200
     body = r.json()
     assert body["active_pack"] == "system"
+    assert body["active_cjk_pack"] == "system"
+    assert body["active_latin_pack"] == "system"
+    assert body["active_mono_pack"] == "system"
     assert body["bold_style"] == "restrained"
+    assert body["body_weight"] == 400
+    assert body["bold_weight"] == 600
     ids = [p["id"] for p in body["packs"]]
-    assert ids == ["harmonyos-sans-sc", "noto-sans-sc", "misans", "latin-only"]
+    assert ids == [
+        "harmonyos-sans-sc",
+        "noto-sans-sc",
+        "misans",
+        "noto-serif-sc",
+        "lxgw-wenkai-screen",
+        "inter",
+        "geist",
+        "plus-jakarta-sans",
+        "ibm-plex-sans",
+        "jetbrains-mono",
+        "geist-mono",
+        "fira-code",
+    ]
+    assert {p["id"] for p in body["packs"] if p["role"] == "cjk"} == {
+        "harmonyos-sans-sc", "noto-sans-sc", "misans", "noto-serif-sc", "lxgw-wenkai-screen",
+    }
+    assert {p["id"] for p in body["packs"] if p["role"] == "latin"} == {
+        "inter", "geist", "plus-jakarta-sans", "ibm-plex-sans",
+    }
+    assert {p["id"] for p in body["packs"] if p["role"] == "mono"} == {
+        "jetbrains-mono", "geist-mono", "fira-code",
+    }
     assert all(not p["installed"] for p in body["packs"])
+    misans = next(p for p in body["packs"] if p["id"] == "misans")
+    assert misans["variable"] is True
+    assert misans["weight_range"] == "150 700"
 
     r2 = client.put("/api/appearance/fonts/preferences", json={"bold_style": "standard"})
     assert r2.status_code == 200
     assert r2.json()["bold_style"] == "standard"
+    assert r2.json()["bold_weight"] == 700
+
+    r3 = client.put(
+        "/api/appearance/fonts/preferences",
+        json={"body_weight": 435, "bold_weight": 625},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["body_weight"] == 435
+    assert r3.json()["bold_weight"] == 625
+
+    bad_weight = client.put("/api/appearance/fonts/preferences", json={"body_weight": 999})
+    assert bad_weight.status_code == 422
 
 
 def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
@@ -105,7 +147,7 @@ def test_latin_only_download_verifies_sha256_and_installs(tmp_path):
     mgr = font_service.FontManager(tmp_path / "fonts")
     blobs_by_url = {}
     patched_assets = []
-    for item in font_service.LATIN_MONO_ASSETS:
+    for item in font_service.LATIN_ASSET_PACKS["inter"]:
         blob = _woff2_bytes(item["file"].encode("ascii"))
         digest = hashlib.sha256(blob).hexdigest()
         patched = {**item, "sha256": digest, "size": len(blob)}
@@ -125,15 +167,105 @@ def test_latin_only_download_verifies_sha256_and_installs(tmp_path):
         def iter_content(self, chunk_size=65536):
             yield self._content
 
-    with mock.patch.object(font_service, "LATIN_MONO_ASSETS", tuple(patched_assets)), \
-         mock.patch.object(font_service.requests, "get", side_effect=lambda u, **kw: FakeResp(blobs_by_url[u])):
+    with mock.patch.dict(font_service.LATIN_ASSET_PACKS, {"inter": tuple(patched_assets)}), \
+         mock.patch.object(font_service.requests.Session, "get", side_effect=lambda _self, u, **kw: FakeResp(blobs_by_url[u]), autospec=True):
         stage = tmp_path / "stage"
         stage.mkdir()
-        manifest = font_service._install_latin_only(stage, lambda _n: None)
+        manifest = font_service._install_asset_pack("inter", font_service.LATIN_ASSET_PACKS["inter"], stage, lambda _n: None)
+        assert manifest["role"] == "latin"
         assert manifest["mode"] == "latin-enhanced"
-        assert len(manifest["faces"]) == 3
+        assert len(manifest["faces"]) == 2
         for item in patched_assets:
             assert (stage / item["file"]).is_file()
+
+
+def test_independent_cjk_latin_mono_activation_slots(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    mgr = font_service.FontManager(tmp_path / "fonts")
+    monkeypatch.setattr(font_service, "default_font_manager", lambda: mgr)
+
+    for pid, family in [("noto-serif-sc", "GA CJK Sans"), ("geist", "GA Latin Sans"), ("fira-code", "GA Mono")]:
+        pdir = mgr.packs_dir / pid
+        pdir.mkdir(parents=True, exist_ok=True)
+        fname = f"{pid}.woff2"
+        (pdir / fname).write_bytes(_woff2_bytes(pid.encode("ascii")))
+        font_service.atomic_json(pdir / "manifest.json", {
+            "pack_id": pid,
+            "name": pid,
+            "role": font_service.CATALOG_BY_ID[pid].role,
+            "mode": font_service.CATALOG_BY_ID[pid].mode,
+            "faces": [{"family": family, "file": fname, "weight": "100 900", "style": "normal", "format": "woff2"}],
+        })
+
+    client.post("/api/appearance/fonts/activate", json={"pack_id": "noto-serif-sc"})
+    client.post("/api/appearance/fonts/activate", json={"pack_id": "geist"})
+    s = client.post("/api/appearance/fonts/activate", json={"pack_id": "fira-code"}).json()
+    assert s["active_cjk_pack"] == "noto-serif-sc"
+    assert s["active_latin_pack"] == "geist"
+    assert s["active_mono_pack"] == "fira-code"
+
+    # Resetting only latin keeps cjk & mono active
+    s2 = client.post("/api/appearance/fonts/activate", json={"pack_id": "system", "role": "latin"}).json()
+    assert s2["active_cjk_pack"] == "noto-serif-sc"
+    assert s2["active_latin_pack"] == "system"
+    assert s2["active_mono_pack"] == "fira-code"
+
+    # Resetting without role clears all slots cleanly
+    s3 = client.post("/api/appearance/fonts/activate", json={"pack_id": "system"}).json()
+    assert s3["active_cjk_pack"] == "system"
+    assert s3["active_latin_pack"] == "system"
+    assert s3["active_mono_pack"] == "system"
+
+
+def test_download_all_installs_uninstalled_packs_without_changing_active_slots(tmp_path, monkeypatch):
+    mgr = font_service.FontManager(tmp_path / "fonts")
+    monkeypatch.setattr(font_service, "default_font_manager", lambda: mgr)
+    app = FastAPI()
+    app.include_router(appearance_router)
+    client = TestClient(app)
+
+    installed_calls: list[str] = []
+
+    def fake_install(pack_id: str, stage: Path, on_chunk):
+        installed_calls.append(pack_id)
+        on_chunk(16)
+        fname = f"{pack_id}.woff2"
+        (stage / fname).write_bytes(_woff2_bytes(pack_id.encode("ascii")))
+        spec = font_service.CATALOG_BY_ID[pack_id]
+        return {
+            "pack_id": pack_id,
+            "name": spec.name,
+            "role": spec.role,
+            "mode": spec.mode,
+            "faces": [{"family": "GA Mono", "file": fname, "weight": "400", "style": "normal", "format": "woff2"}],
+        }
+
+    patched_installers = {
+        pid: (lambda stage, on_chunk, _pid=pid: fake_install(_pid, stage, on_chunk))
+        for pid in font_service._INSTALLERS
+    }
+    monkeypatch.setattr(font_service, "_INSTALLERS", patched_installers)
+
+    resp = client.post("/api/appearance/fonts/download-all", json={"role": "mono"})
+    assert resp.status_code == 200
+
+    deadline = time.monotonic() + 5
+    task = None
+    while time.monotonic() < deadline:
+        task = mgr.download_status()
+        if task and task.get("phase") in {"ready", "error"}:
+            break
+        time.sleep(0.05)
+
+    assert task is not None and task["phase"] == "ready", task
+    assert task["pack_id"] == "all"
+    assert task["queue_total"] == 3
+    assert set(installed_calls) == {"jetbrains-mono", "geist-mono", "fira-code"}
+
+    state = client.get("/api/appearance/fonts").json()
+    assert state["active_mono_pack"] == "system"
+    mono_packs = [p for p in state["packs"] if p["role"] == "mono"]
+    assert all(p["installed"] for p in mono_packs)
 
 
 def test_concurrent_misans_chunks_serialize_progress_writes(tmp_path, monkeypatch):
@@ -184,3 +316,41 @@ def test_concurrent_misans_chunks_serialize_progress_writes(tmp_path, monkeypatc
     assert task["phase"] == "ready", task
     assert totals[0] == 8
     assert totals[-1] == 48
+
+
+def test_preview_manifest_and_preview_files_before_install(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    sample_slice = _woff2_bytes(b"serif-slice")
+    css_payload = (
+        b"@font-face{font-family:'Noto Serif SC';font-weight:100 900;"
+        b"src:url(./files/noto-serif-sc-0-wght-normal.woff2) format('woff2');"
+        b"unicode-range:U+4E00-4E10;}"
+    )
+    slice_urls = {
+        u + "noto-serif-sc-0-wght-normal.woff2": sample_slice
+        for u in font_service.NOTO_SERIF_SC_TARBALL["files_bases"]
+    }
+    css_urls = {u: css_payload for u in font_service.NOTO_SERIF_SC_TARBALL["css_urls"]}
+
+    def fake_download(urls, **_kw):
+        for u in urls:
+            if u in css_urls:
+                return css_urls[u]
+            if u in slice_urls:
+                return slice_urls[u]
+        raise AssertionError(f"Unexpected preview URLs: {urls}")
+
+    monkeypatch.setattr(font_service, "_download_bytes", fake_download)
+
+    m_resp = client.get("/api/appearance/fonts/packs/noto-serif-sc/preview-manifest")
+    assert m_resp.status_code == 200
+    faces = m_resp.json()["faces"]
+    assert any(f["file"] == "noto-serif-sc-0-wght-normal.woff2" and f["unicodeRange"] == "U+4E00-4E10" for f in faces)
+
+    f_resp = client.get("/api/appearance/fonts/packs/noto-serif-sc/preview-files/noto-serif-sc-0-wght-normal.woff2")
+    assert f_resp.status_code == 200
+    assert f_resp.content == sample_slice
+
+    # Reject unknown / unwhitelisted preview filenames and path traversal.
+    assert client.get("/api/appearance/fonts/packs/noto-serif-sc/preview-files/unknown.woff2").status_code == 404
+    assert client.get("/api/appearance/fonts/packs/noto-serif-sc/preview-files/..%2Fmanifest.json").status_code in (400, 404)

@@ -10,35 +10,63 @@ import { dialog } from '@/stores/dialogStore'
 const fontApiMock = vi.hoisted(() => ({
   settings: vi.fn(),
   download: vi.fn(),
+  downloadAll: vi.fn(),
   activate: vi.fn(),
   deletePack: vi.fn(),
   updatePreferences: vi.fn(),
   importFile: vi.fn(),
 }))
 
+const fontLoaderMock = vi.hoisted(() => ({
+  applyFontSettings: vi.fn(async () => {}),
+  applyLiveWeightVars: vi.fn(),
+  clearPreviewFontFaces: vi.fn(),
+  loadPreviewRolePack: vi.fn(async (role: 'cjk' | 'latin' | 'mono', packId: string) =>
+    packId === 'system' ? null : `'GA Preview ${role.toUpperCase()} ${packId}'`,
+  ),
+}))
+
 vi.mock('@/api/client', async () => {
   const actual = await vi.importActual<typeof import('@/api/client')>('@/api/client')
   return { ...actual, fontApi: fontApiMock }
 })
-vi.mock('@/utils/fontLoader', () => ({ applyFontSettings: vi.fn(async () => {}) }))
+vi.mock('@/utils/fontLoader', async () => {
+  const actual = await vi.importActual<typeof import('@/utils/fontLoader')>('@/utils/fontLoader')
+  return {
+    ...actual,
+    applyFontSettings: fontLoaderMock.applyFontSettings,
+    applyLiveWeightVars: fontLoaderMock.applyLiveWeightVars,
+    clearPreviewFontFaces: fontLoaderMock.clearPreviewFontFaces,
+    loadPreviewRolePack: fontLoaderMock.loadPreviewRolePack,
+  }
+})
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const baseSettings: FontSettings = {
   active_pack: 'system',
+  active_cjk_pack: 'system',
+  active_latin_pack: 'system',
+  active_mono_pack: 'system',
   bold_style: 'restrained',
+  body_weight: 400,
+  bold_weight: 600,
   packs: [
     {
       id: 'lxgw',
+      role: 'cjk',
       name: '霞鹜文楷',
       license: 'OFL-1.1',
-      mode: 'ui',
+      mode: 'enhanced',
       summary: '清晰易读',
       installed: true,
       active: false,
       removable: true,
       installed_bytes: 2_000_000,
       approx_bytes: 2_000_000,
+      variable: true,
+      weight_range: '100 900',
+      category: '屏显阅读',
     },
   ],
   download: null,
@@ -52,6 +80,10 @@ describe('FontAppearancePanel', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     fontApiMock.settings.mockResolvedValue(baseSettings)
+    fontLoaderMock.applyFontSettings.mockResolvedValue(undefined)
+    fontLoaderMock.loadPreviewRolePack.mockImplementation(async (role, packId) =>
+      packId === 'system' ? null : `'GA Preview ${role.toUpperCase()} ${packId}'`,
+    )
     host = document.createElement('div')
     document.body.appendChild(host)
     root = createRoot(host)
@@ -115,20 +147,29 @@ describe('FontAppearancePanel', () => {
   it('guards all async actions against same-tick rapid double-clicks and unlocks cleanly on rejection', async () => {
     const withDownloadable: FontSettings = {
       active_pack: 'lxgw',
+      active_cjk_pack: 'lxgw',
+      active_latin_pack: 'system',
+      active_mono_pack: 'system',
       bold_style: 'restrained',
+      body_weight: 400,
+      bold_weight: 600,
       packs: [
         ...baseSettings.packs.map((p) => ({ ...p, active: true })),
         {
-          id: 'maple',
-          name: 'Maple Mono',
+          id: 'noto-sans-sc',
+          role: 'cjk',
+          name: 'Noto Sans SC',
           license: 'OFL-1.1',
-          mode: 'mono',
-          summary: '等宽字体',
+          mode: 'enhanced',
+          summary: '可变黑体',
           installed: false,
           active: false,
           removable: false,
           installed_bytes: 0,
-          approx_bytes: 1_500_000,
+          approx_bytes: 4_500_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '无衬线',
         },
       ],
       download: null,
@@ -247,5 +288,230 @@ describe('FontAppearancePanel', () => {
     await act(async () => { retryBtn.click(); await new Promise(r => setTimeout(r, 20)) })
     expect(host.querySelector('[role="alert"]')).toBeNull()
     expect(host.textContent).toContain('HarmonyOS Sans SC')
+  })
+
+  it('previews CJK, Latin, and Mono roles independently without applying globally', async () => {
+    fontApiMock.settings.mockResolvedValue({
+      ...baseSettings,
+      packs: [
+        ...baseSettings.packs,
+        {
+          id: 'noto-serif-sc',
+          role: 'cjk',
+          name: 'Noto Serif SC 可变体',
+          license: 'OFL-1.1',
+          mode: 'enhanced',
+          summary: '人文宋体',
+          installed: false,
+          active: false,
+          removable: true,
+          installed_bytes: 0,
+          approx_bytes: 6_300_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '人文衬线',
+        },
+        {
+          id: 'geist',
+          role: 'latin',
+          name: 'Geist 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: '线性西文',
+          installed: false,
+          active: false,
+          removable: true,
+          installed_bytes: 0,
+          approx_bytes: 60_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '西文',
+        },
+        {
+          id: 'fira-code',
+          role: 'mono',
+          name: 'Fira Code 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: '代码等宽',
+          installed: true,
+          active: false,
+          removable: true,
+          installed_bytes: 36_000,
+          approx_bytes: 36_000,
+          variable: true,
+          weight_range: '300 700',
+          category: '等宽',
+        },
+      ],
+    })
+
+    await renderPanel()
+
+    const canvas = () => host.querySelector<HTMLElement>('[data-font-preview-canvas]')!
+    expect(canvas().dataset.previewCjk).toBe('system')
+    expect(canvas().dataset.previewLatin).toBe('system')
+    expect(canvas().dataset.previewMono).toBe('system')
+    expect(canvas().textContent).toContain('当前生效中')
+
+    // 1. Click installed CJK card -> previews immediately without calling activate
+    const lxgwBtn = host.querySelector<HTMLButtonElement>('[data-font-card="lxgw"] button[aria-pressed]')!
+    await act(async () => {
+      lxgwBtn.click()
+      await Promise.resolve()
+    })
+    expect(fontApiMock.activate).not.toHaveBeenCalled()
+    expect(fontLoaderMock.loadPreviewRolePack).toHaveBeenCalledWith('cjk', 'lxgw', { installed: true })
+    expect(canvas().dataset.previewCjk).toBe('lxgw')
+    expect(canvas().textContent).toContain('试看中 · 尚未应用到全局')
+    expect(button('应用此字体')).toBeTruthy()
+
+    // 2. Click uninstalled CJK card -> previews remote slices without starting download
+    const serifBtn = host.querySelector<HTMLButtonElement>('[data-font-card="noto-serif-sc"] button[aria-pressed]')!
+    await act(async () => {
+      serifBtn.click()
+      await Promise.resolve()
+    })
+    expect(fontApiMock.download).not.toHaveBeenCalled()
+    expect(fontLoaderMock.loadPreviewRolePack).toHaveBeenCalledWith('cjk', 'noto-serif-sc', { installed: false })
+    expect(canvas().dataset.previewCjk).toBe('noto-serif-sc')
+    expect(button('下载并应用')).toBeTruthy()
+
+    // 3. Switch to Latin tab -> click Geist -> previews Latin alongside previewed CJK
+    const latinTab = host.querySelector<HTMLButtonElement>('[data-font-role-tab="latin"]')!
+    await act(async () => { latinTab.click() })
+    expect(host.querySelector('[data-font-card="noto-serif-sc"]')).toBeNull()
+    const geistBtn = host.querySelector<HTMLButtonElement>('[data-font-card="geist"] button[aria-pressed]')!
+    await act(async () => {
+      geistBtn.click()
+      await Promise.resolve()
+    })
+    expect(canvas().dataset.previewCjk).toBe('noto-serif-sc')
+    expect(canvas().dataset.previewLatin).toBe('geist')
+    expect(fontLoaderMock.loadPreviewRolePack).toHaveBeenCalledWith('latin', 'geist', { installed: false })
+
+    // 4. Switch to Mono tab -> click Fira Code -> combined 3-layer preview
+    const monoTab = host.querySelector<HTMLButtonElement>('[data-font-role-tab="mono"]')!
+    await act(async () => { monoTab.click() })
+    const firaBtn = host.querySelector<HTMLButtonElement>('[data-font-card="fira-code"] button[aria-pressed]')!
+    await act(async () => {
+      firaBtn.click()
+      await Promise.resolve()
+    })
+    expect(canvas().dataset.previewCjk).toBe('noto-serif-sc')
+    expect(canvas().dataset.previewLatin).toBe('geist')
+    expect(canvas().dataset.previewMono).toBe('fira-code')
+
+    // 5. Return to active pack preview resets all three layers cleanly
+    await act(async () => { button('回到当前字体').click() })
+    expect(canvas().dataset.previewCjk).toBe('system')
+    expect(canvas().dataset.previewLatin).toBe('system')
+    expect(canvas().dataset.previewMono).toBe('system')
+  })
+
+  it('adjusts body and bold weights steplessly in live preview and persists preference changes', async () => {
+    fontApiMock.updatePreferences.mockResolvedValue({
+      ...baseSettings,
+      body_weight: 445,
+      bold_weight: 600,
+    })
+
+    await renderPanel()
+
+    const bodySlider = host.querySelector<HTMLInputElement>('input[aria-label="正文字重无级调节"]')!
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    await act(async () => {
+      nativeSetter.call(bodySlider, '445')
+      bodySlider.dispatchEvent(new Event('input', { bubbles: true }))
+      bodySlider.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+
+    const canvas = host.querySelector<HTMLElement>('[data-font-preview-canvas]')!
+    expect(canvas.style.getPropertyValue('--ga-body-weight')).toBe('445')
+    expect(fontLoaderMock.applyLiveWeightVars).toHaveBeenCalledWith({
+      boldStyle: 'restrained',
+      bodyWeight: 445,
+      boldWeight: 600,
+    })
+
+    await act(async () => { await new Promise((r) => setTimeout(r, 260)) })
+    expect(fontApiMock.updatePreferences).toHaveBeenCalledWith({
+      body_weight: 445,
+      bold_weight: 600,
+    })
+  })
+
+  it('triggers one-click batch download with synchronous double-click lock and batch progress banner', async () => {
+    const withTwoUninstalled: FontSettings = {
+      ...baseSettings,
+      packs: [
+        ...baseSettings.packs,
+        {
+          id: 'noto-sans-sc',
+          role: 'cjk',
+          name: 'Noto Sans SC 可变体',
+          license: 'OFL-1.1',
+          mode: 'enhanced',
+          summary: '现代黑体',
+          installed: false,
+          active: false,
+          removable: true,
+          installed_bytes: 0,
+          approx_bytes: 4_600_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '无衬线',
+        },
+        {
+          id: 'inter',
+          role: 'latin',
+          name: 'Inter 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: '西文',
+          installed: false,
+          active: false,
+          removable: true,
+          installed_bytes: 0,
+          approx_bytes: 100_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '西文',
+        },
+      ],
+    }
+    fontApiMock.settings.mockResolvedValue(withTwoUninstalled)
+
+    let resolveBatch!: (next: FontSettings) => void
+    fontApiMock.downloadAll.mockImplementation(() => new Promise<FontSettings>((resolve) => { resolveBatch = resolve }))
+
+    await renderPanel()
+
+    const batchBtn = button('一键下载全部 (2)')
+    await act(async () => {
+      batchBtn.click()
+      batchBtn.click()
+    })
+    expect(fontApiMock.downloadAll).toHaveBeenCalledTimes(1)
+    expect(button('一键下载中…').disabled).toBe(true)
+    expect(button('导入本地字体…').disabled).toBe(true)
+
+    await act(async () => {
+      resolveBatch({
+        ...withTwoUninstalled,
+        download: {
+          pack_id: 'all',
+          phase: 'downloading',
+          received_bytes: 1_500_000,
+          total_bytes: 4_700_000,
+          queue_index: 1,
+          queue_total: 2,
+          current_name: 'Noto Sans SC 可变体',
+        },
+      })
+      await Promise.resolve()
+    })
+
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('正在一键下载（1/2）：Noto Sans SC 可变体')
   })
 })

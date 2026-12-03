@@ -235,6 +235,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/appearance/fonts/download-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Download All Font Packs */
+        post: operations["download_all_font_packs_api_appearance_fonts_download_all_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/appearance/fonts/activate": {
         parameters: {
             query?: never;
@@ -329,6 +346,40 @@ export interface paths {
         };
         /** Get Font Pack File */
         get: operations["get_font_pack_file_api_appearance_fonts_packs__pack_id__files__filename__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/appearance/fonts/packs/{pack_id}/preview-manifest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Font Preview Manifest */
+        get: operations["get_font_preview_manifest_api_appearance_fonts_packs__pack_id__preview_manifest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/appearance/fonts/packs/{pack_id}/preview-files/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Font Preview File */
+        get: operations["get_font_preview_file_api_appearance_fonts_packs__pack_id__preview_files__filename__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6142,6 +6193,12 @@ export interface components {
             updated_at?: number | null;
             /** Error */
             error?: string | null;
+            /** Queue Index */
+            queue_index?: number | null;
+            /** Queue Total */
+            queue_total?: number | null;
+            /** Current Name */
+            current_name?: string | null;
         };
         /** FontFaceEntryResp */
         FontFaceEntryResp: {
@@ -6158,10 +6215,20 @@ export interface components {
             /** Unicoderange */
             unicodeRange?: string | null;
         };
+        /** FontPackBatchReq */
+        FontPackBatchReq: {
+            /** Role */
+            role?: string | null;
+        };
         /** FontPackInfoResp */
         FontPackInfoResp: {
             /** Id */
             id: string;
+            /**
+             * Role
+             * @default cjk
+             */
+            role: string;
             /** Name */
             name: string;
             /** Summary */
@@ -6180,6 +6247,21 @@ export interface components {
             active: boolean;
             /** Removable */
             removable: boolean;
+            /**
+             * Variable
+             * @default false
+             */
+            variable: boolean;
+            /**
+             * Weight Range
+             * @default 400
+             */
+            weight_range: string;
+            /**
+             * Category
+             * @default
+             */
+            category: string;
         };
         /** FontPackManifestResp */
         FontPackManifestResp: {
@@ -6187,6 +6269,11 @@ export interface components {
             pack_id: string;
             /** Name */
             name: string;
+            /**
+             * Role
+             * @default cjk
+             */
+            role: string;
             /** Mode */
             mode: string;
             /** Faces */
@@ -6196,18 +6283,49 @@ export interface components {
         FontPackSelectReq: {
             /** Pack Id */
             pack_id: string;
+            /** Role */
+            role?: string | null;
         };
         /** FontPreferencesReq */
         FontPreferencesReq: {
             /** Bold Style */
             bold_style?: string | null;
+            /** Body Weight */
+            body_weight?: number | null;
+            /** Bold Weight */
+            bold_weight?: number | null;
         };
         /** FontSettingsResp */
         FontSettingsResp: {
             /** Active Pack */
             active_pack: string;
+            /**
+             * Active Cjk Pack
+             * @default system
+             */
+            active_cjk_pack: string;
+            /**
+             * Active Latin Pack
+             * @default system
+             */
+            active_latin_pack: string;
+            /**
+             * Active Mono Pack
+             * @default system
+             */
+            active_mono_pack: string;
             /** Bold Style */
             bold_style: string;
+            /**
+             * Body Weight
+             * @default 400
+             */
+            body_weight: number;
+            /**
+             * Bold Weight
+             * @default 600
+             */
+            bold_weight: number;
             /** Packs */
             packs: components["schemas"]["FontPackInfoResp"][];
             download?: components["schemas"]["FontDownloadResp"] | null;
@@ -8696,6 +8814,39 @@ export interface operations {
             };
         };
     };
+    download_all_font_packs_api_appearance_fonts_download_all_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["FontPackBatchReq"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FontSettingsResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     activate_font_pack_api_appearance_fonts_activate_post: {
         parameters: {
             query?: never;
@@ -8764,7 +8915,9 @@ export interface operations {
     };
     import_local_font_api_appearance_fonts_import_post: {
         parameters: {
-            query?: never;
+            query?: {
+                role?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8858,6 +9011,69 @@ export interface operations {
         };
     };
     get_font_pack_file_api_appearance_fonts_packs__pack_id__files__filename__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pack_id: string;
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_font_preview_manifest_api_appearance_fonts_packs__pack_id__preview_manifest_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pack_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FontPackManifestResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_font_preview_file_api_appearance_fonts_packs__pack_id__preview_files__filename__get: {
         parameters: {
             query?: never;
             header?: never;

@@ -116,10 +116,16 @@ beforeEach(() => {
   })
   vi.mocked(fontApi.settings).mockResolvedValue({
     active_pack: 'system',
+    active_cjk_pack: 'system',
+    active_latin_pack: 'system',
+    active_mono_pack: 'system',
     bold_style: 'restrained',
+    body_weight: 400,
+    bold_weight: 600,
     packs: [{
       id: 'harmonyos-sans-sc',
-      name: 'HarmonyOS Sans SC + Inter / JetBrains Mono',
+      role: 'cjk',
+      name: 'HarmonyOS Sans SC',
       summary: 'test pack',
       license: 'HarmonyOS Sans License',
       mode: 'enhanced',
@@ -128,6 +134,9 @@ beforeEach(() => {
       installed_bytes: 0,
       active: false,
       removable: true,
+      variable: false,
+      weight_range: '400 / 500–600 / 700–900',
+      category: '无衬线 · 多字重',
     }],
     download: null,
   })

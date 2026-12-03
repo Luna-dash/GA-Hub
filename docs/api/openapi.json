@@ -436,6 +436,54 @@
         }
       }
     },
+    "/api/appearance/fonts/download-all": {
+      "post": {
+        "tags": [
+          "appearance"
+        ],
+        "summary": "Download All Font Packs",
+        "operationId": "download_all_font_packs_api_appearance_fonts_download_all_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FontPackBatchReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FontSettingsResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/appearance/fonts/activate": {
       "post": {
         "tags": [
@@ -525,15 +573,28 @@
         ],
         "summary": "Import Local Font",
         "operationId": "import_local_font_api_appearance_fonts_import_post",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:cjk|latin|mono)$",
+              "default": "cjk",
+              "title": "Role"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "multipart/form-data": {
               "schema": {
                 "$ref": "#/components/schemas/Body_import_local_font_api_appearance_fonts_import_post"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -650,6 +711,97 @@
         ],
         "summary": "Get Font Pack File",
         "operationId": "get_font_pack_file_api_appearance_fonts_packs__pack_id__files__filename__get",
+        "parameters": [
+          {
+            "name": "pack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pack Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/appearance/fonts/packs/{pack_id}/preview-manifest": {
+      "get": {
+        "tags": [
+          "appearance"
+        ],
+        "summary": "Get Font Preview Manifest",
+        "operationId": "get_font_preview_manifest_api_appearance_fonts_packs__pack_id__preview_manifest_get",
+        "parameters": [
+          {
+            "name": "pack_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pack Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FontPackManifestResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/appearance/fonts/packs/{pack_id}/preview-files/{filename}": {
+      "get": {
+        "tags": [
+          "appearance"
+        ],
+        "summary": "Get Font Preview File",
+        "operationId": "get_font_preview_file_api_appearance_fonts_packs__pack_id__preview_files__filename__get",
         "parameters": [
           {
             "name": "pack_id",
@@ -16420,6 +16572,39 @@
               }
             ],
             "title": "Error"
+          },
+          "queue_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Index"
+          },
+          "queue_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Total"
+          },
+          "current_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Name"
           }
         },
         "type": "object",
@@ -16473,11 +16658,34 @@
         ],
         "title": "FontFaceEntryResp"
       },
+      "FontPackBatchReq": {
+        "properties": {
+          "role": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?:cjk|latin|mono)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          }
+        },
+        "type": "object",
+        "title": "FontPackBatchReq"
+      },
       "FontPackInfoResp": {
         "properties": {
           "id": {
             "type": "string",
             "title": "Id"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "default": "cjk"
           },
           "name": {
             "type": "string",
@@ -16514,6 +16722,21 @@
           "removable": {
             "type": "boolean",
             "title": "Removable"
+          },
+          "variable": {
+            "type": "boolean",
+            "title": "Variable",
+            "default": false
+          },
+          "weight_range": {
+            "type": "string",
+            "title": "Weight Range",
+            "default": "400"
+          },
+          "category": {
+            "type": "string",
+            "title": "Category",
+            "default": ""
           }
         },
         "type": "object",
@@ -16540,6 +16763,11 @@
           "name": {
             "type": "string",
             "title": "Name"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "default": "cjk"
           },
           "mode": {
             "type": "string",
@@ -16570,6 +16798,18 @@
             "minLength": 1,
             "pattern": "^[a-z0-9-]+$",
             "title": "Pack Id"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^(?:cjk|latin|mono)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
           }
         },
         "type": "object",
@@ -16591,6 +16831,32 @@
               }
             ],
             "title": "Bold Style"
+          },
+          "body_weight": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 550.0,
+                "minimum": 300.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body Weight"
+          },
+          "bold_weight": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 750.0,
+                "minimum": 480.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bold Weight"
           }
         },
         "type": "object",
@@ -16602,9 +16868,34 @@
             "type": "string",
             "title": "Active Pack"
           },
+          "active_cjk_pack": {
+            "type": "string",
+            "title": "Active Cjk Pack",
+            "default": "system"
+          },
+          "active_latin_pack": {
+            "type": "string",
+            "title": "Active Latin Pack",
+            "default": "system"
+          },
+          "active_mono_pack": {
+            "type": "string",
+            "title": "Active Mono Pack",
+            "default": "system"
+          },
           "bold_style": {
             "type": "string",
             "title": "Bold Style"
+          },
+          "body_weight": {
+            "type": "integer",
+            "title": "Body Weight",
+            "default": 400
+          },
+          "bold_weight": {
+            "type": "integer",
+            "title": "Bold Weight",
+            "default": 600
           },
           "packs": {
             "items": {

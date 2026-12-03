@@ -688,20 +688,35 @@ export type FontSettings = ApiComponents['schemas']['FontSettingsResp']
 export type FontPackInfo = ApiComponents['schemas']['FontPackInfoResp']
 export type FontPackManifest = ApiComponents['schemas']['FontPackManifestResp']
 
+export type FontRole = 'cjk' | 'latin' | 'mono'
+
+export type FontPreferencePatch = {
+  bold_style?: 'restrained' | 'standard'
+  body_weight?: number
+  bold_weight?: number
+}
+
 export const fontApi = {
   settings: () => http<FontSettings>('GET', '/api/appearance/fonts'),
   download: (packId: string) => http<FontSettings>('POST', '/api/appearance/fonts/download', { pack_id: packId }),
-  activate: (packId: string) => http<FontSettings>('POST', '/api/appearance/fonts/activate', { pack_id: packId }),
-  updatePreferences: (boldStyle: 'restrained' | 'standard') =>
-    http<FontSettings>('PUT', '/api/appearance/fonts/preferences', { bold_style: boldStyle }),
+  downloadAll: (role?: FontRole) =>
+    http<FontSettings>('POST', '/api/appearance/fonts/download-all', role ? { role } : {}),
+  activate: (packId: string, role?: FontRole) =>
+    http<FontSettings>('POST', '/api/appearance/fonts/activate', role ? { pack_id: packId, role } : { pack_id: packId }),
+  updatePreferences: (patch: FontPreferencePatch | 'restrained' | 'standard') => {
+    const body = typeof patch === 'string' ? { bold_style: patch } : patch
+    return http<FontSettings>('PUT', '/api/appearance/fonts/preferences', body)
+  },
   deletePack: (packId: string) => http<FontSettings>('DELETE', `/api/appearance/fonts/${encodeURIComponent(packId)}`),
   manifest: (packId: string) => http<FontPackManifest>('GET', `/api/appearance/fonts/packs/${encodeURIComponent(packId)}/manifest`),
-  importFile: async (file: File): Promise<FontSettings> => {
+  previewManifest: (packId: string) =>
+    http<FontPackManifest>('GET', `/api/appearance/fonts/packs/${encodeURIComponent(packId)}/preview-manifest`),
+  importFile: async (file: File, role: FontRole = 'cjk'): Promise<FontSettings> => {
     const fd = new FormData()
     fd.append('file', file)
     const abortContext = requestAbortContext(undefined, 60_000)
     try {
-      const res = await fetch(resolveApiUrl('/api/appearance/fonts/import'), {
+      const res = await fetch(resolveApiUrl(`/api/appearance/fonts/import?role=${encodeURIComponent(role)}`), {
         method: 'POST',
         body: fd,
         signal: abortContext.signal,
