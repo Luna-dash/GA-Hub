@@ -7,7 +7,7 @@ export type ChatMsgRole = 'user' | 'assistant' | 'system'
 export interface ChatProcessTurn {
   turn: number
   summary: string
-  content: string
+  content?: string | null
   rawContent?: string | null
 }
 
