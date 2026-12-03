@@ -1,5 +1,4 @@
 """Background updates survive page navigation; no network or desktop processes."""
-import os
 import threading
 import time
 
@@ -10,27 +9,6 @@ from fastapi.testclient import TestClient
 
 from server.services import update_download as download
 from server.services.self_update import UpdateStore, atomic_json
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows replacement sharing rules")
-def test_atomic_json_retries_while_a_reader_briefly_holds_the_file(tmp_path, monkeypatch):
-    from server.services import self_update
-
-    path = tmp_path / "download-task.json"
-    atomic_json(path, {"phase": "verifying"})
-    delays = []
-    with path.open(encoding="utf-8") as reader:
-        def release_reader(delay):
-            delays.append(delay)
-            reader.close()
-
-        with monkeypatch.context() as patch:
-            patch.setattr(self_update, "sleep", release_reader)
-            atomic_json(path, {"phase": "succeeded"})
-
-    assert delays == [0.01]
-    assert download.read_json(path) == {"phase": "succeeded"}
-    assert list(tmp_path.iterdir()) == [path]
 
 
 def wait_for(store, phase):

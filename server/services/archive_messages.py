@@ -609,11 +609,6 @@ def _scan_pairs_and_group(
         current_end = pair_end
     if current_start is not None:
         _flush_group()
-    # A trailing human Prompt is a dialogue even before its Response arrives.
-    # It must not increase completed model turns; a later index rebuild will
-    # count the completed pair normally.
-    if pending is not None and pending[2]:
-        dialogue_count += pending[5]
 
     return (
         groups,

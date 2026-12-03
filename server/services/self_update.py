@@ -24,7 +24,6 @@ import threading
 import uuid
 import zipfile
 from pathlib import Path
-from time import sleep
 from typing import Any
 
 from ..process_utils import hidden_process_kwargs
@@ -68,16 +67,7 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        # On Windows even brief readers can prevent replacing an open file.
-        # Keep the same fsynced temporary file and retry only sharing/access errors.
-        for attempt in range(6):
-            try:
-                os.replace(temporary, path)
-                break
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
-                    raise
-                sleep(0.01 * (2 ** attempt))
+        os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 

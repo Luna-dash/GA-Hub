@@ -126,7 +126,7 @@ def test_latin_only_download_verifies_sha256_and_installs(tmp_path):
             yield self._content
 
     with mock.patch.object(font_service, "LATIN_MONO_ASSETS", tuple(patched_assets)), \
-         mock.patch.object(font_service.requests.Session, "get", side_effect=lambda u, **kw: FakeResp(blobs_by_url[u])):
+         mock.patch.object(font_service.requests, "get", side_effect=lambda u, **kw: FakeResp(blobs_by_url[u])):
         stage = tmp_path / "stage"
         stage.mkdir()
         manifest = font_service._install_latin_only(stage, lambda _n: None)
