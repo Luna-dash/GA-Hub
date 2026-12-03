@@ -1889,12 +1889,17 @@ it('streams active Agy segments in process outputs without premature final concl
       expect(finalBox?.textContent).toContain('最终总结正文')
     })
     const settledProgressPill = liveTurn.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-progress-toggle]')!
+    const assistantBoxes = liveTurn.querySelectorAll<HTMLElement>('[data-chat-box]')
+    const assistantBox = assistantBoxes[assistantBoxes.length - 1]!
+    expect(assistantBox.className).toContain('w-full')
+    expect(assistantBox.parentElement?.className).toContain('w-full')
     await act(async () => { settledProgressPill.click() })
     await flush()
     const settledProgressBox = liveTurn.querySelector('section[data-anti-progress-outputs]')
     expect(settledProgressBox?.textContent).toContain('阶段一说明')
     expect(settledProgressBox?.querySelector('[data-anti-progress-live]')).toBeNull()
     expect(liveTurn.querySelector('[data-anti-final-answer] [data-final-conclusion-divider]')?.textContent).toContain('最终结论')
+    expect(assistantBox.className).toContain('w-full')
   } finally {
     await act(async () => root.unmount())
     cache.clear()
@@ -5157,7 +5162,7 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
       const box = host.querySelector('[data-anti-turn="0"] .group\\/msg[data-chat-box]')
       const dock = box?.querySelector('[data-anti-task-checklist="in_progress"]')
       expect(box).not.toBeNull()
-      expect(box?.classList.contains('w-full')).toBe(false)
+      expect(box?.classList.contains('w-full')).toBe(true)
       expect(dock).not.toBeNull()
       expect(dock?.classList.contains('w-fit')).toBe(true)
       expect(dock?.classList.contains('max-w-full')).toBe(true)
@@ -6117,11 +6122,10 @@ it('virtualizes long Agy sessions with pinned active run and collapses older com
       expect(list?.dataset.virtualized).toBe('true')
       expect(list?.dataset.totalCount).toBe('30')
       expect(Number(list?.dataset.renderedCount)).toBeLessThan(30)
+      // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
+      expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-turn="28"] [data-chat-box-chrome] [data-anti-progress-toggle]')?.getAttribute('aria-expanded')).toBe('false')
     })
-
-    // Initial landing pins near the bottom (turn 29 mounted; far turn 0 virtualized away).
-    expect(host.querySelector('[data-anti-turn="29"]')).not.toBeNull()
-    expect(host.querySelector('[data-anti-turn="28"] [data-chat-box-chrome] [data-anti-progress-toggle]')?.getAttribute('aria-expanded')).toBe('false')
     expect(host.querySelector('[data-anti-turn="28"] section[data-anti-progress-outputs]')).toBeNull()
     expect(host.querySelector('[data-anti-turn="28"]')?.className).not.toContain('content-visibility:auto')
     expect(host.querySelector('[data-anti-turn="0"]')).toBeNull()

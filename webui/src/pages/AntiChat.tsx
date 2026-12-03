@@ -1271,12 +1271,12 @@ const AntiTurnCard = memo(function AntiTurnCard({
         </div>
       )}
       <div className="flex justify-start">
-        <div className="max-w-full min-w-0 flex flex-col items-start gap-1.5">
+        <div className="w-full max-w-full min-w-0 flex flex-col items-start gap-1.5">
           <FileLinkContext.Provider value={antiFileLinkContext}>
             <div
               data-chat-box
               className={clsx(
-                'group/msg min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
+                'group/msg w-full min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
                 bubbleTone('assistant').surfaceClass,
               )}
             >
