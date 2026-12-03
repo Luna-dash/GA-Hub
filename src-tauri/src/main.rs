@@ -886,16 +886,37 @@ fn sidecar_command() -> Result<Command, String> {
     }
 }
 
+/// Chromium/WebView2 blocks HTTP/WS requests to `kRestrictedPorts` (`ERR_UNSAFE_PORT`),
+/// including ephemeral-range ports on Windows such as 3659 (`apple-sasl`).
+fn is_browser_safe_port(port: u16) -> bool {
+    if port < 1024 {
+        return false;
+    }
+    !matches!(
+        port,
+        1719 | 1720 | 1723 | 2049 | 3659 | 4045 | 4190 | 5060 | 5061 | 6000 | 6566 | 6665..=6669 | 6697 | 10080
+    )
+}
+
 fn allocate_sidecar_identity() -> Result<(u16, String), String> {
     let token = Uuid::new_v4().to_string();
-    let probe = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("sidecar port allocation failed: {e}"))?;
-    let port = probe
-        .local_addr()
-        .map_err(|e| format!("sidecar port lookup failed: {e}"))?
-        .port();
-    drop(probe);
-    Ok((port, token))
+    // Hold rejected probes open until a safe port is found so the OS does not
+    // immediately reassign the same restricted ephemeral port on retry.
+    let mut rejected = Vec::new();
+    for _ in 0..32 {
+        let probe = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("sidecar port allocation failed: {e}"))?;
+        let port = probe
+            .local_addr()
+            .map_err(|e| format!("sidecar port lookup failed: {e}"))?
+            .port();
+        if is_browser_safe_port(port) {
+            drop(probe);
+            return Ok((port, token));
+        }
+        rejected.push(probe);
+    }
+    Err("sidecar port allocation failed: only browser-restricted ports were returned".to_string())
 }
 
 fn spawn_sidecar(port: u16, token: &str) -> Result<OwnedProcess, String> {
@@ -1832,6 +1853,19 @@ mod tests {
         assert_eq!(parse_debug_bridge_port_with_default(Some("0".into()), true), None);
         assert_eq!(parse_debug_bridge_port_with_default(Some("abc".into()), true), None);
         assert_eq!(parse_debug_bridge_port_with_default(Some("99999".into()), true), None);
+    }
+
+    #[test]
+    fn browser_safe_port_filters_chromium_restricted_ports() {
+        assert!(!is_browser_safe_port(80));
+        assert!(!is_browser_safe_port(3659));
+        assert!(!is_browser_safe_port(5060));
+        assert!(!is_browser_safe_port(6667));
+        assert!(!is_browser_safe_port(10080));
+        assert!(is_browser_safe_port(4447));
+        let (port, token) = allocate_sidecar_identity().unwrap();
+        assert!(is_browser_safe_port(port));
+        assert!(!token.is_empty());
     }
 
     #[test]
