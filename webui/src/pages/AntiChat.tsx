@@ -4027,7 +4027,8 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       />
       {models.error && <button type="button" className="ga-btn-icon h-[35px] w-[35px] rounded-[9px]" title="重试加载模型" aria-label="重试加载模型" onClick={() => void models.refetch()}><RotateCw size={16} aria-hidden="true" /></button>}
     </>, headerActions)}
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
         <ChatUtilityDock fileTransfer={{
         canInsert: !current && !pending && !send.isPending && transferCount < 8,
@@ -4219,8 +4220,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       }}
       onCancelPendingEdit={() => setPendingEditItem(null)}
     />
+      </div>
     <div ref={composerWrapRef}>
-      <ChatComposerFrame className="sm:pr-[76px]">
+      <ChatComposerFrame>
         <AntiComposerBanners
           current={current}
           activeApprovalId={activeApprovalId}

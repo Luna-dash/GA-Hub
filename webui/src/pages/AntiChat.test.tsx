@@ -5674,8 +5674,8 @@ it('keeps right utility rail spanning the full conversation column beside approv
     const utilityRail = host.querySelector<HTMLElement>('aside[aria-label="对话功能区"]')!
     const pageSurfaceBody = host.querySelector<HTMLElement>('.ga-page-surface > div')!
 
-    // Utility dock shares the full-height conversation container with transcript, tray, and composer
-    // so approval / queue / composer growth never pushes the right utility rail upward.
+    // Utility dock shares the upper conversation column with transcript and dock tray,
+    // stopping cleanly at the composer divider so the composer spans edge-to-edge.
     const conversationRoot = transcriptEl.parentElement!
     expect(conversationRoot.className).toContain('overflow-hidden')
     expect(conversationRoot.contains(utilityRail)).toBe(true)
@@ -5684,7 +5684,8 @@ it('keeps right utility rail spanning the full conversation column beside approv
 
     const composerInput = host.querySelector<HTMLElement>('[data-file-composer]')!
     const composerOuterFrame = composerInput.closest('.border-t')!
-    expect(composerOuterFrame.className).toContain('sm:pr-[76px]')
+    expect(conversationRoot.contains(composerOuterFrame)).toBe(false)
+    expect(composerOuterFrame.className).not.toContain('sm:pr-[76px]')
 
     // Outer workspace body stays overflow-hidden so SessionRail cannot be scrolled off-screen.
     expect(pageSurfaceBody.className).toContain('overflow-hidden')
