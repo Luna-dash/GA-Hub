@@ -808,10 +808,12 @@ def test_auto_threshold_95pct_pre_turn_compact(tmp_path, monkeypatch):
         # 2. Exact 95% (380_000) while prompt cache is warm (idle 2m < 30m) -> compacts using CURRENT model
         _seed("s-hot-95", context_used=380_000, idle_min=2)
         run_hot = svc.submit("s-hot-95", "op-hot", "继续调整按钮", "gemini-4-neon-high", "high")
-        assert run_hot["operation"] == "auto_compact_op-hot"
+        assert run_hot["operation"] == "auto_compact_threshold_op-hot"
         assert run_hot["prompt"] == "/compact"
         assert run_hot["model"] == "gemini-4-neon-high"
         assert run_hot["effort"] == "high"
+        # Idempotent retry returns the same threshold auto-compact run without double-queuing
+        assert svc.submit("s-hot-95", "op-hot", "继续调整按钮", "gemini-4-neon-high", "high")["id"] == run_hot["id"]
         q_hot = svc.queue_state("s-hot-95")["items"]
         assert len(q_hot) == 1
         assert q_hot[0]["id"].startswith("q_ac_")
@@ -820,7 +822,7 @@ def test_auto_threshold_95pct_pre_turn_compact(tmp_path, monkeypatch):
         # 3. >=95% AND cache expired (idle 35m >= 30m) -> compacts using cheaper configured idle model
         _seed("s-expired-95", context_used=440_000, idle_min=35)
         run_exp = svc.submit("s-expired-95", "op-exp", "继续排查", "gemini-4-neon-high", "high")
-        assert run_exp["operation"] == "auto_compact_op-exp"
+        assert run_exp["operation"] == "auto_compact_threshold_op-exp"
         assert run_exp["prompt"] == "/compact"
         assert run_exp["model"] == "gemini-4-hydrogen-medium"
         assert run_exp["effort"] == "medium"
@@ -828,7 +830,7 @@ def test_auto_threshold_95pct_pre_turn_compact(tmp_path, monkeypatch):
         # 4. >=95% AND cache expired, but current model is ALREADY cheaper than idle model -> still compacts on current model!
         _seed("s-cheap-95", context_used=440_000, idle_min=35, model="gemini-3-flash-low")
         run_cheap = svc.submit("s-cheap-95", "op-cheap-95", "继续处理", "gemini-3-flash-low", "low")
-        assert run_cheap["operation"] == "auto_compact_op-cheap-95"
+        assert run_cheap["operation"] == "auto_compact_threshold_op-cheap-95"
         assert run_cheap["prompt"] == "/compact"
         assert run_cheap["model"] == "gemini-3-flash-low"
         assert run_cheap["effort"] == "low"

@@ -6556,18 +6556,22 @@ it('merges completed auto-compact and fallback turns onto main run with collapsi
     const turns = host.querySelectorAll('[data-anti-turn]')
     expect(turns[0].textContent).toContain('帮我重构登录流程')
     expect(turns[0].textContent).not.toContain('/compact summarize')
-    const okPill = turns[0].querySelector('[data-anti-precompact-pill]')!
-    expect(okPill.textContent).toContain('已冷启动预压缩')
-    expect(okPill.textContent).toContain('Gemini 3.8 Flash')
-    expect(okPill.textContent).toContain('~$0.002')
-    expect(turns[0].querySelector('[data-anti-precompact-details]')).toBeNull()
+    // Completed compaction does NOT render an extra pill inside the bubble
+    expect(turns[0].querySelector('[data-anti-precompact-pill]')).toBeNull()
+    expect(turns[0].querySelector('[data-anti-compact-inline-details]')).toBeNull()
 
-    // Expand pre-compact pill to inspect standalone usage & summary
-    const toggleBtn = turns[0].querySelector<HTMLButtonElement>('[data-anti-precompact-toggle]')!
+    // Expand inline compact icon at the end of the turn footer to inspect usage & cost
+    const toggleBtn = turns[0].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    expect(toggleBtn.dataset.antiCompactStatus).toBe('success')
     await act(async () => { toggleBtn.click() })
-    const details = turns[0].querySelector('[data-anti-precompact-details]')!
-    expect(details.textContent).toContain('压缩消耗')
-    expect(details.textContent).toContain('压缩摘要：保留了鉴权上下文')
+    const details = turns[0].querySelector('[data-anti-compact-inline-details]')!
+    expect(details.textContent).toContain('预压缩')
+    expect(details.textContent).toContain('Gemini 3.8 Flash')
+    expect(details.textContent).toContain('10k in · 1k out')
+    expect(details.textContent).toContain('~$0.002')
+    // Clicking again collapses inline details
+    await act(async () => { toggleBtn.click() })
+    expect(turns[0].querySelector('[data-anti-compact-inline-details]')).toBeNull()
 
     // Combined cost & role-split hover tooltip on turn footer
     const usageEl = turns[0].querySelector<HTMLElement>('[data-anti-run-usage]')!
@@ -6576,9 +6580,180 @@ it('merges completed auto-compact and fallback turns onto main run with collapsi
     expect(usageEl.title).toContain('分模型 Gemini 3.8 Flash(压缩)')
     expect(usageEl.title).toContain('Claude Sonnet 4.6 (High)')
 
-    // Fallback turn shows warning pill
-    const errPill = turns[1].querySelector('[data-anti-precompact-pill]')!
-    expect(errPill.textContent).toContain('冷启动预压缩未成功，已自动直发')
+    // Fallback turn shows warning compact icon in footer and expands failure reason inline
+    const errToggle = turns[1].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    expect(errToggle.dataset.antiCompactStatus).toBe('warning')
+    await act(async () => { errToggle.click() })
+    const errDetails = turns[1].querySelector('[data-anti-compact-inline-details]')!
+    expect(errDetails.textContent).toContain('预压缩未成功(已直发)')
+    expect(errDetails.textContent).toContain('compact timeout')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('attaches post-turn auto-compact to preceding turn with inline active row and footer icon without leaking into next turn', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-post',
+    title: 'Post Auto-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    model: 'gemini-4-hydrogen',
+  }
+  let runsPayload: Array<Record<string, unknown>> = [
+    {
+      id: 'run-main-1',
+      status: 'success',
+      operation: 'op-main-1',
+      prompt: '做一次深度UI审查',
+      answer: '已完成全部审查并给出清单。',
+      model: 'gemini-4-hydrogen',
+      effective_model: 'gemini-4-hydrogen',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:00.000Z',
+      finished_at: '2026-12-03T10:00:20.000Z',
+      usage: {
+        input_tokens: 400_000,
+        output_tokens: 4_000,
+        cache_read_tokens: 380_000,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 4,
+        estimated_cost_usd: 0.12,
+      },
+    },
+    {
+      id: 'run-post-1',
+      status: 'running',
+      operation: 'auto_compact_post_runmain1',
+      prompt: '/compact',
+      model: 'gemini-4-hydrogen',
+      effective_model: 'gemini-4-hydrogen',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:21.000Z',
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: runsPayload.length, start: 0, end: runsPayload.length, has_more_before: false, has_more_after: false, runs: runsPayload, outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply(runsPayload))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/run-post-1`) {
+      return Promise.resolve(reply(runsPayload[1]))
+    }
+    if (path.endsWith('/events')) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-postcompact-status]')).not.toBeNull()
+    })
+
+    // Active post-compact stays attached to Turn 1 (no extra empty bubble!)
+    expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(1)
+    const activeBanner = host.querySelector('[data-anti-postcompact-status]')!
+    expect(activeBanner.textContent).toContain('热缓存自动压缩中')
+    expect(activeBanner.textContent).toContain('Gemini 4 Hydrogen')
+    expect(host.querySelector('[data-anti-precompact-stepper]')).toBeNull()
+
+    // Now post-compact finishes AND user later sends an unrelated Turn 2
+    runsPayload = [
+      runsPayload[0],
+      {
+        ...runsPayload[1],
+        status: 'success',
+        answer: '压缩完成',
+        finished_at: '2026-12-03T10:00:25.000Z',
+        usage: {
+          input_tokens: 400_000,
+          output_tokens: 2_000,
+          cache_read_tokens: 396_000,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          estimated_cost_usd: 0.008,
+        },
+      },
+      {
+        id: 'run-main-2',
+        status: 'success',
+        operation: 'op-main-2',
+        prompt: '一小时后的新问题',
+        answer: '新问题的回答。',
+        model: 'gemini-4-hydrogen',
+        effective_model: 'gemini-4-hydrogen',
+        mode: 'accept-edits',
+        permission_mode: 'auto-accept-edits',
+        started_at: '2026-12-03T11:00:00.000Z',
+        finished_at: '2026-12-03T11:00:05.000Z',
+        usage: {
+          input_tokens: 30_000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          estimated_cost_usd: 0.01,
+        },
+      },
+    ]
+    await act(async () => { await cache.invalidateQueries() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(host.querySelector('[data-anti-postcompact-status]')).toBeNull()
+
+    // Turn 1 hosts merged usage (400k + 400k = 800k in, $0.12 + $0.008 = $0.128) + footer compact icon
+    const usage1 = turns[0].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usage1.textContent).toContain('800k in')
+    expect(usage1.textContent).toContain('~$0.13')
+    const toggle1 = turns[0].querySelector<HTMLButtonElement>('[data-anti-compact-toggle]')!
+    await act(async () => { toggle1.click() })
+    const details1 = turns[0].querySelector('[data-anti-compact-inline-details]')!
+    expect(details1.textContent).toContain('后压缩')
+    expect(details1.textContent).toContain('400k in · 2k out')
+    expect(details1.textContent).toContain('~$0.008')
+
+    // Turn 2 stays completely isolated — no leaked compact badge or merged usage from Turn 1!
+    expect(turns[1].querySelector('[data-anti-compact-toggle]')).toBeNull()
+    const usage2 = turns[1].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usage2.textContent).toContain('30k in')
   } finally {
     await act(async () => root.unmount())
     cache.clear()
@@ -6682,7 +6857,8 @@ it('shows inline continue action when pre-compact is cancelled and dispatches ho
     await vi.waitFor(async () => {
       await flush()
       expect(dispatchCalls).toEqual([{ item_id: 'q_ac_cancel' }])
-      expect(host.querySelector('[data-anti-precompact-pill]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-compact-toggle]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-precompact-pill]')).toBeNull()
     })
   } finally {
     await act(async () => root.unmount())

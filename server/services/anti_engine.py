@@ -2726,15 +2726,17 @@ class AntiSessions:
         orchestrator_executor: str | None,
         profile_id: str,
         consume_queued_id: str | None,
-    ) -> tuple[str, str, str | None, str | None] | None:
-        """Return `(compact_model, compact_effort, planner, executor)` when pre-turn compaction should run first.
+    ) -> tuple[str, str, str, str | None, str | None] | None:
+        """Return `(trigger_kind, compact_model, compact_effort, planner, executor)` when pre-turn compaction should run first.
 
         Triggers in two cases:
-        1. Threshold guard: configured `auto_compact_override` is set and `context_used >= 95%` of that threshold
-           (needed because `agy acp` does not read `AGY_CLI_AUTO_COMPACT_OVERRIDE`). Keeps the session's current
-           model while prompt cache is warm; uses the configured cheaper idle model only if cache has expired.
-        2. Cold-session pre-compaction: `compact_idle_auto` is enabled, `context_used >= compact_idle_min_tokens`,
-           and the session has been idle for at least `compact_cold_minutes`.
+        1. Threshold guard (`trigger_kind='threshold'`): configured `auto_compact_override` is set and
+           `context_used >= 95%` of that threshold (needed because `agy acp` does not read
+           `AGY_CLI_AUTO_COMPACT_OVERRIDE`). Keeps the session's current model while prompt cache is warm;
+           uses the configured cheaper idle model only if cache has expired.
+        2. Cold-session pre-compaction (`trigger_kind='cold'`): `compact_idle_auto` is enabled,
+           `context_used >= compact_idle_min_tokens`, and the session has been idle for at least
+           `compact_cold_minutes`.
         """
         if consume_queued_id is not None and consume_queued_id.startswith("q_ac_"):
             return None
@@ -2854,7 +2856,7 @@ class AntiSessions:
                         threshold_trigger,
                         cheaper[0],
                     )
-                    return cheaper
+                    return ("threshold", *cheaper)
             keep_model = (model or DEFAULT_MODEL).strip()
             keep_effort = (effort or "high").strip() or "high"
             allowed, _ = self.ledger.check_run_allowed(keep_model, profile_id=profile_id, conn=db)
@@ -2867,17 +2869,18 @@ class AntiSessions:
                 threshold_trigger,
                 keep_model,
             )
-            return keep_model, keep_effort, orchestrator_planner, orchestrator_executor
+            return ("threshold", keep_model, keep_effort, orchestrator_planner, orchestrator_executor)
 
         # Cold-session auto pre-compaction path.
         if policy.get("model"):
-            return _try_cheaper_idle_model()
+            cheaper = _try_cheaper_idle_model()
+            return ("cold", *cheaper) if cheaper is not None else None
         keep_model = (model or DEFAULT_MODEL).strip()
         keep_effort = (effort or "high").strip() or "high"
         allowed, _ = self.ledger.check_run_allowed(keep_model, profile_id=profile_id, conn=db)
         if not allowed:
             return None
-        return keep_model, keep_effort, orchestrator_planner, orchestrator_executor
+        return ("cold", keep_model, keep_effort, orchestrator_planner, orchestrator_executor)
 
     def submit(
         self,
@@ -2924,14 +2927,15 @@ class AntiSessions:
         with self._local_lock:
             with self.connect() as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                auto_compact_op = f"auto_compact_{operation}"
+                auto_compact_cold_op = f"auto_compact_{operation}"
+                auto_compact_threshold_op = f"auto_compact_threshold_{operation}"
                 existing = db.execute(
-                    "SELECT * FROM runs WHERE session_id=? AND operation IN (?, ?)",
-                    (sid, operation, auto_compact_op),
+                    "SELECT * FROM runs WHERE session_id=? AND operation IN (?, ?, ?)",
+                    (sid, operation, auto_compact_cold_op, auto_compact_threshold_op),
                 ).fetchone()
                 if existing is not None:
                     decoded = self._decode_run(existing)
-                    if existing["operation"] == auto_compact_op:
+                    if existing["operation"] in (auto_compact_cold_op, auto_compact_threshold_op):
                         return decoded
                     if (
                         decoded["prompt"] != prompt
@@ -2971,7 +2975,7 @@ class AntiSessions:
                     consume_queued_id=consume_queued_id,
                 )
                 if auto_compact is not None:
-                    compact_model, compact_effort, compact_planner, compact_executor = auto_compact
+                    trigger_kind, compact_model, compact_effort, compact_planner, compact_executor = auto_compact
                     queued_id = f"q_ac_{uuid4().hex[:12]}"
                     created_at = _now()
                     min_pos_row = db.execute(
@@ -2993,7 +2997,7 @@ class AntiSessions:
                             orchestrator_planner, orchestrator_executor, created_at,
                         ),
                     )
-                    operation = auto_compact_op
+                    operation = auto_compact_threshold_op if trigger_kind == "threshold" else auto_compact_cold_op
                     prompt = "/compact"
                     model = compact_model
                     effort = compact_effort
