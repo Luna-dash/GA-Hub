@@ -22,7 +22,9 @@ from .. import _paths
 
 log = logging.getLogger(__name__)
 
-_CACHE_SCHEMA_VERSION = 3
+# Version index semantics independently so old counts are rebuilt without evicting summaries.
+_INDEX_SCHEMA_VERSION = 4
+_GROUP_SUMMARY_SCHEMA_VERSION = 3
 _MAX_INDEX_ROWS = 256
 _MAX_GROUP_ROWS = 20_000
 _PRUNE_INTERVAL = 200
@@ -101,7 +103,7 @@ def load_cached_index(
                 "FROM archive_indexes WHERE path_key=?",
                 (path_key,),
             ).fetchone()
-            if row is None or int(row[2]) != _CACHE_SCHEMA_VERSION:
+            if row is None or int(row[2]) != _INDEX_SCHEMA_VERSION:
                 return None, None
             payload = _unpack(row[3])
             if str(row[0]) == expected_sig:
@@ -143,7 +145,7 @@ def save_cached_index(
                         payload=excluded.payload,
                         updated_at=excluded.updated_at
                     """,
-                    (path_key, sig_str, size, _CACHE_SCHEMA_VERSION, blob, now),
+                    (path_key, sig_str, size, _INDEX_SCHEMA_VERSION, blob, now),
                 )
                 _INDEX_WRITE_COUNT += 1
                 if _INDEX_WRITE_COUNT >= _PRUNE_INTERVAL:
@@ -176,7 +178,7 @@ def load_cached_group_summaries(hashes: list[str]) -> dict[str, list[dict[str, A
                 rows = conn.execute(
                     f"SELECT content_hash, payload FROM group_summaries "
                     f"WHERE schema_version=? AND content_hash IN ({placeholders})",
-                    (_CACHE_SCHEMA_VERSION, *batch),
+                    (_GROUP_SUMMARY_SCHEMA_VERSION, *batch),
                 ).fetchall()
                 for key, blob in rows:
                     try:
@@ -211,7 +213,7 @@ def save_cached_group_summaries(entries: list[tuple[str, list[dict[str, Any]]]])
         return
     now = time.time()
     packed = [
-        (key, _CACHE_SCHEMA_VERSION, _pack(items), now)
+        (key, _GROUP_SUMMARY_SCHEMA_VERSION, _pack(items), now)
         for key, items in entries
     ]
     with _DB_LOCK:

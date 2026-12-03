@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -195,8 +196,10 @@ def test_archive_page_projection_runs_in_worker_thread() -> None:
             )
         )
 
-    assert result.total == 0
-    assert result.items == []
+    assert result.status_code == 200
+    payload = json.loads(result.body)
+    assert payload["total"] == 0
+    assert payload["items"] == []
 
 
 def test_memory_read_write_run_in_worker_thread(tmp_path) -> None:
