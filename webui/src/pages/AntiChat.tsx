@@ -1256,12 +1256,11 @@ const AntiTurnCard = memo(function AntiTurnCard({
         </div>
       )}
       <div className="flex justify-start">
-        <div className={clsx('max-w-full min-w-0 flex flex-col items-start gap-1.5', isRunActive && 'w-full')}>
+        <div className="max-w-full min-w-0 flex flex-col items-start gap-1.5">
           <FileLinkContext.Provider value={antiFileLinkContext}>
             <div
               data-chat-box
               className={clsx(
-                isRunActive && 'w-full',
                 'group/msg min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
                 bubbleTone('assistant').surfaceClass,
               )}
@@ -2488,14 +2487,20 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [family, familyKey, isOrchestratorSelected, persistSessionPreferences, resolvedFamilyKey, setEffort])
   const key = ['anti-runs', sid]
   const queueKey = ['anti-queue', sid]
-  const [outlineMeta, setOutlineMeta] = useState<{ sid: string; outline: AntiRunOutlineItem[]; total: number } | null>(null)
-  const [extraRunsState, setExtraRunsState] = useState<{ sid: string; byId: Record<string, Run> }>({ sid, byId: {} })
+  const outlineCacheKey = useMemo(() => ['anti-runs-outline', sid] as const, [sid])
+  const extraRunsCacheKey = useMemo(() => ['anti-runs-extra', sid] as const, [sid])
+  const [outlineMeta, setOutlineMeta] = useState<{ sid: string; outline: AntiRunOutlineItem[]; total: number } | null>(
+    () => cache.getQueryData<{ sid: string; outline: AntiRunOutlineItem[]; total: number }>(outlineCacheKey) ?? null,
+  )
+  const [extraRunsState, setExtraRunsState] = useState<{ sid: string; byId: Record<string, Run> }>(
+    () => cache.getQueryData<{ sid: string; byId: Record<string, Run> }>(extraRunsCacheKey) ?? { sid, byId: {} },
+  )
   const inFlightAntiWindowsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     inFlightAntiWindowsRef.current.clear()
-    setOutlineMeta((prev) => (prev?.sid === sid ? prev : null))
-    setExtraRunsState((prev) => (prev.sid === sid ? prev : { sid, byId: {} }))
-  }, [sid])
+    setOutlineMeta((prev) => (prev?.sid === sid ? prev : (cache.getQueryData<{ sid: string; outline: AntiRunOutlineItem[]; total: number }>(outlineCacheKey) ?? null)))
+    setExtraRunsState((prev) => (prev.sid === sid ? prev : (cache.getQueryData<{ sid: string; byId: Record<string, Run> }>(extraRunsCacheKey) ?? { sid, byId: {} })))
+  }, [cache, extraRunsCacheKey, outlineCacheKey, sid])
   const history = useQuery({
     queryKey: key,
     queryFn: async ({ signal }) => {
@@ -2503,7 +2508,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         try {
           const win = await antiApi.runsWindow(sid, { limit: 80, includeOutline: true, signal })
           if (typeof win?.total === 'number' && Array.isArray(win?.runs)) {
-            setOutlineMeta({ sid, outline: win.outline ?? [], total: win.total })
+            const nextMeta = { sid, outline: win.outline ?? [], total: win.total }
+            cache.setQueryData(outlineCacheKey, nextMeta)
+            setOutlineMeta(nextMeta)
             return win.runs
           }
         } catch (err) {
@@ -3016,7 +3023,9 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         const base = prev.sid === targetSid ? prev.byId : {}
         const next = { ...base }
         for (const r of (win.runs ?? [])) next[r.id] = r
-        return { sid: targetSid, byId: next }
+        const nextState = { sid: targetSid, byId: next }
+        cache.setQueryData(['anti-runs-extra', targetSid], nextState)
+        return nextState
       })
     }).catch(() => {
       // Ignore transient range failures; scrolling retries naturally.
@@ -3064,6 +3073,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       findIndexByKey: (key) => displayEntries.findIndex((entry) => antiDisplayEntryKey(entry) === key),
       turnItemIndexes,
       getFirstVisibleIndex: (offsetPx = 48) => virtualListRef.current?.getFirstVisibleIndex(offsetPx) ?? 0,
+      getVisibleAnchor: (offsetPx = 48) => virtualListRef.current?.getVisibleAnchor?.(offsetPx) ?? null,
       scrollToItem: (index, options) => virtualListRef.current?.scrollToIndex(index, options),
     },
   })

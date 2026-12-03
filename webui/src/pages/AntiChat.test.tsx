@@ -5123,9 +5123,19 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const dock = host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist="in_progress"]')
+      const box = host.querySelector('[data-anti-turn="0"] .group\\/msg[data-chat-box]')
+      const dock = box?.querySelector('[data-anti-task-checklist="in_progress"]')
+      expect(box).not.toBeNull()
+      expect(box?.classList.contains('w-full')).toBe(false)
       expect(dock).not.toBeNull()
+      expect(dock?.classList.contains('w-fit')).toBe(true)
+      expect(dock?.classList.contains('max-w-full')).toBe(true)
+      expect(dock?.classList.contains('w-full')).toBe(false)
       expect(dock?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
+      expect(dock?.querySelectorAll('[data-anti-checklist-seg]').length).toBe(3)
+      expect(dock?.querySelector('[data-anti-checklist-seg="in_progress"]')?.getAttribute('style')).toContain('repeating-linear-gradient')
+      expect(dock?.textContent).toContain('任务进度')
+      expect(dock?.textContent).not.toContain('进行中')
       expect(dock?.textContent).toContain('实现清单小面板')
       expect(dock?.textContent).toContain('构建底部任务进度条')
       expect(dock?.querySelectorAll('[data-anti-checklist-item]').length).toBe(3)
@@ -5142,6 +5152,103 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
     await act(async () => root.unmount())
     host.remove()
     cache.clear()
+  }
+})
+
+it('renders completed AntiTaskChecklistDock with soft green frame, black title, full solid segments, and no strikethrough', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-steps-done',
+    project: 'demo',
+    title: '完成清单卡片',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-03T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    task_steps: [
+      { title: '分析协议格式', status: 'done' },
+      { title: '重绘分格血条', status: 'done' },
+      { title: '跑通前端单测', status: 'done' },
+    ],
+    task_focus: null,
+    engine: 'anti',
+  }
+  const doneRun = {
+    id: 'run-steps-done',
+    session_id: session.id,
+    operation: 'op-steps-done',
+    prompt: '执行任务',
+    status: 'success',
+    answer: '已完成全部任务。',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-03T08:00:00Z',
+    finished_at: '2026-12-03T08:00:10Z',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [doneRun], outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([doneRun])
+    if (path.endsWith('/events')) {
+      return reply([{ seq: 1, type: 'steps.update', steps: session.task_steps, focus: null }])
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(r => setTimeout(r, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const dock = host.querySelector('[data-anti-task-checklist="done"]')
+      expect(dock).not.toBeNull()
+      expect(dock?.classList.contains('border-status-success-line')).toBe(true)
+      expect(dock?.classList.contains('w-fit')).toBe(true)
+      expect(dock?.querySelectorAll('[data-anti-checklist-seg="done"]').length).toBe(3)
+      expect(dock?.textContent).toContain('任务已完成')
+      expect(dock?.textContent).not.toContain('已完成全部')
+      const titleEl = [...dock!.querySelectorAll('span')].find(el => el.textContent === '任务已完成')!
+      expect(titleEl.classList.contains('text-ink')).toBe(true)
+      expect(titleEl.classList.contains('text-status-success')).toBe(false)
+    })
+
+    // Expand completed checklist and ensure no strikethrough & no trailing status badge text
+    const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开任务进度清单"]')!
+    await act(async () => { expandBtn.click() })
+    await flush()
+    const items = host.querySelectorAll('[data-anti-checklist-item="done"]')
+    expect(items).toHaveLength(3)
+    items.forEach((item) => {
+      expect(item.innerHTML).not.toContain('line-through')
+      expect(item.textContent).not.toContain('已完成')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    host.remove()
+    cache.clear()
+    vi.unstubAllGlobals()
   }
 })
 
