@@ -3032,7 +3032,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }).finally(() => {
       inFlightAntiWindowsRef.current.delete(reqKey)
     })
-  }, [displayEntries, outlineMeta, runs, sid])
+  }, [cache, displayEntries, outlineMeta, runs, sid])
 
   const virtualListRef = useRef<VirtualMessageListHandle>(null)
   const pinnedRunKeys = useMemo(() => {

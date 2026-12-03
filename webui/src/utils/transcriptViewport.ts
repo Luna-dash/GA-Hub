@@ -1,6 +1,8 @@
 export interface SavedScrollPosition {
   key: string
   stuck: boolean
+  /** Pixel offset within the anchored item (from item top to viewport top). */
+  offsetPx?: number
   /** Legacy pixel fallback read only from pre-key Agy storage entries. */
   scrollTop?: number
 }
@@ -68,10 +70,13 @@ export function trimScrollPositions(
 /** Normalize persisted session scroll state, tolerating legacy pixel entries. */
 export function normalizeSavedScrollPosition(raw: unknown): SavedScrollPosition | null {
   if (!raw || typeof raw !== 'object') return null
-  const candidate = raw as { key?: unknown; stuck?: unknown; scrollTop?: unknown }
+  const candidate = raw as { key?: unknown; stuck?: unknown; offsetPx?: unknown; scrollTop?: unknown }
   const stuck = Boolean(candidate.stuck)
   if (typeof candidate.key === 'string') {
-    return { key: candidate.key, stuck }
+    const offsetPx = typeof candidate.offsetPx === 'number' && Number.isFinite(candidate.offsetPx) && candidate.offsetPx > 0
+      ? Math.round(candidate.offsetPx)
+      : undefined
+    return offsetPx !== undefined ? { key: candidate.key, stuck, offsetPx } : { key: candidate.key, stuck }
   }
   if (typeof candidate.scrollTop === 'number' && Number.isFinite(candidate.scrollTop)) {
     return { key: '', stuck, scrollTop: candidate.scrollTop }

@@ -248,6 +248,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
         turnItemIndexes: turnMessageIndexes,
         openLatestItemIndex: turnMessageIndexes.at(-1),
         getFirstVisibleIndex: (offsetPx = 48) => virtualListRef.current?.getFirstVisibleIndex(offsetPx) ?? 0,
+        getVisibleAnchor: (offsetPx = 48) => virtualListRef.current?.getVisibleAnchor?.(offsetPx) ?? null,
         scrollToItem: (index, options) => virtualListRef.current?.scrollToIndex(index, options),
         hasPrependAnchor: () => virtualListRef.current?.hasPrependAnchor() ?? false,
         releasePrependAnchor: () => virtualListRef.current?.releasePrependAnchor(),

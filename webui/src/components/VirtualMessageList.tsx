@@ -22,7 +22,8 @@ export interface VirtualMessageListHandle {
   releasePrependAnchor: () => void
   hasPrependAnchor: () => boolean
   getFirstVisibleIndex: (offset?: number) => number
-  scrollToIndex: (index: number, options?: { behavior?: ScrollBehavior; align?: 'start' | 'center' | 'end' }) => void
+  getVisibleAnchor?: (offset?: number) => { index: number; offsetPx: number } | null
+  scrollToIndex: (index: number, options?: { behavior?: ScrollBehavior; align?: 'start' | 'center' | 'end'; offsetPx?: number }) => void
   getTotalSize: () => number
 }
 
@@ -144,6 +145,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     index: number
     targetKey: string
     align: 'start' | 'center' | 'end'
+    offsetPx: number
     toBottom: boolean
     smooth: boolean
     needsRealign: boolean
@@ -271,12 +273,15 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     itemBottom: number,
     viewportHeight: number,
     align: 'start' | 'center' | 'end',
+    offsetPx = 0,
   ) => (
     align === 'center'
       ? Math.max(0, itemTop - Math.max(0, (viewportHeight - (itemBottom - itemTop)) / 2))
       : align === 'end'
         ? Math.max(0, itemBottom - viewportHeight)
-        : Math.max(0, itemTop - 16)
+        : offsetPx > 0
+          ? Math.max(0, itemTop + offsetPx)
+          : Math.max(0, itemTop - 16)
   ), [])
 
   const getRowMetrics = useCallback((targetIndex: number) => {
@@ -344,7 +349,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
           }
         } else {
           const metrics = getRowMetrics(nav.index)
-          const top = computeTargetTop(metrics.itemTop, metrics.itemBottom, scroller.clientHeight, nav.align)
+          const top = computeTargetTop(metrics.itemTop, metrics.itemBottom, scroller.clientHeight, nav.align, nav.offsetPx)
           if (Math.abs(scroller.scrollTop - top) >= 2) {
             markProgrammaticScroll()
             scroller.scrollTop = top
@@ -549,6 +554,16 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
       const top = Math.max(0, scroller.scrollTop - list.offsetTop + extraOffset)
       return virtualIndexAtOffset(offsetsRef.current, top)
     },
+    getVisibleAnchor: (extraOffset = 0) => {
+      const scroller = scrollRef.current
+      const list = listRef.current
+      if (!scroller || !list || items.length === 0) return null
+      const probeTop = Math.max(0, scroller.scrollTop - list.offsetTop + extraOffset)
+      const index = virtualIndexAtOffset(offsetsRef.current, probeTop)
+      const metrics = getRowMetrics(index)
+      const offsetPx = Math.max(0, Math.round(scroller.scrollTop - metrics.itemTop))
+      return { index, offsetPx }
+    },
     scrollToIndex: (index, options = {}) => {
       const scroller = scrollRef.current
       const list = listRef.current
@@ -558,10 +573,13 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
       if (anchorSpaceRef.current) anchorSpaceRef.current.style.height = ''
       const targetIndex = Math.max(0, Math.min(items.length - 1, index))
       const align = options.align ?? 'start'
+      const offsetPx = align === 'start' && typeof options.offsetPx === 'number' && Number.isFinite(options.offsetPx) && options.offsetPx > 0
+        ? Math.round(options.offsetPx)
+        : 0
       const toBottom = align === 'end' && targetIndex === items.length - 1
       const metrics = getRowMetrics(targetIndex)
       const viewportHeight = scroller.clientHeight
-      const computedTop = computeTargetTop(metrics.itemTop, metrics.itemBottom, viewportHeight, align)
+      const computedTop = computeTargetTop(metrics.itemTop, metrics.itemBottom, viewportHeight, align, offsetPx)
       const top = toBottom
         ? Math.max(computedTop, scroller.scrollHeight - viewportHeight, 0)
         : computedTop
@@ -576,9 +594,10 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
         index: targetIndex,
         targetKey,
         align,
+        offsetPx,
         toBottom,
         smooth: effectiveBehavior === 'smooth',
-        needsRealign: virtualized || toBottom,
+        needsRealign: virtualized || toBottom || offsetPx > 0,
         awaitingMeasure: !toBottom && !measuredSizesRef.current.has(targetKey),
         until: performance.now() + (toBottom ? 900 : 4000),
       }
