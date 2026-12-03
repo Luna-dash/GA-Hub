@@ -21,6 +21,7 @@ export interface VirtualMessageListHandle {
   prepareForPrepend: () => boolean
   releasePrependAnchor: () => void
   hasPrependAnchor: () => boolean
+  cancelNavigation?: () => void
   getFirstVisibleIndex: (offset?: number) => number
   getVisibleAnchor?: (offset?: number) => { index: number; offsetPx: number } | null
   scrollToIndex: (index: number, options?: { behavior?: ScrollBehavior; align?: 'start' | 'center' | 'end'; offsetPx?: number }) => void
@@ -547,6 +548,7 @@ export const VirtualMessageList = forwardRef(function VirtualMessageList<T>(
     },
     releasePrependAnchor: () => { prependAnchorRef.current = null },
     hasPrependAnchor: () => prependAnchorRef.current !== null,
+    cancelNavigation: () => { navTargetRef.current = null },
     getFirstVisibleIndex: (extraOffset = 0) => {
       const scroller = scrollRef.current
       const list = listRef.current

@@ -436,7 +436,7 @@ function sameProcessMeta(a: AntiTaskProgressMeta | null, b: AntiTaskProgressMeta
   )
 }
 
-export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -445,6 +445,9 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   processOpen?: boolean
   onProcessOpenChange?: (open: boolean) => void
   hideProcessSummary?: boolean
+  checklistExpanded?: boolean
+  onChecklistExpandedChange?: (open: boolean) => void
+  onBeforeExpand?: () => void
   onProcessMetaChange?: (meta: AntiTaskProgressMeta) => void
   onEventsChanged: () => void
   onApprovalRequested?: () => void
@@ -522,16 +525,26 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     }
   }, [runKey])
   const toggleStepCode = useCallback((index: number) => {
-    setExpandedCodeSteps(prev => ({ ...prev, [index]: !prev[index] }))
+    setExpandedCodeSteps(prev => {
+      const opening = !prev[index]
+      if (opening) onBeforeExpandRef.current?.()
+      return { ...prev, [index]: opening }
+    })
   }, [])
   const toggleStepDiff = useCallback((index: number) => {
-    setExpandedDiffSteps(prev => ({ ...prev, [index]: !prev[index] }))
+    setExpandedDiffSteps(prev => {
+      const opening = !prev[index]
+      if (opening) onBeforeExpandRef.current?.()
+      return { ...prev, [index]: opening }
+    })
   }, [])
   const onEventsChangedRef = useRef(onEventsChanged)
   const onApprovalRequestedRef = useRef(onApprovalRequested)
   const onStreamEndedRef = useRef(onStreamEnded)
   const onWaitStateChangeRef = useRef(onWaitStateChange)
   const onChecklistChangeRef = useRef(onChecklistChange)
+  const onChecklistExpandedChangeRef = useRef(onChecklistExpandedChange)
+  const onBeforeExpandRef = useRef(onBeforeExpand)
   const onContextChangeRef = useRef(onContextChange)
   const onProcessMetaChangeRef = useRef(onProcessMetaChange)
   onEventsChangedRef.current = onEventsChanged
@@ -539,6 +552,8 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onStreamEndedRef.current = onStreamEnded
   onWaitStateChangeRef.current = onWaitStateChange
   onChecklistChangeRef.current = onChecklistChange
+  onChecklistExpandedChangeRef.current = onChecklistExpandedChange
+  onBeforeExpandRef.current = onBeforeExpand
   onContextChangeRef.current = onContextChange
   onProcessMetaChangeRef.current = onProcessMetaChange
 
@@ -713,16 +728,21 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     () => collectEventsIncremental(eventsAccRef.current!, events),
     [events],
   )
+  const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
+  const hasVisibleSteps = visibleSteps.length > 0
+  const latest = visibleSteps.at(-1)
+  const effectiveChecklist = checklist ?? ((!isPending && data !== undefined) ? null : (fallbackChecklist ?? null))
+  const hasVisibleChecklist = Boolean(effectiveChecklist && effectiveChecklist.steps.length > 0)
+  const isChecklistControlled = checklistExpanded !== undefined
+  const showChecklistSection = hasVisibleChecklist && (!isChecklistControlled || Boolean(checklistExpanded))
   useEffect(() => {
-    if (!active) {
-      lastEmittedChecklistRef.current = null
-      return
+    const next = hasVisibleChecklist && effectiveChecklist ? effectiveChecklist : null
+    if (!sameChecklist(lastEmittedChecklistRef.current, next)) {
+      lastEmittedChecklistRef.current = next
+      onChecklistChangeRef.current?.(next)
     }
-    if (checklist && !sameChecklist(lastEmittedChecklistRef.current, checklist)) {
-      lastEmittedChecklistRef.current = checklist
-      onChecklistChangeRef.current?.(checklist)
-    }
-  }, [active, checklist])
+  }, [effectiveChecklist, hasVisibleChecklist])
+  const stepsLoaded = Boolean(!isPending && (data !== undefined || lastEventsRef.current !== undefined))
   useEffect(() => {
     if (!active) {
       lastEmittedContextRef.current = null
@@ -752,12 +772,6 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     && !partial.trim()
     && progressMessages.length === 0,
   )
-  const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
-  const hasVisibleSteps = visibleSteps.length > 0
-  const latest = visibleSteps.at(-1)
-  const effectiveChecklist = checklist ?? ((!isPending && data !== undefined) ? null : (fallbackChecklist ?? null))
-  const hasVisibleChecklist = Boolean(effectiveChecklist && effectiveChecklist.steps.length > 0)
-  const stepsLoaded = Boolean(!isPending && (data !== undefined || lastEventsRef.current !== undefined))
 
   useEffect(() => {
     const nextMeta: AntiTaskProgressMeta = {
@@ -922,7 +936,14 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         </section>
       )
     ) : (
-      <details ref={detailsRef} className="group mb-2.5 text-xs text-ink-muted" onToggle={event => setOpen(event.currentTarget.open)}>
+      <details
+        ref={detailsRef}
+        className="group mb-2.5 text-xs text-ink-muted"
+        onToggle={event => {
+          if (event.currentTarget.open) onBeforeExpandRef.current?.()
+          setOpen(event.currentTarget.open)
+        }}
+      >
         <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-line bg-bg-soft px-3 py-2 text-left text-xs font-medium text-ink-muted transition-colors hover:bg-bg-card hover:text-ink [&::-webkit-details-marker]:hidden">
           <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90" aria-hidden="true" />
           <span className="shrink-0 whitespace-nowrap">{open ? '收起执行记录' : '查看执行记录'}</span>
@@ -935,7 +956,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     )}
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {hasVisibleChecklist && effectiveChecklist && (
+    {showChecklistSection && effectiveChecklist && (
       <div className="mb-2.5">
         <AntiTaskChecklistDock
           steps={effectiveChecklist.steps}
@@ -943,9 +964,10 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
           running={active}
           sessionKey={runKey}
           embedded
+          onMinimize={isChecklistControlled ? () => onChecklistExpandedChangeRef.current?.(false) : undefined}
         />
       </div>
     )}
-    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, hasVisibleChecklist)}
+    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection)}
   </>
 })

@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Check, ChevronDown, ChevronUp, Flag, ListChecks, Minimize2, Minus, X } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronUp, Flag, ListChecks, Minus, X } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiTaskStep } from '@/api/client'
 
@@ -96,13 +96,15 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
       aria-label="任务进度清单"
       data-anti-task-checklist={statusTag}
       className={clsx(
-        'flex w-fit max-w-full flex-col rounded-xl border shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
-        !embedded && 'mx-auto mb-1.5',
+        'flex max-w-full flex-col border',
+        embedded ? 'w-full rounded-lg' : 'mx-auto mb-1.5 w-fit rounded-xl shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
         failedStep
           ? 'border-status-danger-line/80 bg-status-danger-soft/25'
           : allCompleted
             ? 'border-status-success-line bg-status-success-soft/35'
-            : 'border-accent/35 bg-bg-card',
+            : embedded
+              ? 'border-line/65 bg-bg-soft/65 shadow-[inset_0_1px_0_rgba(255,250,232,0.45)]'
+              : 'border-accent/35 bg-bg-card',
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1 px-3 py-1.5 text-xs">
@@ -175,14 +177,14 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
           <button
             type="button"
             data-anti-dock-minimize={onMinimize ? 'checklist' : undefined}
-            className="ga-btn-link inline-flex shrink-0 items-center gap-0.5 px-1 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+            className="ga-btn-link inline-flex shrink-0 items-center gap-0.5 px-1 py-0.5 text-[11px] text-ink-faint hover:text-ink"
             aria-expanded={isExpanded}
             aria-label={onMinimize ? '收起任务进度清单' : (collapsed ? '展开任务进度清单' : '收起任务进度清单')}
-            title={onMinimize ? '最小化任务进度清单' : undefined}
+            title={onMinimize ? '收起任务进度清单' : undefined}
             onClick={handleToggle}
           >
             {onMinimize ? (
-              <Minimize2 size={12} aria-hidden="true" />
+              <span>收起</span>
             ) : (
               <>
                 <span>{collapsed ? '展开' : '收起'}</span>

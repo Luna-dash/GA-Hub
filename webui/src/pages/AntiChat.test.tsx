@@ -5161,12 +5161,15 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
       await flush()
       const box = host.querySelector('[data-anti-turn="0"] .group\\/msg[data-chat-box]')
       const dock = box?.querySelector('[data-anti-task-checklist="in_progress"]')
+      const headerPill = box?.querySelector('[data-chat-box-chrome] [data-anti-checklist-toggle="in_progress"]')
       expect(box).not.toBeNull()
       expect(box?.classList.contains('w-full')).toBe(true)
+      expect(headerPill).not.toBeNull()
+      expect(headerPill?.getAttribute('aria-expanded')).toBe('true')
+      expect(headerPill?.textContent).toContain('任务进度')
+      expect(headerPill?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
       expect(dock).not.toBeNull()
-      expect(dock?.classList.contains('w-fit')).toBe(true)
-      expect(dock?.classList.contains('max-w-full')).toBe(true)
-      expect(dock?.classList.contains('w-full')).toBe(false)
+      expect(dock?.classList.contains('w-full')).toBe(true)
       expect(dock?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('1/3')
       expect(dock?.querySelectorAll('[data-anti-checklist-seg]').length).toBe(3)
       expect(dock?.querySelector('[data-anti-checklist-seg="in_progress"]')?.getAttribute('style')).toContain('repeating-linear-gradient')
@@ -5178,12 +5181,15 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
       expect(host.querySelector('[data-anti-dock-tray]')).toBeNull()
     })
 
-    // Collapse hides checklist body while keeping compact 1-line bar visible inside reply bubble
+    // Collapse folds the standalone checklist card cleanly into the top header pill
     const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起任务进度清单"]')!
     await act(async () => { toggleBtn.click() })
     await flush()
     expect(host.querySelector('[data-anti-checklist-body]')).toBeNull()
-    expect(host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist="in_progress"]')).not.toBeNull()
+    expect(host.querySelector('[data-anti-turn="0"] [data-chat-box] [data-anti-task-checklist]')).toBeNull()
+    const collapsedPill = host.querySelector<HTMLButtonElement>('[data-anti-turn="0"] [data-chat-box-chrome] [data-anti-checklist-toggle="in_progress"]')!
+    expect(collapsedPill.getAttribute('aria-expanded')).toBe('false')
+    expect(collapsedPill.textContent).toContain('1/3')
   } finally {
     await act(async () => root.unmount())
     host.remove()
@@ -5191,7 +5197,7 @@ it('renders AntiTaskChecklistDock above composer from live steps.update events a
   }
 })
 
-it('renders completed AntiTaskChecklistDock with soft green frame, black title, full solid segments, and no strikethrough', async () => {
+it('renders completed AntiTaskChecklistDock folded in top header pill and expands downward cleanly with no strikethrough', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
     status, headers: { 'Content-Type': 'application/json' },
@@ -5258,22 +5264,34 @@ it('renders completed AntiTaskChecklistDock with soft green frame, black title, 
     await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
     await vi.waitFor(async () => {
       await flush()
-      const dock = host.querySelector('[data-anti-task-checklist="done"]')
-      expect(dock).not.toBeNull()
-      expect(dock?.classList.contains('border-status-success-line')).toBe(true)
-      expect(dock?.classList.contains('w-fit')).toBe(true)
-      expect(dock?.querySelectorAll('[data-anti-checklist-seg="done"]').length).toBe(3)
-      expect(dock?.textContent).toContain('任务已完成')
-      expect(dock?.textContent).not.toContain('已完成全部')
-      const titleEl = [...dock!.querySelectorAll('span')].find(el => el.textContent === '任务已完成')!
-      expect(titleEl.classList.contains('text-ink')).toBe(true)
-      expect(titleEl.classList.contains('text-status-success')).toBe(false)
+      const headerPill = host.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-checklist-toggle="done"]')
+      expect(headerPill).not.toBeNull()
+      expect(headerPill?.getAttribute('aria-expanded')).toBe('false')
+      expect(headerPill?.classList.contains('bg-status-success-soft')).toBe(true)
+      expect(headerPill?.classList.contains('border-status-success-line')).toBe(true)
+      expect(headerPill?.classList.contains('text-status-success')).toBe(true)
+      expect(headerPill?.textContent).toContain('任务已完成')
+      expect(headerPill?.querySelector('[data-anti-checklist-counter]')?.textContent).toBe('3/3')
+      // Collapsed checklist sits only inside header pill, never an isolated standalone row
+      expect(host.querySelector('[data-anti-task-checklist]')).toBeNull()
+      expect(host.querySelector('[data-final-conclusion-divider]')).toBeNull()
     })
 
-    // Expand completed checklist and ensure no strikethrough & no trailing status badge text
-    const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开任务进度清单"]')!
+    // Expand completed checklist from header pill and verify full solid segments & no strikethrough
+    const expandBtn = host.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-checklist-toggle="done"]')!
     await act(async () => { expandBtn.click() })
     await flush()
+    const dock = host.querySelector('[data-anti-task-checklist="done"]')
+    expect(dock).not.toBeNull()
+    expect(dock?.classList.contains('border-status-success-line')).toBe(true)
+    expect(dock?.querySelectorAll('[data-anti-checklist-seg="done"]').length).toBe(3)
+    expect(dock?.textContent).toContain('任务已完成')
+    expect(dock?.textContent).not.toContain('已完成全部')
+    const titleEl = [...dock!.querySelectorAll('span')].find(el => el.textContent === '任务已完成')!
+    expect(titleEl.classList.contains('text-ink')).toBe(true)
+    expect(titleEl.classList.contains('text-status-success')).toBe(false)
+    expect(host.querySelector('[data-final-conclusion-divider]')).not.toBeNull()
+
     const items = host.querySelectorAll('[data-anti-checklist-item="done"]')
     expect(items).toHaveLength(3)
     items.forEach((item) => {
@@ -7144,6 +7162,11 @@ it('coordinates Agy Agent header pills in unified order and keeps cancelled answ
     expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
     expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
 
+    // Header pill cluster has breathing room separated from Agy Agent label.
+    expect(pillGroup.classList.contains('ml-2')).toBe(true)
+    expect(pillGroup.classList.contains('pl-3.5')).toBe(true)
+    expect(pillGroup.classList.contains('border-l')).toBe(true)
+
     // Expand 过程输出 -> shows bulleted list and conclusion divider, then collapse via panel's 收起 button.
     const progressBtn = pillGroup.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')!
     await act(async () => { progressBtn.click() })
@@ -7155,6 +7178,122 @@ it('coordinates Agy Agent header pills in unified order and keeps cancelled answ
     await flush()
     expect(turn1.querySelector('section[data-anti-progress-outputs]')).toBeNull()
     expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('releases tail pinning on header disclosure expand so cards open downward without scrolling upward, and supports collapse-all', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-expand-down',
+    project: 'demo',
+    title: '向下展开测试',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-03T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    task_steps: [
+      { title: '步骤一', status: 'done' },
+      { title: '步骤二', status: 'done' },
+    ],
+    task_focus: null,
+    engine: 'anti',
+  }
+  const doneRun = {
+    id: 'run-expand-down',
+    session_id: session.id,
+    operation: 'op-expand-down',
+    prompt: '向下展开',
+    status: 'success',
+    answer: '正文结果展示。',
+    progress_messages: ['过程中间态消息'],
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-03T08:00:00Z',
+    finished_at: '2026-12-03T08:00:10Z',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [doneRun], outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([doneRun])
+    if (path.endsWith('/events')) return reply([{ seq: 1, type: 'steps.update', steps: session.task_steps, focus: null }])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(r => setTimeout(r, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-checklist-toggle="done"]')).not.toBeNull()
+      expect(host.querySelector('[data-anti-progress-toggle]')).not.toBeNull()
+    })
+
+    const scroller = host.querySelector<HTMLDivElement>('[data-anti-chat-scroll]')!
+    let mockHeight = 1200
+    let currentTop = 400
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 800 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => mockHeight })
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => currentTop,
+      set: (value: number) => {
+        currentTop = Math.max(0, Math.min(mockHeight - 800, Number(value)))
+      },
+    })
+    await act(async () => { scroller.dispatchEvent(new Event('scroll')) })
+    await flush()
+
+    // Expand checklist while previously pinned at bottom, then simulate height growing from expanded card.
+    const checklistBtn = host.querySelector<HTMLButtonElement>('[data-anti-checklist-toggle="done"]')!
+    await act(async () => { checklistBtn.click() })
+    await act(async () => {
+      mockHeight = 1520
+      scroller.dispatchEvent(new Event('scroll'))
+    })
+    await flush()
+
+    expect(host.querySelector('[data-anti-task-checklist="done"]')).not.toBeNull()
+    // scrollTop stays at 400 instead of jumping down to 720 (which would push the expanded card upward offscreen).
+    expect(currentTop).toBe(400)
+
+    // 一键收起 collapses expanded checklist & progress cards together.
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-anti-progress-toggle]')?.click() })
+    await flush()
+    expect(host.querySelector('section[data-anti-progress-outputs]')).not.toBeNull()
+
+    const collapseAllBtn = host.querySelector<HTMLButtonElement>('button[data-collapse-to-latest]')!
+    expect(collapseAllBtn).not.toBeNull()
+    await act(async () => { collapseAllBtn.click() })
+    await flush()
+    expect(host.querySelector('[data-anti-task-checklist]')).toBeNull()
+    expect(host.querySelector('section[data-anti-progress-outputs]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     cache.clear()

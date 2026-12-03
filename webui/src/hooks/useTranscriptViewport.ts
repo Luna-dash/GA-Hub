@@ -104,6 +104,7 @@ export interface TranscriptViewportController {
   jumpToTurn: (direction: -1 | 1) => void
   followTail: () => void
   pinScrollToBottom: () => void
+  releaseTailPin: () => void
   invalidateLanding: () => void
 }
 
@@ -239,6 +240,18 @@ export function useTranscriptViewport({
     el.scrollTop = el.scrollHeight
     recordScrollSnapshot(el)
   }, [recordScrollSnapshot, scrollRef])
+
+  const releaseTailPin = useCallback(() => {
+    jumpingToBottomUntilRef.current = 0
+    landingBottomGuardUntilRef.current = 0
+    if (suppressTailFollowRef) suppressTailFollowRef.current = false
+    const el = scrollRef.current
+    if (el) recordScrollSnapshot(el)
+    if (stuckBottomRef.current) {
+      adapterRef.current.onReadingStateChange?.(true)
+      setStuckState(false)
+    }
+  }, [recordScrollSnapshot, scrollRef, setStuckState, suppressTailFollowRef])
 
   const invalidateLanding = useCallback(() => {
     viewportIntentVersionRef.current += 1
@@ -743,6 +756,7 @@ export function useTranscriptViewport({
     jumpToTurn,
     followTail,
     pinScrollToBottom,
+    releaseTailPin,
     invalidateLanding,
   }
 }

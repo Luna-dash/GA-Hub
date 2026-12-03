@@ -5,7 +5,7 @@ import clsx from 'clsx'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AntiTaskProgress, usePromotedWaitState, WAIT_BANNER_SLOW_START_DELAY_MS, type AntiContextWindowState, type AntiEvent, type AntiLiveWaitState, type AntiTaskChecklistState, type AntiTaskProgressMeta } from './AntiTaskProgress'
-import { AlertCircle, AlertTriangle, ArrowRight, Check, ChevronDown, ClipboardList, Clock, HelpCircle, ListTree, MessageSquareText, Minimize2, Play, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Snowflake, X, Zap } from 'lucide-react'
+import { AlertCircle, AlertTriangle, ArrowRight, Check, ChevronDown, ClipboardList, Clock, Flag, HelpCircle, ListChecks, ListTree, MessageSquareText, Minimize2, Play, RefreshCw, Settings2, ShieldAlert, ShieldCheck, Snowflake, X, Zap } from 'lucide-react'
 import { CloseIconButton, RotateCw, Square } from '@/components/ActionIcons'
 import { ChatComposerFrame, ChatUtilityDock, FinalConclusionDivider, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider, useConversationCollapse } from '@/components/ConversationCollapse'
@@ -23,6 +23,7 @@ import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiDockTray } from '@/components/AntiDockTray'
 import { AntiSubagentStrip, type AntiSubagentStripProps } from '@/components/AntiSubagentStrip'
+import { summarizeChecklist } from '@/components/AntiTaskChecklistDock'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -1008,6 +1009,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
   onTurnStreamEnded,
   onWaitStateChange,
   onContextChange,
+  onBeforeExpand,
   onJumpToApproval,
 }: {
   sid: string
@@ -1039,6 +1041,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
   onTurnStreamEnded: (rid: string) => void
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
   onContextChange?: (ctx: AntiContextWindowState | null) => void
+  onBeforeExpand?: () => void
   onJumpToApproval: (approvalId: string) => void
 }) {
   const displayRun = liveRun ?? run
@@ -1056,26 +1059,42 @@ const AntiTurnCard = memo(function AntiTurnCard({
     liveProgressCount: 0,
   })
   const [progressExpanded, setProgressExpanded] = useState(isRunActive)
+  const [checklistState, setChecklistState] = useState<AntiTaskChecklistState | null>(() => fallbackChecklist ?? null)
+  const [checklistExpanded, setChecklistExpanded] = useState(isRunActive)
   const [compactInlineExpanded, setCompactInlineExpanded] = useState(false)
   const userToggledProgressRef = useRef(false)
+  const userToggledChecklistRef = useRef(false)
   useEffect(() => {
     if (isRunActive) {
       setProgressExpanded(true)
-    } else if (!userToggledProgressRef.current) {
-      setProgressExpanded(false)
+      setChecklistExpanded(true)
+    } else {
+      if (!userToggledProgressRef.current) setProgressExpanded(false)
+      if (!userToggledChecklistRef.current) setChecklistExpanded(false)
     }
   }, [isRunActive])
   const collapseProgress = useCallback(() => {
     userToggledProgressRef.current = true
     setProgressExpanded(false)
   }, [])
+  const collapseChecklist = useCallback(() => {
+    userToggledChecklistRef.current = true
+    setChecklistExpanded(false)
+  }, [])
+  const checklistSteps = checklistState?.steps ?? []
+  const checklistSummary = useMemo(
+    () => summarizeChecklist(checklistSteps, checklistState?.focus),
+    [checklistSteps, checklistState?.focus],
+  )
   const persistedProgressCount = displayRun.progress_messages?.length ?? 0
   const headerProgressCount = persistedProgressCount > 0 ? persistedProgressCount : processMeta.liveProgressCount
   const hasPersistedFinalAnswer = !isRunActive && Boolean((displayRun.answer ?? '').trim())
   const showProcessPill = !isRunActive && (processOpen || !processMeta.loaded || processMeta.stepCount > 0 || processMeta.isError)
+  const showChecklistPill = checklistSteps.length > 0
   const showProgressPill = hasPersistedFinalAnswer && headerProgressCount > 0
-  const hasHeaderPills = Boolean(subagentPill || showProcessPill || showProgressPill)
+  const hasHeaderPills = Boolean(subagentPill || showProcessPill || showChecklistPill || showProgressPill)
   useConversationCollapse(showProgressPill && progressExpanded, collapseProgress)
+  useConversationCollapse(showChecklistPill && checklistExpanded, collapseChecklist)
   const hintForThisPreCompact = isPreCompactOnly && autoCompactDraftHint?.runId === displayRun.id
     ? autoCompactDraftHint
     : null
@@ -1280,7 +1299,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 bubbleTone('assistant').surfaceClass,
               )}
             >
-              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px] font-medium text-ink-muted">
+              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[11px] font-medium text-ink-muted">
                 <span className="inline-flex shrink-0 items-center gap-1.5">
                   <span className="h-1.5 w-1.5 rounded-full bg-accent" />
                   <span>Agy Agent</span>
@@ -1294,71 +1313,140 @@ const AntiTurnCard = memo(function AntiTurnCard({
                   )}
                 </span>
                 {hasHeaderPills && (
-                  <>
-                    <span aria-hidden="true" className="h-3 w-px shrink-0 bg-line/70" />
-                    <div data-anti-header-pills className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
-                      {subagentPill && <AntiSubagentStrip {...subagentPill} />}
-                      {showProcessPill && (
-                        <button
-                          type="button"
-                          data-anti-process-toggle
-                          aria-expanded={processOpen}
-                          aria-label={processOpen ? '收起执行记录' : '展开执行记录'}
-                          title={processOpen ? '收起执行记录' : '查看执行记录'}
-                          onClick={() => setProcessOpen(prev => !prev)}
-                          className={clsx(
-                            'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
-                            processOpen
-                              ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
-                              : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
-                          )}
-                        >
-                          <ListTree size={11} className="shrink-0" aria-hidden="true" />
-                          <span className="whitespace-nowrap">执行记录</span>
-                          {processMeta.stepCount > 0 && (
-                            <span className={clsx('tabular-nums text-[10px]', processOpen ? 'text-accent/85' : 'text-ink-faint')}>
-                              {processMeta.stepCount}
-                            </span>
-                          )}
-                          <ChevronDown
-                            size={11}
-                            aria-hidden="true"
-                            className={clsx('shrink-0 opacity-75 transition-transform duration-150', processOpen && 'rotate-180')}
-                          />
-                        </button>
-                      )}
-                      {showProgressPill && (
-                        <button
-                          type="button"
-                          data-anti-progress-toggle
-                          aria-expanded={progressExpanded}
-                          aria-label={progressExpanded ? '收起过程输出' : '展开过程输出'}
-                          title={progressExpanded ? '收起过程输出' : `查看过程输出（${headerProgressCount} 条）`}
-                          onClick={() => {
-                            userToggledProgressRef.current = true
-                            setProgressExpanded(prev => !prev)
-                          }}
-                          className={clsx(
-                            'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
-                            progressExpanded
-                              ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
-                              : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
-                          )}
-                        >
-                          <MessageSquareText size={11} className="shrink-0" aria-hidden="true" />
-                          <span className="whitespace-nowrap">过程输出</span>
-                          <span className={clsx('tabular-nums text-[10px]', progressExpanded ? 'text-accent/85' : 'text-ink-faint')}>
-                            {headerProgressCount}
+                  <div
+                    data-anti-header-pills
+                    className="ml-2 inline-flex min-w-0 flex-wrap items-center gap-2 border-l border-line/65 pl-3.5"
+                  >
+                    {subagentPill && <AntiSubagentStrip {...subagentPill} />}
+                    {showProcessPill && (
+                      <button
+                        type="button"
+                        data-anti-process-toggle
+                        aria-expanded={processOpen}
+                        aria-label={processOpen ? '收起执行记录' : '展开执行记录'}
+                        title={processOpen ? '收起执行记录' : '查看执行记录'}
+                        onClick={() => {
+                          if (!processOpen) onBeforeExpand?.()
+                          setProcessOpen(prev => !prev)
+                        }}
+                        className={clsx(
+                          'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
+                          processOpen
+                            ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
+                            : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
+                        )}
+                      >
+                        <ListTree size={11} className="shrink-0" aria-hidden="true" />
+                        <span className="whitespace-nowrap">执行记录</span>
+                        {processMeta.stepCount > 0 && (
+                          <span className={clsx('tabular-nums text-[10px]', processOpen ? 'text-accent/85' : 'text-ink-faint')}>
+                            {processMeta.stepCount}
                           </span>
-                          <ChevronDown
-                            size={11}
-                            aria-hidden="true"
-                            className={clsx('shrink-0 opacity-75 transition-transform duration-150', progressExpanded && 'rotate-180')}
-                          />
-                        </button>
-                      )}
-                    </div>
-                  </>
+                        )}
+                        <ChevronDown
+                          size={11}
+                          aria-hidden="true"
+                          className={clsx('shrink-0 opacity-75 transition-transform duration-150', processOpen && 'rotate-180')}
+                        />
+                      </button>
+                    )}
+                    {showChecklistPill && (
+                      <button
+                        type="button"
+                        data-anti-checklist-toggle={checklistSummary.statusTag}
+                        aria-expanded={checklistExpanded}
+                        aria-label={checklistExpanded ? '收起任务进度清单' : '展开任务进度清单'}
+                        title={checklistExpanded ? '收起任务进度清单' : checklistSummary.headline}
+                        onClick={() => {
+                          userToggledChecklistRef.current = true
+                          if (!checklistExpanded) onBeforeExpand?.()
+                          setChecklistExpanded(prev => !prev)
+                        }}
+                        className={clsx(
+                          'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
+                          checklistSummary.failedStep
+                            ? clsx(
+                                'border-status-danger-line bg-status-danger-soft text-status-danger hover:border-status-danger',
+                                checklistExpanded && 'ring-1 ring-status-danger/35',
+                              )
+                            : checklistSummary.allCompleted && !isRunActive
+                              ? clsx(
+                                  'border-status-success-line bg-status-success-soft text-status-success hover:border-status-success',
+                                  checklistExpanded && 'ring-1 ring-status-success/35',
+                                )
+                              : checklistExpanded
+                                ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
+                                : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
+                        )}
+                      >
+                        {checklistSummary.failedStep ? (
+                          <AlertCircle size={11} className="shrink-0 text-status-danger" aria-hidden="true" />
+                        ) : checklistSummary.allCompleted && !isRunActive ? (
+                          <Flag size={11} className="shrink-0 text-status-success" aria-hidden="true" />
+                        ) : (
+                          <ListChecks size={11} className="shrink-0" aria-hidden="true" />
+                        )}
+                        <span className="whitespace-nowrap">
+                          {checklistSummary.failedStep
+                            ? '任务异常'
+                            : checklistSummary.allCompleted && !isRunActive
+                              ? '任务已完成'
+                              : '任务进度'}
+                        </span>
+                        <span
+                          data-anti-checklist-counter
+                          className={clsx(
+                            'tabular-nums text-[10px]',
+                            checklistSummary.failedStep
+                              ? 'text-status-danger/85'
+                              : checklistSummary.allCompleted && !isRunActive
+                                ? 'text-status-success/85'
+                                : checklistExpanded
+                                  ? 'text-accent/85'
+                                  : 'text-ink-faint',
+                          )}
+                        >
+                          {checklistSummary.doneCount}/{checklistSummary.total}
+                        </span>
+                        <ChevronDown
+                          size={11}
+                          aria-hidden="true"
+                          className={clsx('shrink-0 opacity-75 transition-transform duration-150', checklistExpanded && 'rotate-180')}
+                        />
+                      </button>
+                    )}
+                    {showProgressPill && (
+                      <button
+                        type="button"
+                        data-anti-progress-toggle
+                        aria-expanded={progressExpanded}
+                        aria-label={progressExpanded ? '收起过程输出' : '展开过程输出'}
+                        title={progressExpanded ? '收起过程输出' : `查看过程输出（${headerProgressCount} 条）`}
+                        onClick={() => {
+                          userToggledProgressRef.current = true
+                          if (!progressExpanded) onBeforeExpand?.()
+                          setProgressExpanded(prev => !prev)
+                        }}
+                        className={clsx(
+                          'inline-flex h-[22px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors',
+                          progressExpanded
+                            ? 'border-accent/45 bg-accent-soft/55 text-accent hover:bg-accent-soft/75'
+                            : 'border-line/75 bg-bg-soft/85 text-ink-muted hover:border-accent/45 hover:bg-bg-card hover:text-ink',
+                        )}
+                      >
+                        <MessageSquareText size={11} className="shrink-0" aria-hidden="true" />
+                        <span className="whitespace-nowrap">过程输出</span>
+                        <span className={clsx('tabular-nums text-[10px]', progressExpanded ? 'text-accent/85' : 'text-ink-faint')}>
+                          {headerProgressCount}
+                        </span>
+                        <ChevronDown
+                          size={11}
+                          aria-hidden="true"
+                          className={clsx('shrink-0 opacity-75 transition-transform duration-150', progressExpanded && 'rotate-180')}
+                        />
+                      </button>
+                    )}
+                  </div>
                 )}
                 {!isRunActive && !isPreCompactOnly && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
                   <div className="ml-auto pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
@@ -1465,7 +1553,14 @@ const AntiTurnCard = memo(function AntiTurnCard({
                     processOpen={processOpen}
                     onProcessOpenChange={setProcessOpen}
                     hideProcessSummary={!isRunActive}
+                    checklistExpanded={checklistExpanded}
+                    onChecklistExpandedChange={(open) => {
+                      userToggledChecklistRef.current = true
+                      setChecklistExpanded(open)
+                    }}
+                    onBeforeExpand={onBeforeExpand}
                     onProcessMetaChange={setProcessMeta}
+                    onChecklistChange={setChecklistState}
                     onEventsChanged={onEventsChanged}
                     onApprovalRequested={handleApprovalRequested}
                     onWaitStateChange={isRunActive ? onWaitStateChange : undefined}
@@ -3120,6 +3215,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     jumpToTurn,
     followTail,
     pinScrollToBottom,
+    releaseTailPin,
   } = useTranscriptViewport({
     sessionId: sid,
     storageKey: 'antiChat.scrollPositions',
@@ -4484,6 +4580,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   const handleRemoveHostedQueueItem = useCallback((queuedItemId: string) => {
     removeQueued.mutate(queuedItemId)
   }, [removeQueued])
+  const handleBeforeDisclosureExpand = useCallback(() => {
+    virtualListRef.current?.cancelNavigation?.()
+    releaseTailPin()
+  }, [releaseTailPin])
+
   const renderAntiTurn = useCallback((entry: AntiDisplayTurnEntry, runIndex: number, meta: { isLast: boolean }) => {
     const { run, preCompact, postCompact, hostedQueuedPrompt } = entry
     if (run.__placeholder) {
@@ -4543,6 +4644,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         onTurnStreamEnded={handleTurnStreamEnded}
         onWaitStateChange={setHealthyWaitState}
         onContextChange={setLiveContext}
+        onBeforeExpand={handleBeforeDisclosureExpand}
         onJumpToApproval={handleJumpToApproval}
       />
     )
@@ -4554,6 +4656,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     current,
     dispatchQueued.isPending,
     fontScale,
+    handleBeforeDisclosureExpand,
     handleContinueAfterPreCompact,
     handleEventsChanged,
     handleJumpToApproval,
