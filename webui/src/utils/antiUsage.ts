@@ -1,4 +1,4 @@
-import type { AntiRunUsage } from '@/api/client'
+import type { AntiRunModelUsage, AntiRunUsage } from '@/api/client'
 
 export interface FormattedRunUsage {
   text: string
@@ -281,6 +281,164 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
     text: parts.join(' · '),
     title: titleParts.join(' · '),
   }
+}
+
+export interface AntiRunUsageMergePart {
+  usage?: AntiRunUsage | null
+  model?: string | null
+  displayName?: string | null
+  role?: string
+}
+
+function toInclusiveInputTokens(rawIn: number, cached: number, cacheWrite: number): number {
+  return (cached + cacheWrite) > rawIn ? rawIn + cached + cacheWrite : rawIn
+}
+
+/** Merge usage metrics from multiple sub-steps (e.g. pre-compact + main turn) while preserving per-role breakdowns. */
+export function mergeAntiRunUsage(parts: ReadonlyArray<AntiRunUsageMergePart | null | undefined>): AntiRunUsage | null {
+  let hasAnyUsage = false
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  let thinkingTokens = 0
+  let modelCallsSum = 0
+  let hasModelCalls = false
+  let generationMsSum = 0
+  let hasGenerationMs = false
+  let weightedTtftSum = 0
+  let ttftSamplesSum = 0
+  let estimatedCostSum = 0
+  let hasEstimatedCost = false
+  const breakdownByKey = new Map<string, AntiRunModelUsage>()
+
+  const upsertBreakdown = (entry: AntiRunModelUsage) => {
+    const key = `${entry.model}::${entry.role}`
+    const prev = breakdownByKey.get(key)
+    if (!prev) {
+      breakdownByKey.set(key, { ...entry })
+      return
+    }
+    prev.calls += entry.calls
+    prev.input_tokens += entry.input_tokens
+    prev.output_tokens += entry.output_tokens
+    prev.cache_read_tokens += entry.cache_read_tokens
+    prev.cache_write_tokens += entry.cache_write_tokens
+    prev.thinking_tokens += entry.thinking_tokens
+    prev.estimated_cost_usd = Number((prev.estimated_cost_usd + entry.estimated_cost_usd).toFixed(8))
+    if (!prev.display_name && entry.display_name) prev.display_name = entry.display_name
+  }
+
+  for (const part of parts) {
+    const u = part?.usage
+    if (!u) continue
+    hasAnyUsage = true
+    const rawIn = Math.max(0, Math.round(u.input_tokens ?? 0))
+    const out = Math.max(0, Math.round(u.output_tokens ?? 0))
+    const cached = Math.max(0, Math.round(u.cache_read_tokens ?? 0))
+    const cacheWrite = Math.max(0, Math.round(u.cache_write_tokens ?? 0))
+    const thinking = Math.max(0, Math.round(u.thinking_tokens ?? 0))
+    const inclusiveIn = toInclusiveInputTokens(rawIn, cached, cacheWrite)
+
+    inputTokens += inclusiveIn
+    outputTokens += out
+    cacheReadTokens += cached
+    cacheWriteTokens += cacheWrite
+    thinkingTokens += thinking
+
+    if (typeof u.model_calls === 'number' && Number.isFinite(u.model_calls)) {
+      modelCallsSum += Math.max(0, Math.round(u.model_calls))
+      hasModelCalls = true
+    }
+    if (typeof u.generation_ms === 'number' && Number.isFinite(u.generation_ms)) {
+      generationMsSum += Math.max(0, Math.round(u.generation_ms))
+      hasGenerationMs = true
+    }
+    const avgTtft = typeof u.avg_ttft_ms === 'number' && Number.isFinite(u.avg_ttft_ms) ? Math.max(0, u.avg_ttft_ms) : 0
+    if (avgTtft > 0) {
+      const samples = typeof u.ttft_samples === 'number' && Number.isFinite(u.ttft_samples) && u.ttft_samples > 0
+        ? Math.round(u.ttft_samples)
+        : 1
+      weightedTtftSum += avgTtft * samples
+      ttftSamplesSum += samples
+    }
+    if (typeof u.estimated_cost_usd === 'number' && Number.isFinite(u.estimated_cost_usd)) {
+      estimatedCostSum += Math.max(0, u.estimated_cost_usd)
+      hasEstimatedCost = true
+    }
+
+    const breakdown = Array.isArray(u.model_breakdown) ? u.model_breakdown : []
+    if (breakdown.length > 0) {
+      for (const entry of breakdown) {
+        const entryRawIn = Math.max(0, Math.round(entry.input_tokens ?? 0))
+        const entryCached = Math.max(0, Math.round(entry.cache_read_tokens ?? 0))
+        const entryCacheWrite = Math.max(0, Math.round(entry.cache_write_tokens ?? 0))
+        const resolvedRole = part.role && part.role !== 'model' && (!entry.role || entry.role === 'model')
+          ? part.role
+          : (entry.role || part.role || 'model')
+        upsertBreakdown({
+          ...entry,
+          role: resolvedRole,
+          calls: Math.max(0, Math.round(entry.calls ?? 0)),
+          input_tokens: toInclusiveInputTokens(entryRawIn, entryCached, entryCacheWrite),
+          output_tokens: Math.max(0, Math.round(entry.output_tokens ?? 0)),
+          cache_read_tokens: entryCached,
+          cache_write_tokens: entryCacheWrite,
+          thinking_tokens: Math.max(0, Math.round(entry.thinking_tokens ?? 0)),
+          estimated_cost_usd: Math.max(0, entry.estimated_cost_usd ?? 0),
+          pricing_source: entry.pricing_source || 'catalog',
+        })
+      }
+    } else if (part.model && (inclusiveIn > 0 || out > 0 || cached > 0 || cacheWrite > 0 || thinking > 0 || (u.model_calls ?? 0) > 0 || (u.estimated_cost_usd ?? 0) > 0)) {
+      upsertBreakdown({
+        model: part.model,
+        display_name: part.displayName || part.model,
+        role: part.role || 'model',
+        calls: Math.max(0, Math.round(u.model_calls ?? 0)),
+        input_tokens: inclusiveIn,
+        output_tokens: out,
+        cache_read_tokens: cached,
+        cache_write_tokens: cacheWrite,
+        thinking_tokens: thinking,
+        estimated_cost_usd: typeof u.estimated_cost_usd === 'number' && Number.isFinite(u.estimated_cost_usd)
+          ? Math.max(0, u.estimated_cost_usd)
+          : 0,
+        pricing_source: 'merged',
+      })
+    }
+  }
+
+  if (!hasAnyUsage) return null
+
+  return {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: cacheWriteTokens,
+    thinking_tokens: thinkingTokens,
+    model_calls: hasModelCalls ? modelCallsSum : null,
+    generation_ms: hasGenerationMs ? generationMsSum : null,
+    avg_ttft_ms: ttftSamplesSum > 0 ? Math.round(weightedTtftSum / ttftSamplesSum) : null,
+    ttft_samples: ttftSamplesSum > 0 ? ttftSamplesSum : null,
+    estimated_cost_usd: hasEstimatedCost ? Number(estimatedCostSum.toFixed(8)) : null,
+    model_breakdown: breakdownByKey.size > 0 ? Array.from(breakdownByKey.values()) : null,
+  }
+}
+
+export function formatCompactStepUsageSummary(usage?: AntiRunUsage | null): string | null {
+  if (!usage) return null
+  if (typeof usage.estimated_cost_usd === 'number' && Number.isFinite(usage.estimated_cost_usd) && usage.estimated_cost_usd > 0) {
+    return `~${formatEstimatedUsd(usage.estimated_cost_usd)}`
+  }
+  const rawIn = Math.max(0, Math.round(usage.input_tokens ?? 0))
+  const totalOut = Math.max(0, Math.round(usage.output_tokens ?? 0))
+  const cached = Math.max(0, Math.round(usage.cache_read_tokens ?? 0))
+  const cacheWrite = Math.max(0, Math.round(usage.cache_write_tokens ?? 0))
+  const totalIn = toInclusiveInputTokens(rawIn, cached, cacheWrite)
+  if (totalIn > 0 || totalOut > 0) {
+    return `${formatCompactTokens(totalIn)} in / ${formatCompactTokens(totalOut)} out`
+  }
+  return null
 }
 
 export type AgyAccountTier = 'ultra' | 'pro' | 'plus' | 'enterprise' | 'free'

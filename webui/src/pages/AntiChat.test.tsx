@@ -6325,3 +6325,369 @@ it('aligns context ring denominator with absolute threshold and configures idle-
     vi.unstubAllGlobals()
   }
 })
+
+it('hosts active pre-compact queued prompt inline without polluting AntiQueuedDock or firing toast', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-active',
+    title: 'Active Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    queued_count: 2,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const activeCompactRun = {
+    id: 'run-ac-1',
+    status: 'running',
+    operation: 'auto_compact_1234',
+    prompt: '/compact summarize prior context',
+    model: 'gemini-3-8-flash',
+    effective_model: 'gemini-3-8-flash',
+    mode: 'plan',
+    permission_mode: 'approval-required',
+    started_at: new Date().toISOString(),
+  }
+  const queueItems = [
+    {
+      id: 'q_ac_1',
+      session_id: session.id,
+      position: 0,
+      prompt: '帮我重构登录流程',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      created_at: new Date().toISOString(),
+    },
+    {
+      id: 'q_user_2',
+      session_id: session.id,
+      position: 1,
+      prompt: '顺便补充单测',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      created_at: new Date().toISOString(),
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-3-8-flash', display_name: 'Gemini 3.8 Flash', is_default: false },
+      { id: 'claude-sonnet-4-6-high', display_name: 'Claude Sonnet 4.6 (High)', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [activeCompactRun], outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply([activeCompactRun]))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeCompactRun.id}`) return Promise.resolve(reply(activeCompactRun))
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeCompactRun.id}/events`) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: queueItems, pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-precompact-stepper]')).not.toBeNull()
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(turns).toHaveLength(1)
+    expect(turns[0].textContent).toContain('帮我重构登录流程')
+    expect(turns[0].textContent).not.toContain('/compact summarize prior context')
+
+    const stepper = host.querySelector('[data-anti-precompact-stepper]')!
+    expect(stepper.textContent).toContain('冷启动预压缩 (Gemini 3.8 Flash)')
+    expect(stepper.textContent).toContain('回答原提问')
+
+    // Paired q_ac_1 is hidden from AntiQueuedDock while unrelated q_user_2 remains docked
+    const dock = host.querySelector('[data-anti-queued-dock]')!
+    expect(dock.textContent).not.toContain('帮我重构登录流程')
+    expect(dock.textContent).toContain('顺便补充单测')
+    expect(useToastStore.getState().items).toHaveLength(0)
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('merges completed auto-compact and fallback turns onto main run with collapsible pill and split cost summary', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-merged',
+    title: 'Merged Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const runsPayload = [
+    {
+      id: 'run-ac-ok',
+      status: 'success',
+      operation: 'auto_compact_111',
+      prompt: '/compact summarize',
+      answer: '压缩摘要：保留了鉴权上下文',
+      model: 'gemini-3-8-flash',
+      effective_model: 'gemini-3-8-flash',
+      mode: 'plan',
+      permission_mode: 'approval-required',
+      started_at: '2026-12-03T10:00:00.000Z',
+      finished_at: '2026-12-03T10:00:03.000Z',
+      usage: {
+        input_tokens: 10_000,
+        output_tokens: 1_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 1,
+        estimated_cost_usd: 0.002,
+      },
+    },
+    {
+      id: 'run-main-ok',
+      status: 'success',
+      operation: 'q_q_ac_1_abcd',
+      prompt: '帮我重构登录流程',
+      answer: '已完成登录流程重构。',
+      model: 'claude-sonnet-4-6-high',
+      effective_model: 'claude-sonnet-4-6-high',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:00:04.000Z',
+      finished_at: '2026-12-03T10:00:14.000Z',
+      usage: {
+        input_tokens: 50_000,
+        output_tokens: 2_000,
+        cache_read_tokens: 20_000,
+        cache_write_tokens: 0,
+        thinking_tokens: 0,
+        model_calls: 2,
+        estimated_cost_usd: 0.038,
+      },
+    },
+    {
+      id: 'run-ac-err',
+      status: 'error',
+      operation: 'auto_compact_222',
+      prompt: '/compact summarize',
+      error: 'compact timeout',
+      model: 'gemini-3-8-flash',
+      effective_model: 'gemini-3-8-flash',
+      mode: 'plan',
+      permission_mode: 'approval-required',
+      started_at: '2026-12-03T10:05:00.000Z',
+      finished_at: '2026-12-03T10:05:05.000Z',
+    },
+    {
+      id: 'run-main-fallback',
+      status: 'success',
+      operation: 'q_q_ac_2_efgh',
+      prompt: '第二个问题',
+      answer: '已直接回答。',
+      model: 'claude-sonnet-4-6-high',
+      effective_model: 'claude-sonnet-4-6-high',
+      mode: 'accept-edits',
+      permission_mode: 'auto-accept-edits',
+      started_at: '2026-12-03T10:05:06.000Z',
+      finished_at: '2026-12-03T10:05:11.000Z',
+    },
+  ]
+  const modelsResp = {
+    items: [
+      { id: 'gemini-3-8-flash', display_name: 'Gemini 3.8 Flash', is_default: false },
+      { id: 'claude-sonnet-4-6-high', display_name: 'Claude Sonnet 4.6 (High)', is_default: true },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/anti/status') return Promise.resolve(reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' }))
+    if (path === '/api/anti/profiles') return Promise.resolve(reply({ active: 'default', profiles: [] }))
+    if (path === '/api/anti/sessions') return Promise.resolve(reply([session]))
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return Promise.resolve(reply({ total: runsPayload.length, start: 0, end: runsPayload.length, has_more_before: false, has_more_after: false, runs: runsPayload, outline: [] }))
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return Promise.resolve(reply(runsPayload))
+    }
+    if (path.endsWith('/events')) return Promise.resolve(reply([]))
+    if (path === `/api/anti/sessions/${session.id}/queue`) return Promise.resolve(reply({ items: [], pause_reason: null }))
+    if (path.startsWith('/api/anti/models')) return Promise.resolve(reply(modelsResp))
+    if (path.startsWith('/api/file-transfer')) return Promise.resolve(reply([]))
+    return Promise.resolve(reply({}))
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(2)
+    })
+
+    const turns = host.querySelectorAll('[data-anti-turn]')
+    expect(turns[0].textContent).toContain('帮我重构登录流程')
+    expect(turns[0].textContent).not.toContain('/compact summarize')
+    const okPill = turns[0].querySelector('[data-anti-precompact-pill]')!
+    expect(okPill.textContent).toContain('已冷启动预压缩')
+    expect(okPill.textContent).toContain('Gemini 3.8 Flash')
+    expect(okPill.textContent).toContain('~$0.002')
+    expect(turns[0].querySelector('[data-anti-precompact-details]')).toBeNull()
+
+    // Expand pre-compact pill to inspect standalone usage & summary
+    const toggleBtn = turns[0].querySelector<HTMLButtonElement>('[data-anti-precompact-toggle]')!
+    await act(async () => { toggleBtn.click() })
+    const details = turns[0].querySelector('[data-anti-precompact-details]')!
+    expect(details.textContent).toContain('压缩消耗')
+    expect(details.textContent).toContain('压缩摘要：保留了鉴权上下文')
+
+    // Combined cost & role-split hover tooltip on turn footer
+    const usageEl = turns[0].querySelector<HTMLElement>('[data-anti-run-usage]')!
+    expect(usageEl.textContent).toContain('60k in · 3k out')
+    expect(usageEl.textContent).toContain('~$0.04')
+    expect(usageEl.title).toContain('分模型 Gemini 3.8 Flash(压缩)')
+    expect(usageEl.title).toContain('Claude Sonnet 4.6 (High)')
+
+    // Fallback turn shows warning pill
+    const errPill = turns[1].querySelector('[data-anti-precompact-pill]')!
+    expect(errPill.textContent).toContain('冷启动预压缩未成功，已自动直发')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('shows inline continue action when pre-compact is cancelled and dispatches hosted q_ac item', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-ac-cancel',
+    title: 'Cancelled Pre-Compact',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    queued_count: 1,
+    model: 'claude-sonnet-4-6-high',
+  }
+  const cancelledRun = {
+    id: 'run-ac-cancelled',
+    status: 'cancelled',
+    operation: 'auto_compact_999',
+    prompt: '/compact summarize',
+    model: 'gemini-3-8-flash',
+    effective_model: 'gemini-3-8-flash',
+    mode: 'plan',
+    permission_mode: 'approval-required',
+    started_at: '2026-12-03T10:10:00.000Z',
+    finished_at: '2026-12-03T10:10:02.000Z',
+  }
+  const resumedRun = {
+    id: 'run-resumed-main',
+    status: 'running',
+    operation: 'q_q_ac_cancel_resumed',
+    prompt: '修复构建脚本',
+    model: 'claude-sonnet-4-6-high',
+    effective_model: 'claude-sonnet-4-6-high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-03T10:10:10.000Z',
+  }
+  let runsState: Record<string, unknown>[] = [cancelledRun]
+  let queueState: Record<string, unknown>[] = [{
+    id: 'q_ac_cancel',
+    session_id: session.id,
+    position: 0,
+    prompt: '修复构建脚本',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    created_at: '2026-12-03T10:10:00.000Z',
+  }]
+  const dispatchCalls: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url, 'http://localhost').pathname
+    const method = init?.method ?? 'GET'
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/sessions') return reply([{ ...session, queued_count: queueState.length }])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: runsState.length, start: 0, end: runsState.length, has_more_before: false, has_more_after: false, runs: runsState, outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return reply(runsState)
+    }
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue` && method === 'GET') {
+      return reply({ items: queueState, pause_reason: queueState.length ? 'cancelled' : null, paused: queueState.length > 0 })
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue/dispatch` && method === 'POST') {
+      dispatchCalls.push(init?.body ? JSON.parse(String(init.body)) : {})
+      queueState = []
+      runsState = [cancelledRun, resumedRun]
+      return reply({ run: resumedRun, queue: { items: [], pause_reason: null, paused: false } })
+    }
+    if (path.startsWith('/api/anti/models')) return reply({ items: [] })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-precompact-continue]')).not.toBeNull()
+    })
+
+    expect(host.querySelector('[data-anti-queued-dock]')).toBeNull()
+    expect(host.querySelector('[data-anti-turn]')?.textContent).toContain('修复构建脚本')
+    const continueBtn = host.querySelector<HTMLButtonElement>('[data-anti-precompact-continue]')!
+    await act(async () => { continueBtn.click() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(dispatchCalls).toEqual([{ item_id: 'q_ac_cancel' }])
+      expect(host.querySelector('[data-anti-precompact-pill]')).not.toBeNull()
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   currentHourStartMs,
+  formatCompactStepUsageSummary,
   formatCompactTokens,
   formatEstimatedUsd,
   formatQuotaModelName,
@@ -9,6 +10,7 @@ import {
   formatTtftMs,
   geminiQuotaSummary,
   isUsageStaleForHour,
+  mergeAntiRunUsage,
   modelRoleLabel,
   nextTopOfHourMs,
   quotaLimitDisplayLabel,
@@ -285,5 +287,98 @@ describe('estimated USD formatting & per-model breakdown', () => {
       ],
     })
     expect(res?.title).toContain('Gemini 3.8 Flash(子代理) ×5 ~$0.01')
+  })
+})
+
+describe('mergeAntiRunUsage & formatCompactStepUsageSummary', () => {
+  it('merges pre-compact and main run usages with role-split breakdown and inclusive token normalization', () => {
+    const merged = mergeAntiRunUsage([
+      {
+        model: 'gemini-2.5-flash',
+        displayName: 'Gemini 2.5 Flash',
+        role: 'compaction',
+        usage: {
+          input_tokens: 10_000,
+          output_tokens: 1_500,
+          cache_read_tokens: 20_000, // legacy exclusive (20k > 10k -> total 30k)
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          generation_ms: 1000,
+          avg_ttft_ms: 400,
+          ttft_samples: 1,
+          estimated_cost_usd: 0.002,
+          model_breakdown: [
+            {
+              model: 'gemini-2.5-flash',
+              display_name: 'Gemini 2.5 Flash',
+              role: 'model',
+              calls: 1,
+              input_tokens: 10_000,
+              output_tokens: 1_500,
+              cache_read_tokens: 20_000,
+              cache_write_tokens: 0,
+              thinking_tokens: 0,
+              estimated_cost_usd: 0.002,
+              pricing_source: 'catalog',
+            },
+          ],
+        },
+      },
+      {
+        model: 'claude-4-5-sonnet',
+        displayName: 'Claude 4.5 Sonnet',
+        role: 'model',
+        usage: {
+          input_tokens: 50_000,
+          output_tokens: 2_500,
+          cache_read_tokens: 30_000,
+          cache_write_tokens: 0,
+          thinking_tokens: 500,
+          model_calls: 3,
+          generation_ms: 4000,
+          avg_ttft_ms: 800,
+          ttft_samples: 3,
+          estimated_cost_usd: 0.038,
+          model_breakdown: null,
+        },
+      },
+    ])
+    expect(merged).not.toBeNull()
+    expect(merged?.input_tokens).toBe(80_000)
+    expect(merged?.output_tokens).toBe(4_000)
+    expect(merged?.cache_read_tokens).toBe(50_000)
+    expect(merged?.model_calls).toBe(4)
+    expect(merged?.avg_ttft_ms).toBe(700)
+    expect(merged?.ttft_samples).toBe(4)
+    expect(merged?.estimated_cost_usd).toBe(0.04)
+    expect(merged?.model_breakdown).toHaveLength(2)
+    expect(merged?.model_breakdown?.[0]?.role).toBe('compaction')
+    expect(merged?.model_breakdown?.[1]?.role).toBe('model')
+
+    const formatted = formatRunUsage(merged)
+    expect(formatted?.text).toContain('80k in · 4k out · 缓存 63%')
+    expect(formatted?.text).toContain('~$0.04')
+    expect(formatted?.title).toContain('分模型 Gemini 2.5 Flash(压缩) ×1 ~$0.002 / Claude 4.5 Sonnet ×3 ~$0.04')
+  })
+
+  it('formats compact step summary preferring usd and falling back to tokens', () => {
+    expect(formatCompactStepUsageSummary({
+      input_tokens: 28_000,
+      output_tokens: 1_100,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      estimated_cost_usd: 0.0025,
+    })).toBe('~$0.0025')
+    expect(formatCompactStepUsageSummary({
+      input_tokens: 28_000,
+      output_tokens: 1_100,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      estimated_cost_usd: null,
+    })).toBe('28k in / 1.1k out')
+    expect(formatCompactStepUsageSummary(null)).toBeNull()
   })
 })
