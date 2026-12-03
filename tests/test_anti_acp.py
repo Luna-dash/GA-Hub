@@ -2823,3 +2823,45 @@ def test_auto_mode_allows_workspace_cache_and_temp_dir_cleanup(tmp_path):
     del_src = {"toolCall": {"toolCallId": "d_ask", "kind": "delete", "locations": [{"path": str(workspace / "server" / "main.py")}]}}
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_temp, grants, workspace) == "allow"
     assert proto.evaluate_permission("accept-edits", "auto-accept-edits", del_src, grants, workspace) == "ask"
+
+
+def test_update_steps_and_plan_updates_flush_preceding_reply_into_progress_messages():
+    norm = proto.SessionUpdateNormalizer()
+
+    e1 = norm.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "阶段一：已完成检查"}})
+    e2 = norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_steps_flush",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "status": "in_progress",
+        "kind": "other",
+        "rawInput": {"steps": [{"title": "检查代码", "status": "done"}]},
+    })
+    e3 = norm.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "阶段二：准备收尾"}})
+    e4 = norm.normalize({
+        "sessionUpdate": "plan_update",
+        "entries": [
+            {"title": "检查代码", "status": "completed"},
+            {"title": "输出结论", "status": "completed"},
+        ],
+    })
+    e5 = norm.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "最终结论：全部完成"}})
+    # Redundant identical plan snapshot after conclusion must NOT flush final answer into progress.
+    e6 = norm.normalize({
+        "sessionUpdate": "plan_update",
+        "entries": [
+            {"title": "检查代码", "status": "completed"},
+            {"title": "输出结论", "status": "completed"},
+        ],
+    })
+    norm.finish_turn()
+
+    assert norm.progress_messages == ["阶段一：已完成检查", "阶段二：准备收尾"]
+    assert norm.final_answer == "最终结论：全部完成"
+    assert e2[0]["step"] == {"index": e1[0]["step"]["index"], "kind": "agent_response", "state": "DONE"}
+    assert e2[1]["type"] == "steps.update"
+    assert e4[0]["step"] == {"index": e3[0]["step"]["index"], "kind": "agent_response", "state": "DONE"}
+    assert e4[1]["type"] == "steps.update"
+    assert e6 == []
+    assert e1[0]["step"]["index"] < e3[0]["step"]["index"] < e5[0]["step"]["index"]

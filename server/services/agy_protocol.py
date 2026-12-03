@@ -1780,6 +1780,9 @@ class SessionUpdateNormalizer:
             self.task_focus = focus
         sig = (tuple((s["title"], s["status"]) for s in self.task_steps), self.task_focus)
         if sig != self._last_checklist_sig and (bool(self.task_steps or self.task_focus) or self._last_checklist_sig is not None):
+            self._close_thought(events)
+            self._flush_generation_burst()
+            self._flush_reply_as_progress(events)
             self._last_checklist_sig = sig
             events.append(
                 self._emit(
@@ -2058,6 +2061,10 @@ class SessionUpdateNormalizer:
             known_cl_kind = self._checklist_tool_kinds.get(tid)
             cl_kind, cl_steps, cl_focus = _extract_checklist_tool_update(update, known_kind=known_cl_kind)
             if cl_kind is not None:
+                if kind == "tool_call" or tid not in self._checklist_tool_kinds:
+                    self._close_thought(events)
+                    self._flush_generation_burst()
+                    self._flush_reply_as_progress(events)
                 self._checklist_tool_kinds[tid] = cl_kind
                 self._apply_checklist_change(events, steps=cl_steps, focus=cl_focus)
                 return events

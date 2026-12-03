@@ -267,6 +267,41 @@ describe('AntiTaskProgress SSE stability', () => {
     expect(items).toEqual(['第一段阶段说明', '第二段阶段输出'])
   })
 
+  it('promotes prior reply segment into progressMessages when steps.update or a newer response segment arrives', async () => {
+    const events: AntiEvent[] = [
+      { seq: 1, type: 'message.delta', text: '正在更新清单收尾…', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },
+      { seq: 2, type: 'step.update', step: { index: 0, kind: 'agent_response', state: 'DONE' } },
+      { seq: 3, type: 'steps.update', steps: [{ title: '全部完成', status: 'done' }], focus: null },
+      { seq: 4, type: 'message.delta', text: '最终结论正文', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } },
+    ]
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active
+            runKey="sid-1/run-split-checklist"
+            loadEvents={() => Promise.resolve(events)}
+            onEventsChanged={() => {}}
+          >
+            {(partial, progressMessages) => (
+              <div>
+                <ul data-testid="progress">{progressMessages.map((msg, i) => <li key={i}>{msg}</li>)}</ul>
+                <div data-testid="final">{partial}</div>
+              </div>
+            )}
+          </AntiTaskProgress>
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="final"]')?.textContent).toBe('最终结论正文')
+    })
+    const items = [...host.querySelectorAll('[data-testid="progress"] li')].map(el => el.textContent)
+    expect(items).toEqual(['正在更新清单收尾…'])
+  })
+
   it('splits pre-steer output on user_steer and flags active terminal output as streaming', async () => {
     const events: AntiEvent[] = [
       { seq: 1, type: 'message.delta', text: '纠偏前汇报', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },

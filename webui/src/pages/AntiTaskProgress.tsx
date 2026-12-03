@@ -103,6 +103,11 @@ function createEventsAccumulator(): EventsAccumulator {
 
 function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
   if (event.type === 'steps.update') {
+    for (const seg of acc.replySegments) {
+      if (!seg.followedByActivity) {
+        seg.followedByActivity = true
+      }
+    }
     acc.checklist = {
       steps: Array.isArray(event.steps) ? event.steps : [],
       focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,
@@ -119,6 +124,11 @@ function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
     const segIdx = event.step?.index ?? Number.MAX_SAFE_INTEGER
     let seg = acc.replyByIndex.get(segIdx)
     if (!seg) {
+      for (const prev of acc.replySegments) {
+        if (!prev.followedByActivity && prev.index < segIdx) {
+          prev.followedByActivity = true
+        }
+      }
       seg = { index: segIdx, chunks: [], followedByActivity: false }
       acc.replyByIndex.set(segIdx, seg)
       acc.replySegments.push(seg)
