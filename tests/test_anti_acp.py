@@ -2865,3 +2865,29 @@ def test_update_steps_and_plan_updates_flush_preceding_reply_into_progress_messa
     assert e4[1]["type"] == "steps.update"
     assert e6 == []
     assert e1[0]["step"]["index"] < e3[0]["step"]["index"] < e5[0]["step"]["index"]
+
+
+def test_trailing_checklist_update_and_thought_do_not_swallow_final_answer():
+    # Case 1: trailing update_steps(done) after final conclusion with no subsequent text.
+    norm1 = proto.SessionUpdateNormalizer()
+    norm1.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "最终结论：已修复"}})
+    norm1.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_tail_steps",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "status": "in_progress",
+        "rawInput": {"steps": [{"title": "完成收尾", "status": "done"}]},
+    })
+    norm1.finish_turn()
+    assert norm1.progress_messages == []
+    assert norm1.final_answer == "最终结论：已修复"
+
+    # Case 2: trailing plan_update + trailing agent_thought after final conclusion.
+    norm2 = proto.SessionUpdateNormalizer()
+    norm2.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "最终结论：测试通过"}})
+    norm2.normalize({"sessionUpdate": "plan_update", "entries": [{"title": "校验", "status": "completed"}]})
+    norm2.normalize({"sessionUpdate": "agent_thought", "content": {"type": "text", "text": "收尾检查完成"}})
+    norm2.finish_turn()
+    assert norm2.progress_messages == []
+    assert norm2.final_answer == "最终结论：测试通过"

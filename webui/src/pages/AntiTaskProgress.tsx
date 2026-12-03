@@ -103,11 +103,6 @@ function createEventsAccumulator(): EventsAccumulator {
 
 function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
   if (event.type === 'steps.update') {
-    for (const seg of acc.replySegments) {
-      if (!seg.followedByActivity) {
-        seg.followedByActivity = true
-      }
-    }
     acc.checklist = {
       steps: Array.isArray(event.steps) ? event.steps : [],
       focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,

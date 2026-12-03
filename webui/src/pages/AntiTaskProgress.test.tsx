@@ -302,6 +302,39 @@ describe('AntiTaskProgress SSE stability', () => {
     expect(items).toEqual(['正在更新清单收尾…'])
   })
 
+  it('keeps trailing reply intact in partial when steps.update arrives after final delta with no subsequent text', async () => {
+    const events: AntiEvent[] = [
+      { seq: 1, type: 'message.delta', text: '最终结论正文', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },
+      { seq: 2, type: 'step.update', step: { index: 0, kind: 'agent_response', state: 'DONE' } },
+      { seq: 3, type: 'steps.update', steps: [{ title: '全部完成', status: 'done' }], focus: null },
+    ]
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active
+            runKey="sid-1/run-keep-trailing-after-steps"
+            loadEvents={() => Promise.resolve(events)}
+            onEventsChanged={() => {}}
+          >
+            {(partial, progressMessages) => (
+              <div>
+                <ul data-testid="progress">{progressMessages.map((msg, i) => <li key={i}>{msg}</li>)}</ul>
+                <div data-testid="final">{partial}</div>
+              </div>
+            )}
+          </AntiTaskProgress>
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="final"]')?.textContent).toBe('最终结论正文')
+    })
+    expect(host.querySelectorAll('[data-testid="progress"] li')).toHaveLength(0)
+  })
+
   it('splits pre-steer output on user_steer and flags active terminal output as streaming', async () => {
     const events: AntiEvent[] = [
       { seq: 1, type: 'message.delta', text: '纠偏前汇报', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },

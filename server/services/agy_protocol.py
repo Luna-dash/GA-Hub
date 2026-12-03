@@ -1297,6 +1297,7 @@ class SessionUpdateNormalizer:
         self._pre_edit_reader = pre_edit_reader or read_pre_edit_file
         self.answer_chunks: list[str] = []
         self._current_reply_chunks: list[str] = []
+        self._soft_flush_pending = False
         self.progress_messages: list[str] = []
         self.usage: dict[str, int] = {}
         self.available_commands: list[dict[str, Any]] = []
@@ -1375,7 +1376,15 @@ class SessionUpdateNormalizer:
     def final_answer(self) -> str:
         return "".join(self._current_reply_chunks)
 
+    def _mark_soft_reply_boundary(self, events: list[dict[str, Any]]) -> None:
+        if self._reply_idx is not None:
+            events.append(self._emit("step.update", step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"}))
+            self._reply_idx = None
+        if self._current_reply_chunks and "".join(self._current_reply_chunks).strip():
+            self._soft_flush_pending = True
+
     def _flush_reply_as_progress(self, events: list[dict[str, Any]]) -> None:
+        self._soft_flush_pending = False
         if self._reply_idx is not None:
             events.append(self._emit("step.update", step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"}))
             self._reply_idx = None
@@ -1782,7 +1791,7 @@ class SessionUpdateNormalizer:
         if sig != self._last_checklist_sig and (bool(self.task_steps or self.task_focus) or self._last_checklist_sig is not None):
             self._close_thought(events)
             self._flush_generation_burst()
-            self._flush_reply_as_progress(events)
+            self._mark_soft_reply_boundary(events)
             self._last_checklist_sig = sig
             events.append(
                 self._emit(
@@ -1825,6 +1834,8 @@ class SessionUpdateNormalizer:
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
+                if self._soft_flush_pending:
+                    self._flush_reply_as_progress(events)
                 self.answer_chunks.append(text)
                 self._current_reply_chunks.append(text)
                 self._close_thought(events)
@@ -1855,7 +1866,7 @@ class SessionUpdateNormalizer:
                 self._touch_generation_burst()
                 if self.prompt_settled:
                     self.reply_open = True
-                self._flush_reply_as_progress(events)
+                self._mark_soft_reply_boundary(events)
                 if self._thought_idx is None:
                     self._thought_idx = self._alloc_idx()
                 events.append(
@@ -2064,7 +2075,7 @@ class SessionUpdateNormalizer:
                 if kind == "tool_call" or tid not in self._checklist_tool_kinds:
                     self._close_thought(events)
                     self._flush_generation_burst()
-                    self._flush_reply_as_progress(events)
+                    self._mark_soft_reply_boundary(events)
                 self._checklist_tool_kinds[tid] = cl_kind
                 self._apply_checklist_change(events, steps=cl_steps, focus=cl_focus)
                 return events
