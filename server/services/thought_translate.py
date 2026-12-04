@@ -12,6 +12,8 @@ from typing import Any, AsyncIterator, Callable, Literal
 
 import httpx
 
+from .. import constants
+
 ThoughtTranslateMode = Literal["summary", "bilingual", "ticker"]
 
 DEFAULT_TRANSLATE_BASE_URL = "https://index-translate.bilibili.com/v1"
@@ -112,14 +114,14 @@ class ThoughtTranslator:
 
     base_url: str = field(
         default_factory=lambda: (
-            os.environ.get("GA_HUB_THOUGHT_TRANSLATE_URL") or DEFAULT_TRANSLATE_BASE_URL
+            os.environ.get(constants.ENV_THOUGHT_TRANSLATE_URL) or DEFAULT_TRANSLATE_BASE_URL
         ).rstrip("/")
     )
     model: str = field(
-        default_factory=lambda: os.environ.get("GA_HUB_THOUGHT_TRANSLATE_MODEL") or DEFAULT_TRANSLATE_MODEL
+        default_factory=lambda: os.environ.get(constants.ENV_THOUGHT_TRANSLATE_MODEL) or DEFAULT_TRANSLATE_MODEL
     )
     api_key: str = field(
-        default_factory=lambda: os.environ.get("GA_HUB_THOUGHT_TRANSLATE_API_KEY") or DEFAULT_TRANSLATE_API_KEY
+        default_factory=lambda: os.environ.get(constants.ENV_THOUGHT_TRANSLATE_API_KEY) or DEFAULT_TRANSLATE_API_KEY
     )
     client_factory: Callable[[], httpx.AsyncClient] | None = None
     _cache: OrderedDict[tuple[ThoughtTranslateMode, str], str | list[str]] = field(

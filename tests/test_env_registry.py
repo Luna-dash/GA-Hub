@@ -68,6 +68,9 @@ def _registered_names() -> set[str]:
         constants.ENV_DOWNLOAD_PROXY,
         constants.ENV_GAHUB_ANTI_ORIGIN,
         constants.ENV_GAHUB_ANTI_BIND_KEY,
+        constants.ENV_THOUGHT_TRANSLATE_URL,
+        constants.ENV_THOUGHT_TRANSLATE_MODEL,
+        constants.ENV_THOUGHT_TRANSLATE_API_KEY,
     }
 
 
