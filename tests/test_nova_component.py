@@ -282,6 +282,8 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
                         'permission_mode': payload.get('permission_mode')}
             if path == '/sessions/s1/runs/r1/approval':
                 return {'id': 'r1', 'status': 'running', 'prompt': 'hi'}
+            if path == '/acp-config':
+                return {}
             if path.startswith('/sessions/s1/runs/r1/events'):
                 return [{'seq': 1, 'type': 'step.update',
                          'step': {'index': 0, 'kind': 'tool_call', 'tool': 'read_file', 'state': 'DONE', 'cwd': 'C:/secret'}}]
@@ -396,10 +398,13 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
                 return {'items': [{'name': 'compact', 'description': '压缩上下文', 'hint': None}]}
             if path == '/restart?force=true':
                 return {'state': 'running', 'managed': True, 'active_count': 0, 'supports_steering': True, 'auth_state': 'authenticated'}
+            if path == '/acp-config':
+                return {'effective_auto_compact_override': '256K'}
             if path == '/sessions/s1/preferences':
                 return {
                     'id': 's1', 'project': 'demo', 'title': 'Demo', 'model': payload.get('model'),
                     'effort': payload.get('effort'), 'mode': payload.get('mode'), 'permission_mode': payload.get('permission_mode'),
+                    'context_used': 64000, 'context_size': 1000000,
                     'task_steps': [{'title': 'Step 1', 'status': 'in_progress'}],
                     'artifacts': [{'name': 'plan.md', 'path': 'C:/secret/plan.md', 'size': 42, 'updated_at': '2026-12-01T00:00:00Z'}],
                 }
@@ -452,6 +457,7 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         }))
         p_body = json.loads(r_prefs.text)
         self.assertEqual(p_body['permission_mode'], 'auto-accept-edits')
+        self.assertEqual(p_body['context_size'], 256000)
         self.assertEqual(p_body['task_steps'][0]['title'], 'Step 1')
         self.assertNotIn('path', p_body['artifacts'][0])
 
@@ -503,6 +509,11 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ev_steps['steps'][0]['status'], 'in_progress')
         ev_ctx = connector._public_agy_event({'seq': 3, 'type': 'context.update', 'used': 12000, 'size': 1000000})
         self.assertEqual(ev_ctx['used'], 12000)
+        self.assertEqual(ev_ctx['size'], 512000)
+        self.assertEqual(connector._public_agy_event({'seq': 3, 'type': 'context.update', 'used': 12000, 'size': 1000000}, compact_override='256K')['size'], 256000)
+        self.assertEqual(connector._public_agy_event({'seq': 3, 'type': 'context.update', 'used': 12000, 'size': 1000000}, compact_override='40%')['size'], 400000)
+        _, ctrl_ctx = connector._sanitize_control_event({'topic': 'anti:runtime', 'payload': {'session_id': 's1', 'context_used': 64000, 'context_size': 1000000}}, agy_compact_override='256K')
+        self.assertEqual(ctrl_ctx['context_size'], 256000)
         ev_q = connector._public_agy_event({'seq': 0, 'type': 'approval.queue_updated', 'approvals': []})
         self.assertEqual(ev_q['approvals'], [])
 

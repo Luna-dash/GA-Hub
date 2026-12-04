@@ -210,6 +210,36 @@ _AGY_PERMISSION_MODES = ('approval-required', 'auto-accept-edits', 'full-access'
 _AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 _AGY_APPROVAL_DECISIONS = ('allow', 'allow_always', 'reject', 'cancel')
 _AGY_PROMPT_MAX = 24000
+_AGY_BUILTIN_CONTEXT_SIZE = 512_000
+
+
+def _parse_auto_compact_threshold(raw, physical_size):
+    fallback = _AGY_BUILTIN_CONTEXT_SIZE
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text:
+        return fallback
+    if text.isdigit():
+        val = int(text)
+        return val if val > 0 else fallback
+    m_unit = re.fullmatch(r'(\d+(?:\.\d+)?)([kKmM])', text)
+    if m_unit:
+        factor = 1_000_000 if m_unit.group(2).lower() == 'm' else 1_000
+        val = round(float(m_unit.group(1)) * factor)
+        return val if val > 0 else fallback
+    m_pct = re.fullmatch(r'(\d+(?:\.\d+)?)%', text)
+    if m_pct and isinstance(physical_size, int) and physical_size > 0:
+        pct = float(m_pct.group(1))
+        if 0 < pct <= 100:
+            return max(1, round((physical_size * pct) / 100))
+    return fallback
+
+
+def _normalize_agy_context_size(raw_size, override=None):
+    if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size <= 0:
+        return raw_size
+    return min(raw_size, _parse_auto_compact_threshold(override, raw_size))
 
 
 _SAFE_ANTI_DETAIL_PREFIXES = (
@@ -259,10 +289,12 @@ def _public_list(raw, keys):
     return [_public_dict(item, keys) for item in raw if isinstance(item, dict)]
 
 
-def _public_agy_event(row):
+def _public_agy_event(row, *, compact_override=None):
     if not isinstance(row, dict):
         return None
     out = {k: row[k] for k in ('seq', 'type', 'text', 'status', 'error', 'focus', 'used', 'size') if k in row}
+    if 'size' in out:
+        out['size'] = _normalize_agy_context_size(out['size'], compact_override)
     step = _public_dict(row.get('step'), _STEP_KEYS)
     if step:
         out['step'] = step
@@ -276,8 +308,10 @@ def _public_agy_event(row):
     return out
 
 
-def _public_session(row):
+def _public_session(row, *, compact_override=None):
     out = {k: row.get(k) for k in _SESSION_KEYS if k in row or k in ('id', 'project', 'title', 'updated_at', 'active_run_id')}
+    if 'context_size' in out:
+        out['context_size'] = _normalize_agy_context_size(out['context_size'], compact_override)
     if isinstance(row.get('pending_approvals'), list):
         out['pending_approvals'] = _public_list(row['pending_approvals'], _APPROVAL_KEYS)
     if isinstance(row.get('task_steps'), list):
@@ -358,6 +392,20 @@ class LocalGateway(gateway.Gateway):
         self.upload_slots = asyncio.Semaphore(2)
         self.progress_hub = gateway.ProgressHub(self)
         self.local_secret = secrets.token_urlsafe(32)
+        self._agy_compact_override = None
+        self._agy_compact_override_at = 0.0
+
+    async def _refresh_agy_compact_override(self, *, force=False):
+        now = time.monotonic()
+        if not force and self._agy_compact_override_at > 0 and now - self._agy_compact_override_at < 30.0:
+            return self._agy_compact_override
+        self._agy_compact_override_at = now
+        with contextlib.suppress(web.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+            cfg = await self.anti_json('GET', '/acp-config')
+            if isinstance(cfg, dict):
+                val = cfg.get('effective_auto_compact_override')
+                self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None
+        return self._agy_compact_override
 
     async def close(self):
         for entry in list(self.chunked_uploads.values()):
@@ -689,8 +737,9 @@ class LocalGateway(gateway.Gateway):
         if path == '/sessions' and method == 'GET':
             if request.query_string:
                 raise web.HTTPForbidden()
+            override = await self._refresh_agy_compact_override()
             rows = await self.anti_json('GET', path)
-            return web.json_response([_public_session(row) for row in rows])
+            return web.json_response([_public_session(row, compact_override=override) for row in rows])
 
         if method == 'POST' and path == '/sessions':
             if request.query_string:
@@ -736,8 +785,9 @@ class LocalGateway(gateway.Gateway):
                 if request.can_read_body:
                     raise web.HTTPBadRequest(text='Agy 重连接口不接受请求正文')
                 force_qs = self._parse_force_query(request)
+                override = await self._refresh_agy_compact_override()
                 row = await self.anti_json('POST', path + force_qs)
-                return web.json_response(_public_session(row))
+                return web.json_response(_public_session(row, compact_override=override))
             if request.query_string:
                 raise web.HTTPForbidden()
             if suffix == '/preferences' and method == 'PATCH':
@@ -745,8 +795,9 @@ class LocalGateway(gateway.Gateway):
                 prefs = self._validate_agy_prefs(body)
                 if not prefs:
                     raise web.HTTPBadRequest(text='至少需要更新一项会话偏好')
+                override = await self._refresh_agy_compact_override()
                 row = await self.anti_json('PATCH', path, prefs)
-                return web.json_response(_public_session(row))
+                return web.json_response(_public_session(row, compact_override=override))
             if suffix == '/compact' and method == 'POST':
                 body = await self.agy_body(request, set(), {'model', 'effort', 'mode', 'permission_mode'}, allow_empty=True)
                 prefs = self._validate_agy_prefs(body)
@@ -899,9 +950,10 @@ class LocalGateway(gateway.Gateway):
         elif not (method == 'GET' and action not in ('/cancel', '/approval', '/steer') or method == 'POST' and action == '/cancel'):
             raise web.HTTPForbidden()
         upstream = (path + '?' + request.query_string) if event_query else (path + force_qs)
+        override = await self._refresh_agy_compact_override() if action == '/events' else None
         data = await self.anti_json(method, upstream, payload, **({"action": "approve-agy"} if action == "/approval" else {}))
 
-        public = _public_agy_event if action == '/events' else (lambda row: _public_run(row, include_approval=bool(rid)))
+        public = (lambda row: _public_agy_event(row, compact_override=override)) if action == '/events' else (lambda row: _public_run(row, include_approval=bool(rid)))
         if compact:
             offset = max(0, len(data) - 40)
             return web.json_response({'items': [public(row) for row in data[offset:]], 'offset': offset})
@@ -1076,7 +1128,7 @@ def save_pair(server, device, name, token, *, state_dir=None):
     staged.replace(path)
 
 
-def _sanitize_control_event(msg):
+def _sanitize_control_event(msg, *, agy_compact_override=None):
     """Allowlist Hub EventBus frames into minimal safe cloud control-plane events."""
     if not isinstance(msg, dict):
         return None
@@ -1113,6 +1165,8 @@ def _sanitize_control_event(msg):
         val = payload.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             clean[int_key] = val
+    if event_name == 'agy.runtime' and 'context_size' in clean:
+        clean['context_size'] = _normalize_agy_context_size(clean['context_size'], agy_compact_override)
     if isinstance(payload.get('background_watching'), bool):
         clean['background_watching'] = payload['background_watching']
     raw_steps = payload.get('task_steps')
@@ -1324,6 +1378,7 @@ async def connect_once(
                         if agy_live:
                             sid, run_id, after = agy_live.groups()
                             base = await local.backend()
+                            compact_override = await local._refresh_agy_compact_override()
                             stream_url = f'{base}/api/anti/sessions/{sid}/runs/{run_id}/events/stream'
                             if after and int(after) > 0:
                                 stream_url += f'?after={int(after)}'
@@ -1341,7 +1396,7 @@ async def connect_once(
                                                 raw_json = '\n'.join(data_lines)
                                                 data_lines.clear()
                                                 try:
-                                                    evt = _public_agy_event(json.loads(raw_json))
+                                                    evt = _public_agy_event(json.loads(raw_json), compact_override=compact_override)
                                                 except ValueError:
                                                     evt = None
                                                 if evt:
@@ -1350,7 +1405,7 @@ async def connect_once(
                                             data_lines.append(line[5:].lstrip(' '))
                                     if data_lines:
                                         try:
-                                            evt = _public_agy_event(json.loads('\n'.join(data_lines)))
+                                            evt = _public_agy_event(json.loads('\n'.join(data_lines)), compact_override=compact_override)
                                         except ValueError:
                                             evt = None
                                         if evt:
@@ -1514,7 +1569,12 @@ async def connect_once(
                                 if evt_msg.type != WSMsgType.TEXT:
                                     continue
                                 with contextlib.suppress(ValueError, TypeError):
-                                    parsed = _sanitize_control_event(json.loads(evt_msg.data))
+                                    raw_evt = json.loads(evt_msg.data)
+                                    if isinstance(raw_evt, dict) and raw_evt.get('topic') == 'anti:runtime':
+                                        payload_obj = raw_evt.get('payload')
+                                        if isinstance(payload_obj, dict) and 'context_size' in payload_obj:
+                                            await local._refresh_agy_compact_override()
+                                    parsed = _sanitize_control_event(raw_evt, agy_compact_override=local._agy_compact_override)
                                     if parsed is None:
                                         continue
                                     evt_name, evt_data = parsed
