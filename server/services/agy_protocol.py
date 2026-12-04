@@ -1661,19 +1661,16 @@ class SessionUpdateNormalizer:
         self._flush_reply_as_progress(events)
         idx = self._alloc_idx()
         cleaned = (prompt_text or "").strip()
-        events.append(
-            self._emit(
-                "step.update",
-                step={
-                    "index": idx,
-                    "kind": "user_steer",
-                    "state": "DONE",
-                    "tool": "user_steer",
-                    "detail": _bound_text(cleaned, 512) or "运行中插话纠偏",
-                    "text_delta": _bound_text(cleaned, 2000),
-                },
-            )
-        )
+        steer_step: dict[str, Any] = {
+            "index": idx,
+            "kind": "user_steer",
+            "state": "DONE",
+            "tool": "user_steer",
+            "text_delta": _bound_text(cleaned, 2000),
+        }
+        if cleaned:
+            steer_step["detail"] = _bound_text(cleaned, 512)
+        events.append(self._emit("step.update", step=steer_step))
         return events
 
     def _project_terminal_steps(
@@ -1712,11 +1709,16 @@ class SessionUpdateNormalizer:
                     raw_ec = raw_output.get("exitCode") if raw_output.get("exitCode") is not None else raw_output.get("exit_code")
                     if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
                         exit_code = raw_ec
+                resolved_tool = (
+                    "run_command"
+                    if command and (not title or title == command or title == "Terminal" or tool_kind == "execute")
+                    else (title or tool_kind)
+                )
                 step: dict[str, Any] = {
                     "index": idx,
                     "kind": "tool_call",
                     "state": _map_tool_status(prev.get("status")),
-                    "tool": _bound_text(title or tool_kind, 128),
+                    "tool": _bound_text(resolved_tool, 128),
                 }
                 if command:
                     step["command"] = command
@@ -1764,7 +1766,7 @@ class SessionUpdateNormalizer:
             "index": idx,
             "kind": "tool_call",
             "state": state,
-            "tool": _bound_text(cmd or "Terminal", 128),
+            "tool": "run_command" if cmd else "Terminal",
         }
         if cmd:
             step["command"] = cmd
@@ -2266,11 +2268,16 @@ class SessionUpdateNormalizer:
                 ):
                     diff_omitted = True
 
+            resolved_tool = (
+                "run_command"
+                if command and (not title or title == command or title == "Terminal" or tool_kind == "execute")
+                else (title or tool_kind)
+            )
             step: dict[str, Any] = {
                 "index": idx,
                 "kind": "tool_call",
                 "state": mapped_status,
-                "tool": _bound_text(title or tool_kind, 128),
+                "tool": _bound_text(resolved_tool, 128),
             }
             if command:
                 step["command"] = command

@@ -1258,8 +1258,8 @@ class AntiSessions:
             raise AntiError(404, "Anti session not found")
         return dict(row)
 
-    @staticmethod
-    def _decode_run(row: sqlite3.Row) -> dict:
+    @classmethod
+    def _decode_run(cls, row: sqlite3.Row) -> dict:
         item = dict(row)
         raw_cursor = item.pop("recovery_cursor_json", None)
         raw_artifacts = item.pop("artifacts_json", None)
@@ -1283,6 +1283,10 @@ class AntiSessions:
                     cw = max(0, int(parsed_usage.get("cache_write_tokens") or 0))
                     if (cr + cw) > raw_in:
                         parsed_usage["input_tokens"] = raw_in + cr + cw
+                    if parsed_usage.get("tokens_per_sec") is None:
+                        tps = cls._compute_tokens_per_sec(parsed_usage)
+                        if tps is not None:
+                            parsed_usage["tokens_per_sec"] = tps
                     item["usage"] = parsed_usage
                 else:
                     item["usage"] = None
@@ -3174,6 +3178,9 @@ class AntiSessions:
                         )
                 if clear_finished_checklist:
                     self._session_checklists.pop((self._db_key, sid), None)
+                queued_count_after_submit = int(
+                    db.execute("SELECT COUNT(*) FROM queued_prompts WHERE session_id=?", (sid,)).fetchone()[0]
+                )
 
             self._local_runs.add((self._db_key, rid))
             self._live_run_sids[(self._db_key, rid)] = sid
@@ -3216,6 +3223,7 @@ class AntiSessions:
             "outcome": None,
             "error": None,
             "updated_at": now,
+            "queued_count": queued_count_after_submit,
         }
         if clear_finished_checklist:
             start_payload["task_steps"] = []
@@ -3377,10 +3385,24 @@ class AntiSessions:
         return (total_in + out_tok, calls, cost)
 
     @staticmethod
-    def _strip_internal_usage_fields(usage: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    def _compute_tokens_per_sec(usage: dict[str, Any]) -> float | None:
+        gen_ms = max(0, int(usage.get("generation_ms") or 0))
+        out_tok = max(0, int(usage.get("output_tokens") or 0))
+        think_tok = max(0, int(usage.get("thinking_tokens") or 0))
+        eff_out = max(out_tok, think_tok)
+        if gen_ms < 150 or eff_out <= 0:
+            return None
+        return round(eff_out / (gen_ms / 1000.0), 1)
+
+    @classmethod
+    def _strip_internal_usage_fields(cls, usage: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
         cleaned = dict(usage)
         raw_slices = cleaned.pop("_usage_slices", None)
         slices = list(raw_slices) if isinstance(raw_slices, list) and raw_slices else None
+        if cleaned.get("tokens_per_sec") is None:
+            tps = cls._compute_tokens_per_sec(cleaned)
+            if tps is not None:
+                cleaned["tokens_per_sec"] = tps
         return cleaned, slices
 
     @classmethod
@@ -3993,6 +4015,22 @@ class AntiSessions:
         with self.connect() as db:
             return self._session_queue_state_locked(db, sid)
 
+    @staticmethod
+    def _queue_runtime_payload_locked(db: sqlite3.Connection, sid: str, queued_count: int) -> dict[str, Any]:
+        placeholders = ",".join("?" for _ in ACTIVE)
+        active_row = db.execute(
+            f"SELECT id FROM runs WHERE session_id=? AND status IN ({placeholders}) ORDER BY rowid DESC LIMIT 1",
+            (sid, *ACTIVE),
+        ).fetchone()
+        return {
+            "session_id": sid,
+            "event_kind": "patch",
+            "status": "running" if active_row else "idle",
+            "run_id": str(active_row[0]) if active_row else None,
+            "queued_count": max(0, int(queued_count)),
+            "updated_at": _now(),
+        }
+
     def enqueue(
         self,
         sid: str,
@@ -4060,7 +4098,10 @@ class AntiSessions:
                         orchestrator_planner, orchestrator_executor, created_at,
                     ),
                 )
-                return self._session_queue_state_locked(db, sid, session_row=session_row)
+                queue_state = self._session_queue_state_locked(db, sid, session_row=session_row)
+                runtime_payload = self._queue_runtime_payload_locked(db, sid, len(queue_state["items"]))
+        self._publish_anti_runtime(runtime_payload)
+        return queue_state
 
     def remove_queued(self, sid: str, qid: str) -> dict:
         self.session(sid)
@@ -4075,7 +4116,10 @@ class AntiSessions:
                 remaining = int(db.execute("SELECT COUNT(*) FROM queued_prompts WHERE session_id=?", (sid,)).fetchone()[0])
                 if remaining == 0:
                     db.execute("UPDATE sessions SET queue_pause_reason=NULL WHERE id=?", (sid,))
-                return self._session_queue_state_locked(db, sid)
+                queue_state = self._session_queue_state_locked(db, sid)
+                runtime_payload = self._queue_runtime_payload_locked(db, sid, remaining)
+        self._publish_anti_runtime(runtime_payload)
+        return queue_state
 
     def clear_queue(self, sid: str) -> dict:
         self.session(sid)
@@ -4094,7 +4138,10 @@ class AntiSessions:
                 remaining = int(db.execute("SELECT COUNT(*) FROM queued_prompts WHERE session_id=?", (sid,)).fetchone()[0])
                 if remaining == 0:
                     db.execute("UPDATE sessions SET queue_pause_reason=NULL WHERE id=?", (sid,))
-                return self._session_queue_state_locked(db, sid)
+                queue_state = self._session_queue_state_locked(db, sid)
+                runtime_payload = self._queue_runtime_payload_locked(db, sid, remaining)
+        self._publish_anti_runtime(runtime_payload)
+        return queue_state
 
     def move_queued(self, sid: str, qid: str, direction: str) -> dict:
         if direction not in {"up", "down", "top"}:
@@ -4162,6 +4209,8 @@ class AntiSessions:
                     if remaining == 0:
                         db.execute("UPDATE sessions SET queue_pause_reason=NULL WHERE id=?", (sid,))
                     queue_state = self._session_queue_state_locked(db, sid)
+                    runtime_payload = self._queue_runtime_payload_locked(db, sid, remaining)
+            self._publish_anti_runtime(runtime_payload)
             return {"run": run, "queue": queue_state}
         finally:
             with self._local_lock:

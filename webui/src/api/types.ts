@@ -265,6 +265,7 @@ export interface KnownEventPayloadMap {
     context_size?: number | null
     mode?: 'plan' | 'accept-edits' | null
     permission_mode?: 'approval-required' | 'auto-accept-edits' | 'full-access' | null
+    queued_count?: number
     artifacts?: ApiSchemas['AntiArtifactItem'][]
     prompt_type?: 'approval' | 'question'
   }

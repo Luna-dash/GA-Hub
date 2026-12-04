@@ -217,6 +217,9 @@ export function useSessionUnreadEffects() {
             ...(Array.isArray(payload.artifacts)
               ? { artifacts: payload.artifacts }
               : {}),
+            ...(typeof payload.queued_count === 'number'
+              ? { queued_count: payload.queued_count }
+              : {}),
             active_run_id: nextActiveRunId,
             completed_run_id: payload.status === 'idle'
               ? (payload.completed_run_id ?? row.completed_run_id ?? null)

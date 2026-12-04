@@ -117,6 +117,16 @@ describe('formatRunUsage', () => {
       cache_write_tokens: 0,
       thinking_tokens: 0,
     })).toBeNull()
+
+    const precomputedSpeed = formatRunUsage({
+      input_tokens: 1_250_000,
+      output_tokens: 4_500,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      tokens_per_sec: 88.5,
+    })
+    expect(precomputedSpeed?.text).toBe('1.25M in · 4.5k out · 88.5 tok/s')
   })
 })
 

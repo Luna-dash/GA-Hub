@@ -4,6 +4,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseAssistantTranscript } from '../../webui/src/utils/assistantTranscript';
 import { scanTranscript } from '../../webui/src/utils/transcriptProtocol';
+import { formatRunUsage } from '../../webui/src/utils/antiUsage';
 
 export function markdown(source) {
   const host = document.createElement('div');
@@ -26,4 +27,7 @@ export function visibleProcess(source) {
   const prose = nodes.filter(n => !['tool','thinking','summary','pending','turn'].includes(n.kind)).map(n => n.raw).join('');
   const tools = nodes.filter(n => n.kind === 'tool').map(n => n.name || '工具');
   return { prose, tools };
+}
+export function formatUsage(usage) {
+  return formatRunUsage(usage);
 }

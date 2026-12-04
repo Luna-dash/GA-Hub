@@ -12596,6 +12596,17 @@
             ],
             "title": "Generation Ms"
           },
+          "tokens_per_sec": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens Per Sec"
+          },
           "avg_ttft_ms": {
             "anyOf": [
               {

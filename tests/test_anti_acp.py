@@ -2958,3 +2958,21 @@ def test_disk_tracker_read_terminal_reply_upgrades_from_transcript_full(tmp_path
     assert tracker.read_terminal_reply() is None
     assert tracker.terminal_reply_after_wake is False
 
+
+def test_normalizer_avoids_duplicate_tool_and_steer_labels():
+    norm = proto.SessionUpdateNormalizer()
+    term_events = norm.normalize({
+        "sessionUpdate": "terminal_update",
+        "terminalId": "term-1",
+        "command": "pytest tests -q",
+        "exitStatus": {"exitCode": 0},
+    })
+    term_step = next(e["step"] for e in term_events if e.get("type") == "step.update")
+    assert term_step["tool"] == "run_command"
+    assert term_step["command"] == "pytest tests -q"
+
+    steer_events = norm.emit_steer("   ")
+    steer_step = next(e["step"] for e in steer_events if e.get("type") == "step.update")
+    assert steer_step["tool"] == "user_steer"
+    assert "detail" not in steer_step
+

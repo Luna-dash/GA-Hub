@@ -226,7 +226,12 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
   const freshIn = Math.max(0, totalIn - cached - cacheWrite)
   const hitPct = totalIn > 0 && cached > 0 ? Math.min(100, Math.round((cached / totalIn) * 100)) : 0
   const effectiveOut = Math.max(totalOut, thinking)
-  const tokPerSec = generationMs >= 150 && effectiveOut > 0 ? effectiveOut / (generationMs / 1000) : null
+  const rawTokPerSec = usage.tokens_per_sec
+  const tokPerSec = generationMs >= 150 && effectiveOut > 0
+    ? effectiveOut / (generationMs / 1000)
+    : (typeof rawTokPerSec === 'number' && Number.isFinite(rawTokPerSec) && rawTokPerSec > 0
+      ? rawTokPerSec
+      : null)
 
   const estimatedCost = typeof usage.estimated_cost_usd === 'number' && usage.estimated_cost_usd > 0
     ? usage.estimated_cost_usd

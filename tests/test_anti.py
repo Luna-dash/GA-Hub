@@ -1263,6 +1263,70 @@ def test_session_queued_prompts_auto_dispatch_reorder_steer_pause_and_cleanup(tm
         assert remaining == 0
 
 
+def test_anti_runtime_emits_queued_count_and_run_usage_exposes_tokens_per_sec(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from server.event_topics import ANTI_RUNTIME
+    from server.services.event_bus import bus
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "data")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+    db = tmp_path / "anti_queue_events.sqlite"
+
+    class SteerRuntime(FakeRuntime):
+        def steer_turn(self, *_args, **_kwargs):
+            return True
+
+    runtime = SteerRuntime()
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda profile_id=None: nullcontext(profile_id or "default"))
+
+    published: list[tuple[str, dict]] = []
+    orig_publish = bus.publish
+    monkeypatch.setattr(bus, "publish", lambda topic, payload: (published.append((topic, payload)), orig_publish(topic, payload))[1])
+
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def speed_run_turn(self, **kwargs):
+        entered.set()
+        gate.wait(timeout=2.0)
+        return {
+            "status": "success",
+            "conversation_id": "conv-speed",
+            "answer": "done",
+            "usage": {"input_tokens": 1200, "output_tokens": 450, "generation_ms": 5000},
+        }
+
+    monkeypatch.setattr(FakeWorker, "run_turn", speed_run_turn)
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sid = client.post("/api/anti/sessions", json={"project": "project", "title": "队列通知"}).json()["id"]
+        r1 = client.post(f"/api/anti/sessions/{sid}/runs", json={"operation": "op-s1", "prompt": "first"}).json()
+        assert entered.wait(timeout=2.0)
+
+        q1 = client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "q steer"}).json()["items"][0]["id"]
+        client.post(f"/api/anti/sessions/{sid}/queue/{q1}/steer")
+        q2 = client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "q remove"}).json()["items"][0]["id"]
+        client.delete(f"/api/anti/sessions/{sid}/queue/{q2}")
+        client.post(f"/api/anti/sessions/{sid}/queue", json={"prompt": "q clear"})
+        client.delete(f"/api/anti/sessions/{sid}/queue")
+
+        gate.set()
+        done = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{r1['id']}")
+        assert done["usage"]["tokens_per_sec"] == 90.0
+
+        queue_counts = [
+            payload["queued_count"]
+            for topic, payload in published
+            if topic == ANTI_RUNTIME and payload.get("session_id") == sid and "queued_count" in payload
+        ]
+        assert queue_counts == [0, 1, 0, 1, 0, 1, 0]
+
+
 def test_pre_cancel_before_register_turn_aborts_without_running_worker(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

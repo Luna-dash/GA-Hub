@@ -4762,6 +4762,8 @@ export interface components {
             model_calls?: number | null;
             /** Generation Ms */
             generation_ms?: number | null;
+            /** Tokens Per Sec */
+            tokens_per_sec?: number | null;
             /** Avg Ttft Ms */
             avg_ttft_ms?: number | null;
             /** Ttft Samples */
