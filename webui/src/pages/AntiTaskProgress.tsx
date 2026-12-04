@@ -437,7 +437,7 @@ function sameProcessMeta(a: AntiTaskProgressMeta | null, b: AntiTaskProgressMeta
   )
 }
 
-export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, renderBeforeProcess, children }: {
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, inlineLiveThought = false, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -456,6 +456,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
   onChecklistChange?: (checklist: AntiTaskChecklistState | null) => void
   onContextChange?: (ctx: AntiContextWindowState | null) => void
+  inlineLiveThought?: boolean
   renderBeforeProcess?: (
     partial: string,
     progressMessages: string[],
@@ -470,6 +471,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     awaitingFirstActivity: boolean,
     hasVisibleSteps: boolean,
     hasVisibleChecklist: boolean,
+    liveThoughtTicker: ReactNode,
   ) => ReactNode
 }) {
   const [internalOpen, setInternalOpen] = useState(false)
@@ -913,6 +915,20 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     </>
   ) : null
 
+  const liveThoughtTicker = active ? <AntiLiveThoughtTicker steps={steps} active={active} /> : null
+  const checklistNode = showChecklistSection && effectiveChecklist ? (
+    <div className={active ? 'mt-2.5' : 'mb-2.5'}>
+      <AntiTaskChecklistDock
+        steps={effectiveChecklist.steps}
+        focus={effectiveChecklist.focus}
+        running={active}
+        sessionKey={runKey}
+        embedded
+        onMinimize={isChecklistControlled ? () => onChecklistExpandedChangeRef.current?.(false) : undefined}
+      />
+    </div>
+  ) : null
+
   return <>
     {renderBeforeProcess?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
     {hideProcessSummary ? (
@@ -959,19 +975,9 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     )}
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
-    {showChecklistSection && effectiveChecklist && (
-      <div className="mb-2.5">
-        <AntiTaskChecklistDock
-          steps={effectiveChecklist.steps}
-          focus={effectiveChecklist.focus}
-          running={active}
-          sessionKey={runKey}
-          embedded
-          onMinimize={isChecklistControlled ? () => onChecklistExpandedChangeRef.current?.(false) : undefined}
-        />
-      </div>
-    )}
-    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection)}
-    {active && <AntiLiveThoughtTicker steps={steps} active={active} />}
+    {!active && checklistNode}
+    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection, liveThoughtTicker)}
+    {!inlineLiveThought && liveThoughtTicker}
+    {active && checklistNode}
   </>
 })

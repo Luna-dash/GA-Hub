@@ -1566,6 +1566,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                     onWaitStateChange={isRunActive ? onWaitStateChange : undefined}
                     onContextChange={isRunActive ? onContextChange : undefined}
                     onStreamEnded={handleStreamEnded}
+                    inlineLiveThought
                     renderBeforeProcess={(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps) => {
                       const persistedProgress = displayRun.progress_messages ?? []
                       const liveTrailing = isRunActive && partial.trim() ? partial : ''
@@ -1587,7 +1588,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                         : null
                     }}
                   >
-                    {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps, hasVisibleChecklist) => {
+                    {(partial, liveProgressMessages, liveWait, awaitingFirstActivity, hasVisibleSteps, hasVisibleChecklist, liveThoughtTicker) => {
                       const persistedProgress = displayRun.progress_messages ?? []
                       const liveTrailing = isRunActive && partial.trim() ? partial : ''
                       const progressMessages = isRunActive
@@ -1672,6 +1673,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                             <MessageContent format="markdown" content={finalAnswer} cache />
                           </div>
                         )}
+                        {liveThoughtTicker}
                         {placement === 'after-progress' && (
                           <AntiLiveWaitBanner wait={bannerWait} startedMs={startedMs} className="mt-2" />
                         )}

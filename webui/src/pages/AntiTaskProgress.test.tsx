@@ -828,4 +828,82 @@ describe('AntiTaskProgress SSE stability', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('places liveThoughtTicker before trailing wait slot when inlineLiveThought is enabled', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+      'data: {"type":"done","mode":"ticker","translation":"正在分析测试顺序。"}\n\n',
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    ))
+
+    try {
+      const events: AntiEvent[] = [
+        {
+          seq: 1,
+          type: 'step.update',
+          step: {
+            index: 1,
+            kind: 'thought',
+            state: 'DONE',
+            text_delta: 'Check component ordering inside the active bubble.',
+          },
+        },
+        {
+          seq: 2,
+          type: 'step.update',
+          step: {
+            index: 2,
+            kind: 'tool_call',
+            tool: 'agy_wait',
+            state: 'ACTIVE',
+            wait_kind: 'tool',
+            detail: '等待命令完成',
+          },
+        },
+        {
+          seq: 3,
+          type: 'steps.update',
+          steps: [{ title: '正在验证顺序', status: 'in_progress' }],
+        },
+      ]
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <AntiTaskProgress
+              active
+              inlineLiveThought
+              checklistExpanded
+              runKey="sid-order/run-1"
+              loadEvents={() => Promise.resolve(events)}
+              onEventsChanged={() => {}}
+            >
+              {(_p, _pm, liveWait, _awaiting, _steps, _checklist, liveThoughtTicker) => (
+                <>
+                  <div data-testid="progress-marker">过程输出</div>
+                  {liveThoughtTicker}
+                  {liveWait && <div data-testid="wait-marker">{liveWait.detail}</div>}
+                </>
+              )}
+            </AntiTaskProgress>
+          </QueryClientProvider>,
+        )
+      })
+
+      await vi.waitFor(() => {
+        expect(host.querySelector('[data-anti-live-thought-ticker]')?.textContent).toContain('正在分析测试顺序。')
+        expect(host.querySelector('[data-testid="wait-marker"]')?.textContent).toBe('等待命令完成')
+        expect(host.querySelector('[data-anti-task-checklist]')?.textContent).toContain('正在验证顺序')
+      })
+
+      const progressEl = host.querySelector('[data-testid="progress-marker"]')!
+      const tickerEl = host.querySelector('[data-anti-live-thought-ticker]')!
+      const waitEl = host.querySelector('[data-testid="wait-marker"]')!
+      const checklistEl = host.querySelector('[data-anti-task-checklist]')!
+      expect(progressEl.compareDocumentPosition(tickerEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(tickerEl.compareDocumentPosition(waitEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(waitEl.compareDocumentPosition(checklistEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
