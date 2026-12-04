@@ -800,7 +800,9 @@ class SessionCoordinator:
                 return
             self._abort_started.pop(run_id, None)
             self._active_by_session.pop(session_id, None)
-            settled = RuntimeState(session_id, completed_run_id=run_id)
+            settled = RuntimeState(
+                session_id, completed_run_id=run_id, outcome="cancelled"
+            )
             self._states[session_id] = settled
             completed = replace(settled)
         if completed is not None:

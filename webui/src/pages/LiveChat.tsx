@@ -435,6 +435,7 @@ export default function LiveChat() {
           // Lift the row the moment the user sends. A cold-start submit holds its
           // HTTP response until the runtime is admitted, so waiting for the
           // response left the rail showing the old order for seconds.
+          markSessionRead('chat', sid)
           markSessionUsed(queryClient, sid)
           setSubmittingSid(sid)
         }

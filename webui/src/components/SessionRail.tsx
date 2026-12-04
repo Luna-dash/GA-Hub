@@ -139,9 +139,14 @@ function SessionRailComponent({ projects: projectItems, sessions, runtimes, curr
     }
   }, [storageScope])
 
+  const validSessionIds = useMemo(
+    () => (sessions.length > 0 ? new Set(sessions.map((session) => session.id)) : undefined),
+    [sessions],
+  )
+
   useEffect(() => {
-    syncRuntimeSnapshot(scope, runtimes)
-  }, [runtimes, scope])
+    syncRuntimeSnapshot(scope, runtimes, validSessionIds)
+  }, [runtimes, scope, validSessionIds])
 
   const displayState = useCallback((session: HubSession): SessionRailDisplayState => (
     resolveSessionRailState(runtimes[session.id], unread[session.id], seen[session.id])

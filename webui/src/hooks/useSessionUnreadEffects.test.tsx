@@ -265,4 +265,46 @@ describe('useSessionUnreadEffects', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-runs', 'a1'] })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-queue', 'a1'] })
   })
+
+  it('ignores system-* internal channels and unknown or freshly created theme tasks on session:runtime', async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <Probe />
+        </QueryClientProvider>,
+      )
+    })
+
+    // Background system channel completion must never set chat unread.
+    await act(async () => {
+      mocks.handlers.get('session:runtime')?.({
+        topic: 'session:runtime',
+        payload: {
+          session_id: 'system-scheduled_task',
+          status: 'idle',
+          run_id: null,
+          stream_id: null,
+          completed_run_id: 'r-sys-1',
+          outcome: 'completed',
+        },
+      })
+    })
+    expect(hasUnreadSessions('chat')).toBe(false)
+
+    // Unknown/deleted session ID must not light up chat unread even if fetch returns empty.
+    await act(async () => {
+      mocks.handlers.get('session:runtime')?.({
+        topic: 'session:runtime',
+        payload: {
+          session_id: 'deleted-or-unknown',
+          status: 'idle',
+          run_id: null,
+          stream_id: null,
+          completed_run_id: 'r-ghost-1',
+          outcome: 'completed',
+        },
+      })
+    })
+    expect(hasUnreadSessions('chat')).toBe(false)
+  })
 })

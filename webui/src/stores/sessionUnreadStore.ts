@@ -207,7 +207,7 @@ export function syncRuntimeSnapshot(
   }
 
   for (const [sid, runtime] of Object.entries(runtimes)) {
-    if (!runtime || (validSessionIds && !validSessionIds.has(sid))) continue
+    if (!runtime || (scope === 'chat' && sid.startsWith('system-')) || (validSessionIds && !validSessionIds.has(sid))) continue
     const activity = sessionActivity(runtime)
     if (activity === 'active') {
       if (sid in unread) {

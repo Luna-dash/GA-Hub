@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HubSession, SessionRuntime } from '@/api/types'
+import { hasUnreadSessions } from '@/stores/sessionUnreadStore'
 import { SessionRail } from './SessionRail'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -894,5 +895,38 @@ describe('SessionRail', () => {
     })
     expect(onRename).toHaveBeenCalledWith(targetId, '新标题')
     expect(document.activeElement).toBe(host.querySelector(`[data-session-id="${targetId}"] > div > button`))
+  })
+
+  it('does not pollute chat unread from unfiltered runtimes for theme tasks or system-* channels while a chat task is running', () => {
+    const mixedRuntimes: Record<string, SessionRuntime> = {
+      ...runtimes,
+      'theme-task-bg': {
+        session_id: 'theme-task-bg',
+        status: 'idle',
+        run_id: null,
+        stream_id: null,
+        completed_run_id: 'r-theme-1',
+        outcome: 'completed',
+      },
+      'system-scheduled_task': {
+        session_id: 'system-scheduled_task',
+        status: 'idle',
+        run_id: null,
+        stream_id: null,
+        completed_run_id: 'r-sched-1',
+        outcome: 'completed',
+      },
+    }
+
+    act(() => root.render(
+      <SessionRail
+        sessions={sessions}
+        runtimes={mixedRuntimes}
+        currentId={sessions[0].id}
+        onSelect={vi.fn()}
+      />,
+    ))
+
+    expect(hasUnreadSessions('chat')).toBe(false)
   })
 })

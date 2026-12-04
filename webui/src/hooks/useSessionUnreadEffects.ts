@@ -34,7 +34,8 @@ export function useSessionUnreadEffects() {
   useEffect(() => {
     let alive = true
 
-    const isChatThemeTask = async (sessionId: string): Promise<boolean> => {
+    const shouldTrackChatSession = async (sessionId: string): Promise<boolean> => {
+      if (sessionId.startsWith('system-')) return false
       const cached = qc.getQueryData<Awaited<ReturnType<typeof api.sessions>>>(queryKeys.sessions)
       let found = cached?.items.find((item) => item.id === sessionId)
       if (!found) {
@@ -42,14 +43,14 @@ export function useSessionUnreadEffects() {
           const fresh = await qc.fetchQuery({
             queryKey: queryKeys.sessions,
             queryFn: api.sessions,
-            staleTime: 1000,
+            staleTime: 0,
           })
           found = fresh.items.find((item) => item.id === sessionId)
         } catch {
           return false
         }
       }
-      return Boolean(found?.theme_task)
+      return Boolean(found && !found.theme_task && found.kind !== 'system')
     }
 
     const reconcileChat = async () => {
@@ -122,13 +123,13 @@ export function useSessionUnreadEffects() {
         } as SessionRuntime,
       }))
 
-      if (state.status === 'idle' && state.completed_run_id) {
+      if (state.status === 'idle' && state.completed_run_id && !sid.startsWith('system-')) {
         markSessionUsed(qc, sid)
         void qc.invalidateQueries({ queryKey: queryKeys.sessions, exact: true })
       }
 
       void (async () => {
-        if ((await isChatThemeTask(sid)) || !alive) return
+        if (!(await shouldTrackChatSession(sid)) || !alive) return
         const full = state as SessionRuntime
         if (sessionActivity(full) === 'active') {
           markSessionActive('chat', sid)
