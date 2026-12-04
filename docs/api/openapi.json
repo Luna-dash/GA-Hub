@@ -13623,7 +13623,8 @@
             "type": "string",
             "enum": [
               "summary",
-              "bilingual"
+              "bilingual",
+              "ticker"
             ],
             "title": "Mode",
             "default": "summary"

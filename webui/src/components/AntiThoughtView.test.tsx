@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { AntiThoughtModeControls, AntiThoughtView } from './AntiThoughtView'
+import { AntiLiveThoughtTicker, AntiThoughtModeControls, AntiThoughtView } from './AntiThoughtView'
 import { storageKeys } from '@/config/storageKeys'
-import { useThoughtTranslationStore } from '@/stores/thoughtTranslationStore'
+import { extractSealedThoughtSegments, useThoughtTranslationStore } from '@/stores/thoughtTranslationStore'
 
 const mockTranslateStream = vi.fn()
 
@@ -118,5 +118,85 @@ describe('AntiThoughtView', () => {
       expect(host.querySelector('[data-thought-error]')?.textContent).toContain('network down')
     })
     expect(host.querySelector('[data-step-description]')?.textContent).toContain(english)
+  })
+
+  it('splits sealed segments during active streaming and renders scrolling bottom ticker until done', async () => {
+    mockTranslateStream.mockImplementation(
+      async (
+        body: { text: string; mode: string },
+        options: { onEvent: (event: Record<string, unknown>) => void },
+      ) => {
+        expect(body.mode).toBe('ticker')
+        const zh = body.text.includes('first paragraph')
+          ? '正在检查第一个文件。'
+          : '准备验证第二个模块。'
+        options.onEvent({ type: 'delta', delta: zh })
+        options.onEvent({ type: 'done', mode: 'ticker', translation: zh })
+      },
+    )
+
+    // Still streaming paragraph without blank-line break -> do not split mid-paragraph
+    const longSingleParagraph =
+      'Let me inspect the entire data flow first to understand how session runtimes synchronize across components. '
+      + 'Next I need to check the cache invalidation paths in both SessionRail and useSessionUnreadEffects. '
+      + 'Finally I should confirm whether any edge cases exist.'
+    const segsBeforeSeal = extractSealedThoughtSegments([
+      { index: 1, kind: 'thought', state: 'ACTIVE', description: longSingleParagraph },
+    ])
+    expect(segsBeforeSeal).toHaveLength(0)
+
+    const segsAfterParagraphClose = extractSealedThoughtSegments([
+      { index: 1, kind: 'thought', state: 'ACTIVE', description: `${longSingleParagraph}\n\n` },
+    ])
+    expect(segsAfterParagraphClose).toHaveLength(1)
+    expect(segsAfterParagraphClose[0].text).toBe(longSingleParagraph)
+
+    const activeSteps = [
+      {
+        index: 1,
+        kind: 'thought',
+        state: 'ACTIVE',
+        description: 'Inspect the first paragraph in detail right now.\n\nStill typing second part without',
+      },
+      {
+        index: 2,
+        kind: 'thought',
+        state: 'DONE',
+        description: 'Verify the second module implementation cleanly.',
+      },
+    ]
+
+    await act(async () => {
+      root.render(<AntiLiveThoughtTicker steps={activeSteps} active />)
+    })
+
+    await vi.waitFor(() => {
+      const scrollBox = host.querySelector('[data-anti-live-thought-scroll]')
+      expect(scrollBox).not.toBeNull()
+      expect(scrollBox?.className).toContain('max-h-32')
+      expect(scrollBox?.className).toContain('overflow-y-auto')
+      expect(scrollBox?.textContent).toContain('正在检查第一个文件。')
+      expect(scrollBox?.textContent).toContain('准备验证第二个模块。')
+    })
+    // Unsealed tail "Still typing second part without" must NOT have triggered a third call
+    expect(mockTranslateStream).toHaveBeenCalledTimes(2)
+
+    // Collapse & expand live ticker
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-anti-live-thought-collapse]')!.click()
+    })
+    expect(host.querySelector('[data-anti-live-thought-ticker]')).toBeNull()
+    expect(host.querySelector('[data-anti-live-thought-expand]')?.textContent).toContain('2 条')
+
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-anti-live-thought-expand]')!.click()
+    })
+    expect(host.querySelector('[data-anti-live-thought-ticker]')).not.toBeNull()
+
+    // Disappears once run finishes
+    await act(async () => {
+      root.render(<AntiLiveThoughtTicker steps={activeSteps} active={false} />)
+    })
+    expect(host.querySelector('[data-anti-live-thought-ticker]')).toBeNull()
   })
 })

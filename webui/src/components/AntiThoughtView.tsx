@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, Languages, RotateCw } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, Languages, RotateCw, Sparkles } from 'lucide-react'
 import clsx from 'clsx'
 import {
+  extractSealedThoughtSegments,
   needsThoughtTranslation,
   splitThoughtParagraphs,
   translationCacheKey,
@@ -225,5 +226,190 @@ export function AntiThoughtView({
         </div>
       )}
     </div>
+  )
+}
+
+export interface LiveThoughtStepInput {
+  index: number
+  kind?: string | null
+  state?: string | null
+  description?: string | null
+}
+
+export function AntiLiveThoughtTicker({
+  steps,
+  active,
+}: {
+  steps: ReadonlyArray<LiveThoughtStepInput>
+  active: boolean
+}) {
+  const mode = useThoughtTranslationStore((state) => state.mode)
+  const entries = useThoughtTranslationStore((state) => state.entries)
+  const enqueueTickerTranslation = useThoughtTranslationStore((state) => state.enqueueTickerTranslation)
+  const [collapsed, setCollapsed] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickBottomRef = useRef(true)
+
+  const segments = useMemo(
+    () => (active ? extractSealedThoughtSegments(steps) : []),
+    [active, steps],
+  )
+  const hasActiveThought = useMemo(
+    () => active && steps.some((step) => (
+      step.kind === 'thought'
+      && step.state === 'ACTIVE'
+      && typeof step.description === 'string'
+      && needsThoughtTranslation(step.description)
+    )),
+    [active, steps],
+  )
+
+  const activeAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    if (!active || mode === 'original') {
+      activeAbortRef.current?.abort()
+      activeAbortRef.current = null
+      return
+    }
+    const controller = new AbortController()
+    activeAbortRef.current = controller
+    return () => {
+      controller.abort()
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null
+      }
+    }
+  }, [active, mode])
+
+  useEffect(() => {
+    if (!active || mode === 'original' || segments.length === 0) return
+    const signal = activeAbortRef.current?.signal
+    for (const seg of segments) {
+      enqueueTickerTranslation(seg.text, signal)
+    }
+  }, [active, enqueueTickerTranslation, mode, segments])
+
+  const renderedItems = useMemo(() => (
+    segments.map((seg) => {
+      const entry = entries[translationCacheKey('ticker', seg.text)]
+      return {
+        id: seg.id,
+        status: entry?.status ?? 'queued',
+        text: entry?.summaryText.trim() ?? '',
+        errorMessage: entry?.errorMessage ?? null,
+        rawText: seg.text,
+      }
+    })
+  ), [entries, segments])
+
+  const scrollSignature = renderedItems.map((item) => `${item.id}:${item.status}:${item.text.length}`).join('|')
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el || collapsed || !stickBottomRef.current) return
+    el.scrollTop = el.scrollHeight
+  }, [collapsed, scrollSignature, hasActiveThought])
+
+  if (!active || mode === 'original') return null
+  if (segments.length === 0 && !hasActiveThought) return null
+
+  const readyCount = renderedItems.filter((item) => Boolean(item.text)).length
+
+  if (collapsed) {
+    return (
+      <div className="mt-2 flex justify-start">
+        <button
+          type="button"
+          data-anti-live-thought-expand
+          onClick={() => {
+            stickBottomRef.current = true
+            setCollapsed(false)
+          }}
+          className="inline-flex items-center gap-1.5 rounded-full border border-line/70 bg-bg-soft/80 px-2.5 py-1 text-[11px] text-ink-muted transition-colors hover:border-accent/45 hover:text-ink"
+        >
+          <Sparkles size={11} className="shrink-0 text-accent" aria-hidden="true" />
+          <span>实时思考译报</span>
+          {readyCount > 0 && <span className="tabular-nums text-[10px] text-ink-faint">· {readyCount} 条</span>}
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <section
+      data-anti-live-thought-ticker
+      aria-label="实时思考译报"
+      className="mt-2.5 rounded-lg border border-line/65 bg-bg-soft/55 px-2.5 py-2 text-xs text-ink-muted shadow-[inset_0_1px_0_rgba(255,250,232,0.4)]"
+    >
+      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
+        <span className="inline-flex items-center gap-1.5">
+          <Sparkles size={11} className="shrink-0 text-accent" aria-hidden="true" />
+          <span>实时思考</span>
+          {hasActiveThought && (
+            <span aria-hidden="true" className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+          )}
+        </span>
+        <button
+          type="button"
+          data-anti-live-thought-collapse
+          onClick={() => setCollapsed(true)}
+          className="ga-btn-link text-[11px] text-ink-faint hover:text-ink"
+        >
+          收起
+        </button>
+      </div>
+      <div
+        ref={scrollRef}
+        data-anti-live-thought-scroll
+        onScroll={(event) => {
+          const el = event.currentTarget
+          stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+        }}
+        className="max-h-32 space-y-1.5 overflow-y-auto pr-1 text-[12px] leading-relaxed"
+      >
+        {renderedItems.map((item) => {
+          if (item.text) {
+            return (
+              <p
+                key={item.id}
+                data-anti-live-thought-item={item.status}
+                className="flex items-start gap-1.5 text-ink"
+              >
+                <span aria-hidden="true" className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-accent/65" />
+                <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{item.text}</span>
+              </p>
+            )
+          }
+          if (item.status === 'error') {
+            return (
+              <p
+                key={item.id}
+                data-anti-live-thought-item="error"
+                className="flex items-start gap-1.5 text-[11px] text-ink-faint"
+              >
+                <span aria-hidden="true" className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-line" />
+                <span className="min-w-0 truncate">{item.rawText}</span>
+              </p>
+            )
+          }
+          return (
+            <p
+              key={item.id}
+              data-anti-live-thought-item={item.status}
+              className="flex items-center gap-1.5 text-[11px] text-ink-faint"
+            >
+              <span aria-hidden="true" className="h-1 w-1 shrink-0 animate-pulse rounded-full bg-accent/55" />
+              <span>{item.status === 'streaming' ? '正在精简提炼…' : '等待翻译队列…'}</span>
+            </p>
+          )
+        })}
+        {segments.length === 0 && hasActiveThought && (
+          <p data-anti-live-thought-pending className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+            <span aria-hidden="true" className="h-1 w-1 shrink-0 animate-pulse rounded-full bg-accent/55" />
+            <span>思考中，分段提炼即将输出…</span>
+          </p>
+        )}
+      </div>
+    </section>
   )
 }

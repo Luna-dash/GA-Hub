@@ -8,7 +8,7 @@ import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
 import { AntiDiffView } from '@/components/AntiDiffView'
 import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
-import { AntiThoughtModeControls, AntiThoughtView } from '@/components/AntiThoughtView'
+import { AntiThoughtModeControls, AntiThoughtView, AntiLiveThoughtTicker } from '@/components/AntiThoughtView'
 
 type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
@@ -972,5 +972,6 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       </div>
     )}
     {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection)}
+    {active && <AntiLiveThoughtTicker steps={steps} active={active} />}
   </>
 })

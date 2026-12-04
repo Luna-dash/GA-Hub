@@ -771,12 +771,12 @@ export type AntiQueueState = ApiComponents['schemas']['AntiQueueStateResp']
 export type AntiQueuePromoteResponse = ApiComponents['schemas']['AntiQueuePromoteResp']
 export type AntiMode = 'plan' | 'accept-edits'
 export type AntiPermissionMode = 'approval-required' | 'auto-accept-edits' | 'full-access'
-export type AntiThoughtTranslateMode = 'summary' | 'bilingual'
+export type AntiThoughtTranslateMode = 'summary' | 'bilingual' | 'ticker'
 export type AntiThoughtTranslateStreamEvent =
   | { type: 'delta'; delta: string }
   | { type: 'paragraph_delta'; index: number; delta: string }
   | { type: 'paragraph_done'; index: number; translation: string }
-  | { type: 'done'; mode: 'summary'; translation: string; cached?: boolean }
+  | { type: 'done'; mode: 'summary' | 'ticker'; translation: string; cached?: boolean }
   | { type: 'done'; mode: 'bilingual'; paragraphs: string[]; cached?: boolean }
   | { type: 'error'; message: string }
 export type AntiSubmission = {

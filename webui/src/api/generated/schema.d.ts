@@ -5034,7 +5034,7 @@ export interface components {
              * @default summary
              * @enum {string}
              */
-            mode: "summary" | "bilingual";
+            mode: "summary" | "bilingual" | "ticker";
         };
         /** AntiUsageModelBreakdown */
         AntiUsageModelBreakdown: {

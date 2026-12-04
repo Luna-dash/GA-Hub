@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator, Callable, Literal
 
 import httpx
 
-ThoughtTranslateMode = Literal["summary", "bilingual"]
+ThoughtTranslateMode = Literal["summary", "bilingual", "ticker"]
 
 DEFAULT_TRANSLATE_BASE_URL = "https://index-translate.bilibili.com/v1"
 DEFAULT_TRANSLATE_MODEL = "index-mt-9b"
@@ -49,6 +49,14 @@ def _build_summary_prompt(text: str) -> str:
     return (
         "把下面这段英文思考过程用精简凝练的简体中文翻译并总结"
         "（去除口语犹豫和重复过渡，保留关键文件名、函数名、符号和结论）：\n"
+        f"{text}"
+    )
+
+
+def _build_ticker_prompt(text: str) -> str:
+    return (
+        "把下面这段英文思考压缩提炼成1句简短凝练的简体中文进度播报"
+        "（保留关键文件名和符号，去掉客套和废话，不超过50字）：\n"
         f"{text}"
     )
 
@@ -191,8 +199,8 @@ class ThoughtTranslator:
         key = _cache_key(mode, cleaned)
         cached = self._get_cached(key)
         if cached is not None:
-            if mode == "summary" and isinstance(cached, str):
-                yield _format_sse({"type": "done", "mode": "summary", "translation": cached, "cached": True})
+            if mode in ("summary", "ticker") and isinstance(cached, str):
+                yield _format_sse({"type": "done", "mode": mode, "translation": cached, "cached": True})
                 return
             if mode == "bilingual" and isinstance(cached, list):
                 yield _format_sse({"type": "done", "mode": "bilingual", "paragraphs": cached, "cached": True})
@@ -200,14 +208,15 @@ class ThoughtTranslator:
 
         try:
             async with self._make_client() as client:
-                if mode == "summary":
+                if mode in ("summary", "ticker"):
+                    prompt_fn = _build_ticker_prompt if mode == "ticker" else _build_summary_prompt
                     chunks = _chunk_text_by_paragraphs(cleaned)
                     parts: list[str] = []
                     for idx, chunk_text in enumerate(chunks):
                         if idx > 0:
                             parts.append("\n\n")
                             yield _format_sse({"type": "delta", "delta": "\n\n"})
-                        async for piece in self._stream_completion(client, _build_summary_prompt(chunk_text)):
+                        async for piece in self._stream_completion(client, prompt_fn(chunk_text)):
                             parts.append(piece)
                             yield _format_sse({"type": "delta", "delta": piece})
                     full_translation = "".join(parts).strip()
@@ -216,7 +225,7 @@ class ThoughtTranslator:
                     self._set_cached(key, full_translation)
                     yield _format_sse({
                         "type": "done",
-                        "mode": "summary",
+                        "mode": mode,
                         "translation": full_translation,
                         "cached": False,
                     })

@@ -135,3 +135,42 @@ def test_preferences_allows_agy_thought_translation_mode(tmp_path, monkeypatch):
     res = client.put("/api/preferences/ui", json={"settings": {"gahub.agyThoughtTranslationMode.v1": "bilingual"}})
     assert res.status_code == 200
     assert res.json()["settings"]["gahub.agyThoughtTranslationMode.v1"] == "bilingual"
+
+
+def test_thought_translator_ticker_mode():
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompts.append(body["messages"][0]["content"])
+        sse = (
+            'data: {"choices":[{"delta":{"content":"正在检查 AntiChat.tsx 状态流。"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    translator = thought_translate.ThoughtTranslator(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = FastAPI()
+    app.include_router(anti.router)
+    client = TestClient(app)
+
+    orig = thought_translate._TRANSLATOR
+    thought_translate._TRANSLATOR = translator
+    try:
+        resp = client.post(
+            "/api/anti/thoughts/translate/stream",
+            json={"text": "Let me inspect AntiChat.tsx live stream events carefully.", "mode": "ticker"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        assert "1句简短凝练" in prompts[0]
+        assert events[-1] == {
+            "type": "done",
+            "mode": "ticker",
+            "translation": "正在检查 AntiChat.tsx 状态流。",
+            "cached": False,
+        }
+    finally:
+        thought_translate._TRANSLATOR = orig

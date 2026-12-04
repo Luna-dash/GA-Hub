@@ -15,9 +15,49 @@ export interface ThoughtTranslationEntry {
 const VALID_MODES = new Set<ThoughtDisplayMode>(['summary', 'bilingual', 'original'])
 const DEFAULT_MODE: ThoughtDisplayMode = 'summary'
 const MAX_CACHE_ENTRIES = 200
+const TICKER_MAX_RECENT_STEPS = 3
 
 const PROSE_WORD_RE = /^[A-Za-z]+(?:['’-][A-Za-z]+)*[.,!?;:)]*$/
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/g
+
+export interface SealedThoughtSegment {
+  id: string
+  stepIndex: number
+  text: string
+}
+
+/**
+ * Split thought steps into whole paragraphs ready for compressed live translation.
+ * Emits completed paragraphs once closed by `\n\n` during ACTIVE streaming, and
+ * flushes the trailing paragraph once the thought step finishes (`state !== 'ACTIVE'`).
+ */
+export function extractSealedThoughtSegments(
+  steps: ReadonlyArray<{ index: number; kind?: string | null; state?: string | null; description?: string | null }>,
+  maxSteps = TICKER_MAX_RECENT_STEPS,
+): SealedThoughtSegment[] {
+  const thoughtSteps = steps
+    .filter((step) => step.kind === 'thought' && typeof step.description === 'string' && step.description.trim().length > 0)
+    .slice(-maxSteps)
+
+  const result: SealedThoughtSegment[] = []
+  for (const step of thoughtSteps) {
+    const raw = (step.description ?? '').replace(/\r\n?/g, '\n')
+    const stepDone = step.state !== 'ACTIVE'
+    const blocks = raw.split(/\n[ \t]*\n+/)
+    let segIdx = 0
+
+    for (let b = 0; b < blocks.length; b += 1) {
+      const block = blocks[b].trim()
+      if (!block) continue
+      const isLastBlock = b === blocks.length - 1
+      if ((!isLastBlock || stepDone) && needsThoughtTranslation(block)) {
+        result.push({ id: `${step.index}:${segIdx}`, stepIndex: step.index, text: block })
+        segIdx += 1
+      }
+    }
+  }
+  return result
+}
 
 export function splitThoughtParagraphs(text: string): string[] {
   return text
@@ -79,6 +119,7 @@ export function translationCacheKey(mode: AntiThoughtTranslateMode, text: string
 }
 
 const inFlightRequests = new Map<string, Promise<void>>()
+let tickerQueueTail: Promise<void> = Promise.resolve()
 
 interface ThoughtTranslationStoreState {
   mode: ThoughtDisplayMode
@@ -87,6 +128,7 @@ interface ThoughtTranslationStoreState {
   setMode: (next: ThoughtDisplayMode) => void
   syncModeFromStorage: () => void
   ensureTranslation: (text: string, mode: AntiThoughtTranslateMode, forceRetry?: boolean) => void
+  enqueueTickerTranslation: (text: string, signal?: AbortSignal) => void
   resetCacheForTests: () => void
 }
 
@@ -184,18 +226,20 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         }
         if (event.type === 'done') {
           finished = true
-          if (event.mode === 'summary') {
-            upsert(() => ({
-              status: 'done',
-              summaryText: event.translation,
-              paragraphs: [],
-              errorMessage: null,
-            }))
-          } else {
+          if (event.mode === 'bilingual') {
+            const paragraphs = event.paragraphs
             upsert(() => ({
               status: 'done',
               summaryText: '',
-              paragraphs: event.paragraphs,
+              paragraphs,
+              errorMessage: null,
+            }))
+          } else {
+            const translated = event.translation
+            upsert(() => ({
+              status: 'done',
+              summaryText: translated,
+              paragraphs: [],
               errorMessage: null,
             }))
           }
@@ -219,7 +263,7 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         }
         if (!finished) {
           upsert((prev) => {
-            const hasContent = mode === 'summary'
+            const hasContent = mode === 'summary' || mode === 'ticker'
               ? Boolean(prev?.summaryText.trim())
               : Boolean(prev?.paragraphs.some((p) => p.trim()))
             if (hasContent) {
@@ -253,8 +297,29 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
 
     inFlightRequests.set(key, run)
   },
+  enqueueTickerTranslation: (rawText, signal) => {
+    const text = rawText.trim()
+    if (!text || !needsThoughtTranslation(text)) return
+    const key = translationCacheKey('ticker', text)
+    const existing = get().entries[key]
+    if (existing && (existing.status === 'streaming' || existing.status === 'done')) return
+    if (inFlightRequests.has(key)) return
+
+    const queued = tickerQueueTail
+      .catch(() => undefined)
+      .then(async () => {
+        if (signal?.aborted) return
+        const latest = get().entries[key]
+        if (latest && latest.status === 'done') return
+        get().ensureTranslation(text, 'ticker')
+        const activePromise = inFlightRequests.get(key)
+        if (activePromise) await activePromise
+      })
+    tickerQueueTail = queued
+  },
   resetCacheForTests: () => {
     inFlightRequests.clear()
+    tickerQueueTail = Promise.resolve()
     set({ entries: {}, order: [], mode: readStoredMode() })
   },
 }))
