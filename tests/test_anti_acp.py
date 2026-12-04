@@ -2891,3 +2891,70 @@ def test_trailing_checklist_update_and_thought_do_not_swallow_final_answer():
     norm2.finish_turn()
     assert norm2.progress_messages == []
     assert norm2.final_answer == "最终结论：测试通过"
+
+
+def test_disk_tracker_read_terminal_reply_upgrades_from_transcript_full(tmp_path):
+    import json
+
+    app_data = tmp_path / "app"
+    cid = "33333333-4444-5555-6666-777777777777"
+    logs_dir = app_data / "brain" / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+    compact.write_text("", encoding="utf-8")
+    full.write_text("", encoding="utf-8")
+
+    tracker = proto.DiskTaskActivityTracker(app_data, cid)
+    tracker.prepare()
+    assert tracker.read_terminal_reply() is None
+    assert tracker.terminal_reply_after_wake is False
+
+    # Non-terminal tool call planner response must not produce a terminal reply.
+    with compact.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 10,
+            "status": "DONE",
+            "content": "正在调用子代理",
+            "tool_calls": [{"name": "invoke_subagent"}],
+        }) + "\n")
+    tracker.poll()
+    assert tracker.read_terminal_reply() is None
+
+    # Wake SYSTEM_MESSAGE followed by a truncated terminal PLANNER_RESPONSE in transcript.jsonl
+    # and the full text in transcript_full.jsonl.
+    full_conclusion = "已完成全仓代码级审计，以下是完整结论：" + ("详细条款。" * 600)
+    with compact.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "SYSTEM_MESSAGE",
+            "step_index": 11,
+            "status": "DONE",
+            "content": "The following is a <SYSTEM_MESSAGE>\n[Message] sender=sub-1 priority=MESSAGE_PRIORITY_HIGH content=Subagent finished",
+        }) + "\n")
+        fh.write(json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 12,
+            "status": "DONE",
+            "content": full_conclusion[:200] + "...",
+            "truncated_fields": ["content"],
+        }) + "\n")
+    with full.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 12,
+            "status": "DONE",
+            "content": full_conclusion,
+        }) + "\n")
+
+    snap = tracker.poll()
+    assert snap.terminal_reply_observed is True
+    assert tracker.saw_system_wake is True
+    assert tracker.terminal_reply_after_wake is True
+    assert tracker.read_terminal_reply() == full_conclusion
+
+    # Reset clears cached terminal reply state.
+    tracker.reset_terminal_reply()
+    assert tracker.read_terminal_reply() is None
+    assert tracker.terminal_reply_after_wake is False
+

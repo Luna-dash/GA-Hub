@@ -6420,3 +6420,330 @@ def test_run_turn_does_not_leak_loaded_orchestrator_into_non_orchestrator_compac
     assert cursors_orch[0]["orchestrator_executor"] == "gemini-4-hydrogen-high"
     assert res_orch["usage"]["model_breakdown"][0]["model"] == "gemini-4-carbon"
     assert res_orch["usage"]["model_breakdown"][0]["role"] == "compaction"
+
+
+def _make_stub_worker(tmp_path, monkeypatch, conv_id: str, session_id: str):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "admin")
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    logs_dir = app_dir / "brain" / conv_id / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript_full = logs_dir / "transcript_full.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    transcript_full.write_text("", encoding="utf-8")
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id=session_id,
+        workspace=tmp_path,
+        executable="agy",
+        version="1.5.22",
+    )
+
+    class DummyProc:
+        pid = 998
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    worker.proc = DummyProc()
+    worker.acp_session_id = conv_id
+    worker.init_result = {"agentInfo": {"version": "1.5.22"}, "agentCapabilities": {"loadSession": True}}
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: conv_id)
+    monkeypatch.setattr(
+        worker,
+        "_apply_model_and_effort",
+        lambda turn, acp_sid, model, effort, allow_auto_fallback, notices: (model, None),
+    )
+    return worker, transcript, transcript_full
+
+
+def test_run_turn_blank_newline_reply_auto_steers_once_and_recovers(tmp_path, monkeypatch):
+    conv_id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
+    worker, _, _ = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-blank-recover")
+    sent_prompts: list[str] = []
+    events: list[dict] = []
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            blocks = frame["params"]["prompt"]
+            prompt_str = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+            sent_prompts.append(prompt_str)
+            turn = worker.active_turn
+            assert turn is not None
+            if len(sent_prompts) == 1:
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Deep analysis of all components...\n\n"},
+                })
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "\n"},
+                })
+                usage = {"inputTokens": 2000, "outputTokens": 1800}
+            else:
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "完整结论：组件排序合理性如下。"},
+                })
+                usage = {"inputTokens": 2500, "outputTokens": 400}
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn", "usage": usage}
+                entry[0].set()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    res = worker.run_turn(
+        run_id="run-blank-recover",
+        prompt_text="梳理一下组件顺序与合理性",
+        model="gemini-4-hydrogen",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=events.append,
+    )
+
+    assert res["status"] == "success"
+    assert len(sent_prompts) == 2
+    assert sent_prompts[1] == agy_runtime.BLANK_REPLY_RECOVERY_PROMPT
+    assert res["answer"] == "完整结论：组件排序合理性如下。"
+    assert res["progress_messages"] == []
+    assert res["fallback_notice"] is None
+    assert res["usage"]["output_tokens"] == 2200
+    assert any(
+        e.get("type") == "step.update"
+        and (e.get("step") or {}).get("tool") == "runtime_notice"
+        and "空白正文" in str((e.get("step") or {}).get("detail") or "")
+        for e in events
+    )
+
+
+def test_run_turn_blank_newline_reply_twice_falls_back_with_clear_notice(tmp_path, monkeypatch):
+    conv_id = "cccccccc-1111-2222-3333-dddddddddddd"
+    worker, _, _ = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-blank-twice")
+    prompt_calls = [0]
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            prompt_calls[0] += 1
+            turn = worker.active_turn
+            assert turn is not None
+            worker._deliver_update_to_turn(turn, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Thinking...\n\n"},
+            })
+            worker._deliver_update_to_turn(turn, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "\n"},
+            })
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn"}
+                entry[0].set()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    res = worker.run_turn(
+        run_id="run-blank-twice",
+        prompt_text="分析问题",
+        model="gemini-4-neon",
+        effort="xhigh",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+
+    assert res["status"] == "success"
+    assert prompt_calls[0] == 2  # strictly at most 1 auto-steer retry
+    assert res["answer"] == ""
+    assert res["fallback_notice"] == agy_runtime.BLANK_REPLY_UNRESOLVED_NOTICE
+
+
+def test_run_turn_does_not_auto_steer_on_permission_denied_or_compact(tmp_path, monkeypatch):
+    conv_id = "eeeeeeee-1111-2222-3333-ffffffffffff"
+    worker, _, _ = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-no-steer")
+    prompt_calls = [0]
+    scenario = ["denied"]
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            prompt_calls[0] += 1
+            turn = worker.active_turn
+            assert turn is not None
+            if scenario[0] == "denied":
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-deny-1",
+                    "title": "Run rg",
+                    "status": "failed",
+                    "content": [{"type": "text", "text": "permission check failed for unsandboxed \"rg\": user denied permission to run command"}],
+                })
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "User denied permission; stopping."},
+                })
+            else:
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "compaction_update",
+                    "status": "completed",
+                })
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn"}
+                entry[0].set()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    res_denied = worker.run_turn(
+        run_id="run-denied",
+        prompt_text="查代码",
+        model="gemini-4-hydrogen",
+        effort="high",
+        mode="plan",
+        permission_mode="approval-required",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    assert res_denied["status"] == "success"
+    assert prompt_calls[0] == 1
+    assert res_denied["fallback_notice"] is None
+
+    scenario[0] = "compact"
+    res_compact = worker.run_turn(
+        run_id="run-compact-blank",
+        prompt_text="/compact",
+        model="gemini-4-hydrogen",
+        effort="medium",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    assert res_compact["status"] == "success"
+    assert prompt_calls[0] == 2
+    assert res_compact["fallback_notice"] is None
+
+
+def test_run_turn_backfills_silent_post_subagent_wakeup_reply_from_disk(tmp_path, monkeypatch):
+    import json
+
+    conv_id = "99999999-1111-2222-3333-888888888888"
+    worker, transcript, transcript_full = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-disk-backfill")
+    events: list[dict] = []
+    full_conclusion = "已完成对 NOVA 的全仓代码级审计，完整优化路线图如下：" + ("分模块结论。" * 500)
+    placeholder_text = "DeepInvestigator 正在并行审计，尚未返回，请稍等片刻。"
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            turn = worker.active_turn
+            assert turn is not None
+            # 1. ACP streams only the initial placeholder before subagent returns.
+            worker._deliver_update_to_turn(turn, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": placeholder_text},
+            })
+            # 2. Subagent wakes up main session on disk and writes the real conclusion,
+            #    while ACP emits NO further session/update frames before returning end_turn.
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "type": "SYSTEM_MESSAGE",
+                    "step_index": 20,
+                    "status": "DONE",
+                    "content": "The following is a <SYSTEM_MESSAGE>\n[Message] sender=sub-1 priority=MESSAGE_PRIORITY_HIGH content=Subagent report",
+                }) + "\n")
+                fh.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 21,
+                    "status": "DONE",
+                    "content": full_conclusion[:180] + "...",
+                    "truncated_fields": ["content"],
+                }) + "\n")
+            with transcript_full.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 21,
+                    "status": "DONE",
+                    "content": full_conclusion,
+                }) + "\n")
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn"}
+                entry[0].set()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    res = worker.run_turn(
+        run_id="run-disk-backfill",
+        prompt_text="继续",
+        model="gemini-4-neon",
+        effort="xhigh",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=events.append,
+    )
+
+    assert res["status"] == "success"
+    assert res["answer"] == full_conclusion
+    assert res["progress_messages"] == [placeholder_text]
+    assert res["fallback_notice"] is None
+    assert any(e.get("type") == "message.delta" and e.get("text") == full_conclusion for e in events)
+

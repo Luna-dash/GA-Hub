@@ -84,6 +84,11 @@ POST_SETTLE_DEBOUNCE = 3.0
 POST_SETTLE_REPLY_QUIET_LIMIT = 120.0
 POST_SETTLE_COMMAND_HOLD_TIMEOUT = 1800.0
 POST_SETTLE_INLINE_SUBAGENT_GRACE = 15.0
+BLANK_REPLY_RECOVERY_PROMPT = (
+    "你刚才的回复仅输出了空白字符，没有给出可见正文。"
+    "请不要重复调用工具，直接输出你已经整理好的最终结论和完整答复。"
+)
+BLANK_REPLY_UNRESOLVED_NOTICE = "模型本次未返回可见正文（仅输出空白），可发送「继续」让其重述结论"
 _MAX_WATCH_BUFFER_FRAMES = 512
 _WATCH_PERMISSION_ATTACH_TIMEOUT = 5.0
 SCHEDULE_WAIT_GRACE = 120.0
@@ -596,6 +601,7 @@ class _ActiveTurn:
         self.last_progress_at = now
         self.cancelled = False
         self.force_cancelled = False
+        self.had_denied_approval = False
         self.cancel_event = threading.Event()
         self.wake_event = threading.Event()
         self.prompt_dispatching = threading.Event()
@@ -1301,6 +1307,8 @@ class AgySessionWorker:
                         self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": allow_oid}})
                         return
                 if disposition == "deny":
+                    if turn is not None:
+                        turn.had_denied_approval = True
                     if prompt_info.get("prompt_type") == "question":
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                         return
@@ -1351,11 +1359,15 @@ class AgySessionWorker:
 
                 active_turn = self.active_turn
                 if pending.decision == "cancel" or self._closed or self._abort_event.is_set() or (active_turn is not None and active_turn.cancelled):
+                    if active_turn is not None and pending.decision == "cancel":
+                        active_turn.had_denied_approval = True
                     if not self._closed:
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
 
                 if timed_out and pending.decision is None and not pending.option_id:
+                    if active_turn is not None:
+                        active_turn.had_denied_approval = True
                     is_question = prompt_info.get("prompt_type") == "question"
                     title = str(prompt_info.get("title") or "").strip()
                     wait_label = _format_elapsed_cn(int(round(APPROVAL_TIMEOUT)))
@@ -1401,11 +1413,21 @@ class AgySessionWorker:
                 elif pending.decision == "allow":
                     chosen_oid = option_map.get("allow") or option_map.get("allow_always")
                 elif pending.decision is None and not pending.option_id:
+                    if active_turn is not None:
+                        active_turn.had_denied_approval = True
                     if not self._closed:
                         self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
                 if not chosen_oid:
                     chosen_oid = prompt_info.get("default_option") or "reject"
+                if active_turn is not None and (
+                    pending.decision in ("reject", "reject_always", "deny")
+                    or (
+                        chosen_oid in (option_map.get("reject"), option_map.get("reject_always"), "reject")
+                        and chosen_oid not in (option_map.get("allow"), option_map.get("allow_always"))
+                    )
+                ):
+                    active_turn.had_denied_approval = True
 
                 self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": chosen_oid}})
             except Exception:
@@ -1939,6 +1961,43 @@ class AgySessionWorker:
                     turn.on_event(evt)
         return effective_model, None
 
+    def _maybe_backfill_disk_answer(
+        self,
+        turn: _ActiveTurn,
+        disk_tracker: DiskTaskActivityTracker,
+        acp_sid: str,
+        *,
+        is_compact: bool = False,
+    ) -> bool:
+        """Backfill the final terminal PLANNER_RESPONSE from disk when ACP stopped streaming updates (e.g. post-subagent wake)."""
+        if is_compact or turn.normalizer.has_compaction:
+            return False
+        try:
+            disk_tracker.poll()
+            disk_reply = disk_tracker.read_terminal_reply()
+        except Exception:
+            log.debug("Failed polling disk terminal reply for session %s", self.session_id, exc_info=True)
+            return False
+        if not isinstance(disk_reply, str) or not disk_reply.strip():
+            return False
+        with turn.event_lock:
+            mem_ans = turn.normalizer.final_answer.strip()
+            should_backfill = (not mem_ans) or (
+                disk_tracker.terminal_reply_after_wake and disk_reply.strip() != mem_ans
+            )
+            if not should_backfill:
+                return False
+            backfill_events = turn.normalizer.backfill_disk_final_answer(disk_reply)
+            for evt in backfill_events:
+                turn.on_event(evt)
+        if backfill_events:
+            _append_log(
+                f"backfilled final answer from disk session={self.session_id} acp_sid={acp_sid} "
+                f"after_wake={disk_tracker.terminal_reply_after_wake} chars={len(disk_reply)}"
+            )
+            return True
+        return False
+
     def run_turn(
         self,
         *,
@@ -2148,6 +2207,8 @@ class AgySessionWorker:
             disk_state = DiskActivitySnapshot(progressed=False, has_running_tasks=False)
             last_timer_clear_seq = 0
             outcome_resumed = False
+            blank_reply_recovered = False
+            is_compact_prompt = prompt_text.strip().lower().startswith("/compact")
             hidden_outcome: dict[str, Any] | None = None
 
             def _sync_disk_timer_clear(d_state: DiskActivitySnapshot) -> None:
@@ -2468,181 +2529,239 @@ class AgySessionWorker:
 
                 disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                 has_disk_bg = disk_child_working or disk_state.has_running_tasks
-                if not turn.has_post_settle_work() and not has_disk_bg and not disk_pending_reply:
-                    break
-
-                turn.normalizer.prompt_settled = True
-                with turn.event_lock:
-                    turn.normalizer.clear_llm_wait()
-                if disk_pending_reply:
-                    turn.normalizer.reply_open = True
-                settled_seq = cur_seq
-                settled_acp_activity = turn.last_acp_activity
-                else_entered_at: float | None = None
-                else_acp_activity = turn.last_acp_activity
-                turn.touch_progress()
-                last_disk_check = time.monotonic()
-                steered_during_hold = False
-                disconnected_during_hold = False
                 handoff_to_background = False
-                bg_handoff_since: float | None = None
-                in_bg_hold = False
-                while (
-                    not turn.cancelled
+                if turn.has_post_settle_work() or has_disk_bg or disk_pending_reply:
+                    turn.normalizer.prompt_settled = True
+                    with turn.event_lock:
+                        turn.normalizer.clear_llm_wait()
+                    if disk_pending_reply:
+                        turn.normalizer.reply_open = True
+                    settled_seq = cur_seq
+                    settled_acp_activity = turn.last_acp_activity
+                    else_entered_at: float | None = None
+                    else_acp_activity = turn.last_acp_activity
+                    turn.touch_progress()
+                    last_disk_check = time.monotonic()
+                    steered_during_hold = False
+                    disconnected_during_hold = False
+                    bg_handoff_since: float | None = None
+                    in_bg_hold = False
+                    while (
+                        not turn.cancelled
+                        and not self._abort_event.is_set()
+                        and not self._closed
+                        and not self._disconnected_event.is_set()
+                    ):
+                        _, _, _, seq_now = turn.current_prompt_state()
+                        if seq_now > settled_seq:
+                            turn.normalizer.prompt_settled = False
+                            steered_during_hold = True
+                            break
+                        now_wall = time.time()
+                        now_mono = time.monotonic()
+                        cur_gap = now_wall - now_mono
+                        if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
+                            turn.touch()
+                            with turn.event_lock:
+                                turn.normalizer.clear_llm_wait()
+                        wall_mono_gap = cur_gap
+
+                        disk_progressed = False
+                        silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
+                        disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
+                        if now_mono - last_disk_check >= disk_check_interval:
+                            disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
+                            if disk_pending_reply:
+                                turn.normalizer.reply_open = True
+                            disk_progressed = disk_state.progressed
+                            last_disk_check = now_mono
+                        if turn.last_acp_activity > settled_acp_activity:
+                            settled_acp_activity = turn.last_acp_activity
+                            has_non_sched_bg = (
+                                disk_child_working
+                                or disk_state.has_running_tasks
+                                or turn.normalizer.has_outliving_non_schedule_work()
+                            )
+                            with turn.event_lock:
+                                turn.normalizer.clear_scheduled_waits_after_prompt_wake(
+                                    only_cancel_on_wake=has_non_sched_bg
+                                )
+                        _emit_usage_snapshot_if_due(now_mono)
+
+                        with turn._perm_lock:
+                            has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
+                        in_bg_hold = (
+                            turn.normalizer.has_outliving_background_work(now_mono)
+                            or disk_child_working
+                            or disk_state.has_running_tasks
+                        )
+                        if disk_progressed:
+                            if (
+                                in_bg_hold
+                                or disk_pending_reply
+                                or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed)
+                            ):
+                                turn.touch_progress()
+                            usage_dirty = True
+
+                        if has_open_req:
+                            else_entered_at = None
+                            bg_handoff_since = None
+                            turn.touch_progress()
+                            wait_for = 0.25
+                        elif in_bg_hold:
+                            else_entered_at = None
+                            silent = now_mono - turn.last_progress_at
+                            hold_budget = _compute_background_timeout(
+                                POST_SETTLE_COMMAND_HOLD_TIMEOUT,
+                                turn,
+                                disk_state,
+                                now_mono,
+                            )
+                            if silent >= hold_budget:
+                                break
+                            can_handoff_bg = (
+                                self._on_async_wakeup is not None
+                                and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
+                                and disk_child_working
+                                and not self.approvals.has_pending()
+                                and (subagent_summary is None or subagent_summary.state != "blocked")
+                                and not turn.normalizer.has_active_tools()
+                                and not disk_pending_reply
+                                and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
+                            )
+                            if can_handoff_bg:
+                                if bg_handoff_since is None:
+                                    bg_handoff_since = now_mono
+                                if (now_mono - bg_handoff_since) >= POST_SETTLE_INLINE_SUBAGENT_GRACE:
+                                    handoff_to_background = True
+                                    _close_wait_heartbeat_if_active(turn)
+                                    break
+                            else:
+                                bg_handoff_since = None
+                            last_heartbeat = _emit_wait_heartbeat_if_due(
+                                turn,
+                                disk_state,
+                                now_mono,
+                                last_heartbeat,
+                                subagent_summary=subagent_summary,
+                            )
+                            wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
+                            wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
+                            if can_handoff_bg and bg_handoff_since is not None:
+                                handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
+                                wait_for = min(wait_for, max(0.02, handoff_rem))
+                        else:
+                            bg_handoff_since = None
+                            _close_wait_heartbeat_if_active(turn)
+                            if disk_state.terminal_reply_observed and not disk_pending_reply:
+                                with turn.event_lock:
+                                    turn.normalizer.reply_open = False
+                            if else_entered_at is None or turn.last_acp_activity > else_acp_activity:
+                                else_entered_at = now_mono
+                                else_acp_activity = turn.last_acp_activity
+                            debounce = (
+                                POST_SETTLE_REPLY_QUIET_LIMIT
+                                if turn.normalizer.reply_open
+                                else POST_SETTLE_DEBOUNCE
+                            )
+                            quiet = now_mono - turn.last_progress_at
+                            else_elapsed = now_mono - else_entered_at
+                            if quiet >= debounce or else_elapsed >= POST_SETTLE_REPLY_QUIET_LIMIT:
+                                break
+                            wait_for = min(
+                                0.25,
+                                max(0.05, debounce - quiet),
+                                max(0.05, POST_SETTLE_REPLY_QUIET_LIMIT - else_elapsed),
+                            )
+
+                        turn.wake_event.clear()
+                        _, _, _, seq_now = turn.current_prompt_state()
+                        if seq_now > settled_seq:
+                            turn.normalizer.prompt_settled = False
+                            steered_during_hold = True
+                            break
+                        if turn.cancelled or self._abort_event.is_set() or self._closed:
+                            break
+                        if self._disconnected_event.is_set():
+                            disconnected_during_hold = True
+                            break
+                        turn.wake_event.wait(wait_for)
+
+                    if self._disconnected_event.is_set() and not turn.cancelled:
+                        disconnected_during_hold = True
+                    if disconnected_during_hold:
+                        self._dirty = True
+                        _append_log(
+                            f"post-settle hold aborted on acp disconnect session={self.session_id} "
+                            f"acp_sid={acp_sid} in_bg_hold={in_bg_hold} child_working={disk_child_working}"
+                        )
+                        if in_bg_hold or disk_child_working:
+                            notices.append("Agy 后台进程在等待子代理或后台任务期间断开连接")
+                    if steered_during_hold:
+                        disk_tracker.reset_terminal_reply()
+                        outcome_watcher.prepare(reset_turn=False)
+                        continue
+
+                if (
+                    not timed_out
+                    and not turn.cancelled
                     and not self._abort_event.is_set()
                     and not self._closed
                     and not self._disconnected_event.is_set()
+                    and not self._dirty
+                    and not handoff_to_background
+                    and "error" not in box
+                    and hidden_outcome is None
                 ):
-                    _, _, _, seq_now = turn.current_prompt_state()
-                    if seq_now > settled_seq:
-                        turn.normalizer.prompt_settled = False
-                        steered_during_hold = True
-                        break
-                    now_wall = time.time()
-                    now_mono = time.monotonic()
-                    cur_gap = now_wall - now_mono
-                    if abs(cur_gap - wall_mono_gap) > HOST_SLEEP_TOLERANCE:
-                        turn.touch()
-                        with turn.event_lock:
-                            turn.normalizer.clear_llm_wait()
-                    wall_mono_gap = cur_gap
-
-                    disk_progressed = False
-                    silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
-                    disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
-                    if now_mono - last_disk_check >= disk_check_interval:
-                        disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
-                        if disk_pending_reply:
-                            turn.normalizer.reply_open = True
-                        disk_progressed = disk_state.progressed
-                        last_disk_check = now_mono
-                    if turn.last_acp_activity > settled_acp_activity:
-                        settled_acp_activity = turn.last_acp_activity
-                        has_non_sched_bg = (
-                            disk_child_working
-                            or disk_state.has_running_tasks
-                            or turn.normalizer.has_outliving_non_schedule_work()
-                        )
-                        with turn.event_lock:
-                            turn.normalizer.clear_scheduled_waits_after_prompt_wake(
-                                only_cancel_on_wake=has_non_sched_bg
+                    self._maybe_backfill_disk_answer(
+                        turn,
+                        disk_tracker,
+                        acp_sid,
+                        is_compact=is_compact_prompt,
+                    )
+                    needs_blank_recovery = (
+                        not is_compact_prompt
+                        and not turn.normalizer.has_compaction
+                        and not turn.normalizer.has_permission_denied
+                        and not turn.had_denied_approval
+                        and turn.normalizer.has_blank_reply_signal
+                        and not turn.approvals.has_pending()
+                    )
+                    if needs_blank_recovery:
+                        if not blank_reply_recovered:
+                            blank_reply_recovered = True
+                            _append_log(
+                                f"blank final answer detected; auto-steering once session={self.session_id} acp_sid={acp_sid}"
                             )
-                    _emit_usage_snapshot_if_due(now_mono)
-
-                    with turn._perm_lock:
-                        has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
-                    in_bg_hold = (
-                        turn.normalizer.has_outliving_background_work(now_mono)
-                        or disk_child_working
-                        or disk_state.has_running_tasks
-                    )
-                    if disk_progressed:
-                        if (
-                            in_bg_hold
-                            or disk_pending_reply
-                            or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed)
-                        ):
-                            turn.touch_progress()
-                        usage_dirty = True
-
-                    if has_open_req:
-                        else_entered_at = None
-                        bg_handoff_since = None
-                        turn.touch_progress()
-                        wait_for = 0.25
-                    elif in_bg_hold:
-                        else_entered_at = None
-                        silent = now_mono - turn.last_progress_at
-                        hold_budget = _compute_background_timeout(
-                            POST_SETTLE_COMMAND_HOLD_TIMEOUT,
-                            turn,
-                            disk_state,
-                            now_mono,
-                        )
-                        if silent >= hold_budget:
-                            break
-                        can_handoff_bg = (
-                            self._on_async_wakeup is not None
-                            and POST_SETTLE_INLINE_SUBAGENT_GRACE > 0
-                            and disk_child_working
-                            and not self.approvals.has_pending()
-                            and (subagent_summary is None or subagent_summary.state != "blocked")
-                            and not turn.normalizer.has_active_tools()
-                            and not disk_pending_reply
-                            and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
-                        )
-                        if can_handoff_bg:
-                            if bg_handoff_since is None:
-                                bg_handoff_since = now_mono
-                            if (now_mono - bg_handoff_since) >= POST_SETTLE_INLINE_SUBAGENT_GRACE:
-                                handoff_to_background = True
-                                _close_wait_heartbeat_if_active(turn)
-                                break
-                        else:
-                            bg_handoff_since = None
-                        last_heartbeat = _emit_wait_heartbeat_if_due(
-                            turn,
-                            disk_state,
-                            now_mono,
-                            last_heartbeat,
-                            subagent_summary=subagent_summary,
-                        )
-                        wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
-                        wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
-                        if can_handoff_bg and bg_handoff_since is not None:
-                            handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
-                            wait_for = min(wait_for, max(0.02, handoff_rem))
-                    else:
-                        bg_handoff_since = None
-                        _close_wait_heartbeat_if_active(turn)
-                        if disk_state.terminal_reply_observed and not disk_pending_reply:
                             with turn.event_lock:
-                                turn.normalizer.reply_open = False
-                        if else_entered_at is None or turn.last_acp_activity > else_acp_activity:
-                            else_entered_at = now_mono
-                            else_acp_activity = turn.last_acp_activity
-                        debounce = (
-                            POST_SETTLE_REPLY_QUIET_LIMIT
-                            if turn.normalizer.reply_open
-                            else POST_SETTLE_DEBOUNCE
+                                cleanup_evts: list[dict[str, Any]] = []
+                                turn.normalizer.discard_blank_reply(cleanup_evts)
+                                for evt in cleanup_evts:
+                                    turn.on_event(evt)
+                                turn.on_event(
+                                    turn.normalizer.emit_notice(
+                                        "runtime_notice",
+                                        "检测到本轮仅输出空白正文，正在自动请求模型补全结论…",
+                                    )
+                                )
+                            disk_tracker.reset_terminal_reply()
+                            outcome_watcher.prepare(reset_turn=False)
+                            self._dispatch_prompt(
+                                turn,
+                                acp_sid,
+                                [{"type": "text", "text": BLANK_REPLY_RECOVERY_PROMPT}],
+                            )
+                            continue
+                        with turn.event_lock:
+                            cleanup_evts = []
+                            turn.normalizer.discard_blank_reply(cleanup_evts)
+                            for evt in cleanup_evts:
+                                turn.on_event(evt)
+                        notices.append(BLANK_REPLY_UNRESOLVED_NOTICE)
+                        _append_log(
+                            f"blank final answer persisted after auto-steer session={self.session_id} acp_sid={acp_sid}"
                         )
-                        quiet = now_mono - turn.last_progress_at
-                        else_elapsed = now_mono - else_entered_at
-                        if quiet >= debounce or else_elapsed >= POST_SETTLE_REPLY_QUIET_LIMIT:
-                            break
-                        wait_for = min(
-                            0.25,
-                            max(0.05, debounce - quiet),
-                            max(0.05, POST_SETTLE_REPLY_QUIET_LIMIT - else_elapsed),
-                        )
-
-                    turn.wake_event.clear()
-                    _, _, _, seq_now = turn.current_prompt_state()
-                    if seq_now > settled_seq:
-                        turn.normalizer.prompt_settled = False
-                        steered_during_hold = True
-                        break
-                    if turn.cancelled or self._abort_event.is_set() or self._closed:
-                        break
-                    if self._disconnected_event.is_set():
-                        disconnected_during_hold = True
-                        break
-                    turn.wake_event.wait(wait_for)
-
-                if self._disconnected_event.is_set() and not turn.cancelled:
-                    disconnected_during_hold = True
-                if disconnected_during_hold:
-                    self._dirty = True
-                    _append_log(
-                        f"post-settle hold aborted on acp disconnect session={self.session_id} "
-                        f"acp_sid={acp_sid} in_bg_hold={in_bg_hold} child_working={disk_child_working}"
-                    )
-                    if in_bg_hold or disk_child_working:
-                        notices.append("Agy 后台进程在等待子代理或后台任务期间断开连接")
-                if steered_during_hold:
-                    disk_tracker.reset_terminal_reply()
-                    outcome_watcher.prepare(reset_turn=False)
-                    continue
                 break
 
             def _finalize_usage(*, has_prompt_result_usage: bool) -> dict[str, Any]:
@@ -2704,6 +2823,14 @@ class AgySessionWorker:
                         for sup_id, _, _ in turn.superseded_prompts:
                             self._pending_rpcs.pop(sup_id, None)
                     self._dirty = True
+
+            if disk_settled_in_loop1 and not timed_out and not turn.cancelled and "error" not in box and hidden_outcome is None:
+                self._maybe_backfill_disk_answer(
+                    turn,
+                    disk_tracker,
+                    acp_sid,
+                    is_compact=is_compact_prompt,
+                )
 
             with turn.event_lock:
                 for evt in turn.normalizer.finish_turn():
@@ -3326,6 +3453,27 @@ class AgySessionWorker:
                         for sup_id, _, _ in turn.superseded_prompts:
                             self._pending_rpcs.pop(sup_id, None)
                     self._dirty = True
+
+            if (
+                not steer_timed_out
+                and not turn.cancelled
+                and not self._abort_event.is_set()
+                and not handoff_to_background
+                and "error" not in last_steer_box
+            ):
+                self._maybe_backfill_disk_answer(turn, disk_tracker, acp_sid, is_compact=False)
+                if (
+                    not turn.normalizer.has_compaction
+                    and not turn.normalizer.has_permission_denied
+                    and not turn.had_denied_approval
+                    and turn.normalizer.has_blank_reply_signal
+                ):
+                    with turn.event_lock:
+                        cleanup_evts: list[dict[str, Any]] = []
+                        turn.normalizer.discard_blank_reply(cleanup_evts)
+                        for evt in cleanup_evts:
+                            turn.on_event(evt)
+                    notices.append(BLANK_REPLY_UNRESOLVED_NOTICE)
 
             with turn.event_lock:
                 for evt in turn.normalizer.finish_turn():

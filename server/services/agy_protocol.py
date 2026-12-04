@@ -1322,6 +1322,10 @@ class SessionUpdateNormalizer:
         self._ttft_samples_ms: list[int] = []
         self._scheduled_waits: dict[str, dict[str, Any]] = {}
         self._wait_heartbeat_idx: int | None = None
+        self._trailing_blank_reply_signal = False
+        self._saw_compaction = False
+        self._saw_permission_denied = False
+        self._last_message_delta_at: float | None = None
 
     def mark_llm_wait_start(self) -> None:
         self._llm_wait_start = float(self._clock())
@@ -1375,6 +1379,71 @@ class SessionUpdateNormalizer:
     @property
     def final_answer(self) -> str:
         return "".join(self._current_reply_chunks)
+
+    @property
+    def has_blank_reply_signal(self) -> bool:
+        return bool(self._trailing_blank_reply_signal and not self.final_answer.strip())
+
+    @property
+    def has_compaction(self) -> bool:
+        return self._saw_compaction
+
+    @property
+    def has_permission_denied(self) -> bool:
+        return self._saw_permission_denied
+
+    @property
+    def last_message_delta_at(self) -> float | None:
+        return self._last_message_delta_at
+
+    def discard_blank_reply(self, events: list[dict[str, Any]]) -> bool:
+        """Close and drop an empty/whitespace-only trailing reply buffer before an auto-recovery steer."""
+        self._trailing_blank_reply_signal = False
+        if not self._current_reply_chunks:
+            return False
+        if "".join(self._current_reply_chunks).strip():
+            return False
+        self._soft_flush_pending = False
+        if self._reply_idx is not None:
+            events.append(self._emit("step.update", step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"}))
+            self._reply_idx = None
+        self._current_reply_chunks.clear()
+        return True
+
+    def backfill_disk_final_answer(self, text: str) -> list[dict[str, Any]]:
+        """Backfill a terminal reply observed in Agy's on-disk transcript when ACP stopped streaming updates."""
+        if not isinstance(text, str) or not text.strip():
+            return []
+        if self.final_answer.strip() == text.strip():
+            return []
+        events: list[dict[str, Any]] = []
+        self._close_wait_heartbeat(events)
+        self._close_thought(events)
+        if self._current_reply_chunks:
+            if "".join(self._current_reply_chunks).strip():
+                self._flush_reply_as_progress(events)
+            else:
+                self.discard_blank_reply(events)
+        self.answer_chunks.append(text)
+        self._current_reply_chunks.append(text)
+        self._trailing_blank_reply_signal = False
+        self._last_message_delta_at = float(self._clock())
+        self._reply_idx = self._alloc_idx()
+        events.append(
+            self._emit(
+                "message.delta",
+                text=text,
+                step={"index": self._reply_idx, "kind": "agent_response", "state": "ACTIVE"},
+            )
+        )
+        events.append(
+            self._emit(
+                "step.update",
+                step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"},
+            )
+        )
+        self._reply_idx = None
+        return events
 
     def _mark_soft_reply_boundary(self, events: list[dict[str, Any]]) -> None:
         if self._reply_idx is not None:
@@ -1829,6 +1898,11 @@ class SessionUpdateNormalizer:
         if kind in ("agent_message_chunk", "agent_message"):
             text = _extract_update_text(update)
             if isinstance(text, str) and text:
+                if text.strip():
+                    self._trailing_blank_reply_signal = False
+                    self._last_message_delta_at = float(self._clock())
+                else:
+                    self._trailing_blank_reply_signal = True
                 self._close_wait_heartbeat(events)
                 self._record_ttft_if_waiting()
                 self._touch_generation_burst()
@@ -1861,6 +1935,7 @@ class SessionUpdateNormalizer:
         if kind in ("agent_thought_chunk", "agent_thought"):
             text = _extract_update_text(update)
             if isinstance(text, str) and text:
+                self._trailing_blank_reply_signal = True
                 self._close_wait_heartbeat(events)
                 self._record_ttft_if_waiting()
                 self._touch_generation_burst()
@@ -1885,6 +1960,8 @@ class SessionUpdateNormalizer:
             return events
 
         if kind in ("compaction_update", "compaction_summary_chunk"):
+            self._saw_compaction = True
+            self._trailing_blank_reply_signal = False
             self._close_wait_heartbeat(events)
             self._close_thought(events)
             self._flush_reply_as_progress(events)
@@ -2089,6 +2166,7 @@ class SessionUpdateNormalizer:
             if self.prompt_settled and kind == "tool_call":
                 self.reply_open = True
             if kind == "tool_call" or tid not in self._tool_indices:
+                self._trailing_blank_reply_signal = False
                 self._close_thought(events)
                 self._flush_generation_burst()
                 self._flush_reply_as_progress(events)
@@ -2146,6 +2224,19 @@ class SessionUpdateNormalizer:
                 output_text = merged["_chunk_output"]
 
             mapped_status = _map_tool_status(merged.get("status"))
+            if mapped_status == "FAILED":
+                deny_candidates: list[str] = []
+                if isinstance(output_text, str) and output_text:
+                    deny_candidates.append(output_text)
+                for rk in ("output", "error", "message"):
+                    rv = raw_output.get(rk)
+                    if isinstance(rv, str) and rv:
+                        deny_candidates.append(rv)
+                for cand in deny_candidates:
+                    low_out = cand.lower()
+                    if "permission check failed" in low_out or "user denied permission" in low_out:
+                        self._saw_permission_denied = True
+                        break
             self._sync_scheduled_wait(tid, merged, mapped_status, output_text)
             if mapped_status != "ACTIVE":
                 for term_id, linked_tools in self._terminal_to_tools.items():
@@ -4821,6 +4912,11 @@ class DiskTaskActivityTracker:
         self._descendants: list[str] = []
         self._last_descendant_scan = -1e9
         self._terminal_reply_observed = False
+        self._last_terminal_reply_step: int | None = None
+        self._last_terminal_reply_text: str | None = None
+        self._last_terminal_reply_truncated = False
+        self._saw_system_wake = False
+        self._terminal_reply_after_wake = False
         self._timer_clear_seq = 0
         self._daemon_task_ids: set[str] = set()
         self._finished_task_ids: set[str] = set()
@@ -4834,6 +4930,75 @@ class DiskTaskActivityTracker:
 
     def reset_terminal_reply(self) -> None:
         self._terminal_reply_observed = False
+        self._last_terminal_reply_step = None
+        self._last_terminal_reply_text = None
+        self._last_terminal_reply_truncated = False
+        self._saw_system_wake = False
+        self._terminal_reply_after_wake = False
+
+    @property
+    def saw_system_wake(self) -> bool:
+        return self._saw_system_wake
+
+    @property
+    def terminal_reply_after_wake(self) -> bool:
+        return self._terminal_reply_after_wake
+
+    def read_terminal_reply(self) -> str | None:
+        """Return the latest terminal PLANNER_RESPONSE content observed this turn, upgrading from transcript_full.jsonl if truncated."""
+        if not self._terminal_reply_observed or self._last_terminal_reply_text is None:
+            return None
+        if not self._last_terminal_reply_truncated or not self._valid_session:
+            return self._last_terminal_reply_text
+        full_res = _resolve_managed_path(
+            self.app_data_dir,
+            ("brain", self.session_id, ".system_generated", "logs", "transcript_full.jsonl"),
+            "file",
+        )
+        if full_res is None:
+            return self._last_terminal_reply_text
+        full_path, full_st = full_res
+        full_size = int(full_st.st_size)
+        if full_size <= 0:
+            return self._last_terminal_reply_text
+        tail_cap = max(_TRANSCRIPT_BYTE_CAP, 2 * 1024 * 1024)
+        try:
+            with full_path.open("rb") as fh:
+                if full_size > tail_cap:
+                    fh.seek(full_size - tail_cap)
+                    # Discard the first partial line when seeking mid-file.
+                    fh.readline()
+                raw_tail = fh.read()
+        except OSError:
+            return self._last_terminal_reply_text
+        target_step = self._last_terminal_reply_step
+        fallback_match: str | None = None
+        for raw_line in reversed(raw_tail.splitlines()):
+            line_text = raw_line.decode("utf-8", errors="replace").strip()
+            if not line_text:
+                continue
+            try:
+                obj = json.loads(line_text)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or str(obj.get("type") or "") != "PLANNER_RESPONSE":
+                continue
+            status = str(obj.get("status") or "").upper()
+            raw_tc = obj.get("tool_calls")
+            has_tc = isinstance(raw_tc, list) and len(raw_tc) > 0
+            if status != "DONE" or has_tc:
+                continue
+            full_content = str(obj.get("content") or "")
+            obj_step = obj.get("step_index")
+            if target_step is not None and isinstance(obj_step, int) and not isinstance(obj_step, bool):
+                if obj_step == target_step:
+                    return full_content
+                continue
+            if fallback_match is None:
+                fallback_match = full_content
+                if target_step is None:
+                    return fallback_match
+        return fallback_match if fallback_match is not None else self._last_terminal_reply_text
 
     def prepare(self) -> None:
         self._baseline_ready = False
@@ -4844,6 +5009,11 @@ class DiskTaskActivityTracker:
         self._descendants = []
         self._last_descendant_scan = -1e9
         self._terminal_reply_observed = False
+        self._last_terminal_reply_step = None
+        self._last_terminal_reply_text = None
+        self._last_terminal_reply_truncated = False
+        self._saw_system_wake = False
+        self._terminal_reply_after_wake = False
         self._timer_clear_seq = 0
         self._daemon_task_ids.clear()
         self._finished_task_ids.clear()
@@ -4938,6 +5108,10 @@ class DiskTaskActivityTracker:
 
         if step_type == "USER_INPUT":
             self._terminal_reply_observed = False
+            self._last_terminal_reply_step = None
+            self._last_terminal_reply_text = None
+            self._last_terminal_reply_truncated = False
+            self._terminal_reply_after_wake = False
             return
 
         if step_type == "GENERIC" and status == "RUNNING":
@@ -4948,6 +5122,10 @@ class DiskTaskActivityTracker:
                     self._daemon_task_ids.add(task_id)
                     return
                 self._terminal_reply_observed = False
+                self._last_terminal_reply_step = None
+                self._last_terminal_reply_text = None
+                self._last_terminal_reply_truncated = False
+                self._terminal_reply_after_wake = False
                 timer_match = _BG_TIMER_DESC_RE.search(content)
                 if timer_match:
                     dur = _parse_positive_float(timer_match.group(1))
@@ -5000,12 +5178,29 @@ class DiskTaskActivityTracker:
                 self._timer_clear_seq += 1
             if _is_wake_system_message(obj):
                 self._terminal_reply_observed = False
+                self._saw_system_wake = True
+                self._last_terminal_reply_step = None
+                self._last_terminal_reply_text = None
+                self._last_terminal_reply_truncated = False
+                self._terminal_reply_after_wake = False
             return
 
         if step_type == "PLANNER_RESPONSE":
             raw_tool_calls = obj.get("tool_calls")
             has_tool_calls = isinstance(raw_tool_calls, list) and len(raw_tool_calls) > 0
-            self._terminal_reply_observed = (status == "DONE" and not has_tool_calls)
+            is_terminal = (status == "DONE" and not has_tool_calls)
+            self._terminal_reply_observed = is_terminal
+            if is_terminal:
+                self._last_terminal_reply_step = step_idx
+                self._last_terminal_reply_text = content
+                raw_trunc = obj.get("truncated_fields")
+                self._last_terminal_reply_truncated = isinstance(raw_trunc, list) and "content" in raw_trunc
+                self._terminal_reply_after_wake = self._saw_system_wake
+            else:
+                self._last_terminal_reply_step = None
+                self._last_terminal_reply_text = None
+                self._last_terminal_reply_truncated = False
+                self._terminal_reply_after_wake = False
             self._subagent_stop_step, _ = _apply_subagent_transcript_step(
                 obj,
                 self.session_id,
