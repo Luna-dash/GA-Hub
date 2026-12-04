@@ -2569,6 +2569,8 @@ def test_run_event_bus_wait_async_wakes_cross_thread_and_cleans_up(tmp_path):
 
 def test_events_stream_uses_async_wait_and_emits_keepalive(tmp_path, monkeypatch):
     import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -2581,7 +2583,7 @@ def test_events_stream_uses_async_wait_and_emits_keepalive(tmp_path, monkeypatch
 
     def slow_turn(self, **kwargs):
         entered.set()
-        hold_release.wait(2.0)
+        assert hold_release.wait(10.0), "test did not release the worker"
         kwargs["on_event"]({"seq": 1, "type": "step.update", "step": {"index": 0, "kind": "reply", "state": "DONE", "detail": "done-after-wait"}})
         return {"status": "success", "answer": "done-after-wait", "usage": {}}
 
@@ -2601,24 +2603,26 @@ def test_events_stream_uses_async_wait_and_emits_keepalive(tmp_path, monkeypatch
     run = sessions.submit(sid, "sse-keepalive-op", "hold for keepalive")
     assert entered.wait(2.0)
 
-    def release_later():
-        time.sleep(0.16)
+    monkeypatch.setattr(anti, "AntiSessions", lambda: sessions)
+
+    async def consume_sse():
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        response = await anti.events_stream(sid, run["id"], request, after=0)
+        assert response.status_code == 200
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+            if chunk == ": keepalive\n\n":
+                hold_release.set()
+        return "".join(chunks)
+
+    try:
+        stream = asyncio.run(asyncio.wait_for(consume_sse(), timeout=5.0))
+    finally:
         hold_release.set()
 
-    releaser = threading.Thread(target=release_later, daemon=True)
-    releaser.start()
-
-    monkeypatch.setattr(anti, "AntiSessions", lambda: sessions)
-    app = FastAPI()
-    app.include_router(anti.router)
-    client = TestClient(app)
-
-    resp = client.get(f"/api/anti/sessions/{sid}/runs/{run['id']}/events/stream")
-    releaser.join(timeout=2.0)
-
-    assert resp.status_code == 200
-    assert ": keepalive\n\n" in resp.text
-    assert "done-after-wait" in resp.text
+    assert ": keepalive\n\n" in stream
+    assert "done-after-wait" in stream
     # Idle SSE wait must use _EVENT_BUS.wait_async, never blocking asyncio.to_thread on _EVENT_BUS.wait.
     assert engine._EVENT_BUS.wait not in to_thread_targets
 

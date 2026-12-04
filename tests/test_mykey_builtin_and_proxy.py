@@ -129,6 +129,13 @@ def test_upload_refuses_readonly_device_without_write_token(monkeypatch, tmp_pat
 
 
 def test_onboarding_code_exports_only_url_and_read_key_never_write_token(monkeypatch, tmp_path):
+    # Simulate a clean device without consulting the developer's real secrets.
+    monkeypatch.delenv(mykey_sync_client.constants.ENV_MYKEY_UPLOAD_TOKEN, raising=False)
+    monkeypatch.delenv(mykey_sync_client.constants.ENV_MYKEY_SYNC_PASSPHRASE, raising=False)
+    monkeypatch.setattr(mykey_sync_client, "_read_local_secrets_entry", lambda _names: None)
+    monkeypatch.setattr(mykey_sync_client, "read_ga_keychain_write_token", lambda: None)
+    monkeypatch.setattr(mykey_sync_client, "read_ga_keychain_sync_key", lambda: None)
+    monkeypatch.setattr(credential_store, "_is_windows", lambda: False)
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"mykey_sync_url": "https://sync.example.com"}), encoding="utf-8")
     monkeypatch.setattr(credential_store._paths, "ADMIN_DATA", tmp_path)

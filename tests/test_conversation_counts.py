@@ -1,4 +1,6 @@
 """History list metrics: human dialogues are not native model turns."""
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -7,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server.routes import conversations
-from server.services import archive_messages
+from server.services import archive_messages, archive_summary_cache
 
 
 def prompt(text: str) -> str:
@@ -38,6 +40,37 @@ def test_counts_include_tools_and_retries_only_in_model_turns(tmp_path: Path):
     with archive.open('a', encoding='utf-8') as out:
         out.write(response())
     assert archive_messages.read_archive_counts(archive) == (3, 5)
+
+
+@pytest.mark.parametrize('append_reply', [False, True])
+def test_legacy_disk_index_is_rebuilt_without_discarding_summaries(tmp_path, monkeypatch, append_reply):
+    archive = tmp_path / 'legacy.txt'
+    archive.write_text(prompt('one') + response() + prompt('two') + response() + prompt('pending'),
+                       encoding='utf-8')
+    db = tmp_path / 'cache.sqlite3'
+    monkeypatch.setattr(archive_summary_cache, '_db_path', lambda: db)
+    # Seed the persisted pre-fix format: v3 did not count the pending prompt.
+    assert archive_messages.read_archive_counts(archive) == (3, 2)
+    index = archive_messages._archive_index(archive)
+    payload = archive_messages._serialize_archive_index(index)
+    payload['dialogue_count'] = 2
+    summaries = [{'role': 'user'}]
+    archive_summary_cache.save_cached_group_summaries([('group', summaries)])
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('UPDATE archive_indexes SET schema_version=3, payload=?',
+                     (archive_summary_cache._pack(payload),))
+    if append_reply:
+        with archive.open('a', encoding='utf-8') as out:
+            out.write(response())
+    archive_messages._build_archive_index.cache_clear()
+    with mock.patch.object(archive_messages, '_compute_archive_index',
+                           wraps=archive_messages._compute_archive_index) as scan:
+        assert archive_messages.read_archive_counts(archive) == (3, 3 if append_reply else 2)
+        scan.assert_called_once_with(str(archive.resolve()), prev_idx=None)
+    assert archive_summary_cache.load_cached_group_summaries(['group']) == {'group': summaries}
+    archive_messages._build_archive_index.cache_clear()
+    with mock.patch.object(archive_messages, '_compute_archive_index', side_effect=AssertionError('cache miss')):
+        assert archive_messages.read_archive_counts(archive) == (3, 3 if append_reply else 2)
 
 
 def test_empty_and_missing_archive_counts(tmp_path: Path):

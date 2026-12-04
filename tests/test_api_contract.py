@@ -48,8 +48,10 @@ class GeneratedApiContractTests(unittest.TestCase):
                 "/api/sessions/removed-feature/model-fingerprint",
                 json={"confirm_paid_sampling": True},
             )
-            # The GET-only SPA catch-all rejects unknown POST paths with 405.
-            self.assertEqual(response.status_code, 405)
+            # Without the optional GET-only SPA route, an unmatched POST is 404.
+            # With it, Starlette treats the path as a method mismatch (405).
+            has_spa_fallback = any(route.path == "/{path:path}" for route in routing_app.routes)
+            self.assertEqual(response.status_code, 405 if has_spa_fallback else 404)
             response = client.get("/api/sessions/removed-feature/model-fingerprint/old-job")
             self.assertEqual(response.status_code, 404)
         finally:

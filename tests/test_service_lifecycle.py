@@ -180,6 +180,7 @@ def test_autonomous_shutdown_wakes_idle_thread_and_releases_singleton() -> None:
 def test_autonomous_shutdown_timeout_keeps_live_singleton() -> None:
     service = object.__new__(AutonomousScheduler)
     service._stop_event = mock.Mock()
+    service._idle_wakeup = threading.Event()
     service._idle_thread = mock.Mock()
     service._idle_thread.is_alive.return_value = True
     service._sched = mock.Mock()
@@ -187,6 +188,7 @@ def test_autonomous_shutdown_timeout_keeps_live_singleton() -> None:
     try:
         service.shutdown(timeout=0)
         assert AutonomousScheduler._instance is service
+        assert service._idle_wakeup.is_set()
         service._idle_thread.join.assert_called_once_with(timeout=0.0)
     finally:
         AutonomousScheduler._instance = None
