@@ -17,7 +17,7 @@ from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, Validat
 
 from ..origin_policy import is_allowed_ui_origin
 from ..schemas import AttachmentRef
-from ..services import agy_models, agy_profile, agy_usage, anti_engine, anti_profiles
+from ..services import agy_models, agy_profile, agy_usage, anti_engine, anti_profiles, thought_translate
 from ..services.anti_daemon import AntiAuthState, AntiDaemonState, daemon
 from ..services.anti_engine import DEFAULT_EFFORT, DEFAULT_MODEL, AntiError, AntiSessions
 from ..services.agy_usage import AgyLedger
@@ -1450,3 +1450,19 @@ def dispatch_queued_prompt(sid: str, body: AntiQueueDispatchReq | None = None):
             )
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+
+
+class AntiThoughtTranslateReq(BaseModel):
+    model_config = {"extra": "forbid"}
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48000)]
+    mode: thought_translate.ThoughtTranslateMode = "summary"
+
+
+@router.post("/thoughts/translate/stream")
+async def translate_thought_stream(body: AntiThoughtTranslateReq):
+    translator = thought_translate.get_thought_translator()
+    return StreamingResponse(
+        translator.stream_sse(body.text, body.mode),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

@@ -8774,6 +8774,45 @@
         }
       }
     },
+    "/api/anti/thoughts/translate/stream": {
+      "post": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Translate Thought Stream",
+        "operationId": "translate_thought_stream_api_anti_thoughts_translate_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AntiThoughtTranslateReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/file-transfer/reply": {
       "post": {
         "tags": [
@@ -13571,6 +13610,31 @@
           "title"
         ],
         "title": "AntiTaskStep"
+      },
+      "AntiThoughtTranslateReq": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 48000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "bilingual"
+            ],
+            "title": "Mode",
+            "default": "summary"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "AntiThoughtTranslateReq"
       },
       "AntiUsageModelBreakdown": {
         "properties": {

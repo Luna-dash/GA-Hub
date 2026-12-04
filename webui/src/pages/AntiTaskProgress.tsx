@@ -8,6 +8,7 @@ import { useConversationCollapse } from '@/components/ConversationCollapse'
 import { PathLink } from '@/components/FileCitation'
 import { AntiDiffView } from '@/components/AntiDiffView'
 import { AntiTaskChecklistDock } from '@/components/AntiTaskChecklistDock'
+import { AntiThoughtModeControls, AntiThoughtView } from '@/components/AntiThoughtView'
 
 type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
@@ -851,6 +852,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
               )}
               {typeof step.exit_code === 'number' && <span className={step.exit_code === 0 ? 'text-status-success' : 'text-status-danger'}>exit {step.exit_code}</span>}
               {typeof step.duration_seconds === 'number' && <span>{step.duration_seconds.toLocaleString(undefined, { maximumFractionDigits: 2 })} 秒</span>}
+              {step.kind === 'thought' && step.description && <AntiThoughtModeControls text={step.description} />}
             </div>
             {codeOpen && step.command && (
               <div data-step-command className="mt-1 rounded bg-bg-soft px-2 py-1 font-mono text-[11px] text-ink">
@@ -878,13 +880,14 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
                 图片路径：<PathLink path={step.image_path} display={step.image_path} />
               </div>
             )}
-            {descriptionParagraphs.length > 0 && (
+            {step.kind === 'thought' ? (
+              step.description && (
+                <AntiThoughtView description={step.description} active={step.state === 'ACTIVE'} />
+              )
+            ) : descriptionParagraphs.length > 0 && (
               <div
                 data-step-description
-                className={clsx(
-                  'mt-1 text-ink',
-                  step.kind === 'thought' ? 'space-y-1 leading-snug' : 'space-y-1 leading-relaxed',
-                )}
+                className="mt-1 space-y-1 leading-relaxed text-ink"
               >
                 {descriptionParagraphs.map((paragraph, idx) => (
                   <p key={idx} className="whitespace-pre-wrap">{paragraph}</p>

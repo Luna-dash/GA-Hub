@@ -3418,6 +3418,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/thoughts/translate/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Translate Thought Stream */
+        post: operations["translate_thought_stream_api_anti_thoughts_translate_stream_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/file-transfer/reply": {
         parameters: {
             query?: never;
@@ -5007,6 +5024,17 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+        };
+        /** AntiThoughtTranslateReq */
+        AntiThoughtTranslateReq: {
+            /** Text */
+            text: string;
+            /**
+             * Mode
+             * @default summary
+             * @enum {string}
+             */
+            mode: "summary" | "bilingual";
         };
         /** AntiUsageModelBreakdown */
         AntiUsageModelBreakdown: {
@@ -14941,6 +14969,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiQueuePromoteResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    translate_thought_stream_api_anti_thoughts_translate_stream_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntiThoughtTranslateReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

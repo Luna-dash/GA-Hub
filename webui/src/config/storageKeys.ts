@@ -52,6 +52,8 @@ export const storageKeys = {
   uiPaperTexture: 'gahub.uiPaperTexture.v1',
   /** chatPerformance: '1' = performance mode enabled. */
   chatPerformance: 'gahub.chatPerformance',
+  /** AntiTaskProgress: 'summary' | 'bilingual' | 'original' for Agy thought blocks. */
+  agyThoughtTranslationMode: 'gahub.agyThoughtTranslationMode.v1',
   /** ThemeTasks: per-session report expanded state ('open'/'closed'). */
   themeCompletions: 'gahub.themeCompletions.v1',
   themeReportPrefix: 'gahub.theme-report:',

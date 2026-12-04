@@ -771,4 +771,61 @@ describe('AntiTaskProgress SSE stability', () => {
       expect(onContextChange).toHaveBeenLastCalledWith({ used: 18500, size: 1000000 })
     })
   })
+
+  it('wires compressed and bilingual translation into completed English thought steps via SSE', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/api/anti/thoughts/translate/stream')) {
+        return new Response(
+          'data: {"type":"delta","delta":"精简结论："}\n\n'
+          + 'data: {"type":"done","mode":"summary","translation":"精简结论：检查过程步骤与状态。"}\n\n',
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    })
+
+    try {
+      const events: AntiEvent[] = [
+        {
+          seq: 1,
+          type: 'step.update',
+          step: {
+            index: 1,
+            kind: 'thought',
+            state: 'DONE',
+            text_delta: 'Let me inspect AntiTaskProgress.tsx to check how step descriptions are formatted.',
+          },
+        },
+      ]
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <AntiTaskProgress
+              active={false}
+              runKey="sid-translate/run-1"
+              loadEvents={() => Promise.resolve(events)}
+              onEventsChanged={() => {}}
+            >
+              {() => <div data-testid="reply">完成</div>}
+            </AntiTaskProgress>
+          </QueryClientProvider>,
+        )
+      })
+
+      const details = host.querySelector('details')!
+      await act(async () => {
+        details.open = true
+        details.dispatchEvent(new Event('toggle'))
+      })
+
+      await vi.waitFor(() => {
+        expect(host.querySelector('[data-thought-mode-controls]')).not.toBeNull()
+        expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('精简结论：检查过程步骤与状态。')
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })

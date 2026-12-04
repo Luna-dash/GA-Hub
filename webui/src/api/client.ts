@@ -771,6 +771,14 @@ export type AntiQueueState = ApiComponents['schemas']['AntiQueueStateResp']
 export type AntiQueuePromoteResponse = ApiComponents['schemas']['AntiQueuePromoteResp']
 export type AntiMode = 'plan' | 'accept-edits'
 export type AntiPermissionMode = 'approval-required' | 'auto-accept-edits' | 'full-access'
+export type AntiThoughtTranslateMode = 'summary' | 'bilingual'
+export type AntiThoughtTranslateStreamEvent =
+  | { type: 'delta'; delta: string }
+  | { type: 'paragraph_delta'; index: number; delta: string }
+  | { type: 'paragraph_done'; index: number; translation: string }
+  | { type: 'done'; mode: 'summary'; translation: string; cached?: boolean }
+  | { type: 'done'; mode: 'bilingual'; paragraphs: string[]; cached?: boolean }
+  | { type: 'error'; message: string }
 export type AntiSubmission = {
   prompt: string
   operation: string
@@ -1086,6 +1094,73 @@ export const antiApi = {
       undefined,
       { headers: { 'X-GA-Hub-Action': 'approve-agy' } },
     ),
+  translateThoughtStream: async (
+    body: { text: string; mode: AntiThoughtTranslateMode },
+    options: {
+      signal?: AbortSignal
+      onEvent: (event: AntiThoughtTranslateStreamEvent) => void
+    },
+  ): Promise<void> => {
+    const { instanceToken } = getRuntimeConfig()
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (instanceToken) headers['X-GA-Hub-Instance'] = instanceToken
+    const res = await fetch(resolveApiUrl('/api/anti/thoughts/translate/stream'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: options.signal,
+    })
+    if (!res.ok) {
+      let msg: unknown = null
+      if (typeof res.text === 'function') {
+        const raw = await res.text()
+        try { msg = JSON.parse(raw) } catch { msg = raw }
+      }
+      const detail = typeof (msg as { detail?: unknown })?.detail === 'string'
+        ? (msg as { detail: string }).detail
+        : `翻译请求失败 (${res.status})`
+      throw new HttpError(res.status, msg, detail)
+    }
+
+    const emitLines = (chunkText: string, state: { buffer: string }) => {
+      state.buffer += chunkText.replace(/\r\n/g, '\n')
+      let sepIndex = state.buffer.indexOf('\n\n')
+      while (sepIndex >= 0) {
+        const block = state.buffer.slice(0, sepIndex)
+        state.buffer = state.buffer.slice(sepIndex + 2)
+        for (const line of block.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+          const jsonStr = trimmed.slice(5).trim()
+          if (!jsonStr || jsonStr === '[DONE]') continue
+          try {
+            options.onEvent(JSON.parse(jsonStr) as AntiThoughtTranslateStreamEvent)
+          } catch {
+            // Ignore malformed SSE event chunks.
+          }
+        }
+        sepIndex = state.buffer.indexOf('\n\n')
+      }
+    }
+
+    const parseState = { buffer: '' }
+    const reader = res.body?.getReader?.()
+    if (!reader) {
+      const fullText = typeof res.text === 'function' ? await res.text() : ''
+      emitLines(fullText.endsWith('\n\n') ? fullText : `${fullText}\n\n`, parseState)
+      return
+    }
+
+    const decoder = new TextDecoder()
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value) emitLines(decoder.decode(value, { stream: true }), parseState)
+    }
+    const tail = decoder.decode()
+    if (tail) emitLines(tail, parseState)
+    if (parseState.buffer.trim()) emitLines('\n\n', parseState)
+  },
 }
 
 export interface StorageCategory {
