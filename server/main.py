@@ -459,21 +459,32 @@ def create_app() -> FastAPI:
         except Exception:
             log.debug("ga runtime reaper start skipped", exc_info=True)
 
-        try:
-            from .services.agy_runtime import runtime as agy_runtime_instance
-            services.agy_runtime = agy_runtime_instance
-            agy_runtime_instance.start_background_maintenance()
-        except Exception:
-            log.debug("agy runtime unavailable during startup", exc_info=True)
+        from .instance_lock import admin_data_lock_held_by_other
 
-        try:
-            from .services.anti_engine import AntiSessions
+        lock_holder = admin_data_lock_held_by_other(_paths.ADMIN_DATA)
+        if lock_holder is not None:
+            log.warning(
+                "Skipping Agy background maintenance and orphan run recovery: "
+                "ADMIN_DATA (%s) is currently locked by live process %s",
+                _paths.ADMIN_DATA,
+                lock_holder if lock_holder > 0 else "unknown",
+            )
+        else:
+            try:
+                from .services.agy_runtime import runtime as agy_runtime_instance
+                services.agy_runtime = agy_runtime_instance
+                agy_runtime_instance.start_background_maintenance()
+            except Exception:
+                log.debug("agy runtime unavailable during startup", exc_info=True)
 
-            recovered_runs = await asyncio.to_thread(lambda: AntiSessions().recover_orphaned_runs())
-            if recovered_runs:
-                log.info("recovered %d orphaned Agy run(s) after restart", recovered_runs)
-        except Exception:
-            log.debug("agy orphan run recovery skipped during startup", exc_info=True)
+            try:
+                from .services.anti_engine import AntiSessions
+
+                recovered_runs = await asyncio.to_thread(lambda: AntiSessions().recover_orphaned_runs())
+                if recovered_runs:
+                    log.info("recovered %d orphaned Agy run(s) after restart", recovered_runs)
+            except Exception:
+                log.debug("agy orphan run recovery skipped during startup", exc_info=True)
 
         # One-shot legacy title migration: blocking catalogue walk + sidecar
         # unlink, so it belongs to startup (off the event loop) instead of the

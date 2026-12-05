@@ -82,10 +82,19 @@ def test_mutating_http_origin_enforces_exact_port_and_frozen_dev_gate() -> None:
         assert not is_allowed_mutating_http_origin(untrusted, "127.0.0.1:43123", frozen=True)
 
 
-def test_app_middleware_blocks_cross_origin_and_cross_port_mutations() -> None:
+def test_app_middleware_blocks_cross_origin_and_cross_port_mutations(tmp_path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
-    from server.main import app
+    from server import _paths, main
 
+    admin_data = tmp_path / "admin"
+    admin_data.mkdir()
+    monkeypatch.setenv("GA_ADMIN_DATA", str(admin_data))
+    monkeypatch.setattr(_paths, "GA_ROOT", None)
+    monkeypatch.setattr(_paths, "ADMIN_DATA", admin_data)
+    monkeypatch.setattr(_paths, "CONFIG_FILE", admin_data / "config.json")
+    _paths.reset_config_cache()
+
+    app = main.create_app()
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         for bad_origin in ("https://evil.example", "null", "http://localhost:3000"):
             resp = client.delete("/api/file-transfer", headers={"Origin": bad_origin})

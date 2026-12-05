@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .._paths import ADMIN_DATA
+from .. import _paths
 from .attachment_refs import validate_attachments
 from .session_metadata import SessionNotFoundError
 
@@ -48,7 +48,7 @@ class ScheduledChatService:
         poll_seconds: float = 15.0,
     ) -> None:
         self._submit = submit
-        self._path = path or (ADMIN_DATA / "scheduled_chats.json")
+        self._path = path or (_paths.ADMIN_DATA / "scheduled_chats.json")
         self._clock = clock
         self._retry_seconds = retry_seconds
         self._poll_seconds = poll_seconds

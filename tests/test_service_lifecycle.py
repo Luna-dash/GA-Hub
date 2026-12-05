@@ -225,6 +225,7 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
         mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
+        mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
     ):
         app = main.create_app()
         with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -265,6 +266,7 @@ def test_reentered_lifespan_never_reaps_previous_round_services_twice() -> None:
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
         mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
+        mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
     ):
         app = main.create_app()
         with TestClient(app, base_url="http://127.0.0.1"):
@@ -299,6 +301,7 @@ def test_partial_startup_failure_reaps_already_owned_services() -> None:
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
         mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
+        mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
     ):
         app = main.create_app()
         with pytest.raises(RuntimeError, match="scheduler boom"):

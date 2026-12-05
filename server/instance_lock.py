@@ -13,8 +13,13 @@ can still read and report the holder PID without touching the locked byte.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import BinaryIO
+
+_lock_registry_guard = threading.Lock()
+_held_lock_counts: dict[Path, int] = {}
+_handle_lock_paths: dict[int, Path] = {}
 
 
 class AdminDataLockBusyError(RuntimeError):
@@ -65,6 +70,9 @@ def acquire_admin_data_lock(admin_data: Path) -> BinaryIO:
     handle.truncate(1)
     handle.write(f"{os.getpid()}\n".encode("ascii"))
     handle.flush()
+    with _lock_registry_guard:
+        _held_lock_counts[lock_path] = _held_lock_counts.get(lock_path, 0) + 1
+        _handle_lock_paths[id(handle)] = lock_path
     return handle
 
 
@@ -85,4 +93,57 @@ def release_admin_data_lock(handle: BinaryIO | None) -> None:
     except OSError:
         pass
     finally:
+        with _lock_registry_guard:
+            lock_path = _handle_lock_paths.pop(id(handle), None)
+            if lock_path is not None:
+                remaining = _held_lock_counts.get(lock_path, 0) - 1
+                if remaining > 0:
+                    _held_lock_counts[lock_path] = remaining
+                else:
+                    _held_lock_counts.pop(lock_path, None)
         handle.close()
+
+
+def admin_data_lock_held_by_other(admin_data: Path) -> int | None:
+    """Return holder PID (or ``-1`` if unreadable) if another live process holds
+    ``admin_data / 'hub-backend.lock'``, otherwise ``None``.
+
+    Read-only / non-blocking probe: never creates the lock file, and treats a
+    lock held by the current process as not held by another process.
+    """
+    lock_path = admin_data.resolve() / "hub-backend.lock"
+    with _lock_registry_guard:
+        if _held_lock_counts.get(lock_path, 0) > 0:
+            return None
+    if not lock_path.exists():
+        return None
+    try:
+        handle = open(lock_path, "r+b")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return -1
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return None
+    except OSError:
+        holder_pid = _read_holder_pid(handle)
+        if holder_pid == os.getpid():
+            return None
+        return holder_pid if holder_pid is not None else -1
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass

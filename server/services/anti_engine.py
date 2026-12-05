@@ -23,7 +23,8 @@ from uuid import uuid4
 
 from .. import _paths
 from ..event_topics import ANTI_RUNTIME
-from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime, thought_translate
+from ..instance_lock import admin_data_lock_held_by_other
+from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime, child_job, thought_translate
 from .agy_profile import AgyProfileError as AntiError
 from .agy_protocol import PERMISSION_MODES, default_permission_mode, should_skip_permissions
 from .agy_runtime import AgyRuntimeManager, runtime as default_runtime
@@ -1967,6 +1968,7 @@ class AntiSessions:
                                     cur_pre_snap = pre_artifacts_snap
                                     if cur_pre_snap is not None:
                                         cursor_payload["pre_artifacts"] = cur_pre_snap
+                                    cursor_payload["owner_pid"] = os.getpid()
                                     cursor_json = json.dumps(cursor_payload, ensure_ascii=False)
                                     prepared_cursor_json = cursor_json
                                     if prepared_model:
@@ -2623,13 +2625,14 @@ class AntiSessions:
                     workspace_dir = Path(str(srow["workspace"]))
                     session_title = str(srow["title"] or "")
                     now = _now()
+                    owner_cursor_json = json.dumps({"owner_pid": os.getpid()}, ensure_ascii=False)
                     db.execute(
                         """
                         INSERT INTO runs
-                        (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at,recovery_cursor_json)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
-                        (rid, sid, operation, "", "running", model, effort, "[]", profile_id, "[]", mode, permission_mode, now),
+                        (rid, sid, operation, "", "running", model, effort, "[]", profile_id, "[]", mode, permission_mode, now, owner_cursor_json),
                     )
                     db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (now, sid))
             except Exception:
@@ -3326,13 +3329,14 @@ class AntiSessions:
                     "started_at": now,
                     "finished_at": None,
                 }
+                owner_cursor_json = json.dumps({"owner_pid": os.getpid()}, ensure_ascii=False)
                 db.execute(
                     """
                     INSERT INTO runs
-                    (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at,recovery_cursor_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
-                    (rid, sid, operation, prompt, "running", model, effort, refs_json, profile_id, attachments_json, mode, resolved_permission, now),
+                    (rid, sid, operation, prompt, "running", model, effort, refs_json, profile_id, attachments_json, mode, resolved_permission, now, owner_cursor_json),
                 )
                 cached_cl = self._session_checklists.get((self._db_key, sid))
                 if cached_cl is not None:
@@ -3511,6 +3515,15 @@ class AntiSessions:
         with self._local_lock:
             alive = (self._db_key, rid) in self._local_runs
         if alive:
+            return run
+        if admin_data_lock_held_by_other(self._db_key.parent) is not None:
+            return run
+        with self.connect() as db:
+            cursor_row = db.execute(
+                "SELECT recovery_cursor_json FROM runs WHERE id=? AND session_id=?",
+                (rid, sid),
+            ).fetchone()
+        if cursor_row is not None and self._is_run_owned_by_other_live_process(cursor_row["recovery_cursor_json"]):
             return run
         self._finalize_orphaned_run(sid, rid)
         return self.run(sid, rid)
@@ -3774,12 +3787,49 @@ class AntiSessions:
             })
         return updated
 
+    @staticmethod
+    def _extract_cursor_owner_pid(raw_cursor: str | None) -> int | None:
+        if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+            return None
+        try:
+            parsed = json.loads(raw_cursor)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        raw_pid = parsed.get("owner_pid")
+        if isinstance(raw_pid, bool):
+            return None
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            return None
+        return pid if pid > 0 else None
+
+    @classmethod
+    def _is_run_owned_by_other_live_process(cls, raw_cursor: str | None) -> bool:
+        owner_pid = cls._extract_cursor_owner_pid(raw_cursor)
+        if owner_pid is None or owner_pid == os.getpid():
+            return False
+        try:
+            return bool(child_job.pid_alive(owner_pid))
+        except Exception:
+            return False
+
     def recover_orphaned_runs(self) -> int:
         """Finalize active runs orphaned by an earlier process exit and backfill their ledger usage."""
+        holder_pid = admin_data_lock_held_by_other(self._db_key.parent)
+        if holder_pid is not None:
+            log.warning(
+                "Skipping Agy orphan run recovery for %s: data directory lock is held by live process %s",
+                self._db_key,
+                holder_pid if holder_pid > 0 else "unknown",
+            )
+            return 0
         placeholders = ",".join("?" * len(ACTIVE))
         with self.connect() as db:
             rows = db.execute(
-                f"SELECT session_id, id FROM runs WHERE status IN ({placeholders}) ORDER BY rowid",
+                f"SELECT session_id, id, recovery_cursor_json FROM runs WHERE status IN ({placeholders}) ORDER BY rowid",
                 tuple(ACTIVE),
             ).fetchall()
         recovered = 0
@@ -3788,6 +3838,12 @@ class AntiSessions:
             with self._local_lock:
                 alive = (self._db_key, rid) in self._local_runs
             if alive or self.runtime.active_turn_approval(self._db_key, rid) is not None:
+                continue
+            if self._is_run_owned_by_other_live_process(row["recovery_cursor_json"]):
+                log.debug(
+                    "Skipping orphan recovery for run %s: owning process is still alive",
+                    rid,
+                )
                 continue
             if self._finalize_orphaned_run(sid, rid):
                 recovered += 1
