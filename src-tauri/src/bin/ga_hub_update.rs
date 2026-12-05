@@ -15,6 +15,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../cpui_theme.rs"]
+mod cpui_theme;
+#[path = "../updater_ui.rs"]
+mod updater_ui;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -25,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use updater_ui::{StepIndex, UpdaterEvent};
 use uuid::Uuid;
 
 const DATA_EPOCH: u64 = 2;
@@ -140,7 +146,14 @@ fn record_pre_switch_failure(state_path: &Path, plan: &mut Value, reason: &str) 
     let _ = atomic_write_json(state_path, plan);
 }
 
-fn verify_candidate_hashes(candidate_dir: &Path, plan: &Value) -> Result<(), String> {
+fn verify_candidate_hashes_with_progress<F>(
+    candidate_dir: &Path,
+    plan: &Value,
+    mut on_file: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize),
+{
     let epoch = plan
         .get("data_epoch")
         .and_then(Value::as_u64)
@@ -155,7 +168,9 @@ fn verify_candidate_hashes(candidate_dir: &Path, plan: &Value) -> Result<(), Str
     if hashes.is_empty() {
         return Err("empty sha256 map in update plan".to_string());
     }
-    for (rel, expected_val) in hashes {
+    let total = hashes.len();
+    on_file(0, total);
+    for (idx, (rel, expected_val)) in hashes.iter().enumerate() {
         if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
             return Err(format!("unsafe manifest path: {rel}"));
         }
@@ -172,8 +187,14 @@ fn verify_candidate_hashes(candidate_dir: &Path, plan: &Value) -> Result<(), Str
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!("SHA-256 mismatch for {rel}"));
         }
+        on_file(idx + 1, total);
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn verify_candidate_hashes(candidate_dir: &Path, plan: &Value) -> Result<(), String> {
+    verify_candidate_hashes_with_progress(candidate_dir, plan, |_, _| {})
 }
 
 fn spawn_detached(exe: &Path, extra_envs: &[(&str, String)]) -> Result<Child, String> {
@@ -248,7 +269,10 @@ fn request_close_window(pid: u32) {
 fn request_close_window(_pid: u32) {}
 
 #[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+fn wait_for_pid_exit_with_progress<F>(pid: u32, timeout: Duration, mut on_tick: F) -> bool
+where
+    F: FnMut(Duration),
+{
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -259,16 +283,34 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
         // Already exited or not openable.
         return true;
     }
-    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-    let wait = unsafe { WaitForSingleObject(handle, ms) };
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut exited = false;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remain = deadline.saturating_duration_since(now);
+        let slice_ms = remain.as_millis().min(250) as u32;
+        let wait = unsafe { WaitForSingleObject(handle, slice_ms) };
+        if wait == WAIT_OBJECT_0 {
+            exited = true;
+            break;
+        }
+        on_tick(started.elapsed());
+    }
     unsafe {
         let _ = CloseHandle(handle);
     }
-    wait == WAIT_OBJECT_0
+    exited
 }
 
 #[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> bool {
+fn wait_for_pid_exit_with_progress<F>(_pid: u32, _timeout: Duration, _on_tick: F) -> bool
+where
+    F: FnMut(Duration),
+{
     true
 }
 
@@ -321,13 +363,18 @@ fn probe_ready_http(port: u16, expected_nonce: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn wait_for_candidate_health(
+fn wait_for_candidate_health_with_progress<F>(
     child: &mut Child,
     receipt_path: &Path,
     expected_nonce: &str,
     timeout: Duration,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    mut on_tick: F,
+) -> Result<(), String>
+where
+    F: FnMut(Duration),
+{
+    let started = Instant::now();
+    let deadline = started + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("candidate desktop exited early ({status})"));
@@ -341,6 +388,7 @@ fn wait_for_candidate_health(
                 }
             }
         }
+        on_tick(started.elapsed());
         thread::sleep(Duration::from_millis(200));
     }
     Err("candidate desktop failed to become ready before timeout".to_string())
@@ -428,13 +476,25 @@ fn cmd_recover(admin_data: &Path, expected_plan_id: Option<&str>) -> Result<(), 
     Ok(())
 }
 
-fn cmd_switch_with_timeouts(
+fn read_version_pair(admin_data: &Path) -> (Option<String>, Option<String>) {
+    let updates_dir = admin_data.join("updates");
+    let from = read_json(&updates_dir.join("current.json"))
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string));
+    let to = read_json(&updates_dir.join("state.json"))
+        .ok()
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string));
+    (from, to)
+}
+
+fn cmd_switch_with_progress(
     admin_data: &Path,
     plan_id: &str,
     wait_pid: u32,
     old_exe: &Path,
     exit_timeout: Duration,
     health_timeout: Duration,
+    sink: &mut dyn FnMut(UpdaterEvent),
 ) -> Result<(), String> {
     log_updater(
         admin_data,
@@ -448,14 +508,47 @@ fn cmd_switch_with_timeouts(
     let current_path = updates_dir.join("current.json");
     let candidate_dir = updates_dir.join("versions").join(plan_id);
 
-    let mut plan = read_json(&state_path)?;
+    let (from_ver, to_ver) = read_version_pair(admin_data);
+    sink(UpdaterEvent::Versions {
+        from: from_ver,
+        to: to_ver,
+    });
+    sink(UpdaterEvent::StepActive {
+        step: StepIndex::Verify,
+        detail: "读取更新清单…".to_string(),
+    });
+
+    let mut plan = match read_json(&state_path) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            sink(UpdaterEvent::Failed {
+                step: StepIndex::Verify,
+                rolled_back: false,
+                reason: reason.clone(),
+            });
+            return Err(reason);
+        }
+    };
     if plan.get("id").and_then(Value::as_str) != Some(plan_id) {
+        let reason = "update plan id mismatch".to_string();
         log_updater(admin_data, "switch aborted: plan id mismatch");
-        return Err("update plan id mismatch".to_string());
+        sink(UpdaterEvent::Failed {
+            step: StepIndex::Verify,
+            rolled_back: false,
+            reason: reason.clone(),
+        });
+        return Err(reason);
     }
-    if let Err(reason) = verify_candidate_hashes(&candidate_dir, &plan) {
+    if let Err(reason) = verify_candidate_hashes_with_progress(&candidate_dir, &plan, |done, total| {
+        sink(UpdaterEvent::VerifyProgress { done, total });
+    }) {
         log_updater(admin_data, &format!("pre-switch hash check failed: {reason}"));
         record_pre_switch_failure(&state_path, &mut plan, &reason);
+        sink(UpdaterEvent::Failed {
+            step: StepIndex::Verify,
+            rolled_back: false,
+            reason: reason.clone(),
+        });
         return Err(reason);
     }
 
@@ -464,8 +557,17 @@ fn cmd_switch_with_timeouts(
         let reason = "candidate ga-hub-desktop.exe missing".to_string();
         log_updater(admin_data, &format!("pre-switch failed: {reason}"));
         record_pre_switch_failure(&state_path, &mut plan, &reason);
+        sink(UpdaterEvent::Failed {
+            step: StepIndex::Verify,
+            rolled_back: false,
+            reason: reason.clone(),
+        });
         return Err(reason);
     }
+    sink(UpdaterEvent::StepDone {
+        step: StepIndex::Verify,
+        detail: None,
+    });
 
     // Ensure state is marked switching (pre-switch) before requesting old desktop closure.
     if let Some(obj) = plan.as_object_mut() {
@@ -475,16 +577,44 @@ fn cmd_switch_with_timeouts(
     atomic_write_json(&state_path, &plan)?;
 
     if wait_pid > 0 {
+        sink(UpdaterEvent::StepActive {
+            step: StepIndex::WaitExit,
+            detail: "正在关闭旧版本…".to_string(),
+        });
         log_updater(admin_data, &format!("closing old desktop pid={wait_pid}"));
         request_close_window(wait_pid);
-        if !wait_for_pid_exit(wait_pid, exit_timeout) {
+        if !wait_for_pid_exit_with_progress(wait_pid, exit_timeout, |elapsed| {
+            sink(UpdaterEvent::StepActive {
+                step: StepIndex::WaitExit,
+                detail: format!("等待退出 {}s", elapsed.as_secs()),
+            });
+        }) {
             let reason = format!("old desktop did not exit within {}s", exit_timeout.as_secs());
             log_updater(admin_data, &format!("pre-switch failed: {reason}"));
             record_pre_switch_failure(&state_path, &mut plan, &reason);
+            sink(UpdaterEvent::Failed {
+                step: StepIndex::WaitExit,
+                rolled_back: false,
+                reason: reason.clone(),
+            });
             return Err(reason);
         }
         log_updater(admin_data, &format!("old desktop pid={wait_pid} exited"));
+        sink(UpdaterEvent::StepDone {
+            step: StepIndex::WaitExit,
+            detail: None,
+        });
+    } else {
+        sink(UpdaterEvent::StepDone {
+            step: StepIndex::WaitExit,
+            detail: Some("已跳过".to_string()),
+        });
     }
+
+    sink(UpdaterEvent::StepActive {
+        step: StepIndex::LaunchHealth,
+        detail: "启动新版本…".to_string(),
+    });
 
     let previous_current = if current_path.is_file() {
         fs::read(&current_path).ok()
@@ -535,7 +665,18 @@ fn cmd_switch_with_timeouts(
                     health_timeout.as_secs()
                 ),
             );
-            let verdict = wait_for_candidate_health(&mut child, &receipt_path, &nonce, health_timeout);
+            let verdict = wait_for_candidate_health_with_progress(
+                &mut child,
+                &receipt_path,
+                &nonce,
+                health_timeout,
+                |elapsed| {
+                    sink(UpdaterEvent::StepActive {
+                        step: StepIndex::LaunchHealth,
+                        detail: format!("已等待 {}s", elapsed.as_secs()),
+                    });
+                },
+            );
             if verdict.is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -549,6 +690,14 @@ fn cmd_switch_with_timeouts(
 
     match health_res {
         Ok(()) => {
+            sink(UpdaterEvent::StepDone {
+                step: StepIndex::LaunchHealth,
+                detail: None,
+            });
+            sink(UpdaterEvent::StepActive {
+                step: StepIndex::Finalize,
+                detail: "清理旧缓存…".to_string(),
+            });
             if let Some(obj) = plan.as_object_mut() {
                 obj.insert("state".to_string(), json!("succeeded"));
                 obj.remove("error");
@@ -556,6 +705,11 @@ fn cmd_switch_with_timeouts(
             atomic_write_json(&state_path, &plan)?;
             prune_old_versions(&updates_dir.join("versions"), plan_id);
             log_updater(admin_data, &format!("switch succeeded plan={plan_id}"));
+            sink(UpdaterEvent::StepDone {
+                step: StepIndex::Finalize,
+                detail: Some("完成".to_string()),
+            });
+            sink(UpdaterEvent::Succeeded);
             Ok(())
         }
         Err(reason) => {
@@ -585,20 +739,68 @@ fn cmd_switch_with_timeouts(
                     ],
                 );
             }
+            sink(UpdaterEvent::Failed {
+                step: StepIndex::LaunchHealth,
+                rolled_back: true,
+                reason: reason.clone(),
+            });
             Err(reason)
         }
     }
 }
 
-fn cmd_switch(admin_data: &Path, plan_id: &str, wait_pid: u32, old_exe: &Path) -> Result<(), String> {
-    cmd_switch_with_timeouts(
+fn cmd_switch_with_timeouts(
+    admin_data: &Path,
+    plan_id: &str,
+    wait_pid: u32,
+    old_exe: &Path,
+    exit_timeout: Duration,
+    health_timeout: Duration,
+) -> Result<(), String> {
+    cmd_switch_with_progress(
         admin_data,
         plan_id,
         wait_pid,
         old_exe,
-        EXIT_WAIT_TIMEOUT,
-        HEALTH_TIMEOUT,
+        exit_timeout,
+        health_timeout,
+        &mut |_| {},
     )
+}
+
+fn cmd_switch(
+    admin_data: &Path,
+    plan_id: &str,
+    wait_pid: u32,
+    old_exe: &Path,
+    headless: bool,
+) -> Result<(), String> {
+    let force_headless = headless || env::var("GA_HUB_UPDATE_HEADLESS").as_deref() == Ok("1");
+    if force_headless {
+        return cmd_switch_with_timeouts(
+            admin_data,
+            plan_id,
+            wait_pid,
+            old_exe,
+            EXIT_WAIT_TIMEOUT,
+            HEALTH_TIMEOUT,
+        );
+    }
+    let (from_ver, to_ver) = read_version_pair(admin_data);
+    let admin = admin_data.to_path_buf();
+    let plan = plan_id.to_string();
+    let old = old_exe.to_path_buf();
+    updater_ui::run_switch_with_gui(from_ver, to_ver, move |sink| {
+        cmd_switch_with_progress(
+            &admin,
+            &plan,
+            wait_pid,
+            &old,
+            EXIT_WAIT_TIMEOUT,
+            HEALTH_TIMEOUT,
+            sink,
+        )
+    })
 }
 
 fn run() -> Result<(), String> {
@@ -613,6 +815,7 @@ fn run() -> Result<(), String> {
     let mut plan_id: Option<String> = None;
     let mut wait_pid: u32 = 0;
     let mut old_exe: Option<PathBuf> = None;
+    let mut headless = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -639,6 +842,9 @@ fn run() -> Result<(), String> {
                 i += 1;
                 old_exe = args.get(i).map(PathBuf::from);
             }
+            "--headless" => {
+                headless = true;
+            }
             other if !other.starts_with('-') && cmd.is_none() => {
                 cmd = Some(other.to_string());
             }
@@ -653,7 +859,7 @@ fn run() -> Result<(), String> {
         Some("switch") => {
             let id = plan_id.ok_or_else(|| "--plan is required".to_string())?;
             let old = old_exe.unwrap_or_default();
-            cmd_switch(&admin, &id, wait_pid, &old)
+            cmd_switch(&admin, &id, wait_pid, &old, headless)
         }
         Some("recover") => cmd_recover(&admin, plan_id.as_deref()),
         other => Err(format!("unknown subcommand: {:?}", other)),

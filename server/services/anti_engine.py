@@ -2224,6 +2224,9 @@ class AntiSessions:
             else []
         )
         if updated:
+            answer_preview = ""
+            if outcome == "completed" and isinstance(answer, str) and answer.strip():
+                answer_preview = " ".join(answer.strip().splitlines()[:4]).strip()[:200]
             self._publish_anti_runtime({
                 "session_id": sid,
                 "event_kind": "transition",
@@ -2233,6 +2236,7 @@ class AntiSessions:
                 "completed_run_id": rid,
                 "outcome": outcome,
                 "error": terminal_error,
+                **({"answer_preview": answer_preview} if answer_preview else {}),
                 "updated_at": finished_at,
                 "background_watching": handoff_to_background,
                 "subagent_state": final_subagent_state,

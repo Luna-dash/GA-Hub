@@ -251,6 +251,7 @@ export interface KnownEventPayloadMap {
     completed_run_id?: string | null
     outcome?: 'completed' | 'cancelled' | 'failed' | null
     error?: string | null
+    answer_preview?: string | null
     updated_at?: string | null
     acp_connected?: boolean
     background_watching?: boolean | null

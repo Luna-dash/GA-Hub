@@ -1192,8 +1192,14 @@ function NotifyPanel() {
     }
     setTesting('发送中…')
     try {
-      const shown = await notify('测试提醒', { body: '会话有新结果或需要互动时，将使用此消息窗提醒。', force: true })
-      setTesting(shown ? '主题消息窗正常' : '提醒已关闭')
+      const shown = await notify('桌面通知已就绪', {
+        eyebrow: 'Gyra · 测试提醒',
+        status: 'success',
+        body: '任务完成、失败或等待审批时，会在右下角以轻量卡片提醒。',
+        confirmText: '知道了',
+        force: true,
+      })
+      setTesting(shown ? 'CPUI 桌面通知正常' : '当前为浏览器模式或提醒已关闭')
       testingTimerRef.current = window.setTimeout(() => {
         testingTimerRef.current = null
         setTesting(null)
@@ -1204,10 +1210,9 @@ function NotifyPanel() {
     }
   }
 
-  // No platform support — backend reports an unsupported OS. Show a hint
-  // and disable the toggle. This shouldn't happen in practice (we cover
-  // macOS / Windows / Linux), but be honest if it does.
-  const unsupported = backendName.startsWith('unsupported')
+  // Desktop popup notifications are intentionally desktop-only (browser mode stays silent).
+  const desktopOnly = backendName === '仅桌面端可用'
+  const unsupported = desktopOnly || backendName.startsWith('unsupported')
 
   return (
     <div className="ga-paper-card p-4 space-y-3">
@@ -1239,7 +1244,13 @@ function NotifyPanel() {
 
       {testing && <div className="text-xs text-ink-muted">{testing}</div>}
 
-      {unsupported && (
+      {desktopOnly && (
+        <div className="text-xs text-ink-muted">
+          桌面通知仅在 Gyra 桌面端应用中弹出，浏览器模式不会弹窗。
+        </div>
+      )}
+
+      {!desktopOnly && unsupported && (
         <div className="text-xs text-status-warning">
           当前系统暂不支持（{backendName}）。仅支持 macOS / Windows / Linux。
         </div>

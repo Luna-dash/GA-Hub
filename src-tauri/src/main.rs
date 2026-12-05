@@ -19,6 +19,8 @@ use tauri::{
 use url::Url;
 use uuid::Uuid;
 
+mod cpui_notify_host;
+mod cpui_theme;
 mod mei_cleanup;
 mod file_attachments;
 mod message_dialog;
@@ -240,11 +242,11 @@ impl ExitCoordinator {
 }
 
 #[cfg(windows)]
-struct KillOnCloseJob(OwnedHandle);
+pub(crate) struct KillOnCloseJob(OwnedHandle);
 
 #[cfg(windows)]
 impl KillOnCloseJob {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
             return Err(format!(
@@ -279,7 +281,7 @@ impl KillOnCloseJob {
         Ok(Self(handle))
     }
 
-    fn assign(&self, child: &Child) -> Result<(), String> {
+    pub(crate) fn assign(&self, child: &Child) -> Result<(), String> {
         let assigned = unsafe {
             AssignProcessToJobObject(
                 self.0.as_raw_handle() as HANDLE,
@@ -1700,6 +1702,10 @@ fn show_startup_block_dialog(error: &str) {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--cpui-notify-host") {
+        cpui_notify_host::run_stdio_host();
+        return;
+    }
     #[cfg(windows)]
     match follow_current_update() {
         Ok(true) => return,
@@ -1732,6 +1738,7 @@ fn main() {
         .manage(message_dialog::MessageDialogs::default())
         .invoke_handler(tauri::generate_handler![
             message_dialog::show_message_dialog,
+            message_dialog::dismiss_desktop_notification,
             message_dialog::message_dialog_config,
             message_dialog::message_dialog_ready,
             message_dialog::message_dialog_finish,

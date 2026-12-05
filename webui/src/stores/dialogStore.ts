@@ -7,11 +7,17 @@
 import { create } from 'zustand'
 
 export type DialogTone = 'default' | 'danger'
+export type NotificationStatus = 'success' | 'warning' | 'danger' | 'info'
+export type NotificationTheme = 'light' | 'dark'
 
 export interface DialogConfig {
   kind: 'alert' | 'confirm' | 'prompt' | 'notification'
   title: string
   message?: string                // body text (rendered with whitespace preserved)
+  eyebrow?: string                // notification top eyebrow (e.g. "Gyra · Agy 等待审批")
+  status?: NotificationStatus     // notification semantic dot & action tint
+  tag?: string                    // notification dedupe / replace / auto-dismiss key
+  theme?: NotificationTheme       // notification visual theme ('light' | 'dark')
   defaultValue?: string           // prompt initial value
   placeholder?: string            // prompt placeholder
   confirmText?: string            // primary button label
@@ -92,9 +98,9 @@ export const useDialogStore = create<DialogState>((set, get) => ({
   },
 }))
 
-// Keep desktop failures in the same lane per channel (modal vs notification).
+// Keep desktop modal requests serialized so owned modal dialogs never collide.
+// Notifications dispatch concurrently to the native CPUI notification stack.
 let desktopModalLane: Promise<unknown> = Promise.resolve()
-let desktopNotificationLane: Promise<unknown> = Promise.resolve()
 let tauriCorePromise: Promise<typeof import('@tauri-apps/api/core')> | null = null
 
 function loadTauriCore() {
@@ -112,8 +118,15 @@ export function requestDialog<T>(config: DialogConfig): Promise<T> {
     return useDialogStore.getState().show<T>(config)
   }
   const isNotification = config.kind === 'notification'
-  const lane = isNotification ? desktopNotificationLane : desktopModalLane
-  const request = lane.then(async () => {
+  if (isNotification) {
+    return loadTauriCore()
+      .then(({ invoke }) => invoke<T>('show_message_dialog', { config }))
+      .catch((error) => {
+        console.warn('Desktop notification unavailable', error)
+        return null as T
+      })
+  }
+  const request = desktopModalLane.then(async () => {
     try {
       const { invoke } = await loadTauriCore()
       return await invoke<T>('show_message_dialog', { config })
@@ -124,10 +137,18 @@ export function requestDialog<T>(config: DialogConfig): Promise<T> {
       return useDialogStore.getState().show<T>(config)
     }
   })
-  const settled = request.catch(() => undefined)
-  if (isNotification) desktopNotificationLane = settled
-  else desktopModalLane = settled
+  desktopModalLane = request.catch(() => undefined)
   return request
+}
+
+export async function dismissDesktopNotification(tag: string): Promise<void> {
+  if (!tag || typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  try {
+    const { invoke } = await loadTauriCore()
+    await invoke('dismiss_desktop_notification', { tag })
+  } catch {
+    /* notification may already be closed or host unavailable */
+  }
 }
 
 // ── Imperative helpers (use these from anywhere) ──────────────────
