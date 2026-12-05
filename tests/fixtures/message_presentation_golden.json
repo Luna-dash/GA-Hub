@@ -103,6 +103,25 @@
           }
         ]
       }
+    },
+    {
+      "name": "inline_code_thinking_and_cross_turn_unclosed_thinking",
+      "input": {
+        "session_id": "s-7",
+        "items": [
+          {
+            "id": "m1",
+            "role": "assistant",
+            "ordinal": 0,
+            "content": "**LLM Running (Turn 1) ...**\n<thinking>漏了闭合\n<summary>阶段一</summary>\n🛠️ Tool: `file_read` 📥 args:\n````json\n{\"path\":\"a.py\"}\n````\n````\nok\n````\n**LLM Running (Turn 2) ...**\n<thinking>内部</thinking>\n<summary>阶段二</summary>\n🛠️ code_run(\"echo ok\")\n**LLM Running (Turn 3) ...**\n<summary>结论</summary>\n提到 `<thinking>` 和 `` `<summary>例</summary>` `` 后面的正文必须完整。",
+            "turn_segs": [
+              "**LLM Running (Turn 1) ...**\n<thinking>漏了闭合\n<summary>阶段一</summary>\n🛠️ Tool: `file_read` 📥 args:\n````json\n{\"path\":\"a.py\"}\n````\n````\nok\n````\n",
+              "**LLM Running (Turn 2) ...**\n<thinking>内部</thinking>\n<summary>阶段二</summary>\n🛠️ code_run(\"echo ok\")\n",
+              "**LLM Running (Turn 3) ...**\n<summary>结论</summary>\n提到 `<thinking>` 和 `` `<summary>例</summary>` `` 后面的正文必须完整。"
+            ]
+          }
+        ]
+      }
     }
   ],
   "progress": [

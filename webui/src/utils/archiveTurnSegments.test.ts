@@ -40,6 +40,18 @@ describe('trusted archive turn segments', () => {
     expect(result.turns[1].rawContent).toContain('unfinished reasoning')
     expect(result.finalBody).toBe('final answer')
   })
+  it('does not let a stray </thinking> in a later native turn invalidate trusted turn segments', () => {
+    const turns = [
+      '**LLM Running (Turn 1) ...**\n<thinking>missing close in turn 1\n<summary>Step 1</summary>\n🛠️ code_run({})\n',
+      '**LLM Running (Turn 2) ...**\n<thinking>paired inside turn 2</thinking>\n<summary>Step 2</summary>\n🛠️ file_read({})\n',
+      '**LLM Running (Turn 3) ...**\n<thinking>unclosed in turn 3\n<summary>Step 3</summary>\n',
+      '**LLM Running (Turn 4) ...**\n<summary>Done</summary>\n完整交付正文。',
+    ]
+    const result = parseAssistantTranscript(turns.join(''), false, turns)
+    expect(result.turns).toHaveLength(4)
+    expect(result.stopped).toBe(false)
+    expect(result.finalBody).toBe('完整交付正文。')
+  })
 })
 
 describe('archive safety and mixed reply pieces', () => {

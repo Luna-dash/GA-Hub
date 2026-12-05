@@ -137,9 +137,135 @@ def _fence(source: str, start: int, tool: bool) -> dict[str, Any]:
     return {"end": n, "complete": False, "repair": None}
 
 
+_STANDALONE_TURN_RE = re.compile(
+    r"(?:\A|\r?\n)[ \t]*(?:\*\*)?LLM Running \(Turn \d+\) \.\.\.(?:\*\*)?[ \t]*(?=\r?\n|\Z)",
+    re.IGNORECASE,
+)
+_NATIVE_TURN_BOUNDARY_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:LLM Running \()?Turn \d+\)? \.\.\.(?:\*\*)?",
+    re.IGNORECASE,
+)
+_SUMMARY_CLOSE_RE = re.compile(r"</summary>", re.IGNORECASE)
+
+
+def _is_inline_turn_line(source: str, line_start_pos: int) -> bool:
+    m = _TURN_RE.match(source, line_start_pos)
+    if not m:
+        return False
+    after = m.end()
+    n = len(source)
+    while after < n and source[after] in (" ", "\t"):
+        after += 1
+    return after == n or source[after] in ("\n", "\r")
+
+
+def _find_inline_code_span(
+    source: str,
+    open_start: int,
+    limit: int,
+    no_close_before: dict[int, int],
+) -> tuple[int, int]:
+    j = open_start
+    while j < limit and source[j] == "`":
+        j += 1
+    ticks = j - open_start
+    if open_start < no_close_before.get(ticks, -1):
+        return -1, j
+    k = j
+    stop_at = limit
+    while k < limit:
+        kc = source[k]
+        if kc == "\n":
+            line_start_pos = k + 1
+            while line_start_pos < limit and source[line_start_pos] in (" ", "\t"):
+                line_start_pos += 1
+            if line_start_pos < limit:
+                next_ch = source[line_start_pos]
+                if next_ch == "\n" or (
+                    next_ch == "\r"
+                    and line_start_pos + 1 < limit
+                    and source[line_start_pos + 1] == "\n"
+                ):
+                    stop_at = k
+                    break
+                if _is_inline_turn_line(source, line_start_pos):
+                    stop_at = k
+                    break
+        elif kc == "`":
+            close_end = k
+            while close_end < limit and source[close_end] == "`":
+                close_end += 1
+            if close_end - k == ticks:
+                return close_end, j
+            k = close_end
+            continue
+        k += 1
+    no_close_before[ticks] = stop_at
+    return -1, j
+
+
+def _find_next_native_turn(source: str, from_pos: int) -> int:
+    m = _STANDALONE_TURN_RE.search(source, from_pos)
+    if not m:
+        return len(source)
+    matched = m.group(0)
+    lead = 2 if matched.startswith("\r\n") else 1 if matched.startswith("\n") else 0
+    return max(from_pos, m.start() + lead)
+
+
+def _match_tool_header(source: str, pos: int, limit: int) -> tuple[str, int] | None:
+    h = _TOOL_RE.match(source, pos)
+    if not h or h.end() > limit:
+        return None
+    h_name = h.group(1)
+    h_end = h.end()
+    ws_m = _WS_RE.match(source, h_end)
+    suffix_start = ws_m.end() if ws_m else h_end
+    rem_len = limit - suffix_start
+    if rem_len > 0 and rem_len <= 8 and "📥 args:".startswith(source[suffix_start:limit]):
+        return (h_name, limit)
+    if rem_len > 0:
+        if not _ARGS_PREFIX_RE.match(source, suffix_start):
+            return None
+    return (h_name, h_end)
+
+
+def _find_unclosed_thinking_stop(source: str, start: int, limit: int) -> int:
+    no_close_before: dict[int, int] = {}
+    p = start
+    while p < limit:
+        ch = source[p]
+        line_start = p == 0 or source[p - 1] == "\n"
+        if line_start and ch in ("`", "~", " ", "\t"):
+            fence_check = _skip_inline_spaces(source, p) if ch in (" ", "\t") else p
+            fence_ch = source[fence_check] if fence_check < limit else ""
+            if fence_ch in ("`", "~") and _EDGE_RE.match(source, p):
+                block = _fence(source, p, False)
+                p = min(block["end"], limit)
+                continue
+        if ch == "`":
+            matched_end, open_end = _find_inline_code_span(source, p, limit, no_close_before)
+            p = matched_end if matched_end >= 0 else open_end
+            continue
+        if ch == "<" and source[p : min(p + 9, limit)].lower() == "<summary>":
+            close_m = _SUMMARY_CLOSE_RE.search(source, p + 9)
+            if close_m and close_m.start() < limit:
+                return p
+        if line_start:
+            probe = _skip_inline_spaces(source, p) if ch in (" ", "\t") else p
+            if probe < limit and source[probe] == "\U0001f6e0":
+                if _match_tool_header(source, p, limit) is not None:
+                    return p
+                if _COMPACT_RE.match(source, p):
+                    return p
+        p += 1
+    return limit
+
+
 def scan_transcript(source: str) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     n = len(source)
+    no_close_before: dict[int, int] = {}
     pos = 0
     text_start = 0
 
@@ -173,15 +299,23 @@ def scan_transcript(source: str) -> list[dict[str, Any]]:
             meta_m = _META_RE.match(source, pos)
             if meta_m:
                 tag = meta_m.group(1)
+                is_summary = tag.lower() == "summary"
+                body_start = meta_m.end()
+                turn_limit = n if is_summary else _find_next_native_turn(source, body_start)
                 close_re = re.compile(rf"</{tag}>", re.IGNORECASE)
-                close_m = close_re.search(source, meta_m.end())
-                end = close_m.end() if close_m else n
+                close_m = close_re.search(source, body_start)
+                closed_in_scope = bool(close_m and close_m.start() < turn_limit)
+                if closed_in_scope:
+                    assert close_m is not None
+                    end = close_m.end()
+                else:
+                    end = n if is_summary else _find_unclosed_thinking_stop(source, body_start, turn_limit)
                 flush()
                 push(
-                    "summary" if tag.lower() == "summary" else "thinking",
+                    "summary" if is_summary else "thinking",
                     pos,
                     end,
-                    complete=bool(close_m),
+                    complete=closed_in_scope,
                 )
                 pos = end
                 text_start = pos
@@ -270,6 +404,10 @@ def scan_transcript(source: str) -> list[dict[str, Any]]:
                     text_start = pos
                     continue
 
+        if ch == "`":
+            matched_end, open_end = _find_inline_code_span(source, pos, n, no_close_before)
+            pos = matched_end if matched_end >= 0 else open_end
+            continue
         if ch == "<" and n - pos <= 10:
             tail_lower = source[pos:].lower()
             if any(tag.startswith(tail_lower) for tag in _PENDING_OPEN_TAGS):
@@ -777,9 +915,14 @@ def parse_assistant_transcript(
             and not (n["kind"] == "thinking" and not n["complete"])
         ]
         offset = 0
-        for part in trusted[:-1]:
+        for idx, part in enumerate(trusted[:-1]):
             offset += len(part)
-            if any(n["start"] < offset < n["end"] for n in opaque):
+            is_native_turn_boundary = bool(_NATIVE_TURN_BOUNDARY_RE.match(trusted[idx + 1]))
+            if any(
+                n["start"] < offset < n["end"]
+                and not (n["kind"] == "thinking" and is_native_turn_boundary)
+                for n in opaque
+            ):
                 trusted = None
                 break
     if trusted is not None:

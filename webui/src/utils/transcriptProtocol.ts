@@ -88,9 +88,137 @@ function fence(source: string, start: number, tool: boolean) {
   return { end: source.length, complete: false, repair: null }
 }
 
+const STANDALONE_TURN_RE = /(?:^|\r?\n)[ \t]*(?:\*\*)?LLM Running \(Turn \d+\) \.\.\.(?:\*\*)?[ \t]*(?=\r?\n|$)/ig
+
+function isInlineTurnLine(source: string, lineStartPos: number): boolean {
+  TURN_Y.lastIndex = lineStartPos
+  const match = TURN_Y.exec(source)
+  if (!match) return false
+  let after = lineStartPos + match[0].length
+  while (after < source.length && (source.charCodeAt(after) === 32 || source.charCodeAt(after) === 9)) after++
+  return after === source.length || source.charCodeAt(after) === 10 || source.charCodeAt(after) === 13
+}
+
+function findInlineCodeSpan(
+  source: string,
+  openStart: number,
+  limit: number,
+  noCloseBefore: Map<number, number>,
+): { matchedEnd: number; openEnd: number } {
+  let j = openStart
+  while (j < limit && source.charCodeAt(j) === 96) j++
+  const ticks = j - openStart
+  if (openStart < (noCloseBefore.get(ticks) ?? -1)) {
+    return { matchedEnd: -1, openEnd: j }
+  }
+  let k = j
+  let stopAt = limit
+  while (k < limit) {
+    const kc = source.charCodeAt(k)
+    if (kc === 10) {
+      let lineStartPos = k + 1
+      while (lineStartPos < limit && (source.charCodeAt(lineStartPos) === 32 || source.charCodeAt(lineStartPos) === 9)) {
+        lineStartPos++
+      }
+      if (lineStartPos < limit) {
+        const nextCh = source.charCodeAt(lineStartPos)
+        if (nextCh === 10 || (nextCh === 13 && lineStartPos + 1 < limit && source.charCodeAt(lineStartPos + 1) === 10)) {
+          stopAt = k
+          break
+        }
+        if (isInlineTurnLine(source, lineStartPos)) {
+          stopAt = k
+          break
+        }
+      }
+    } else if (kc === 96) {
+      let closeEnd = k
+      while (closeEnd < limit && source.charCodeAt(closeEnd) === 96) closeEnd++
+      if (closeEnd - k === ticks) {
+        return { matchedEnd: closeEnd, openEnd: j }
+      }
+      k = closeEnd
+      continue
+    }
+    k++
+  }
+  noCloseBefore.set(ticks, stopAt)
+  return { matchedEnd: -1, openEnd: j }
+}
+
+function findNextNativeTurn(source: string, fromPos: number): number {
+  STANDALONE_TURN_RE.lastIndex = fromPos
+  const match = STANDALONE_TURN_RE.exec(source)
+  if (!match) return source.length
+  const lead = match[0].startsWith('\r\n') ? 2 : match[0].startsWith('\n') ? 1 : 0
+  return Math.max(fromPos, match.index + lead)
+}
+
+function matchToolHeader(source: string, pos: number, limit: number): RegExpExecArray | null {
+  TOOL_Y.lastIndex = pos
+  const header = TOOL_Y.exec(source)
+  if (!header || pos + header[0].length > limit) return null
+  const afterHeader = pos + header[0].length
+  WS_Y.lastIndex = afterHeader
+  const suffixStart = afterHeader + WS_Y.exec(source)![0].length
+  const remLen = limit - suffixStart
+  if (remLen > 0 && remLen <= 8 && '📥 args:'.startsWith(source.slice(suffixStart, limit))) {
+    header[0] = source.slice(pos, limit)
+    return header
+  }
+  if (remLen > 0) {
+    ARGS_PREFIX_Y.lastIndex = suffixStart
+    if (!ARGS_PREFIX_Y.test(source)) return null
+  }
+  return header
+}
+
+function findUnclosedThinkingStop(source: string, start: number, limit: number): number {
+  const noCloseBefore = new Map<number, number>()
+  let p = start
+  while (p < limit) {
+    const ch = source.charCodeAt(p)
+    const lineStart = p === 0 || source.charCodeAt(p - 1) === 10
+    if (lineStart && (ch === 96 || ch === 126 || ch === 32 || ch === 9)) {
+      const fenceCheck = ch === 32 || ch === 9 ? skipInlineSpaces(source, p) : p
+      const fenceCh = fenceCheck < limit ? source.charCodeAt(fenceCheck) : 0
+      if (fenceCh === 96 || fenceCh === 126) {
+        EDGE_Y.lastIndex = p
+        if (EDGE_Y.test(source)) {
+          const block = fence(source, p, false)
+          p = Math.min(block.end, limit)
+          continue
+        }
+      }
+    }
+    if (ch === 96) {
+      const span = findInlineCodeSpan(source, p, limit, noCloseBefore)
+      p = span.matchedEnd >= 0 ? span.matchedEnd : span.openEnd
+      continue
+    }
+    if (ch === 60 && /^<summary>/i.test(source.slice(p, Math.min(p + 9, limit)))) {
+      const closeRe = /<\/summary>/ig
+      closeRe.lastIndex = p + 9
+      const close = closeRe.exec(source)
+      if (close && close.index < limit) return p
+    }
+    if (lineStart) {
+      const probe = ch === 32 || ch === 9 ? skipInlineSpaces(source, p) : p
+      if (probe < limit && source.charCodeAt(probe) === 0xD83D) {
+        if (matchToolHeader(source, p, limit)) return p
+        COMPACT_Y.lastIndex = p
+        if (COMPACT_Y.test(source)) return p
+      }
+    }
+    p++
+  }
+  return limit
+}
+
 export function scanTranscript(source: string): TranscriptNode[] {
   const nodes: TranscriptNode[] = []
   const len = source.length
+  const noCloseBefore = new Map<number, number>()
   let pos = 0, textStart = 0
   const push = (kind: TranscriptNode['kind'], start: number, end: number, extra: Partial<TranscriptNode> = {}) => {
     nodes.push({ kind, start, end, raw: source.slice(start, end), complete: true, ...extra })
@@ -111,11 +239,18 @@ export function scanTranscript(source: string): TranscriptNode[] {
       META_Y.lastIndex = pos
       const meta = META_Y.exec(source)
       if (meta) {
-        const closeRe = new RegExp(`</${meta[1]}>`, 'ig')
-        closeRe.lastIndex = pos + meta[0].length
+        const tag = meta[1]
+        const isSummary = tag.toLowerCase() === 'summary'
+        const bodyStart = pos + meta[0].length
+        const turnLimit = isSummary ? len : findNextNativeTurn(source, bodyStart)
+        const closeRe = new RegExp(`</${tag}>`, 'ig')
+        closeRe.lastIndex = bodyStart
         const close = closeRe.exec(source)
-        const end = close ? close.index + close[0].length : len
-        flush(); push(meta[1].toLowerCase() === 'summary' ? 'summary' : 'thinking', pos, end, { complete: !!close })
+        const closedInScope = Boolean(close && close.index < turnLimit)
+        const end = closedInScope
+          ? close!.index + close![0].length
+          : isSummary ? len : findUnclosedThinkingStop(source, bodyStart, turnLimit)
+        flush(); push(isSummary ? 'summary' : 'thinking', pos, end, { complete: closedInScope })
         pos = end; textStart = pos; continue
       }
     }
@@ -188,6 +323,11 @@ export function scanTranscript(source: string): TranscriptNode[] {
           pos = block.end; textStart = pos; continue
         }
       }
+    }
+    if (ch === 96) {
+      const span = findInlineCodeSpan(source, pos, len, noCloseBefore)
+      pos = span.matchedEnd >= 0 ? span.matchedEnd : span.openEnd
+      continue
     }
     // Delay only protocol prefixes at the very end, not arbitrary text.
     if (ch === 60 && len - pos <= 10) {

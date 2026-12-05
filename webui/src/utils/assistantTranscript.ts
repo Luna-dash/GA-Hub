@@ -453,9 +453,12 @@ export function parseAssistantTranscript(text: string, streaming = false, turnSe
     const opaque = scanTranscript(text).filter(node => !['text', 'turn'].includes(node.kind)
       && !(node.kind === 'thinking' && !node.complete))
     let offset = 0
-    if (trusted.slice(0, -1).some(part => {
+    if (trusted.slice(0, -1).some((part, index) => {
       offset += part.length
-      return opaque.some(node => node.start < offset && offset < node.end)
+      const nextPart = trusted![index + 1]
+      const isNativeTurnBoundary = /^\s*(?:\*\*)?(?:LLM Running \()?Turn \d+\)? \.\.\.(?:\*\*)?/i.test(nextPart)
+      return opaque.some(node => node.start < offset && offset < node.end
+        && !(node.kind === 'thinking' && isNativeTurnBoundary))
     })) trusted = undefined
   }
   if (trusted) return selectTranscriptTurns('', trusted.map((part, index) => {

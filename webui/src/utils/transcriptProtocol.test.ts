@@ -59,4 +59,21 @@ describe('shared transcript protocol', () => {
     const raw = '```text\nresult````\n'
     expect(transcriptRecordMarkdown(raw)).toBe(raw)
   })
+  it('ignores protocol tags inside inline backtick code spans', () => {
+    const raw = '**06:10:52**，模型返回了一段未闭合的 `<thinking>` 文本，尾部是畸形的 `<code_run">`，还有 `` `<summary>例</summary>` ``。\n\n## 结论\n正文完整保留。'
+    const parsed = parseAssistantTranscript(raw)
+    expect(scanTranscript(raw).every(n => n.kind === 'text')).toBe(true)
+    expect(parsed.finalBody).toBe(raw)
+  })
+  it('recovers summary, tool calls, and subsequent turns after an unclosed thinking block', () => {
+    const t1 = '**LLM Running (Turn 1) ...**\n<thinking>forgot closing tag before summary\n<summary>阶段一</summary>\n' + tool('ok')
+    const t2 = '**LLM Running (Turn 2) ...**\n<thinking>forgot closing tag before tool\n' + tool('ok2')
+    const t3 = '**LLM Running (Turn 3) ...**\n<summary>最终总结</summary>\n全部完成。'
+    const raw = t1 + t2 + t3
+    const parsed = parseAssistantTranscript(raw)
+    expect(parsed.turns.map(t => t.turn)).toEqual([1, 2, 3])
+    expect(parsed.turns[0].summary).toBe('阶段一')
+    expect(parsed.stopped).toBe(false)
+    expect(parsed.finalBody).toBe('全部完成。')
+  })
 })
