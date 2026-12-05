@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -22,7 +23,7 @@ from uuid import uuid4
 
 from .. import _paths
 from ..event_topics import ANTI_RUNTIME
-from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime
+from . import agy_models, agy_pricing, agy_profile, agy_protocol, agy_runtime, thought_translate
 from .agy_profile import AgyProfileError as AntiError
 from .agy_protocol import PERMISSION_MODES, default_permission_mode, should_skip_permissions
 from .agy_runtime import AgyRuntimeManager, runtime as default_runtime
@@ -41,6 +42,134 @@ EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 # (median base system+tools prompt overhead ~12.5k, median compact summary output ~5.5k).
 _POST_COMPACT_BASE_OVERHEAD_TOKENS = 12_500
 _POST_COMPACT_FALLBACK_SUMMARY_TOKENS = 5_500
+_UNSET = object()
+
+
+class _RunThoughtTranslator:
+    """Non-blocking per-run background worker translating sealed thought paragraphs and completed thought blocks."""
+
+    def __init__(self, translator: thought_translate.ThoughtTranslator, emit_fn: Any) -> None:
+        self._translator = translator
+        self._emit_fn = emit_fn
+        self._state_lock = threading.Lock()
+        self._steps: dict[int, dict[str, Any]] = {}
+        self._queue: queue.Queue[tuple[str, int, int, str] | None] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is None:
+            t = threading.Thread(target=self._run_worker, name="anti-thought-translate", daemon=True)
+            self._thread = t
+            t.start()
+
+    def feed(self, step: dict[str, Any]) -> None:
+        if self._stop_event.is_set():
+            return
+        idx = step.get("index")
+        if not isinstance(idx, int):
+            return
+        text_delta = step.get("text_delta")
+        raw_desc = step.get("description")
+        step_state = step.get("state")
+        is_closed = isinstance(step_state, str) and step_state in ("DONE", "FAILED", "ERROR", "CANCELLED")
+        with self._state_lock:
+            entry = self._steps.setdefault(
+                idx,
+                {
+                    "raw": "",
+                    "enqueued_paras": 0,
+                    "ticker_results": {},
+                    "summary_queued": False,
+                    "closed": False,
+                },
+            )
+            if isinstance(text_delta, str) and text_delta:
+                entry["raw"] += text_delta
+            elif isinstance(raw_desc, str) and raw_desc and not entry["raw"]:
+                entry["raw"] = raw_desc
+            if is_closed:
+                entry["closed"] = True
+
+            normalized = entry["raw"].replace("\r\n", "\n").replace("\r", "\n")
+            blocks = thought_translate._PARAGRAPH_SPLIT_RE.split(normalized)
+            sealed = blocks if entry["closed"] else blocks[:-1]
+            while entry["enqueued_paras"] < len(sealed):
+                p_idx = entry["enqueued_paras"]
+                entry["enqueued_paras"] = p_idx + 1
+                block_text = sealed[p_idx].strip()
+                if block_text and thought_translate.needs_translation(block_text):
+                    self._ensure_worker_locked()
+                    self._queue.put(("ticker", idx, p_idx, block_text))
+
+            if entry["closed"] and not entry["summary_queued"]:
+                entry["summary_queued"] = True
+                full_text = normalized.strip()
+                if full_text and thought_translate.needs_translation(full_text):
+                    self._ensure_worker_locked()
+                    self._queue.put(("summary", idx, 0, full_text))
+
+    def _run_worker(self) -> None:
+        async def _drain() -> None:
+            while not self._stop_event.is_set():
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    try:
+                        item = await asyncio.to_thread(self._queue.get, True, 0.2)
+                    except queue.Empty:
+                        continue
+                if item is None:
+                    break
+                mode, step_idx, para_idx, text = item
+                if self._stop_event.is_set():
+                    break
+                try:
+                    translated, _cached = await self._translator.translate_text(text, mode)  # type: ignore[arg-type]
+                except Exception:
+                    log.debug("Background thought translation failed (%s step %s)", mode, step_idx, exc_info=True)
+                    continue
+                if not translated or self._stop_event.is_set():
+                    continue
+                if mode == "ticker":
+                    with self._state_lock:
+                        entry = self._steps.get(step_idx)
+                        if entry is None:
+                            continue
+                        entry["ticker_results"][para_idx] = translated
+                        ticker_list = [
+                            entry["ticker_results"][k]
+                            for k in sorted(entry["ticker_results"])
+                            if entry["ticker_results"][k]
+                        ]
+                    if ticker_list:
+                        self._emit_fn({
+                            "index": step_idx,
+                            "kind": "thought",
+                            "thought_ticker": ticker_list,
+                        })
+                else:
+                    self._emit_fn({
+                        "index": step_idx,
+                        "kind": "thought",
+                        "thought_summary": translated,
+                    })
+
+        try:
+            asyncio.run(_drain())
+        except Exception:
+            log.debug("Thought translation background loop stopped", exc_info=True)
+
+    def finish(self, *, wait_seconds: float = 0.15) -> None:
+        with self._state_lock:
+            thread = self._thread
+        if thread is None:
+            self._stop_event.set()
+            return
+        self._queue.put(None)
+        if wait_seconds > 0:
+            thread.join(timeout=wait_seconds)
+        self._stop_event.set()
 
 
 def _resolve_post_compact_context(
@@ -271,9 +400,20 @@ class AntiSessions:
         with self._local_lock:
             return key in self._cancel_requested
 
-    def __init__(self, db: Path | None = None, runtime: AgyRuntimeManager | None = None):
+    def __init__(
+        self,
+        db: Path | None = None,
+        runtime: AgyRuntimeManager | None = None,
+        thought_translator: Any = _UNSET,
+    ):
         self.db = db or (_paths.ADMIN_DATA / "anti_sessions.sqlite3")
         self.runtime = runtime or default_runtime
+        if thought_translator is not _UNSET:
+            self._thought_translator = thought_translator
+        elif db is None and runtime is None:
+            self._thought_translator = thought_translate.get_thought_translator()
+        else:
+            self._thought_translator = None
         self._db_key = self.db.resolve()
         self.ledger = AgyLedger(self.db)
         set_wakeup = getattr(self.runtime, "set_async_wakeup_handler", None)
@@ -1562,6 +1702,7 @@ class AntiSessions:
 
         latest_checklist: tuple[list[dict[str, str]], str | None] | None = None
         latest_context: tuple[int, int] | None = None
+        max_assigned_seq = 0
         touched_artifact_details: set[str] = set()
         initial_conv_id = str(conversation or "").strip() or None
         pre_artifact_conv: str | None = initial_conv_id
@@ -1571,15 +1712,49 @@ class AntiSessions:
         with self._local_lock:
             self._active_run_artifacts_ctx[key] = (pre_artifact_conv, pre_artifacts_snap, set())
 
+        def _emit_translated_step(step_patch: dict[str, Any]) -> None:
+            nonlocal max_assigned_seq
+            with event_lock:
+                if events_closed:
+                    return
+                max_assigned_seq += 1
+                syn_evt = {
+                    "seq": max_assigned_seq,
+                    "type": "step.update",
+                    "step": step_patch,
+                }
+                with self._local_lock:
+                    live_buf = self._live_events.get(key)
+                    live_seqs = self._live_event_seqs.get(key)
+                    if live_buf is not None and live_seqs is not None:
+                        live_buf.append(syn_evt)
+                        live_seqs.append(max_assigned_seq)
+                pending_rows.append((rid, max_assigned_seq, json.dumps(syn_evt, ensure_ascii=False)))
+                _flush_pending_locked()
+                _EVENT_BUS.notify(key)
+
+        thought_helper = (
+            _RunThoughtTranslator(self._thought_translator, _emit_translated_step)
+            if self._thought_translator is not None
+            else None
+        )
+
         def on_event(evt: dict[str, Any]) -> None:
-            nonlocal latest_checklist, latest_context
+            nonlocal latest_checklist, latest_context, max_assigned_seq
+            thought_step_to_feed: dict[str, Any] | None = None
             with event_lock:
                 if events_closed:
                     return
                 etype = evt.get("type")
                 if etype in ("message.delta", "step.update", "steps.update", "context.update") and isinstance(evt.get("seq"), int) and evt["seq"] > 0:
+                    raw_seq = int(evt["seq"])
+                    if raw_seq <= max_assigned_seq:
+                        evt = {**evt, "seq": max_assigned_seq + 1}
+                    max_assigned_seq = int(evt["seq"])
                     if etype == "step.update":
                         step_obj = evt.get("step")
+                        if isinstance(step_obj, dict) and step_obj.get("kind") == "thought" and thought_helper is not None:
+                            thought_step_to_feed = dict(step_obj)
                         raw_detail = step_obj.get("detail") if isinstance(step_obj, dict) else None
                         if isinstance(raw_detail, str) and raw_detail.strip().lower().endswith(".md"):
                             touched_artifact_details.add(raw_detail.strip())
@@ -1665,6 +1840,8 @@ class AntiSessions:
                         "run_id": rid,
                         "prompt_type": prompt_type,
                     })
+            if thought_step_to_feed is not None and thought_helper is not None:
+                thought_helper.feed(thought_step_to_feed)
 
         result: dict[str, Any] = {}
         worker: Any | None = None
@@ -1922,6 +2099,8 @@ class AntiSessions:
             log.exception("Unexpected Agy ACP run failure")
             result = {"status": "cli_error", "error": f"Agy 运行异常: {exc}", "usage": {}}
         finally:
+            if thought_helper is not None:
+                thought_helper.finish(wait_seconds=0.15)
             with event_lock:
                 _flush_pending_locked()
                 events_closed = True

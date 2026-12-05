@@ -2775,3 +2775,59 @@ def test_resolve_post_compact_context_and_compact_session_updates_context_used(t
         sess_after_ok = next(s for s in client.get("/api/anti/sessions").json() if s["id"] == sid)
         assert sess_after_ok["context_used"] == 4_500 + engine._POST_COMPACT_BASE_OVERHEAD_TOKENS
         assert sess_after_ok["context_size"] == 1_000_000
+
+
+def test_anti_run_emits_translated_thought_ticker_and_summary(tmp_path, monkeypatch):
+    import json
+    import httpx
+    from server.services import thought_translate
+
+    workspace = tmp_path / "project"
+    workspace.mkdir(parents=True)
+    db = tmp_path / "anti_thought_sync.db"
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body["messages"][0]["content"]
+        if "1句简短凝练" in prompt:
+            text = "正在检查构建脚本。" if "First step" in prompt else "准备验证单测通过。"
+        else:
+            text = "检查构建脚本后验证了单测通过。"
+        sse = (
+            f'data: {json.dumps({"choices": [{"delta": {"content": text}}]}, ensure_ascii=False)}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    translator = thought_translate.ThoughtTranslator(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    def run_with_thoughts(self, *, on_event, **kwargs):
+        on_event({"seq": 1, "type": "step.update", "step": {"index": 0, "kind": "thought", "state": "ACTIVE", "text_delta": "First step checks build scripts carefully.\n\n"}})
+        time.sleep(0.05)
+        on_event({"seq": 2, "type": "step.update", "step": {"index": 0, "kind": "thought", "state": "ACTIVE", "text_delta": "Second step verifies pytest suite."}})
+        on_event({"seq": 3, "type": "step.update", "step": {"index": 0, "kind": "thought", "state": "DONE"}})
+        time.sleep(0.05)
+        on_event({"seq": 4, "type": "message.delta", "text": "完成"})
+        return {"status": "success", "conversation_id": "conv-t", "answer": "完成", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", run_with_thoughts)
+    svc = engine.AntiSessions(db, FakeRuntime(), thought_translator=translator)
+    sess = svc.create("project", "Thought Sync")
+    run = svc.submit(sess["id"], "op-t", "Check build and tests")
+    for _ in range(100):
+        cur = svc.run(sess["id"], run["id"])
+        if cur["status"] in engine.TERMINAL:
+            break
+        time.sleep(0.02)
+    assert cur["status"] == "success"
+
+    evts = svc.events(sess["id"], run["id"])
+    seqs = [e["seq"] for e in evts]
+    assert seqs == sorted(seqs) and len(seqs) == len(set(seqs))
+    tickers = [e["step"]["thought_ticker"] for e in evts if isinstance(e.get("step"), dict) and e["step"].get("thought_ticker")]
+    summaries = [e["step"]["thought_summary"] for e in evts if isinstance(e.get("step"), dict) and e["step"].get("thought_summary")]
+    assert tickers and tickers[-1] == ["正在检查构建脚本。", "准备验证单测通过。"]
+    assert summaries == ["检查构建脚本后验证了单测通过。"]

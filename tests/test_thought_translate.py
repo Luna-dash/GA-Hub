@@ -172,5 +172,22 @@ def test_thought_translator_ticker_mode():
             "translation": "正在检查 AntiChat.tsx 状态流。",
             "cached": False,
         }
+
+        # Synchronous JSON endpoint shares the same LRU cache and deduplication path.
+        json_resp = client.post(
+            "/api/anti/thoughts/translate",
+            json={"text": "Let me inspect AntiChat.tsx live stream events carefully.", "mode": "ticker"},
+        )
+        assert json_resp.status_code == 200
+        assert json_resp.json() == {
+            "mode": "ticker",
+            "translation": "正在检查 AntiChat.tsx 状态流。",
+            "cached": True,
+        }
+        bad_mode = client.post(
+            "/api/anti/thoughts/translate",
+            json={"text": "Some English prose to translate cleanly.", "mode": "bilingual"},
+        )
+        assert bad_mode.status_code == 422
     finally:
         thought_translate._TRANSLATOR = orig

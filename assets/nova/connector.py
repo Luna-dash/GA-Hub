@@ -174,6 +174,7 @@ def release_instance_lock(handle):
 _STEP_KEYS = (
     'index', 'kind', 'state', 'tool', 'duration_seconds', 'text_delta', 'detail',
     'command', 'output', 'exit_code', 'diff', 'diff_omitted', 'wait_kind', 'wait_until',
+    'thought_ticker', 'thought_summary',
 )
 _RUN_KEYS = (
     'id', 'status', 'operation', 'prompt', 'answer', 'error', 'error_detail',
@@ -182,7 +183,7 @@ _RUN_KEYS = (
 )
 _USAGE_KEYS = (
     'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
-    'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'estimated_cost_usd',
+    'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'tokens_per_sec', 'estimated_cost_usd',
 )
 _SESSION_KEYS = (
     'id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id',
@@ -297,6 +298,18 @@ def _public_agy_event(row, *, compact_override=None):
         out['size'] = _normalize_agy_context_size(out['size'], compact_override)
     step = _public_dict(row.get('step'), _STEP_KEYS)
     if step:
+        if 'thought_ticker' in step:
+            raw_ticker = step.get('thought_ticker')
+            if isinstance(raw_ticker, list):
+                cleaned_ticker = [t.strip() for t in raw_ticker if isinstance(t, str) and t.strip()]
+                if cleaned_ticker:
+                    step['thought_ticker'] = cleaned_ticker
+                else:
+                    step.pop('thought_ticker', None)
+            else:
+                step.pop('thought_ticker', None)
+        if 'thought_summary' in step and (not isinstance(step['thought_summary'], str) or not step['thought_summary'].strip()):
+            step.pop('thought_summary', None)
         out['step'] = step
     approval = _public_dict(row.get('approval'), _APPROVAL_KEYS)
     if approval:
@@ -724,6 +737,19 @@ class LocalGateway(gateway.Gateway):
                 raise web.HTTPForbidden()
             rows = await self.anti_json('GET', '/quota')
             return web.json_response([_public_dict(row, _QUOTA_KEYS) for row in rows if isinstance(row, dict)])
+
+        if method == 'POST' and path == '/thoughts/translate':
+            if request.query_string:
+                raise web.HTTPForbidden()
+            body = await self.agy_body(request, {'text'}, {'mode'})
+            text = body.get('text')
+            mode = body.get('mode', 'summary')
+            if not isinstance(text, str) or not text.strip() or len(text) > 48000:
+                raise web.HTTPBadRequest(text='思考内容无效或过长')
+            if mode not in ('summary', 'ticker'):
+                raise web.HTTPBadRequest(text='不支持的思考翻译模式')
+            result = await self.anti_json('POST', '/thoughts/translate', {'text': text, 'mode': mode})
+            return web.json_response(_public_dict(result, ('mode', 'translation', 'cached')))
 
         if method == 'GET' and path == '/projects':
             if request.query_string:

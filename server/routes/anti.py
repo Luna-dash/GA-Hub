@@ -555,6 +555,8 @@ class AntiStep(BaseModel):
     image_path: str | None = None
     wait_kind: str | None = None
     wait_until: float | None = None
+    thought_ticker: list[str] | None = None
+    thought_summary: str | None = None
 
 
 class AntiMessageDelta(BaseModel):
@@ -1457,6 +1459,30 @@ class AntiThoughtTranslateReq(BaseModel):
     model_config = {"extra": "forbid"}
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48000)]
     mode: thought_translate.ThoughtTranslateMode = "summary"
+
+
+class AntiThoughtTranslateJsonReq(BaseModel):
+    model_config = {"extra": "forbid"}
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48000)]
+    mode: Literal["summary", "ticker"] = "summary"
+
+
+class AntiThoughtTranslateResp(BaseModel):
+    mode: Literal["summary", "ticker"]
+    translation: str
+    cached: bool = False
+
+
+@router.post("/thoughts/translate", response_model=AntiThoughtTranslateResp)
+async def translate_thought(body: AntiThoughtTranslateJsonReq):
+    translator = thought_translate.get_thought_translator()
+    try:
+        translation, cached = await translator.translate_text(body.text, body.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, str(exc) or "思考翻译请求失败") from exc
+    return AntiThoughtTranslateResp(mode=body.mode, translation=translation, cached=cached)
 
 
 @router.post("/thoughts/translate/stream")

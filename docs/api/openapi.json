@@ -8774,6 +8774,47 @@
         }
       }
     },
+    "/api/anti/thoughts/translate": {
+      "post": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Translate Thought",
+        "operationId": "translate_thought_api_anti_thoughts_translate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AntiThoughtTranslateJsonReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiThoughtTranslateResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/thoughts/translate/stream": {
       "post": {
         "tags": [
@@ -13457,6 +13498,31 @@
               }
             ],
             "title": "Wait Until"
+          },
+          "thought_ticker": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Ticker"
+          },
+          "thought_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thought Summary"
           }
         },
         "type": "object",
@@ -13622,6 +13688,31 @@
         ],
         "title": "AntiTaskStep"
       },
+      "AntiThoughtTranslateJsonReq": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 48000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "ticker"
+            ],
+            "title": "Mode",
+            "default": "summary"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "AntiThoughtTranslateJsonReq"
+      },
       "AntiThoughtTranslateReq": {
         "properties": {
           "text": {
@@ -13647,6 +13738,33 @@
           "text"
         ],
         "title": "AntiThoughtTranslateReq"
+      },
+      "AntiThoughtTranslateResp": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "ticker"
+            ],
+            "title": "Mode"
+          },
+          "translation": {
+            "type": "string",
+            "title": "Translation"
+          },
+          "cached": {
+            "type": "boolean",
+            "title": "Cached",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode",
+          "translation"
+        ],
+        "title": "AntiThoughtTranslateResp"
       },
       "AntiUsageModelBreakdown": {
         "properties": {

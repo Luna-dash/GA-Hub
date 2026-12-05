@@ -143,7 +143,14 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
             if resource == 'sessions/a1/runs/run-1/events':
                 return web.json_response([{'seq': 1, 'type': 'step.update',
                                            'step': {'index': 0, 'kind': 'tool_call', 'tool': 'read_file', 'state': 'DONE'}},
-                                          {'seq': 2, 'type': 'message.delta', 'text': 'hi'}])
+                                          {'seq': 2, 'type': 'step.update',
+                                           'step': {'index': 1, 'kind': 'thought', 'state': 'DONE',
+                                                    'thought_ticker': ['检查路由权限配置。'],
+                                                    'thought_summary': '完成权限路由检查。'}},
+                                          {'seq': 3, 'type': 'message.delta', 'text': 'hi'}])
+            if resource == 'thoughts/translate' and r.method == 'POST':
+                body = await r.json()
+                return web.json_response({'mode': body.get('mode', 'summary'), 'translation': '精简中文思考。', 'cached': True})
             if resource == 'sessions/a1/runs/run-1/events/stream':
                 resp = web.StreamResponse(status=200, headers={'Content-Type': 'text/event-stream'})
                 await resp.prepare(r)
@@ -301,6 +308,13 @@ class ConnectorE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status, 200, await r.text())
                     evts = await r.json()
                     self.assertEqual(evts[0]['step']['tool'], 'read_file')
+                    self.assertEqual(evts[1]['step']['thought_ticker'], ['检查路由权限配置。'])
+                    self.assertEqual(evts[1]['step']['thought_summary'], '完成权限路由检查。')
+                    tr = await client.post(agy + '/thoughts/translate', json={'text': 'Checking auth routes carefully.', 'mode': 'summary'}, headers=auth)
+                    self.assertEqual(tr.status, 200, await tr.text())
+                    self.assertEqual((await tr.json())['translation'], '精简中文思考。')
+                    bad_tr = await client.post(agy + '/thoughts/translate', json={'text': 'Checking auth routes carefully.', 'mode': 'bilingual'}, headers=auth)
+                    self.assertEqual(bad_tr.status, 400)
                     r = await client.get(agy + '/sessions/a1/runs', headers=auth)
                     self.assertNotIn('approval', (await r.json())[0])
                     decision = {'approval_id': approval['id'], 'decision': 'allow_always', 'option_id': 'opt-1'}

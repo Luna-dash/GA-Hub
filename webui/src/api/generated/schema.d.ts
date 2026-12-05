@@ -3418,6 +3418,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/thoughts/translate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Translate Thought */
+        post: operations["translate_thought_api_anti_thoughts_translate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/thoughts/translate/stream": {
         parameters: {
             query?: never;
@@ -4958,6 +4975,10 @@ export interface components {
             wait_kind?: string | null;
             /** Wait Until */
             wait_until?: number | null;
+            /** Thought Ticker */
+            thought_ticker?: string[] | null;
+            /** Thought Summary */
+            thought_summary?: string | null;
         };
         /** AntiStepUpdate */
         AntiStepUpdate: {
@@ -5027,6 +5048,17 @@ export interface components {
              */
             status: "pending" | "in_progress" | "done" | "skipped" | "failed";
         };
+        /** AntiThoughtTranslateJsonReq */
+        AntiThoughtTranslateJsonReq: {
+            /** Text */
+            text: string;
+            /**
+             * Mode
+             * @default summary
+             * @enum {string}
+             */
+            mode: "summary" | "ticker";
+        };
         /** AntiThoughtTranslateReq */
         AntiThoughtTranslateReq: {
             /** Text */
@@ -5037,6 +5069,21 @@ export interface components {
              * @enum {string}
              */
             mode: "summary" | "bilingual" | "ticker";
+        };
+        /** AntiThoughtTranslateResp */
+        AntiThoughtTranslateResp: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "summary" | "ticker";
+            /** Translation */
+            translation: string;
+            /**
+             * Cached
+             * @default false
+             */
+            cached: boolean;
         };
         /** AntiUsageModelBreakdown */
         AntiUsageModelBreakdown: {
@@ -14971,6 +15018,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiQueuePromoteResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    translate_thought_api_anti_thoughts_translate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntiThoughtTranslateJsonReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiThoughtTranslateResp"];
                 };
             };
             /** @description Validation Error */

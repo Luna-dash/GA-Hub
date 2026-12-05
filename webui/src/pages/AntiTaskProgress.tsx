@@ -163,6 +163,8 @@ function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
     diff_omitted: update.diff_omitted ?? previous?.diff_omitted,
     detail: update.detail ?? previous?.detail,
     image_path: update.image_path ?? previous?.image_path,
+    thought_ticker: update.thought_ticker ?? previous?.thought_ticker,
+    thought_summary: update.thought_summary ?? previous?.thought_summary,
   })
 }
 

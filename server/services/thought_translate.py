@@ -130,6 +130,11 @@ class ThoughtTranslator:
         repr=False,
     )
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _inflight: dict[tuple[ThoughtTranslateMode, str], threading.Event] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
 
     def _get_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
         with self._lock:
@@ -190,6 +195,59 @@ class ThoughtTranslator:
                 content = delta.get("content")
                 if isinstance(content, str) and content:
                     yield content
+
+    async def translate_text(
+        self,
+        text: str,
+        mode: Literal["summary", "ticker"],
+    ) -> tuple[str, bool]:
+        """Translate a thought block in summary or ticker mode, reusing cache across loops."""
+        import asyncio
+
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("思考内容为空")
+        if mode not in ("summary", "ticker"):
+            raise ValueError(f"Unsupported mode for text translation: {mode}")
+
+        key = _cache_key(mode, cleaned)
+        while True:
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached is not None and isinstance(cached, str):
+                    self._cache.move_to_end(key)
+                    return cached, True
+                wait_ev = self._inflight.get(key)
+                if wait_ev is None:
+                    wait_ev = threading.Event()
+                    self._inflight[key] = wait_ev
+                    leader = True
+                else:
+                    leader = False
+            if leader:
+                break
+            await asyncio.to_thread(wait_ev.wait, 65.0)
+
+        try:
+            prompt_fn = _build_ticker_prompt if mode == "ticker" else _build_summary_prompt
+            chunks = _chunk_text_by_paragraphs(cleaned)
+            parts: list[str] = []
+            async with self._make_client() as client:
+                for idx, chunk_text in enumerate(chunks):
+                    if idx > 0:
+                        parts.append("\n\n")
+                    async for piece in self._stream_completion(client, prompt_fn(chunk_text)):
+                        parts.append(piece)
+            full_translation = "".join(parts).strip()
+            if not full_translation:
+                raise RuntimeError("翻译服务未返回有效内容")
+            self._set_cached(key, full_translation)
+            return full_translation, False
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is wait_ev:
+                    self._inflight.pop(key, None)
+            wait_ev.set()
 
     async def stream_sse(self, text: str, mode: ThoughtTranslateMode) -> AsyncIterator[str]:
         """Yield SSE events translating a thought block in summary or bilingual mode."""
