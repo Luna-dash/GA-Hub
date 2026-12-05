@@ -6747,3 +6747,156 @@ def test_run_turn_backfills_silent_post_subagent_wakeup_reply_from_disk(tmp_path
     assert res["fallback_notice"] is None
     assert any(e.get("type") == "message.delta" and e.get("text") == full_conclusion for e in events)
 
+
+def test_run_turn_releases_background_wait_after_schedule_cancel_and_manage_task_list(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.20")
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.05)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 5.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_COMMAND_HOLD_TIMEOUT", 10.0)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 0.08)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "12121212-3434-5656-7878-909090909090"
+    child_cid = "abababab-cdcd-efef-1212-343434343434"
+    transcript = app_dir / "brain" / acp_sid / ".system_generated" / "logs" / "transcript.jsonl"
+    msg_dir = app_dir / "brain" / acp_sid / ".system_generated" / "messages"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    msg_dir.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-release-bg", tmp_path)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.20"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=7901, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-release-bg", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-release-bg", prompt_text="generate preview", model="gemini-4-neon",
+            effort="xhigh", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=events.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        # 1. Agent arms schedule(DurationSeconds=60, TimerCondition=child_cid), whose disk GENERIC
+        #    line omits "Task Description: Timer: 60s" (matching live antigravity-cli output).
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sched-76",
+                "kind": "other",
+                "title": "schedule",
+                "status": "completed",
+                "rawInput": {"DurationSeconds": 60, "TimerCondition": child_cid, "Prompt": "check"},
+                "rawOutput": {
+                    "output": f"Tool is running as a background task with task id: {acp_sid}/task-76\nTask logs are available at: file:///tmp/task-76.log",
+                },
+            }
+        })
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {acp_sid}/task-76\nTask logs are available at: file:///tmp/task-76.log",
+            }) + "\n")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "等待生成结果"}}
+        })
+        with worker._rpc_lock:
+            e = worker._pending_rpcs.pop(prompt_req[0], None)
+        assert e is not None
+        e[1]["result"] = {"stopReason": "end_turn"}
+        e[0].set()
+        if len(e) > 2 and e[2] is not None:
+            e[2].set()
+
+        # Post-settle hold is active while timer waits.
+        time.sleep(0.08)
+        assert t.is_alive()
+
+        # 2. Subagent finishes, cancels task-76 with a low-priority inbox message, agent runs
+        #    manage_task(list) -> "No background tasks are currently running." and emits final answer.
+        (msg_dir / "cancel-76.json").write_text(
+            json.dumps({
+                "id": "cancel-76",
+                "sender": f"{acp_sid}/task-76",
+                "priority": "MESSAGE_PRIORITY_LOW",
+                "content": f'Task id "{acp_sid}/task-76" was canceled',
+            }),
+            encoding="utf-8",
+        )
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-list-0",
+                "kind": "other",
+                "title": "manage_task",
+                "status": "completed",
+                "rawInput": {"Action": "list"},
+                "rawOutput": {"output": "No background tasks are currently running."},
+            }
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "模拟图已生成完成。"}}
+        })
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "模拟图已生成完成。",
+            }) + "\n")
+
+        t0 = time.monotonic()
+        t.join(timeout=1.5)
+        assert not t.is_alive(), f"background wait did not release (elapsed={time.monotonic() - t0:.2f}s)"
+    finally:
+        mgr.unregister_turn(db, "r-release-bg")
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "模拟图已生成完成。"
+    # Verify no trailing ACTIVE agy_wait remains at turn completion.
+    wait_states = [
+        ev["step"]["state"]
+        for ev in events
+        if ev.get("type") == "step.update" and (ev.get("step") or {}).get("tool") == "agy_wait"
+    ]
+    assert not wait_states or wait_states[-1] == "DONE"
+    mgr.shutdown()
+
+

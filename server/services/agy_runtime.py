@@ -2206,10 +2206,20 @@ class AgySessionWorker:
             disk_tracker.prepare()
             disk_state = DiskActivitySnapshot(progressed=False, has_running_tasks=False)
             last_timer_clear_seq = 0
+            last_wire_event_seq = 0
             outcome_resumed = False
             blank_reply_recovered = False
             is_compact_prompt = prompt_text.strip().lower().startswith("/compact")
             hidden_outcome: dict[str, Any] | None = None
+
+            def _sync_wire_to_disk() -> bool:
+                nonlocal last_wire_event_seq
+                with turn.event_lock:
+                    next_seq, wire_events = turn.normalizer.drain_wire_task_events(last_wire_event_seq)
+                if not wire_events:
+                    return False
+                last_wire_event_seq = next_seq
+                return disk_tracker.reconcile_wire_events(wire_events)
 
             def _sync_disk_timer_clear(d_state: DiskActivitySnapshot) -> None:
                 nonlocal last_timer_clear_seq
@@ -2270,6 +2280,7 @@ class AgySessionWorker:
                 now_mono: float | None = None,
             ) -> tuple[bool, bool, DiskActivitySnapshot, SubagentDiskSummary | None]:
                 nonlocal last_disk_poll, usage_dirty
+                _sync_wire_to_disk()
                 d_state = disk_tracker.poll()
                 _sync_disk_timer_clear(d_state)
                 if propagate_loop1_progress:
@@ -2397,7 +2408,11 @@ class AgySessionWorker:
                         with turn.event_lock:
                             turn.normalizer.clear_llm_wait()
                     wall_mono_gap = cur_gap
-                    if now_mono - last_disk_poll >= DISK_PROGRESS_POLL_INTERVAL:
+                    if (
+                        now_mono - last_disk_poll >= DISK_PROGRESS_POLL_INTERVAL
+                        or turn.normalizer.wire_task_event_seq > last_wire_event_seq
+                    ):
+                        _sync_wire_to_disk()
                         disk_state = disk_tracker.poll()
                         _sync_disk_timer_clear(disk_state)
                         last_disk_poll = now_mono
@@ -2532,6 +2547,7 @@ class AgySessionWorker:
                 handoff_to_background = False
                 if turn.has_post_settle_work() or has_disk_bg or disk_pending_reply:
                     turn.normalizer.prompt_settled = True
+                    disk_tracker.mark_prompt_settled()
                     with turn.event_lock:
                         turn.normalizer.clear_llm_wait()
                     if disk_pending_reply:
@@ -2555,6 +2571,7 @@ class AgySessionWorker:
                         _, _, _, seq_now = turn.current_prompt_state()
                         if seq_now > settled_seq:
                             turn.normalizer.prompt_settled = False
+                            disk_tracker.mark_prompt_unsettled()
                             steered_during_hold = True
                             break
                         now_wall = time.time()
@@ -2569,7 +2586,10 @@ class AgySessionWorker:
                         disk_progressed = False
                         silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
                         disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
-                        if now_mono - last_disk_check >= disk_check_interval:
+                        if (
+                            now_mono - last_disk_check >= disk_check_interval
+                            or turn.normalizer.wire_task_event_seq > last_wire_event_seq
+                        ):
                             disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                             if disk_pending_reply:
                                 turn.normalizer.reply_open = True
@@ -2579,13 +2599,18 @@ class AgySessionWorker:
                             settled_acp_activity = turn.last_acp_activity
                             has_non_sched_bg = (
                                 disk_child_working
-                                or disk_state.has_running_tasks
+                                or disk_state.has_running_command_tasks
                                 or turn.normalizer.has_outliving_non_schedule_work()
                             )
                             with turn.event_lock:
                                 turn.normalizer.clear_scheduled_waits_after_prompt_wake(
                                     only_cancel_on_wake=has_non_sched_bg
                                 )
+                            if disk_tracker.clear_timers_after_prompt_wake(
+                                only_cancel_on_wake=has_non_sched_bg
+                            ):
+                                disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
+                                last_disk_check = now_mono
                         _emit_usage_snapshot_if_due(now_mono)
 
                         with turn._perm_lock:
@@ -2679,6 +2704,7 @@ class AgySessionWorker:
                         _, _, _, seq_now = turn.current_prompt_state()
                         if seq_now > settled_seq:
                             turn.normalizer.prompt_settled = False
+                            disk_tracker.mark_prompt_unsettled()
                             steered_during_hold = True
                             break
                         if turn.cancelled or self._abort_event.is_set() or self._closed:
@@ -3112,7 +3138,18 @@ class AgySessionWorker:
 
             disk_tracker = DiskTaskActivityTracker(app_data_dir, acp_sid)
             disk_tracker.prepare()
+            disk_tracker.mark_prompt_settled()
             last_timer_clear_seq = 0
+            last_wire_event_seq = 0
+
+            def _sync_wire_to_disk() -> bool:
+                nonlocal last_wire_event_seq
+                with turn.event_lock:
+                    next_seq, wire_events = turn.normalizer.drain_wire_task_events(last_wire_event_seq)
+                if not wire_events:
+                    return False
+                last_wire_event_seq = next_seq
+                return disk_tracker.reconcile_wire_events(wire_events)
 
             def _sync_disk_timer_clear(d_state: DiskActivitySnapshot) -> None:
                 nonlocal last_timer_clear_seq
@@ -3168,6 +3205,7 @@ class AgySessionWorker:
                 )
 
             def _disk_state_snapshot() -> tuple[bool, bool, DiskActivitySnapshot, SubagentDiskSummary | None]:
+                _sync_wire_to_disk()
                 d_state = disk_tracker.poll()
                 _sync_disk_timer_clear(d_state)
                 summary = _current_subagent_summary(d_state)
@@ -3258,6 +3296,7 @@ class AgySessionWorker:
             disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
             else_entered_at: float | None = None
             else_acp_activity = turn.last_acp_activity
+            settled_acp_activity = turn.last_acp_activity
             bg_handoff_since: float | None = None
             last_disk_check = time.monotonic()
             in_bg_hold = False
@@ -3281,6 +3320,7 @@ class AgySessionWorker:
                     last_steer_ev = ev
                     last_steer_box = box
                     turn.normalizer.prompt_settled = False
+                    disk_tracker.mark_prompt_unsettled()
                     turn.touch()
                     steer_wall_gap = time.time() - time.monotonic()
                     while (
@@ -3306,6 +3346,8 @@ class AgySessionWorker:
                             break
                         turn.wake_event.wait(0.25)
                     turn.normalizer.prompt_settled = True
+                    disk_tracker.mark_prompt_settled()
+                    settled_acp_activity = turn.last_acp_activity
                     if steer_timed_out or "error" in last_steer_box:
                         break
                     disk_tracker.reset_terminal_reply()
@@ -3324,12 +3366,31 @@ class AgySessionWorker:
                 disk_progressed = False
                 silent_disk = max(0.0, now_mono - max(turn.last_progress_at, turn.last_acp_activity))
                 disk_check_interval = 0.4 if silent_disk < 5.0 else (1.0 if silent_disk < 30.0 else 2.0)
-                if now_mono - last_disk_check >= disk_check_interval:
+                if (
+                    now_mono - last_disk_check >= disk_check_interval
+                    or turn.normalizer.wire_task_event_seq > last_wire_event_seq
+                ):
                     disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
                     if disk_pending_reply:
                         turn.normalizer.reply_open = True
                     disk_progressed = disk_state.progressed
                     last_disk_check = now_mono
+                if turn.last_acp_activity > settled_acp_activity:
+                    settled_acp_activity = turn.last_acp_activity
+                    has_non_sched_bg = (
+                        disk_child_working
+                        or disk_state.has_running_command_tasks
+                        or turn.normalizer.has_outliving_non_schedule_work()
+                    )
+                    with turn.event_lock:
+                        turn.normalizer.clear_scheduled_waits_after_prompt_wake(
+                            only_cancel_on_wake=has_non_sched_bg
+                        )
+                    if disk_tracker.clear_timers_after_prompt_wake(
+                        only_cancel_on_wake=has_non_sched_bg
+                    ):
+                        disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
+                        last_disk_check = now_mono
                 _emit_usage_snapshot_if_due(now_mono)
 
                 with turn._perm_lock:

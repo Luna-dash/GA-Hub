@@ -2976,3 +2976,264 @@ def test_normalizer_avoids_duplicate_tool_and_steer_labels():
     assert steer_step["tool"] == "user_steer"
     assert "detail" not in steer_step
 
+
+def test_disk_tracker_reconciles_timer_without_desc_generic_cancel_inbox_and_manage_task_list(tmp_path):
+    import json
+
+    app_dir = tmp_path / "app"
+    root = "11111111-2222-3333-4444-555555555555"
+    child = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    msg_dir = app_dir / "brain" / root / ".system_generated" / "messages"
+    logs_dir.mkdir(parents=True)
+    msg_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    wall = [1_764_000_010.0]
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+
+    # 1. Non-daemon schedule whose GENERIC RUNNING line omits "Task Description: Timer: Ns"
+    #    must still be classified as kind="timer" (not "command").
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "tool_calls": [{
+                "name": "schedule",
+                "args": {"DurationSeconds": 60, "TimerCondition": child, "Prompt": "check child"},
+            }],
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-76\nTask logs are available at: file:///tmp/task-76.log",
+        }) + "\n")
+
+    snap1 = tracker.poll()
+    assert snap1.has_running_tasks is True
+    assert snap1.has_running_command_tasks is False
+    assert snap1.wait_remaining_seconds is not None and snap1.wait_remaining_seconds > 0
+
+    # 2. Low-priority task cancellation landing in messages/*.json clears task-76 immediately,
+    #    even before any SYSTEM_MESSAGE is written to transcript.jsonl.
+    (msg_dir / "cancel-76.json").write_text(
+        json.dumps({
+            "id": "cancel-76",
+            "sender": f"{root}/task-76",
+            "priority": "MESSAGE_PRIORITY_LOW",
+            "content": f'Task id "{root}/task-76" was canceled with result:\nTimer cancelled early',
+        }),
+        encoding="utf-8",
+    )
+    snap2 = tracker.poll()
+    assert snap2.has_running_tasks is False
+    assert snap2.has_running_command_tasks is False
+
+    # Re-observing GENERIC RUNNING for an already-finished task must not resurrect it.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-76",
+        }) + "\n")
+    assert tracker.poll().has_running_tasks is False
+
+    # 3. GENERIC DONE/ERROR with `Task id "..." was canceled` and `Task "..." failed` clear command tasks.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-77\nTask Description: pytest",
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 5,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-78\nTask Description: build",
+        }) + "\n")
+    snap3 = tracker.poll()
+    assert snap3.has_running_tasks is True
+    assert snap3.has_running_command_tasks is True
+    assert snap3.running_task_count == 2
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 6,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": f'Task id "{root}/task-77" was canceled with result: user stop',
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "ERROR",
+            "content": f'Task "{root}/task-78" failed with exit code 1',
+        }) + "\n")
+    snap4 = tracker.poll()
+    assert snap4.has_running_tasks is False
+    assert snap4.has_running_command_tasks is False
+
+    # 4. GENERIC DONE with "No background tasks are currently running." clears any stale tracked tasks.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 8,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-79\nTask Description: rogue",
+        }) + "\n")
+    assert tracker.poll().has_running_tasks is True
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 9,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "No background tasks are currently running.",
+        }) + "\n")
+    assert tracker.poll().has_running_tasks is False
+
+
+def test_wire_to_disk_task_reconciliation_upgrades_timers_and_respects_post_list_tasks(tmp_path):
+    import json
+
+    app_dir = tmp_path / "app"
+    root = "aaaa1111-2222-3333-4444-bbbbbbbbbbbb"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    wall = [1_764_000_010.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: wall[0])
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+
+    # 1. Task-10 enters disk tracker without PLANNER_RESPONSE hint (misclassified as command),
+    #    then wire schedule output reconciles it to kind="timer".
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-10",
+        }) + "\n")
+    assert tracker.poll().has_running_command_tasks is True
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-sched-10",
+        "kind": "other",
+        "title": "schedule",
+        "status": "completed",
+        "rawInput": {"DurationSeconds": 60, "TimerCondition": "any"},
+        "rawOutput": {"output": f"Tool is running as a background task with task id: {root}/task-10"},
+    })
+    seq, evts = norm.drain_wire_task_events(0)
+    assert tracker.reconcile_wire_events(evts) is True
+    snap_timer = tracker.poll()
+    assert snap_timer.has_running_tasks is True
+    assert snap_timer.has_running_command_tasks is False
+    assert snap_timer.wait_remaining_seconds is not None
+
+    # 2. manage_task(status) with Status: RUNNING and noisy log text must NOT clear task-11;
+    #    Status: COMPLETED must clear task-11.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-11\nTask Description: pytest",
+        }) + "\n")
+    assert tracker.poll().has_running_command_tasks is True
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-status-run",
+        "kind": "other",
+        "title": "manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "status", "TaskId": f"{root}/task-11"},
+        "rawOutput": {"output": f"Task: {root}/task-11\nStatus: RUNNING\nLog: 3 tests completed; optional file not found"},
+    })
+    seq, evts = norm.drain_wire_task_events(seq)
+    tracker.reconcile_wire_events(evts)
+    assert tracker.poll().has_running_command_tasks is True
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-status-done",
+        "kind": "other",
+        "title": "manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "status", "TaskId": f"{root}/task-11"},
+        "rawOutput": {"output": f"Task: {root}/task-11\nStatus: COMPLETED\nExit code: 0"},
+    })
+    seq, evts = norm.drain_wire_task_events(seq)
+    tracker.reconcile_wire_events(evts)
+    assert tracker.poll().has_running_command_tasks is False
+
+    # 3. manage_task(list) -> "No background tasks are currently running." clears pre-list task-12
+    #    but MUST preserve post-list task-13 started in the same reconciliation batch.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-12\nTask Description: old",
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {root}/task-13\nTask Description: new",
+        }) + "\n")
+    assert tracker.poll().running_task_count == 2
+
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-list-empty",
+        "kind": "other",
+        "title": "manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "list"},
+        "content": [{"type": "content", "content": {"type": "text", "text": "No background tasks are currently running."}}],
+    })
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-cmd-13",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "completed",
+        "rawInput": {"CommandLine": "npm run build"},
+        "rawOutput": {"output": f"Tool is running as a background task with task id: {root}/task-13"},
+    })
+    seq, evts = norm.drain_wire_task_events(seq)
+    tracker.reconcile_wire_events(evts)
+    snap_after_list = tracker.poll()
+    assert snap_after_list.has_running_tasks is True
+    assert snap_after_list.has_running_command_tasks is True
+    assert snap_after_list.running_task_count == 1
+
+    # 4. manage_task(kill) immediately pops task-13 via wire reconciliation.
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-kill-13",
+        "kind": "other",
+        "title": "manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "kill", "TaskId": f"{root}/task-13"},
+        "rawOutput": {"output": f'Task "{root}/task-13" cancelled.'},
+    })
+    seq, evts = norm.drain_wire_task_events(seq)
+    tracker.reconcile_wire_events(evts)
+    assert tracker.poll().has_running_tasks is False
+
+
