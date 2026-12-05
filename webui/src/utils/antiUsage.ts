@@ -1,4 +1,4 @@
-import type { AntiRunModelUsage, AntiRunUsage } from '@/api/client'
+import type { AntiRunActualModelUsage, AntiRunModelUsage, AntiRunUsage } from '@/api/client'
 
 export interface FormattedRunUsage {
   text: string
@@ -269,6 +269,38 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
     return `分模型 ${items.join(' / ')}`
   })()
 
+  const actualModels = Array.isArray(usage.actual_models) ? usage.actual_models : []
+  const formatActualModelEntry = (entry: AntiRunActualModelUsage) => {
+    const enumTag = entry.model_enum ? ` [${entry.model_enum}]` : ''
+    const roleTag = entry.role && entry.role !== 'model' ? `(${modelRoleLabel(entry.role)})` : ''
+    const callsTag = (entry.calls ?? 0) > 0 ? ` ×${entry.calls}` : ''
+    return `${entry.model}${enumTag}${roleTag}${callsTag}`
+  }
+
+  const actualSummary = (() => {
+    if (actualModels.length > 0) {
+      if (actualModels.length === 1 && (!actualModels[0].role || actualModels[0].role === 'model')) {
+        const only = actualModels[0]
+        const enumTag = only.model_enum ? ` [${only.model_enum}]` : ''
+        return `实调模型 ${only.model}${enumTag}`
+      }
+      return `实调模型 ${actualModels.map(formatActualModelEntry).join(' / ')}`
+    }
+    if (usage.actual_model) {
+      const enumTag = usage.actual_model_enum ? ` [${usage.actual_model_enum}]` : ''
+      return `实调模型 ${usage.actual_model}${enumTag}`
+    }
+    return null
+  })()
+
+  const mismatchedEntries = actualModels.filter(entry => entry.matches_requested === false)
+  const mismatchSummary = (() => {
+    if (mismatchedEntries.length === 0) return null
+    const mismatchCalls = mismatchedEntries.reduce((sum, entry) => sum + Math.max(0, Math.round(entry.calls ?? 0)), 0)
+    const countLabel = mismatchCalls > 0 ? `${mismatchCalls} 次` : `${mismatchedEntries.length} 项`
+    return `不一致调用 ${countLabel}（${mismatchedEntries.map(formatActualModelEntry).join(' / ')}）`
+  })()
+
   const titleParts = [
     hasTokens ? `总输入 ${totalIn.toLocaleString('en-US')}${cached > 0 || cacheWrite > 0 ? `（${inBreakdown}）` : ''}` : null,
     hasTokens ? `输出 ${totalOut.toLocaleString('en-US')}` : null,
@@ -280,6 +312,8 @@ export function formatRunUsage(usage?: AntiRunUsage | null): FormattedRunUsage |
     tokPerSec !== null ? `生成速度 ${tokPerSec.toFixed(1)} tok/s（有效输出耗时 ${(generationMs / 1000).toFixed(1)}s）` : null,
     estimatedCost !== null ? `按官方公开 API 价估算 ~${formatEstimatedUsd(estimatedCost)}（仅作估算参考）` : null,
     splitSummary,
+    actualSummary,
+    mismatchSummary,
   ].filter(Boolean)
 
   return {
@@ -316,6 +350,10 @@ export function mergeAntiRunUsage(parts: ReadonlyArray<AntiRunUsageMergePart | n
   let estimatedCostSum = 0
   let hasEstimatedCost = false
   const breakdownByKey = new Map<string, AntiRunModelUsage>()
+  const actualByKey = new Map<string, AntiRunActualModelUsage>()
+  let primaryActualModel: string | null = null
+  let primaryActualModelEnum: string | null = null
+  let primaryActualFromMain = false
 
   const upsertBreakdown = (entry: AntiRunModelUsage) => {
     const key = `${entry.model}::${entry.role}`
@@ -332,6 +370,28 @@ export function mergeAntiRunUsage(parts: ReadonlyArray<AntiRunUsageMergePart | n
     prev.thinking_tokens += entry.thinking_tokens
     prev.estimated_cost_usd = Number((prev.estimated_cost_usd + entry.estimated_cost_usd).toFixed(8))
     if (!prev.display_name && entry.display_name) prev.display_name = entry.display_name
+  }
+
+  const upsertActual = (entry: AntiRunActualModelUsage) => {
+    const key = `${entry.model}::${entry.model_enum ?? ''}::${entry.role}`
+    const prev = actualByKey.get(key)
+    if (!prev) {
+      actualByKey.set(key, { ...entry })
+      return
+    }
+    prev.calls += entry.calls
+    prev.input_tokens += entry.input_tokens
+    prev.output_tokens += entry.output_tokens
+    prev.cache_read_tokens += entry.cache_read_tokens
+    prev.cache_write_tokens += entry.cache_write_tokens
+    prev.thinking_tokens += entry.thinking_tokens
+    if (prev.matches_requested === false || entry.matches_requested === false) {
+      prev.matches_requested = false
+    } else if (prev.matches_requested === true || entry.matches_requested === true) {
+      prev.matches_requested = true
+    } else {
+      prev.matches_requested = null
+    }
   }
 
   for (const part of parts) {
@@ -411,6 +471,33 @@ export function mergeAntiRunUsage(parts: ReadonlyArray<AntiRunUsageMergePart | n
         pricing_source: 'merged',
       })
     }
+
+    const isMainPart = !part.role || part.role === 'model'
+    if (u.actual_model && (!primaryActualModel || (isMainPart && !primaryActualFromMain))) {
+      primaryActualModel = u.actual_model
+      primaryActualModelEnum = u.actual_model_enum ?? null
+      primaryActualFromMain = isMainPart
+    }
+    const actualList = Array.isArray(u.actual_models) ? u.actual_models : []
+    for (const entry of actualList) {
+      const entryRawIn = Math.max(0, Math.round(entry.input_tokens ?? 0))
+      const entryCached = Math.max(0, Math.round(entry.cache_read_tokens ?? 0))
+      const entryCacheWrite = Math.max(0, Math.round(entry.cache_write_tokens ?? 0))
+      const resolvedRole = part.role && part.role !== 'model' && (!entry.role || entry.role === 'model')
+        ? part.role
+        : (entry.role || part.role || 'model')
+      upsertActual({
+        ...entry,
+        role: resolvedRole,
+        calls: Math.max(0, Math.round(entry.calls ?? 0)),
+        input_tokens: toInclusiveInputTokens(entryRawIn, entryCached, entryCacheWrite),
+        output_tokens: Math.max(0, Math.round(entry.output_tokens ?? 0)),
+        cache_read_tokens: entryCached,
+        cache_write_tokens: entryCacheWrite,
+        thinking_tokens: Math.max(0, Math.round(entry.thinking_tokens ?? 0)),
+        matches_requested: entry.matches_requested ?? null,
+      })
+    }
   }
 
   if (!hasAnyUsage) return null
@@ -427,6 +514,9 @@ export function mergeAntiRunUsage(parts: ReadonlyArray<AntiRunUsageMergePart | n
     ttft_samples: ttftSamplesSum > 0 ? ttftSamplesSum : null,
     estimated_cost_usd: hasEstimatedCost ? Number(estimatedCostSum.toFixed(8)) : null,
     model_breakdown: breakdownByKey.size > 0 ? Array.from(breakdownByKey.values()) : null,
+    actual_model: primaryActualModel,
+    actual_model_enum: primaryActualModelEnum,
+    actual_models: actualByKey.size > 0 ? Array.from(actualByKey.values()) : null,
   }
 }
 

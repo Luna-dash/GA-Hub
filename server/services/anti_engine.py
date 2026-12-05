@@ -2014,10 +2014,17 @@ class AntiSessions:
                                         usage=usage_copy,
                                         orchestrator_planner=cur_planner,
                                         orchestrator_executor=cur_executor,
+                                        requested_effort=effort,
                                         include_slices=True,
                                     )
                                     usage_copy["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
                                     usage_copy["model_breakdown"] = cost_info["model_breakdown"]
+                                    if cost_info.get("actual_model"):
+                                        usage_copy["actual_model"] = cost_info["actual_model"]
+                                    if cost_info.get("actual_model_enum"):
+                                        usage_copy["actual_model_enum"] = cost_info["actual_model_enum"]
+                                    if cost_info.get("actual_models"):
+                                        usage_copy["actual_models"] = cost_info["actual_models"]
                                     if cost_info.get("model_slices"):
                                         usage_copy["_usage_slices"] = cost_info["model_slices"]
                                 public_usage, snap_slices = self._strip_internal_usage_fields(usage_copy)
@@ -2175,10 +2182,17 @@ class AntiSessions:
                 usage=usage,
                 orchestrator_planner=eff_planner,
                 orchestrator_executor=eff_executor,
+                requested_effort=effort,
                 include_slices=True,
             )
             usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
             usage["model_breakdown"] = cost_info["model_breakdown"]
+            if cost_info.get("actual_model") and not usage.get("actual_model"):
+                usage["actual_model"] = cost_info["actual_model"]
+            if cost_info.get("actual_model_enum") and not usage.get("actual_model_enum"):
+                usage["actual_model_enum"] = cost_info["actual_model_enum"]
+            if cost_info.get("actual_models") and not usage.get("actual_models"):
+                usage["actual_models"] = cost_info["actual_models"]
             if final_slices is None and cost_info.get("model_slices"):
                 final_slices = cost_info["model_slices"]
         usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
@@ -3602,7 +3616,11 @@ class AntiSessions:
             return f if f_has else p
         if not f_has:
             return p
-        return f if cls._usage_rank(f) > cls._usage_rank(p) else p
+        winner, other = (f, p) if cls._usage_rank(f) > cls._usage_rank(p) else (p, f)
+        for key in ("actual_model", "actual_model_enum", "actual_models"):
+            if not winner.get(key) and other.get(key):
+                winner[key] = other[key]
+        return winner
 
     @staticmethod
     def _parse_usage_json(raw: str | None) -> dict[str, Any] | None:
@@ -3638,12 +3656,15 @@ class AntiSessions:
         eff_planner = str(raw_planner).strip() if isinstance(raw_planner, str) and raw_planner.strip() else None
         raw_executor = cursor.get("orchestrator_executor")
         eff_executor = str(raw_executor).strip() if isinstance(raw_executor, str) and raw_executor.strip() else None
+        raw_effort = cursor.get("effort")
+        eff_effort = str(raw_effort).strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else None
         if watcher is None:
             return None, eff_model, eff_planner, eff_executor
         try:
             usage = agy_runtime.collect_usage_from_watcher(
                 watcher,
                 effective_model=eff_model,
+                requested_effort=eff_effort,
                 has_prompt_result_usage=False,
                 orchestrator_planner=eff_planner,
                 orchestrator_executor=eff_executor,

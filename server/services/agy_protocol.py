@@ -3628,6 +3628,138 @@ def _extract_planner_step_duration_ms(payload: bytes) -> int | None:
     return None
 
 
+def _extract_step_meta_model_refs(metadata: bytes) -> tuple[int | None, int]:
+    """Extract `(model_id, gen_metadata_idx)` from a `steps.metadata` protobuf blob."""
+    model_id: int | None = None
+    fallback_model_id: int | None = None
+    gen_idx = 0
+    for field_num, wire_type, value in _iter_proto_fields(metadata):
+        if field_num == 11 and wire_type == 0:
+            model_id = int(value)
+        elif field_num == 9 and wire_type == 2 and fallback_model_id is None:
+            for sub_num, sub_wire, sub_val in _iter_proto_fields(value):
+                if sub_num == 1 and sub_wire == 0:
+                    fallback_model_id = int(sub_val)
+                    break
+        elif field_num == 20 and wire_type == 2:
+            for sub_num, sub_wire, sub_val in _iter_proto_fields(value):
+                if sub_num == 3 and sub_wire == 0:
+                    gen_idx = int(sub_val)
+                    break
+    return (model_id if model_id is not None else fallback_model_id), gen_idx
+
+
+def _extract_gen_metadata_entry(blob: bytes) -> dict[str, Any]:
+    """Extract `{model_id, gen_model, model_enum, gen_display_name}` from `gen_metadata.data`."""
+    info: dict[str, Any] = {}
+    for field_num, wire_type, value in _iter_proto_fields(blob):
+        if field_num != 1 or wire_type != 2:
+            continue
+        for sub_num, sub_wire, sub_val in _iter_proto_fields(value):
+            if sub_num == 3 and sub_wire == 0:
+                info["model_id"] = int(sub_val)
+            elif sub_num == 19 and sub_wire == 2:
+                text = sub_val.decode("utf-8", errors="replace").strip()
+                if text:
+                    info["gen_model"] = text
+            elif sub_num == 21 and sub_wire == 2:
+                text = sub_val.decode("utf-8", errors="replace").strip()
+                if text:
+                    info["gen_display_name"] = text
+            elif sub_num == 20 and sub_wire == 2:
+                kv_key = ""
+                kv_val = ""
+                for kv_num, kv_wire, kv_raw in _iter_proto_fields(sub_val):
+                    if kv_num == 1 and kv_wire == 2:
+                        kv_key = kv_raw.decode("utf-8", errors="replace")
+                    elif kv_num == 2 and kv_wire == 2:
+                        kv_val = kv_raw.decode("utf-8", errors="replace")
+                if kv_key == "model_enum" and kv_val.strip():
+                    info["model_enum"] = kv_val.strip()
+        break
+    return info
+
+
+def _read_db_step_model_map(db_path: Path, step_indices: list[int]) -> dict[int, dict[str, Any]]:
+    """Read per-step model ID, `model_enum`, and `gen_model` from `steps` + `gen_metadata`."""
+    clean_indices = sorted({int(i) for i in step_indices if isinstance(i, int) and not isinstance(i, bool) and i >= 0})
+    if not clean_indices:
+        return {}
+
+    def _query(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+        has_gen = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gen_metadata'").fetchone()
+            is not None
+        )
+        step_refs: dict[int, tuple[int | None, int]] = {}
+        gen_indices: set[int] = set()
+        for start in range(0, len(clean_indices), 200):
+            chunk = clean_indices[start : start + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT idx, substr(metadata, 1, ?) FROM steps WHERE idx IN ({placeholders})",
+                (_MAX_ERROR_PAYLOAD_BYTES, *chunk),
+            ).fetchall()
+            for idx, raw_meta in rows:
+                if not isinstance(idx, int) or raw_meta is None:
+                    continue
+                blob = (
+                    bytes(raw_meta)
+                    if isinstance(raw_meta, (bytes, bytearray, memoryview))
+                    else (raw_meta.encode("utf-8", errors="replace") if isinstance(raw_meta, str) else b"")
+                )
+                if not blob:
+                    continue
+                model_id, gen_idx = _extract_step_meta_model_refs(blob)
+                step_refs[idx] = (model_id, gen_idx)
+                if has_gen:
+                    gen_indices.add(gen_idx)
+
+        gen_by_idx: dict[int, dict[str, Any]] = {}
+        if has_gen and gen_indices:
+            sorted_gen = sorted(gen_indices)
+            for start in range(0, len(sorted_gen), 200):
+                chunk = sorted_gen[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT idx, data FROM gen_metadata WHERE idx IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for gidx, raw_data in rows:
+                    if not isinstance(gidx, int) or raw_data is None:
+                        continue
+                    blob = (
+                        bytes(raw_data)
+                        if isinstance(raw_data, (bytes, bytearray, memoryview))
+                        else (raw_data.encode("utf-8", errors="replace") if isinstance(raw_data, str) else b"")
+                    )
+                    if blob:
+                        parsed = _extract_gen_metadata_entry(blob)
+                        if parsed:
+                            gen_by_idx[gidx] = parsed
+
+        out: dict[int, dict[str, Any]] = {}
+        for sidx, (model_id, gen_idx) in step_refs.items():
+            g_info = gen_by_idx.get(gen_idx)
+            entry: dict[str, Any] = {}
+            if model_id is not None:
+                entry["model_id"] = model_id
+            if isinstance(g_info, dict):
+                g_mid = g_info.get("model_id")
+                if model_id is None or g_mid is None or g_mid == model_id:
+                    for k in ("model_enum", "gen_model", "gen_display_name"):
+                        if g_info.get(k):
+                            entry[k] = g_info[k]
+                    if "model_id" not in entry and g_mid is not None:
+                        entry["model_id"] = g_mid
+            if entry:
+                out[sidx] = entry
+        return out
+
+    res = _read_steps_readonly(db_path, _query)
+    return res if isinstance(res, dict) else {}
+
+
 def _read_steps_readonly(db_path: Path, fn: Any) -> Any:
     try:
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
@@ -3962,6 +4094,7 @@ class PromptOutcomeWatcher:
         self._known_descendants: set[str] = set()
         self._descendant_lookback_model: dict[str, str] = {}
         self._metrics_cache: tuple[tuple[int, int, int, int, int, int], tuple[int, int]] | None = None
+        self._step_model_meta_cache: dict[str, tuple[tuple[int, int, int, int, int, int, tuple[int, ...]], dict[int, dict[str, Any]]]] = {}
 
     def prepare(self, *, reset_turn: bool = True) -> None:
         self._untrusted = False
@@ -3978,6 +4111,7 @@ class PromptOutcomeWatcher:
             self._known_descendants.clear()
             self._descendant_lookback_model.clear()
             self._metrics_cache = None
+            self._step_model_meta_cache.clear()
         if not _NATIVE_ID_RE.fullmatch(self.session_id):
             self._untrusted = True
             return
@@ -4234,6 +4368,57 @@ class PromptOutcomeWatcher:
         """Count planner/model generation steps recorded in local `steps` during this turn."""
         return self.turn_model_metrics()[0]
 
+    def _enrich_steps_from_db(self, cid: str, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._untrusted or not steps or not _NATIVE_ID_RE.fullmatch(cid):
+            return steps
+        indices = tuple(
+            sorted({
+                int(s["step_index"])
+                for s in steps
+                if isinstance(s, dict) and isinstance(s.get("step_index"), int) and not isinstance(s.get("step_index"), bool)
+            })
+        )
+        if not indices:
+            return steps
+        resolved = _resolve_managed_path(self.app_data_dir, ("conversations", f"{cid}.db"), "file")
+        if resolved is None:
+            return steps
+        db_path, st = resolved
+        if cid == self.session_id and self._identity is not None and (st.st_dev, st.st_ino) != self._identity:
+            return steps
+        wal_res = _resolve_managed_path(self.app_data_dir, ("conversations", f"{cid}.db-wal"), "file")
+        sig = (
+            st.st_dev,
+            st.st_ino,
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            int(wal_res[1].st_mtime_ns) if wal_res is not None else 0,
+            int(wal_res[1].st_size) if wal_res is not None else 0,
+            indices,
+        )
+        cached = self._step_model_meta_cache.get(cid)
+        if cached is not None and cached[0] == sig:
+            meta_map = cached[1]
+        else:
+            meta_map = _read_db_step_model_map(db_path, list(indices))
+            self._step_model_meta_cache[cid] = (sig, meta_map)
+        if not meta_map:
+            return steps
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            sidx = step.get("step_index")
+            info = meta_map.get(sidx) if isinstance(sidx, int) else None
+            if not info:
+                continue
+            if info.get("model_enum"):
+                step["model_enum"] = info["model_enum"]
+            if info.get("gen_model"):
+                step["gen_model"] = info["gen_model"]
+            if not step.get("model"):
+                step["model"] = str(info.get("gen_model") or info.get("model_enum") or "").strip()
+        return steps
+
     def turn_step_usages(self) -> list[dict[str, Any]]:
         """Read incremental PLANNER_RESPONSE and CHECKPOINT usage steps from transcript.jsonl for this turn."""
         if self._untrusted or not _NATIVE_ID_RE.fullmatch(self.session_id):
@@ -4253,7 +4438,7 @@ class PromptOutcomeWatcher:
         consumed = cache_entry.get("consumed_offset")
         if isinstance(consumed, int) and consumed > self._consumed_transcript_offset:
             self._consumed_transcript_offset = consumed
-        return steps
+        return self._enrich_steps_from_db(self.session_id, steps)
 
     def turn_subagent_step_usages(self) -> list[dict[str, Any]]:
         """Read incremental usage steps from all descendant conversations spawned/used during this turn."""
@@ -4287,6 +4472,7 @@ class PromptOutcomeWatcher:
                 self._consumed_descendant_offsets[cid] = consumed
             if not steps:
                 continue
+            steps = self._enrich_steps_from_db(cid, steps)
             prev_model = ""
             looked_back = False
             for step in steps:

@@ -1015,6 +1015,94 @@ def test_prompt_outcome_watcher_turn_step_usages_incremental_and_fail_closed(tmp
     assert agy_protocol.PromptOutcomeWatcher(app_data, "../escape").turn_step_usages() == []
 
 
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    v = int(value)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_varint(field_num: int, value: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(value)
+
+
+def _pb_bytes(field_num: int, payload: bytes | str) -> bytes:
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def test_prompt_outcome_watcher_enriches_step_models_from_gen_metadata(tmp_path):
+    import json
+    import sqlite3
+
+    from server.services import agy_protocol
+
+    app_data = tmp_path / "agy"
+    sid = "sess_gen_meta"
+    db_path = app_data / "conversations" / f"{sid}.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    gen0 = _pb_bytes(
+        1,
+        _pb_varint(3, 1530)
+        + _pb_bytes(19, "gemini-4-hydrogen-tiered-high")
+        + _pb_bytes(20, _pb_bytes(1, "model_enum") + _pb_bytes(2, "MODEL_PLACEHOLDER_M530"))
+        + _pb_bytes(21, "Gemini 4 Hydrogen (High)"),
+    )
+    gen1 = _pb_bytes(
+        1,
+        _pb_varint(3, 1667)
+        + _pb_bytes(19, "gemini-pro-orchestrator")
+        + _pb_bytes(20, _pb_bytes(1, "model_enum") + _pb_bytes(2, "MODEL_PLACEHOLDER_M667"))
+        + _pb_bytes(21, "Orchestrator (Carbon)"),
+    )
+    # step 1 omits field 3 in f20 (proto3 default gen_idx=0); step 2 explicitly points to gen_idx=1.
+    meta1 = _pb_varint(11, 1530) + _pb_bytes(20, _pb_varint(2, 1))
+    meta2 = _pb_varint(11, 1667) + _pb_bytes(20, _pb_varint(2, 2) + _pb_varint(3, 1))
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)")
+        conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0)")
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (0, gen0))
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (1, gen1))
+        conn.execute("INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)", (1, 15, meta1, b""))
+        conn.execute("INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?, ?, ?, ?)", (2, 15, meta2, b""))
+
+    tr_path = app_data / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_path.parent.mkdir(parents=True, exist_ok=True)
+    with tr_path.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-hydrogen-tiered-high",
+            "input_tokens": 500,
+            "output_tokens": 40,
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "input_tokens": 600,
+            "output_tokens": 50,
+        }) + "\n")
+
+    watcher = agy_protocol.PromptOutcomeWatcher(app_data, sid)
+    steps = watcher.turn_step_usages()
+    assert len(steps) == 2
+    assert steps[0]["model"] == "gemini-4-hydrogen-tiered-high"
+    assert steps[0]["model_enum"] == "MODEL_PLACEHOLDER_M530"
+    assert steps[1]["model"] == "gemini-pro-orchestrator"
+    assert steps[1]["model_enum"] == "MODEL_PLACEHOLDER_M667"
+
+
 def test_prompt_outcome_watcher_subagent_step_usages_nested_resumed_and_guarded(tmp_path):
     import json
     import sqlite3

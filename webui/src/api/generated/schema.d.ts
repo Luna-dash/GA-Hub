@@ -4589,6 +4589,52 @@ export interface components {
             /** Group */
             group: string;
         };
+        /** AntiRunActualModelUsage */
+        AntiRunActualModelUsage: {
+            /** Model */
+            model: string;
+            /** Model Enum */
+            model_enum?: string | null;
+            /**
+             * Role
+             * @default model
+             */
+            role: string;
+            /**
+             * Calls
+             * @default 0
+             */
+            calls: number;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Cache Read Tokens
+             * @default 0
+             */
+            cache_read_tokens: number;
+            /**
+             * Cache Write Tokens
+             * @default 0
+             */
+            cache_write_tokens: number;
+            /**
+             * Thinking Tokens
+             * @default 0
+             */
+            thinking_tokens: number;
+            /** Matches Requested */
+            matches_requested?: boolean | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** AntiRunCreate */
         AntiRunCreate: {
             /** Operation */
@@ -4789,6 +4835,12 @@ export interface components {
             estimated_cost_usd?: number | null;
             /** Model Breakdown */
             model_breakdown?: components["schemas"]["AntiRunModelUsage"][] | null;
+            /** Actual Model */
+            actual_model?: string | null;
+            /** Actual Model Enum */
+            actual_model_enum?: string | null;
+            /** Actual Models */
+            actual_models?: components["schemas"]["AntiRunActualModelUsage"][] | null;
         };
         /** AntiRunsWindowResp */
         AntiRunsWindowResp: {

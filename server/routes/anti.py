@@ -358,6 +358,21 @@ class AntiRunModelUsage(BaseModel):
     pricing_source: str = "catalog"
 
 
+class AntiRunActualModelUsage(BaseModel):
+    model_config = {"extra": "allow"}
+
+    model: str
+    model_enum: str | None = None
+    role: str = "model"
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    thinking_tokens: int = 0
+    matches_requested: bool | None = None
+
+
 class AntiRunUsage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
@@ -371,6 +386,9 @@ class AntiRunUsage(BaseModel):
     ttft_samples: int | None = None
     estimated_cost_usd: float | None = None
     model_breakdown: list[AntiRunModelUsage] | None = None
+    actual_model: str | None = None
+    actual_model_enum: str | None = None
+    actual_models: list[AntiRunActualModelUsage] | None = None
 
 
 class AntiRunResp(BaseModel):

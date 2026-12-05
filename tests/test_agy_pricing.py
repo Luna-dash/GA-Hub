@@ -472,3 +472,106 @@ def test_calculate_run_cost_time_slices_cross_midnight_and_conserves_totals(tmp_
     for field in ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens"):
         assert sum(s[field] for s in slices) == sum(b[field] for b in res["model_breakdown"])
     assert sum(s["estimated_cost_usd"] for s in slices) == pytest.approx(res["estimated_cost_usd"], abs=1e-5)
+
+
+def test_actual_model_tracking_and_mismatch_detection(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_models._paths, "ADMIN_DATA", tmp_path)
+
+    # Gray routing: requested gemini-4-hydrogen-high, 2 calls went to tiered-high (M530), 1 to regular (M525)
+    gray = agy_pricing.calculate_run_cost(
+        model="gemini-4-hydrogen-high",
+        requested_effort="high",
+        usage={"input_tokens": 120_000, "cache_read_tokens": 60_000, "output_tokens": 3_000, "model_calls": 3},
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-4-hydrogen-tiered-high",
+                "model_enum": "MODEL_PLACEHOLDER_M530",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 3,
+                "model": "gemini-4-hydrogen-tiered-high",
+                "model_enum": "MODEL_PLACEHOLDER_M530",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 5,
+                "model": "gemini-4-hydrogen-high",
+                "model_enum": "MODEL_PLACEHOLDER_M525",
+                "input_tokens": 20_000,
+                "cache_read_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+        ],
+    )
+    assert gray["actual_model"] == "gemini-4-hydrogen-tiered-high"
+    assert gray["actual_model_enum"] == "MODEL_PLACEHOLDER_M530"
+    by_actual = {(a["model"], a["model_enum"], a["role"]): a for a in gray["actual_models"]}
+    assert by_actual[("gemini-4-hydrogen-tiered-high", "MODEL_PLACEHOLDER_M530", "model")]["calls"] == 2
+    assert by_actual[("gemini-4-hydrogen-tiered-high", "MODEL_PLACEHOLDER_M530", "model")]["matches_requested"] is False
+    assert by_actual[("gemini-4-hydrogen-high", "MODEL_PLACEHOLDER_M525", "model")]["calls"] == 1
+    assert by_actual[("gemini-4-hydrogen-high", "MODEL_PLACEHOLDER_M525", "model")]["matches_requested"] is True
+
+    # Effort mismatch: requested gemini-4-hydrogen (effort=high), actually ran medium
+    eff_mismatch = agy_pricing.calculate_run_cost(
+        model="gemini-4-hydrogen",
+        requested_effort="high",
+        usage={"input_tokens": 10_000, "output_tokens": 500, "model_calls": 1},
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 10_000,
+                "output_tokens": 500,
+            },
+        ],
+    )
+    assert eff_mismatch["actual_models"][0]["matches_requested"] is False
+
+    # Orchestrator: gemini-flash-worker-agy matches hydrogen executor, while tiered-high is mismatched
+    orch = agy_pricing.calculate_run_cost(
+        model="gemini-pro-orchestrator-neon",
+        orchestrator_planner="gemini-4-neon-high",
+        orchestrator_executor="gemini-4-hydrogen-high",
+        usage={"input_tokens": 60_000, "output_tokens": 3_000, "model_calls": 3},
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-pro-orchestrator-neon",
+                "model_enum": "MODEL_PLACEHOLDER_M537",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "gemini-flash-worker-agy",
+                "model_enum": "MODEL_PLACEHOLDER_M669",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 3,
+                "model": "gemini-4-hydrogen-tiered-high",
+                "model_enum": "MODEL_PLACEHOLDER_M530",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+        ],
+    )
+    orch_by_actual = {(a["model"], a["role"]): a for a in orch["actual_models"]}
+    assert orch_by_actual[("gemini-pro-orchestrator-neon", "planner")]["matches_requested"] is True
+    assert orch_by_actual[("gemini-flash-worker-agy", "executor")]["matches_requested"] is True
+    assert orch_by_actual[("gemini-4-hydrogen-tiered-high", "executor")]["matches_requested"] is False

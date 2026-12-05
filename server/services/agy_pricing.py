@@ -452,6 +452,82 @@ def resolve_model_rates(
     return resolved
 
 
+def _split_effort_suffix(model_id: str) -> tuple[str, str | None]:
+    clean = str(model_id or "").strip().lower()
+    if not clean:
+        return "", None
+    match = agy_models._EFFORT_SUFFIX_RE.search(clean)
+    if match:
+        return clean[: match.start()], match.group(1).lower()
+    return clean, None
+
+
+def _matches_expected_target(
+    actual_id: str,
+    expected_id: str,
+    expected_effort: str | None = None,
+) -> bool:
+    a_base, a_eff = _split_effort_suffix(actual_id)
+    e_base, e_eff = _split_effort_suffix(expected_id)
+    if not a_base or not e_base or a_base != e_base:
+        return False
+    target_eff = e_eff or (expected_effort.strip().lower() if isinstance(expected_effort, str) and expected_effort.strip() else None)
+    if a_eff is not None and target_eff is not None and a_eff != target_eff:
+        return False
+    return True
+
+
+def _step_matches_requested(
+    actual_model: str,
+    *,
+    role: str,
+    requested_model: str,
+    requested_effort: str | None = None,
+    orchestrator_planner: str | None = None,
+    orchestrator_executor: str | None = None,
+    catalog: dict[str, Any] | None = None,
+) -> bool | None:
+    """Return whether an observed step model matches the requested target for its role."""
+    raw_actual = str(actual_model or "").strip()
+    if not raw_actual:
+        return None
+    cat = catalog or load_pricing_catalog()
+    req = str(requested_model or "").strip()
+    if not req:
+        return None
+    low_actual = raw_actual.lower()
+    is_orch = _is_orchestrator_id(req, cat)
+
+    if is_orch:
+        if role == "planner":
+            candidates = [req]
+            if orchestrator_planner and str(orchestrator_planner).strip():
+                candidates.append(str(orchestrator_planner).strip())
+            inferred = cat["orchestrator_inferences"].get(req.lower())
+            if inferred:
+                candidates.append(inferred)
+            return any(_matches_expected_target(raw_actual, cand) for cand in candidates)
+        if role == "executor":
+            exp_exec = str(orchestrator_executor or "").strip()
+            if exp_exec and _matches_expected_target(raw_actual, exp_exec):
+                return True
+            if low_actual in cat["internal_aliases"] or low_actual in cat["role_aliases"]:
+                alias_canon = canonicalize_model_id(low_actual, cat)
+                if not exp_exec:
+                    return True
+                return alias_canon == canonicalize_model_id(exp_exec, cat)
+            if not exp_exec:
+                return _matches_expected_target(raw_actual, req)
+            return False
+        if role == "compaction":
+            candidates = [req]
+            if orchestrator_planner and str(orchestrator_planner).strip():
+                candidates.append(str(orchestrator_planner).strip())
+            return any(_matches_expected_target(raw_actual, cand) for cand in candidates)
+
+    return _matches_expected_target(raw_actual, req, requested_effort)
+
+
 def resolve_step_model_and_role(
     step_model: str | None,
     *,
@@ -603,6 +679,7 @@ def calculate_run_cost(
     step_usages: list[dict[str, Any]] | None = None,
     orchestrator_planner: str | None = None,
     orchestrator_executor: str | None = None,
+    requested_effort: str | None = None,
     run_date: date | datetime | str | None = None,
     catalog: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
@@ -629,8 +706,48 @@ def calculate_run_cost(
     u_calls = max(0, int(u.get("model_calls") or 0))
 
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    actual_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    actual_order: list[tuple[str, str, str]] = []
     slice_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
     slice_max_dt: dict[tuple[str, str, str], datetime] = {}
+
+    def _record_actual_step(
+        *,
+        obs_model: str,
+        model_enum: str | None,
+        role: str,
+        inclusive_in_tok: int,
+        out_tok: int,
+        cr_tok: int,
+        cw_tok: int,
+        think_tok: int,
+        matches_requested: bool | None,
+    ) -> None:
+        akey = (obs_model, model_enum or "", role)
+        abucket = actual_buckets.get(akey)
+        if abucket is None:
+            abucket = {
+                "model": obs_model,
+                "model_enum": model_enum,
+                "role": role,
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "matches_requested": matches_requested,
+            }
+            actual_buckets[akey] = abucket
+            actual_order.append(akey)
+        elif matches_requested is False:
+            abucket["matches_requested"] = False
+        abucket["calls"] += 1
+        abucket["input_tokens"] += inclusive_in_tok
+        abucket["output_tokens"] += out_tok
+        abucket["cache_read_tokens"] += cr_tok
+        abucket["cache_write_tokens"] += cw_tok
+        abucket["thinking_tokens"] += think_tok
 
     def _add_to_bucket(
         *,
@@ -724,6 +841,13 @@ def calculate_run_cost(
                 continue
             step_role = str(step.get("role") or "").strip().lower()
             raw_step_model = str(step.get("model") or "").strip()
+            step_gen_model = str(step.get("gen_model") or "").strip()
+            step_model_enum = str(step.get("model_enum") or "").strip() or None
+            if step_gen_model:
+                if not raw_step_model:
+                    raw_step_model = step_gen_model
+                elif _split_effort_suffix(step_gen_model)[0] != _split_effort_suffix(raw_step_model)[0]:
+                    raw_step_model = step_gen_model
             kind = str(step.get("kind") or "PLANNER_RESPONSE").strip().upper()
             if step_role == "subagent":
                 subagent_step_count += 1
@@ -809,6 +933,28 @@ def calculate_run_cost(
                 slice_dt=step_dt,
                 slice_created_at=step_created_at,
             )
+            obs_model = raw_step_model or step_model_enum or ""
+            if obs_model:
+                matches_req = _step_matches_requested(
+                    obs_model,
+                    role=role,
+                    requested_model=model,
+                    requested_effort=requested_effort,
+                    orchestrator_planner=orchestrator_planner,
+                    orchestrator_executor=orchestrator_executor,
+                    catalog=cat,
+                )
+                _record_actual_step(
+                    obs_model=obs_model,
+                    model_enum=step_model_enum,
+                    role=role,
+                    inclusive_in_tok=s_inclusive_in,
+                    out_tok=s_out,
+                    cr_tok=s_cr,
+                    cw_tok=s_cw,
+                    think_tok=s_think,
+                    matches_requested=matches_req,
+                )
             sum_uncached_in += s_uncached_in
             sum_cr += s_cr
             sum_cw += s_cw
@@ -913,9 +1059,30 @@ def calculate_run_cost(
         breakdown.append(item)
     breakdown.sort(key=lambda b: (-float(b["estimated_cost_usd"]), str(b["model"]), str(b["role"])))
 
+    actual_models = [actual_buckets[k] for k in actual_order]
+    primary_actual_model: str | None = None
+    primary_actual_enum: str | None = None
+    if actual_models:
+        main_candidates = [item for item in actual_models if item["role"] in ("model", "planner")]
+        pool = main_candidates or [item for item in actual_models if item["role"] != "compaction"] or actual_models
+        best_pos = max(range(len(pool)), key=lambda idx: (int(pool[idx]["calls"]), idx))
+        primary_actual_model = str(pool[best_pos]["model"])
+        primary_actual_enum = pool[best_pos].get("model_enum")
+        actual_models.sort(
+            key=lambda a: (
+                0 if a.get("matches_requested") is False else 1,
+                -int(a["calls"]),
+                str(a["role"]),
+                str(a["model"]),
+            )
+        )
+
     result: dict[str, Any] = {
         "estimated_cost_usd": round(total_cost, 6),
         "model_breakdown": breakdown,
+        "actual_model": primary_actual_model,
+        "actual_model_enum": primary_actual_enum,
+        "actual_models": actual_models or None,
     }
     if include_slices:
         timed_buckets = sorted({k[0] for k in slice_buckets if k[0]})

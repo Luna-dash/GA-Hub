@@ -466,6 +466,7 @@ def collect_usage_from_watcher(
     outcome_watcher: PromptOutcomeWatcher,
     *,
     effective_model: str,
+    requested_effort: str | None = None,
     base_usage: dict[str, Any] | None = None,
     has_prompt_result_usage: bool = False,
     normalizer_generation_ms: int = 0,
@@ -506,10 +507,17 @@ def collect_usage_from_watcher(
         step_usages=step_usages,
         orchestrator_planner=orchestrator_planner,
         orchestrator_executor=orchestrator_executor,
+        requested_effort=requested_effort,
         include_slices=True,
     )
     usage["estimated_cost_usd"] = cost_info["estimated_cost_usd"]
     usage["model_breakdown"] = cost_info["model_breakdown"]
+    if cost_info.get("actual_model"):
+        usage["actual_model"] = cost_info["actual_model"]
+    if cost_info.get("actual_model_enum"):
+        usage["actual_model_enum"] = cost_info["actual_model_enum"]
+    if cost_info.get("actual_models"):
+        usage["actual_models"] = cost_info["actual_models"]
     if cost_info.get("model_slices"):
         usage["_usage_slices"] = cost_info["model_slices"]
     return usage
@@ -615,6 +623,7 @@ class _ActiveTurn:
         self.superseded_prompts: list[tuple[int, threading.Event, dict[str, Any]]] = []
         self._perm_lock = threading.Lock()
         self._open_incoming_requests = 0
+        self.effective_effort: str | None = None
         self.done_event = threading.Event()
 
     def touch(self) -> None:
@@ -1916,6 +1925,7 @@ class AgySessionWorker:
 
         live_config = turn.normalizer.config_options or self.setup_result.get("configOptions")
         effort_call, effort_notice = select_effort_call_for_config(live_config, effective_model, resolved_effort)
+        effective_effort = resolved_effort
         if effort_notice:
             notices.append(effort_notice)
             _append_log(effort_notice)
@@ -1941,6 +1951,8 @@ class AgySessionWorker:
                     timeout=20.0,
                     cancel_event=turn.cancel_event,
                 )
+                if isinstance(rpc_params.get("value"), str) and rpc_params["value"].strip():
+                    effective_effort = rpc_params["value"].strip().lower()
             except AgyProfileError as exc:
                 if exc.status == 499 or turn.cancelled or self._abort_event.is_set():
                     self._dirty = True
@@ -1959,6 +1971,7 @@ class AgySessionWorker:
                 evt = turn.normalizer.emit_notice("runtime_notice", msg)
                 with turn.event_lock:
                     turn.on_event(evt)
+        turn.effective_effort = effective_effort
         return effective_model, None
 
     def _maybe_backfill_disk_answer(
@@ -2161,6 +2174,7 @@ class AgySessionWorker:
                 return early_result
             assert resolved_model is not None
             effective_model = resolved_model
+            effective_effort = turn.effective_effort or effort
 
             caps = self.init_result.get("agentCapabilities") if isinstance(self.init_result, dict) else {}
             prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else {}
@@ -2194,6 +2208,7 @@ class AgySessionWorker:
             if on_turn_prepared is not None:
                 cursor_payload = outcome_watcher.export_cursor()
                 cursor_payload["effective_model"] = effective_model
+                cursor_payload["effort"] = effective_effort
                 if eff_planner is not None:
                     cursor_payload["orchestrator_planner"] = eff_planner
                 if eff_executor is not None:
@@ -2333,6 +2348,7 @@ class AgySessionWorker:
                     snap = collect_usage_from_watcher(
                         outcome_watcher,
                         effective_model=effective_model,
+                        requested_effort=effective_effort,
                         base_usage=base_usage,
                         has_prompt_result_usage=False,
                         normalizer_generation_ms=norm_gen_ms,
@@ -2794,6 +2810,7 @@ class AgySessionWorker:
                 return collect_usage_from_watcher(
                     outcome_watcher,
                     effective_model=effective_model,
+                    requested_effort=effective_effort,
                     base_usage=turn.normalizer.usage,
                     has_prompt_result_usage=has_prompt_result_usage,
                     normalizer_generation_ms=turn.normalizer.generation_ms,
@@ -3128,6 +3145,7 @@ class AgySessionWorker:
                 try:
                     prepared_cursor = outcome_watcher.export_cursor()
                     prepared_cursor["effective_model"] = model
+                    prepared_cursor["effort"] = effort
                     if eff_planner is not None:
                         prepared_cursor["orchestrator_planner"] = eff_planner
                     if eff_executor is not None:
@@ -3255,6 +3273,7 @@ class AgySessionWorker:
                     snap = collect_usage_from_watcher(
                         outcome_watcher,
                         effective_model=model,
+                        requested_effort=effort,
                         base_usage=base_usage,
                         has_prompt_result_usage=False,
                         normalizer_generation_ms=norm_gen_ms,
@@ -3563,6 +3582,7 @@ class AgySessionWorker:
             usage = collect_usage_from_watcher(
                 outcome_watcher,
                 effective_model=model,
+                requested_effort=effort,
                 base_usage=turn.normalizer.usage,
                 has_prompt_result_usage=has_prompt_result_usage,
                 normalizer_generation_ms=turn.normalizer.generation_ms,

@@ -391,4 +391,136 @@ describe('mergeAntiRunUsage & formatCompactStepUsageSummary', () => {
     })).toBe('28k in / 1.1k out')
     expect(formatCompactStepUsageSummary(null)).toBeNull()
   })
+
+  it('shows actual models and summarizes mismatched calls in usage tooltip', () => {
+    const res = formatRunUsage({
+      input_tokens: 120_000,
+      output_tokens: 3_000,
+      cache_read_tokens: 60_000,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      model_calls: 3,
+      estimated_cost_usd: 0.015,
+      actual_model: 'gemini-4-hydrogen-tiered-high',
+      actual_model_enum: 'MODEL_PLACEHOLDER_M530',
+      actual_models: [
+        {
+          model: 'gemini-4-hydrogen-tiered-high',
+          model_enum: 'MODEL_PLACEHOLDER_M530',
+          role: 'model',
+          calls: 2,
+          input_tokens: 80_000,
+          output_tokens: 2_000,
+          cache_read_tokens: 40_000,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          matches_requested: false,
+        },
+        {
+          model: 'gemini-4-hydrogen-high',
+          model_enum: 'MODEL_PLACEHOLDER_M525',
+          role: 'model',
+          calls: 1,
+          input_tokens: 40_000,
+          output_tokens: 1_000,
+          cache_read_tokens: 20_000,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          matches_requested: true,
+        },
+      ],
+    })
+    expect(res?.title).toContain(
+      '实调模型 gemini-4-hydrogen-tiered-high [MODEL_PLACEHOLDER_M530] ×2 / gemini-4-hydrogen-high [MODEL_PLACEHOLDER_M525] ×1',
+    )
+    expect(res?.title).toContain('不一致调用 2 次（gemini-4-hydrogen-tiered-high [MODEL_PLACEHOLDER_M530] ×2）')
+
+    const matched = formatRunUsage({
+      input_tokens: 40_000,
+      output_tokens: 1_000,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      model_calls: 1,
+      actual_models: [
+        {
+          model: 'gemini-4-hydrogen-high',
+          model_enum: 'MODEL_PLACEHOLDER_M525',
+          role: 'model',
+          calls: 1,
+          input_tokens: 40_000,
+          output_tokens: 1_000,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          matches_requested: true,
+        },
+      ],
+    })
+    expect(matched?.title).toContain('实调模型 gemini-4-hydrogen-high [MODEL_PLACEHOLDER_M525]')
+    expect(matched?.title).not.toContain('不一致调用')
+  })
+
+  it('preserves and merges actual_models across merged compact and main turns', () => {
+    const merged = mergeAntiRunUsage([
+      {
+        role: 'compaction',
+        usage: {
+          input_tokens: 10_000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          actual_model: 'gemini-4-hydrogen-tiered-high',
+          actual_models: [
+            {
+              model: 'gemini-4-hydrogen-tiered-high',
+              model_enum: 'MODEL_PLACEHOLDER_M530',
+              role: 'compaction',
+              calls: 1,
+              input_tokens: 10_000,
+              output_tokens: 500,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              thinking_tokens: 0,
+              matches_requested: false,
+            },
+          ],
+        },
+      },
+      {
+        role: 'model',
+        usage: {
+          input_tokens: 30_000,
+          output_tokens: 1_000,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          thinking_tokens: 0,
+          model_calls: 1,
+          actual_model: 'gemini-4-neon-high',
+          actual_model_enum: 'MODEL_PLACEHOLDER_M532',
+          actual_models: [
+            {
+              model: 'gemini-4-neon-high',
+              model_enum: 'MODEL_PLACEHOLDER_M532',
+              role: 'model',
+              calls: 1,
+              input_tokens: 30_000,
+              output_tokens: 1_000,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              thinking_tokens: 0,
+              matches_requested: true,
+            },
+          ],
+        },
+      },
+    ])
+    expect(merged?.actual_model).toBe('gemini-4-neon-high')
+    expect(merged?.actual_model_enum).toBe('MODEL_PLACEHOLDER_M532')
+    expect(merged?.actual_models).toHaveLength(2)
+    const formatted = formatRunUsage(merged)
+    expect(formatted?.title).toContain('不一致调用 1 次（gemini-4-hydrogen-tiered-high [MODEL_PLACEHOLDER_M530](压缩) ×1）')
+  })
 })
