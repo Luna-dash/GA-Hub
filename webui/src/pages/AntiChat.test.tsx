@@ -6384,6 +6384,8 @@ it('aligns context ring denominator with absolute threshold and configures idle-
       await flush()
       const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')
       expect(ctxRing).not.toBeNull()
+      expect(ctxRing?.getAttribute('data-anti-context-cache-state')).toBe('warm')
+      expect(ctxRing?.querySelector('[data-anti-context-cache-badge]')).toBeNull()
       // 200,000 / 400,000 = 50% (single custom tooltip, no duplicate native title)
       expect(ctxRing?.getAttribute('title')).toBeNull()
       expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('上下文 50% · 200K / 400K')
@@ -6473,14 +6475,170 @@ it('aligns context ring denominator with absolute threshold and configures idle-
     })
     await flush()
 
-    // Outer popover restored with no idle hint line; manual compact uses uncached model when idle >= 20m
+    // Outer popover restored with no idle hint line; context button now distinguishes uncached state
     expect(host.querySelector('[data-anti-compact-idle-hint]')).toBeNull()
+    expect(ctxRing.getAttribute('data-anti-context-cache-state')).toBe('uncached')
+    expect(ctxRing.querySelector('[data-anti-context-cache-badge="uncached"]')).not.toBeNull()
+    expect(ctxRing.getAttribute('aria-label')).toContain('已超缓存超时')
     const compactBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-compact-btn]')!
+    expect(compactBtn.textContent).toContain('压缩上下文 · Gemini 4 Hydrogen')
     await act(async () => { compactBtn.click() })
     await flush()
     expect(compactBodies).toHaveLength(1)
     expect(compactBodies[0].model).toBe('gemini-4-hydrogen-medium')
     expect(compactBodies[0].effort).toBe('medium')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('distinguishes cold-auto armed state on context button and suppresses it right after a compact run', async () => {
+  localStorage.clear()
+  const staleIso = new Date(Date.now() - 50 * 60_000).toISOString()
+  let runs = [
+    {
+      id: 'r-old',
+      session_id: 's-cold-badge',
+      operation: 'op-old',
+      prompt: 'old work',
+      status: 'success',
+      answer: 'done',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      started_at: staleIso,
+      finished_at: staleIso,
+    },
+  ]
+  const session = {
+    id: 's-cold-badge',
+    project: 'demo',
+    title: 'Cold Badge Test',
+    workspace: 'D:/demo',
+    updated_at: staleIso,
+    active_run_id: null,
+    completed_run_id: 'r-old',
+    last_outcome: 'completed',
+    last_error: null,
+    has_conversation: true,
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    context_used: 320_000,
+    context_size: 400_000,
+    grants: [],
+  }
+  const acpCfg = {
+    saved_path: null,
+    saved_exists: true,
+    resolved_path: 'C:/bin/agy.exe',
+    resolved_source: 'home',
+    env_override: false,
+    version: '1.5.21',
+    supports_steering: true,
+    recorded: null,
+    auto_compact_override: '400K',
+    effective_auto_compact_override: '400K',
+    auto_compact_env_override: false,
+    compact_idle_minutes: 30,
+    compact_cold_minutes: 45,
+    compact_idle_model: 'gemini-3.8-flash',
+    compact_idle_auto: true,
+    compact_idle_min_tokens: '256K',
+  }
+  const reply = (data: unknown, status = 200) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const rawUrl = typeof input === 'string' ? input : input.toString()
+    const path = new URL(rawUrl, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated', active_count: 0 })
+    if (path === '/api/anti/acp/config') return reply(acpCfg)
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '默认账号', has_credentials: true, auth_state: 'authenticated' }], login_profile: null })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/models') {
+      return reply({
+        items: [
+          { id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon (High)', efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+          { id: 'gemini-3.8-flash-low', display_name: 'Gemini 3.8 Flash (Low)', efforts: ['low', 'medium'], default_effort: 'medium' },
+        ],
+      })
+    }
+    if (path === '/api/anti/models/config') return reply({ hidden_models: [], orchestrator_presets: [] })
+    if (path === '/api/anti/commands') return reply({ items: [{ name: 'compact', description: '压缩上下文', hint: null }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === '/api/anti/sessions/s-cold-badge/runs/window') {
+      return reply({
+        total: runs.length,
+        start: 0,
+        end: runs.length,
+        has_more_before: false,
+        has_more_after: false,
+        runs,
+        outline: runs.map((r, idx) => ({ index: idx, id: r.id, prompt_snippet: r.prompt, status: r.status, started_at: r.started_at })),
+      })
+    }
+    if (path === '/api/anti/sessions/s-cold-badge/runs') return reply(runs)
+    if (path === '/api/anti/sessions/s-cold-badge/queue') return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await Promise.resolve(); await new Promise(r => setTimeout(r, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')
+      expect(ctxRing).not.toBeNull()
+      expect(ctxRing?.getAttribute('data-anti-context-cache-state')).toBe('cold-auto')
+      expect(ctxRing?.querySelector('[data-anti-context-cache-badge="cold-auto"]')).not.toBeNull()
+      expect(ctxRing?.getAttribute('aria-label')).toContain('冷启动自动压缩已就绪')
+      expect(ctxRing?.parentElement?.querySelector('[role="tooltip"]')?.textContent).toContain('冷启动自动压缩已就绪（Gemini 3.8 Flash）')
+    })
+
+    const ctxRing = host.querySelector<HTMLButtonElement>('[data-anti-context-bar="warning"]')!
+    await act(async () => { ctxRing.click() })
+    await flush()
+    const coldToggle = host.querySelector<HTMLButtonElement>('[data-anti-cold-auto-compact-toggle]')!
+    expect(coldToggle.textContent).toContain('已就绪')
+    expect(coldToggle.title).toContain('当前已满足条件')
+
+    // If the latest run is already a compact run, cold-auto does not stay armed
+    runs = [
+      ...runs,
+      {
+        id: 'r-compact-done',
+        session_id: 's-cold-badge',
+        operation: 'compact_done',
+        prompt: '/compact',
+        status: 'success',
+        answer: 'compacted',
+        model: 'gemini-3.8-flash-medium',
+        effort: 'medium',
+        started_at: staleIso,
+        finished_at: staleIso,
+      },
+    ]
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['anti-runs', 's-cold-badge'] })
+      await flush()
+    })
+    await vi.waitFor(() => {
+      expect(ctxRing.getAttribute('data-anti-context-cache-state')).toBe('uncached')
+      expect(ctxRing.querySelector('[data-anti-context-cache-badge="uncached"]')).not.toBeNull()
+    })
   } finally {
     await act(async () => root.unmount())
     cache.clear()

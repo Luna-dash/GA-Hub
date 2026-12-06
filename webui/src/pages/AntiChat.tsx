@@ -2806,6 +2806,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   )
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
+  const [idleNowMs, setIdleNowMs] = useState(() => Date.now())
   const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
   const [compactCacheMinutesInput, setCompactCacheMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
   const [compactColdMinutesInput, setCompactColdMinutesInput] = useState(String(DEFAULT_COMPACT_COLD_MINUTES))
@@ -2844,6 +2845,19 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return latest
   }, [history.data, session.updated_at])
+  const lastRunIsCompact = useMemo(() => {
+    const recentRuns = history.data ?? EMPTY_RUNS
+    const lastRun = recentRuns.length > 0 ? recentRuns[recentRuns.length - 1] : null
+    if (!lastRun) return false
+    const promptText = (lastRun.prompt ?? '').trim().toLowerCase()
+    const op = lastRun.operation ?? ''
+    return (
+      promptText.startsWith('/compact')
+      || op === 'compact'
+      || op.startsWith('compact_')
+      || op.startsWith('auto_compact_')
+    )
+  }, [history.data])
   const contextWindow = useMemo<AntiContextWindowState | null>(() => {
     if (liveContext && liveContext.size > 0) {
       return normalizeAntiContextWindow(liveContext, effectiveAutoCompactOverride)
@@ -2856,6 +2870,20 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     return null
   }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
+  const hasContextWindow = contextWindow !== null
+  useEffect(() => {
+    if (!hasContextWindow || sessionLastActivityMs === null) return
+    setIdleNowMs(Date.now())
+    const timer = window.setInterval(() => setIdleNowMs(Date.now()), 30_000)
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') setIdleNowMs(Date.now())
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [hasContextWindow, sessionLastActivityMs])
   const toggleColdAutoCompact = useMutation({
     mutationFn: (enabled: boolean) => antiApi.saveAcpConfig({ compact_idle_auto: enabled }),
     onSuccess: (saved) => {
@@ -4008,6 +4036,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   useEffect(() => {
     if (!contextOpen) setCompactSettingsOpen(false)
   }, [contextOpen])
+  const pendingApprovalsCount = session.pending_approvals?.length ?? 0
   const composerSubmitAccessory = useMemo(() => (
     <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
       {contextWindow !== null && (() => {
@@ -4018,7 +4047,42 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         const radius = 10
         const circumference = 2 * Math.PI * radius
         const strokeOffset = circumference * (1 - ratio)
-        const contextSummary = `上下文 ${pct}% · ${formatKTokens(contextWindow.used)} / ${formatKTokens(contextWindow.size)}`
+        const idleMinutes = sessionLastActivityMs !== null
+          ? Math.max(0, (idleNowMs - sessionLastActivityMs) / 60_000)
+          : 0
+        const willUseUncachedModel = Boolean(
+          configuredIdleCompactFamily && sessionLastActivityMs !== null && idleMinutes >= compactIdleMinutes,
+        )
+        const coldWindowThresholdTokens =
+          parsePositiveTokensOrNull(compactIdleMinTokens) ?? DEFAULT_COMPACT_WINDOW_K * 1000
+        const willColdAutoCompact = Boolean(
+          compactIdleAuto
+          && session.has_conversation !== false
+          && contextWindow.used >= coldWindowThresholdTokens
+          && sessionLastActivityMs !== null
+          && idleMinutes >= compactColdMinutes
+          && !lastRunIsCompact
+          && !hasActiveOrPending
+          && !hasLiveSubagents
+          && pendingApprovalsCount === 0
+          && queueItems.length === 0,
+        )
+        const contextCacheState: 'warm' | 'uncached' | 'cold-auto' = willColdAutoCompact
+          ? 'cold-auto'
+          : willUseUncachedModel
+            ? 'uncached'
+            : 'warm'
+        const contextBaseSummary = `上下文 ${pct}% · ${formatKTokens(contextWindow.used)} / ${formatKTokens(contextWindow.size)}`
+        const contextSummary = contextCacheState === 'cold-auto'
+          ? `${contextBaseSummary} · 冷启动自动压缩已就绪${willUseUncachedModel && configuredIdleCompactFamily ? `（${configuredIdleCompactFamily.name}）` : ''}`
+          : contextCacheState === 'uncached' && configuredIdleCompactFamily
+            ? `${contextBaseSummary} · 已超缓存超时（压缩用 ${configuredIdleCompactFamily.name}）`
+            : contextBaseSummary
+        const contextAriaLabel = contextCacheState === 'cold-auto'
+          ? `上下文占用 ${pct}%，冷启动自动压缩已就绪`
+          : contextCacheState === 'uncached' && configuredIdleCompactFamily
+            ? `上下文占用 ${pct}%，已超缓存超时（压缩将用 ${configuredIdleCompactFamily.name}）`
+            : `上下文占用 ${pct}%`
         const maxColdWindowK = Math.max(1, Math.floor(contextWindow.size / 1000))
         return (
           <div ref={contextAnchorRef} className="group/ctx relative shrink-0">
@@ -4026,7 +4090,8 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
               ref={contextTriggerRef}
               type="button"
               data-anti-context-bar={isDanger ? 'danger' : isWarn ? 'warning' : 'normal'}
-              aria-label={`上下文占用 ${pct}%`}
+              data-anti-context-cache-state={contextCacheState}
+              aria-label={contextAriaLabel}
               aria-haspopup="dialog"
               aria-expanded={contextOpen}
               onClick={() => {
@@ -4039,7 +4104,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                   ? 'border-status-danger-line/80 text-status-danger'
                   : isWarn
                     ? 'border-status-warning-line/80 text-status-warning'
-                    : 'text-ink-muted hover:text-ink',
+                    : contextCacheState === 'cold-auto'
+                      ? 'border-status-info-line bg-status-info-soft/75 text-status-info'
+                      : contextCacheState === 'uncached'
+                        ? 'border-status-info-line/75 bg-status-info-soft/35 text-status-info'
+                        : 'text-ink-muted hover:text-ink',
               )}
             >
               <svg viewBox="0 0 28 28" className="h-6 w-6 shrink-0" aria-hidden="true">
@@ -4065,11 +4134,33 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                   transform="rotate(-90 14 14)"
                   className={clsx(
                     'transition-all duration-300',
-                    isDanger ? 'text-status-danger' : isWarn ? 'text-status-warning' : 'text-accent',
+                    isDanger
+                      ? 'text-status-danger'
+                      : isWarn
+                        ? 'text-status-warning'
+                        : contextCacheState !== 'warm'
+                          ? 'text-status-info'
+                          : 'text-accent',
                   )}
                 />
               </svg>
-              {isWarn && (
+              {contextCacheState === 'cold-auto' ? (
+                <span
+                  aria-hidden="true"
+                  data-anti-context-cache-badge="cold-auto"
+                  className="absolute -top-1 -right-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-status-info text-white shadow-xs"
+                >
+                  <Snowflake size={10} />
+                </span>
+              ) : contextCacheState === 'uncached' ? (
+                <span
+                  aria-hidden="true"
+                  data-anti-context-cache-badge="uncached"
+                  className="absolute -top-1 -right-1 inline-flex h-4 w-4 items-center justify-center rounded-full border border-status-info-line bg-bg-card text-status-info shadow-xs"
+                >
+                  <Minimize2 size={9} />
+                </span>
+              ) : isWarn ? (
                 <span
                   aria-hidden="true"
                   className={clsx(
@@ -4077,7 +4168,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                     isDanger ? 'bg-status-danger' : 'bg-status-warning',
                   )}
                 />
-              )}
+              ) : null}
             </button>
             {!contextOpen && (
               <div
@@ -4288,16 +4379,23 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                             aria-label="冷启动自动压缩"
                             aria-pressed={compactIdleAuto}
                             disabled={toggleColdAutoCompact.isPending}
-                            title={`冷启动自动压缩：${compactIdleAuto ? '已开启' : '已关闭'}`}
+                            title={
+                              willColdAutoCompact
+                                ? '冷启动自动压缩：已开启（当前已满足条件，下次提问将自动预压缩）'
+                                : `冷启动自动压缩：${compactIdleAuto ? '已开启' : '已关闭'}`
+                            }
                             onClick={() => toggleColdAutoCompact.mutate(!compactIdleAuto)}
                             className={clsx(
-                              'inline-flex h-6 items-center justify-center rounded-full border px-2 transition-colors disabled:opacity-50',
-                              compactIdleAuto
-                                ? 'border-accent/45 bg-accent/15 text-accent'
-                                : 'border-line/70 bg-bg-soft/75 text-ink-muted hover:text-ink',
+                              'inline-flex h-6 items-center justify-center gap-1 rounded-full border px-2 transition-colors disabled:opacity-50',
+                              willColdAutoCompact
+                                ? 'border-status-info-line bg-status-info-soft text-status-info'
+                                : compactIdleAuto
+                                  ? 'border-accent/45 bg-accent/15 text-accent'
+                                  : 'border-line/70 bg-bg-soft/75 text-ink-muted hover:text-ink',
                             )}
                           >
                             <Snowflake size={12} aria-hidden="true" />
+                            {willColdAutoCompact && <span className="text-[10px] font-medium leading-none">已就绪</span>}
                           </button>
                           <button
                             type="button"
@@ -4355,10 +4453,16 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
                             ? 'bg-status-danger-soft text-status-danger hover:bg-status-danger-soft/80'
                             : isWarn
                               ? 'bg-status-warning-soft text-status-warning hover:bg-status-warning-soft/80'
-                              : 'bg-bg-soft text-ink hover:bg-line/40',
+                              : willUseUncachedModel
+                                ? 'bg-status-info-soft text-status-info hover:bg-status-info-soft/80'
+                                : 'bg-bg-soft text-ink hover:bg-line/40',
                         )}
                       >
-                        {compactContext.isPending ? '压缩中…' : '压缩上下文'}
+                        {compactContext.isPending
+                          ? '压缩中…'
+                          : willUseUncachedModel && configuredIdleCompactFamily
+                            ? `压缩上下文 · ${configuredIdleCompactFamily.name}`
+                            : '压缩上下文'}
                       </button>
                     </>
                   )}
@@ -4564,13 +4668,20 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     grants,
     hasActiveOrPending,
     hasCurrentRun,
+    hasLiveSubagents,
+    idleNowMs,
+    lastRunIsCompact,
     legalCompactFamilies,
+    pendingApprovalsCount,
     persistSessionPreferences,
     policyOpen,
+    queueItems.length,
     removeAllowRule.isPending,
     removeAllowRule.mutate,
     saveCompactSettings.isPending,
     saveCompactSettings.mutate,
+    session.has_conversation,
+    sessionLastActivityMs,
     setMode,
     setPermissionMode,
     toggleColdAutoCompact.isPending,
