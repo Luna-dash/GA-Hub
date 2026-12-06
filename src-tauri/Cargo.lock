@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "ga-hub-desktop"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "cpui",
  "indexmap 1.9.3",
