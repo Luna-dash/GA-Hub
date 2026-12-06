@@ -4684,6 +4684,10 @@ def read_detached_children_at_work(
     if parent_inbox is None:
         return []
     reported_senders = {str(m.get("sender")) for m in parent_inbox if isinstance(m.get("sender"), str)}
+    for m in parent_inbox:
+        m_text = str(m.get("content") or m.get("message") or "")
+        for idle_cid in _extract_idle_without_report_subagents(m_text, root_session_id):
+            reported_senders.add(idle_cid)
     if extra_reported_senders:
         reported_senders.update(extra_reported_senders)
     at_work: list[str] = []
@@ -4808,6 +4812,11 @@ def _apply_subagent_transcript_step(
                 if turn_reported is not None:
                     turn_reported.add(sender)
                 awakened.discard(sender)
+        for idle_cid in _extract_idle_without_report_subagents(content, root_session_id):
+            reported.add(idle_cid)
+            if turn_reported is not None:
+                turn_reported.add(idle_cid)
+            awakened.discard(idle_cid)
         return stop_step, False
     if step_type == "PLANNER_RESPONSE":
         for call in obj.get("tool_calls") or ():
@@ -5018,6 +5027,9 @@ def summarize_session_subagents_on_disk(
         sender = msg.get("sender")
         if isinstance(sender, str) and sender:
             reported_senders.add(sender)
+        m_text = str(msg.get("content") or msg.get("message") or "")
+        for idle_cid in _extract_idle_without_report_subagents(m_text, root_session_id):
+            reported_senders.add(idle_cid)
 
     t_res = _resolve_managed_path(
         app_data_dir,
@@ -5059,6 +5071,11 @@ def summarize_session_subagents_on_disk(
             if isinstance(sender, str) and sender in awakened_cids:
                 awakened_cids.discard(sender)
                 reported_senders.add(sender)
+            m_text = str(m_data.get("content") or m_data.get("message") or "")
+            for idle_cid in _extract_idle_without_report_subagents(m_text, root_session_id):
+                if idle_cid in awakened_cids:
+                    awakened_cids.discard(idle_cid)
+                    reported_senders.add(idle_cid)
 
     if extra_reported_senders:
         reported_senders.update(extra_reported_senders)
@@ -5148,7 +5165,21 @@ _BG_TASK_TERMINAL_STATUS_RE = re.compile(
 _BG_SENDER_RE = re.compile(r"\bsender=([\w-]+)/(task-\d+)\b")
 _BG_TASK_ID_ONLY_RE = re.compile(r"\b(task-\d+)\b")
 _SUBAGENT_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_-]+)(?=\s|$)")
+_SUBAGENT_IDLE_WITHOUT_REPORT_RE = re.compile(
+    r"\bSubagent\s+([A-Za-z0-9_-]+)\s+went\s+idle\s+without\s+reporting\b"
+)
 _SERVER_RESTART_STOPPED_MARKER = "All your subagents and background tasks have been stopped"
+
+
+def _extract_idle_without_report_subagents(text: str, root_session_id: str) -> list[str]:
+    if not text or "went idle without reporting" not in text:
+        return []
+    out: list[str] = []
+    for m in _SUBAGENT_IDLE_WITHOUT_REPORT_RE.finditer(text):
+        cid = m.group(1)
+        if cid != root_session_id and cid != "system" and _NATIVE_ID_RE.fullmatch(cid):
+            out.append(cid)
+    return out
 _MAX_DISK_TASKS_FILES = 256
 _MAX_TRACKED_DESCENDANTS = 64
 
@@ -5952,6 +5983,10 @@ class DiskTaskActivityTracker:
                     self._reported_subagents.add(sender)
                     self._turn_reported_subagents.add(sender)
                     self._awakened_subagents.discard(sender)
+                for idle_cid in _extract_idle_without_report_subagents(msg_content, self.session_id):
+                    self._reported_subagents.add(idle_cid)
+                    self._turn_reported_subagents.add(idle_cid)
+                    self._awakened_subagents.discard(idle_cid)
                 if isinstance(sender, str) and sender and sender != self.session_id:
                     is_high = msg_priority == _HIGH_PRIORITY_MESSAGE or "timer has expired" in msg_content.lower()
                     self._clear_timers_for_sender(sender, msg_ts, is_high_priority=is_high)

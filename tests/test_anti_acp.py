@@ -3325,3 +3325,102 @@ def test_wire_to_disk_task_reconciliation_upgrades_timers_and_respects_post_list
     assert tracker.poll().has_running_tasks is False
 
 
+def test_subagent_went_idle_without_reporting_transitions_to_standby_and_supports_rewake(tmp_path):
+    """System notice 'Subagent <id> went idle without reporting...' clears working -> standby."""
+    import json
+    import os
+
+    root = "11111111-1111-4111-8111-111111111111"
+    child = "22222222-2222-4222-8222-222222222222"
+    root_sys = tmp_path / "brain" / root / ".system_generated"
+    child_sys = tmp_path / "brain" / child / ".system_generated"
+    (root_sys / "subagents").mkdir(parents=True)
+    (root_sys / "logs").mkdir(parents=True)
+    (root_sys / "messages").mkdir(parents=True)
+    (child_sys / "messages").mkdir(parents=True)
+
+    (root_sys / "subagents" / f"{child}.json").write_text(
+        json.dumps({
+            "conversationId": child,
+            "subagentDescriptor": {"typeName": "research", "role": "Silent Auditor"},
+            "state": "SUBAGENT_STATE_ALIVE",
+            "spawnStepIndex": 1,
+        }),
+        encoding="utf-8",
+    )
+    (child_sys / "messages" / "spawn.json").write_text(
+        json.dumps({
+            "sender": root,
+            "sourceMetadata": {
+                "tool": {
+                    "conversationId": root,
+                    "toolCall": {"id": "tc-sub-1", "name": "invoke_subagent"},
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    transcript = root_sys / "logs" / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    # Initially working and tracked as detached child at work.
+    assert proto.summarize_session_subagents_on_disk(tmp_path, root).state == "working"
+    assert proto.read_detached_children_at_work(tmp_path, root, ["tc-sub-1"]) == ["tc-sub-1"]
+
+    tracker = proto.DiskTaskActivityTracker(tmp_path, root)
+    tracker.poll()
+
+    # 1. System reports child went idle without reporting back -> transitions to standby.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "SYSTEM_MESSAGE",
+            "content": (
+                "[Message] sender=system priority=MESSAGE_PRIORITY_HIGH "
+                f"content=Subagent {child} went idle without reporting anything back. "
+                "Check its work, or send it a message at that id asking it to report back."
+            ),
+        }) + "\n")
+
+    summary_idle = proto.summarize_session_subagents_on_disk(tmp_path, root)
+    assert summary_idle.state == "standby"
+    assert summary_idle.has_live is True
+    assert summary_idle.has_busy is False
+    snap1 = tracker.poll()
+    assert child in snap1.reported_subagents
+    assert proto.read_detached_children_at_work(
+        tmp_path, root, ["tc-sub-1"], extra_reported_senders=snap1.reported_subagents
+    ) == []
+
+    # 2. Parent sends follow-up via send_message -> transitions back to working.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "send_message", "args": {"Recipient": json.dumps(child)}}],
+        }) + "\n")
+
+    assert proto.summarize_session_subagents_on_disk(tmp_path, root).state == "working"
+    snap2 = tracker.poll()
+    assert child in snap2.awakened_subagents
+
+    # 3. Subsequent inbox message file (newer than transcript) with the same system notice -> standby again.
+    inbox_msg = root_sys / "messages" / "idle_notice.json"
+    inbox_msg.write_text(
+        json.dumps({
+            "sender": "system",
+            "content": f"Subagent {child} went idle without reporting anything back.",
+        }),
+        encoding="utf-8",
+    )
+    t_mtime = transcript.stat().st_mtime + 2.0
+    os.utime(inbox_msg, (t_mtime, t_mtime))
+
+    assert proto.summarize_session_subagents_on_disk(tmp_path, root).state == "standby"
+    assert proto.read_detached_children_at_work(tmp_path, root, ["tc-sub-1"]) == []
+    snap3 = tracker.poll()
+    assert child not in snap3.awakened_subagents
+    assert child in snap3.reported_subagents
+
+
+
