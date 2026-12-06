@@ -414,7 +414,7 @@ class LocalGateway(gateway.Gateway):
             return self._agy_compact_override
         self._agy_compact_override_at = now
         with contextlib.suppress(web.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
-            cfg = await self.anti_json('GET', '/acp-config')
+            cfg = await self.anti_json('GET', '/acp/config')
             if isinstance(cfg, dict):
                 val = cfg.get('effective_auto_compact_override')
                 self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None

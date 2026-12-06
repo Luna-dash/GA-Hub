@@ -282,7 +282,7 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
                         'permission_mode': payload.get('permission_mode')}
             if path == '/sessions/s1/runs/r1/approval':
                 return {'id': 'r1', 'status': 'running', 'prompt': 'hi'}
-            if path == '/acp-config':
+            if path == '/acp/config':
                 return {}
             if path.startswith('/sessions/s1/runs/r1/events'):
                 return [{'seq': 1, 'type': 'step.update',
@@ -398,7 +398,7 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
                 return {'items': [{'name': 'compact', 'description': '压缩上下文', 'hint': None}]}
             if path == '/restart?force=true':
                 return {'state': 'running', 'managed': True, 'active_count': 0, 'supports_steering': True, 'auth_state': 'authenticated'}
-            if path == '/acp-config':
+            if path == '/acp/config':
                 return {'effective_auto_compact_override': '256K'}
             if path == '/sessions/s1/preferences':
                 return {
@@ -458,6 +458,11 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         p_body = json.loads(r_prefs.text)
         self.assertEqual(p_body['permission_mode'], 'auto-accept-edits')
         self.assertEqual(p_body['context_size'], 256000)
+        from server.routes import anti as anti_routes
+        self.assertTrue(any(
+            getattr(route, 'path', None) == '/api/anti/acp/config' and 'GET' in getattr(route, 'methods', set())
+            for route in anti_routes.router.routes
+        ))
         self.assertEqual(p_body['task_steps'][0]['title'], 'Step 1')
         self.assertNotIn('path', p_body['artifacts'][0])
 
