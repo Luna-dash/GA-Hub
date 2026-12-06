@@ -195,7 +195,7 @@ def test_tauri_startup_is_local_first_and_release_cwd_is_portable() -> None:
     rust = _read("src-tauri/src/main.rs")
     cargo = _read("src-tauri/Cargo.toml")
 
-    assert 'rust-version = "1.85"' in cargo
+    assert 'rust-version = "1.89"' in cargo
     assert 'uuid = { version = "1", features = ["v4"] }' in cargo
     assert "Uuid::new_v4().to_string()" in rust
     assert 'WebviewUrl::App("index.html".into())' in rust
@@ -332,4 +332,6 @@ def test_tauri_notifications_do_not_fall_back_to_backend() -> None:
     assert "api.notify" not in source
     assert "plugin-notification" not in source
     assert "api.notify" not in _read("webui/src/pages/Settings.tsx")
-    assert 'request.config["kind"] == "notification"' in _read("src-tauri/src/message_dialog.rs")
+    dialog_rs = _read("src-tauri/src/message_dialog.rs")
+    assert 'config["kind"] == "notification"' in dialog_rs
+    assert "dispatch_cpui_notification" in dialog_rs
