@@ -2,10 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   applyFontSettings,
+  buildCardSpecimenFontFamily,
   buildComposedFontStacks,
+  clearCardSpecimenFaces,
   clearPreviewFontFaces,
   computeFontWeightCssVars,
   initFontAppearance,
+  loadCardSpecimenPack,
   loadPreviewFontPack,
   loadPreviewRolePack,
 } from './fontLoader'
@@ -225,5 +228,38 @@ describe('fontLoader', () => {
     expect(staticVars['--ga-body-weight']).toBe('475')
     expect(staticVars['--ga-static-body-stroke']).toBe('0.110px')
     expect(staticVars['--ga-static-bold-stroke']).toBe('0.210px')
+  })
+
+  it('loads and clears isolated card specimen faces and builds role-specific fallback stacks', async () => {
+    vi.mocked(fontApi.previewManifest).mockResolvedValueOnce({
+      pack_id: 'geist',
+      name: 'Geist',
+      role: 'latin',
+      mode: 'latin-enhanced',
+      faces: [
+        {
+          family: 'GA Latin Sans',
+          file: 'geist.woff2',
+          weight: '100 900',
+          style: 'normal',
+          format: 'woff2',
+        },
+      ],
+    })
+
+    const cardToken = await loadCardSpecimenPack('geist', { installed: false })
+    expect(cardToken).toBe("'GA Card geist'")
+    expect(added.size).toBe(1)
+
+    // Repeat call hits in-memory specimen cache without re-fetching manifest
+    const cachedToken = await loadCardSpecimenPack('geist', { installed: false })
+    expect(cachedToken).toBe("'GA Card geist'")
+    expect(fontApi.previewManifest).toHaveBeenCalledTimes(1)
+
+    expect(buildCardSpecimenFontFamily('latin', cardToken)).toContain("'GA Card geist'")
+    expect(buildCardSpecimenFontFamily('mono', null)).toContain("'Cascadia Mono'")
+
+    clearCardSpecimenFaces('geist')
+    expect(added.size).toBe(0)
   })
 })

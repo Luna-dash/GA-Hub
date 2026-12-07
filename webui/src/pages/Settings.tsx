@@ -46,7 +46,7 @@ import { queryKeys } from '@/queries/queryKeys'
 const SETTINGS_TABS = [
   { id: 'general', label: '目录与环境', description: 'GenericAgent 项目目录与 Python 执行环境', icon: Settings2 },
   { id: 'display', label: '外观与显示', description: '切换主题风格、纸面纹理及会话与栏目标题字号缩放', icon: ALargeSmall },
-  { id: 'fonts', label: '字体方案', description: '管理字体包、本地字体导入与加粗表现', icon: Type },
+  { id: 'fonts', label: '字体方案', description: '中英文与等宽字体组合、无级字重调节及本地导入', icon: Type },
   { id: 'navigation', label: '侧栏导航', description: '勾选要显示的页面入口并调整排序', icon: PanelLeft },
   { id: 'chat', label: '自动重试', description: '配置实时会话与定时任务的网络异常重试策略', icon: MessagesSquare },
   { id: 'remote', label: '远程连接', description: '关联 Nova 账号与查看本机设备码', icon: Globe },
@@ -120,6 +120,7 @@ function SettingsInner({
   const [saveMsg, setSaveMsg] = useState<string | null>(null)
   const [saveErr, setSaveErr] = useState<string | null>(null)
   const [restarting, setRestarting] = useState(false)
+  const [tabHeaderActions, setTabHeaderActions] = useState<HTMLDivElement | null>(null)
   const gaRootDirtyRef = useRef(false)
   const pythonDirtyRef = useRef(false)
   const lastSyncedSetupRef = useRef<{ gaRoot: string; pythonPath: string } | null>(null)
@@ -247,9 +248,16 @@ function SettingsInner({
         <div className="min-w-0 space-y-4">
           {!inSetup && (
             <div className="space-y-2">
-              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-                <h2 className="text-base font-semibold text-ink">{SETTINGS_TABS.find(tab => tab.id === activeTab)!.label}</h2>
-                <p className="text-xs text-ink-faint">{SETTINGS_TABS.find(tab => tab.id === activeTab)!.description}</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 min-w-0">
+                  <h2 className="text-base font-semibold text-ink">{SETTINGS_TABS.find(tab => tab.id === activeTab)!.label}</h2>
+                  <p className="text-xs text-ink-faint">{SETTINGS_TABS.find(tab => tab.id === activeTab)!.description}</p>
+                </div>
+                <div
+                  ref={setTabHeaderActions}
+                  data-settings-tab-actions
+                  className="flex items-center gap-1.5 flex-wrap shrink-0 empty:hidden"
+                />
               </div>
               <hr className="ga-hairline" />
             </div>
@@ -366,7 +374,7 @@ function SettingsInner({
               </>}
             </div>
             <div id="settings-panel-fonts" role="tabpanel" aria-labelledby="settings-tab-fonts" tabIndex={0} hidden={activeTab !== 'fonts'}>
-              {activeTab === 'fonts' && <FontAppearancePanel />}
+              {activeTab === 'fonts' && <FontAppearancePanel headerActionsTarget={tabHeaderActions} />}
             </div>
             <div id="settings-panel-navigation" role="tabpanel" aria-labelledby="settings-tab-navigation" tabIndex={0} hidden={activeTab !== 'navigation'}>
               {activeTab === 'navigation' && <NavManagementPanel />}

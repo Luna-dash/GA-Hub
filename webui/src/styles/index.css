@@ -370,34 +370,34 @@ html[data-font-pack="enhanced"][data-bold-style="restrained"] .prose-chat :is(st
   font-weight: var(--ga-bold-weight, 600);
 }
 
-/* 设置页局部预览隔离区：在点击卡片试看尚未全局应用时，精确模拟目标字体包与无级字重。 */
-[data-font-preview-canvas] {
+/* 设置页局部预览隔离区：仅作用于示例文本画布，保持外框标题栏字体与尺寸稳定。 */
+[data-font-preview-canvas] [data-font-preview-sample] {
   font-family: var(--ga-font-sans);
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-body-stroke, 0px) currentColor;
 }
-[data-font-preview-canvas] :is(code, pre, .font-mono) {
+[data-font-preview-canvas] [data-font-preview-sample] :is(code, pre, .font-mono) {
   font-family: var(--ga-font-mono);
   -webkit-text-stroke: 0px currentColor;
 }
-[data-font-preview-canvas][data-preview-font-pack="enhanced"] .font-medium:not(.font-mono, code) {
+[data-font-preview-canvas][data-preview-font-pack="enhanced"] [data-font-preview-sample] .font-medium:not(.font-mono, code) {
   font-weight: var(--ga-medium-weight, 500);
   -webkit-text-stroke: 0px currentColor;
 }
-[data-font-preview-canvas][data-preview-font-pack="enhanced"] :is(strong, b, .font-semibold):not(.font-mono, code) {
+[data-font-preview-canvas][data-preview-font-pack="enhanced"] [data-font-preview-sample] :is(strong, b, .font-semibold):not(.font-mono, code) {
   font-weight: var(--ga-bold-weight, 600);
   -webkit-text-stroke: 0px currentColor;
 }
-[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="restrained"] .font-medium:not(.font-mono, code) {
+[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="restrained"] [data-font-preview-sample] .font-medium:not(.font-mono, code) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-medium-stroke, 0.14px) currentColor;
 }
-[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="restrained"] :is(strong, b, .font-semibold):not(.font-mono, code) {
+[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="restrained"] [data-font-preview-sample] :is(strong, b, .font-semibold):not(.font-mono, code) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-bold-stroke, 0.22px) currentColor;
   color: var(--c-strong-ink);
 }
-[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="standard"] :is(strong, b, .font-semibold):not(.font-mono, code) {
+[data-font-preview-canvas]:not([data-preview-font-pack="enhanced"])[data-preview-bold-style="standard"] [data-font-preview-sample] :is(strong, b, .font-semibold):not(.font-mono, code) {
   font-weight: var(--ga-bold-weight, 700);
   -webkit-text-stroke: 0px currentColor;
 }

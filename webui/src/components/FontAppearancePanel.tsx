@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Download, Eye, Sparkles, Trash2, Upload } from 'lucide-react'
+import { Check, Download, Trash2, Upload } from 'lucide-react'
 import { RotateCcw } from '@/components/ActionIcons'
 import { fontApi, type FontPackInfo, type FontRole, type FontSettings } from '@/api/client'
 import { QueryLoadState } from '@/components/QueryLoadState'
@@ -15,19 +16,27 @@ import {
   BODY_WEIGHT_MIN,
   BODY_WEIGHT_STEP,
   BOLD_WEIGHT_DEFAULT_RESTRAINED,
-  BOLD_WEIGHT_DEFAULT_STANDARD,
   BOLD_WEIGHT_MAX,
   BOLD_WEIGHT_MIN,
   BOLD_WEIGHT_STEP,
+  buildCardSpecimenFontFamily,
   buildComposedFontStacks,
   clampBodyWeight,
   clampBoldWeight,
+  clearCardSpecimenFaces,
   clearPreviewFontFaces,
   computeFontWeightCssVars,
+  loadCardSpecimenPack,
   loadPreviewRolePack,
   type BoldStyle,
 } from '@/utils/fontLoader'
 import { errorMessageFromError } from '@/utils/sessionUi'
+
+export interface FontAppearancePanelProps {
+  headerActionsTarget?: HTMLElement | null
+}
+
+const DEFAULT_BOLD_STYLE: BoldStyle = 'restrained'
 
 const ROLE_TABS: ReadonlyArray<{
   role: FontRole
@@ -39,21 +48,30 @@ const ROLE_TABS: ReadonlyArray<{
     role: 'cjk',
     label: '中文字体',
     systemTitle: '系统默认（雅黑 UI / 苹方）',
-    systemDesc: '仅覆盖中文字符，可与上方或任选的英文字体、代码字体自由混搭。',
+    systemDesc: '仅覆盖中文字符，可与任选英文字体、代码字体自由混搭。',
   },
   {
     role: 'latin',
     label: '英文字体',
     systemTitle: '系统默认（Segoe UI / SF Pro）',
-    systemDesc: '独立控制英文正文与页面数字字体（含斜体），不影响中文与代码块。',
+    systemDesc: 'Segoe UI / SF Pro 0123456789 — 独立控制英文正文与页面数字（含斜体），不影响中文与代码。',
   },
   {
     role: 'mono',
     label: '代码等宽',
     systemTitle: '系统默认（Cascadia Mono / Consolas）',
-    systemDesc: '独立控制行内代码、代码块与等宽数值列，不影响正文中英文排版。',
+    systemDesc: '0123456789 · fn demo() => ok · 独立控制行内代码、代码块与等宽数值列。',
   },
 ]
+
+const CHROME_RESET_STYLE = {
+  '--ga-body-weight': '400',
+  '--ga-medium-weight': '500',
+  '--ga-bold-weight': '600',
+  '--ga-static-body-stroke': '0px',
+  '--ga-static-medium-stroke': '0px',
+  '--ga-static-bold-stroke': '0px',
+} as CSSProperties
 
 function formatMegabytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -66,7 +84,7 @@ function packRole(pack: FontPackInfo): FontRole {
   return pack.mode === 'latin-enhanced' ? 'latin' : 'cjk'
 }
 
-export function FontAppearancePanel() {
+export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanelProps = {}) {
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -100,9 +118,7 @@ export function FontAppearancePanel() {
   const hasAnyCustomPack =
     activeCjk !== 'system' || activeLatin !== 'system' || activeMono !== 'system'
 
-  const boldStyle: BoldStyle = data?.bold_style === 'standard' ? 'standard' : 'restrained'
-  const serverBodyWeight = clampBodyWeight(data?.body_weight)
-  const serverBoldWeight = clampBoldWeight(data?.bold_weight, boldStyle)
+  const boldStyle: BoldStyle = DEFAULT_BOLD_STYLE
 
   const [previewByRole, setPreviewByRole] = useState<Record<FontRole, string>>({
     cjk: 'system',
@@ -119,6 +135,7 @@ export function FontAppearancePanel() {
     latin: string | null
     mono: string | null
   }>({ cjk: null, latin: null, mono: null })
+  const [cardFamilies, setCardFamilies] = useState<Record<string, string>>({})
   const [previewLoadingRole, setPreviewLoadingRole] = useState<FontRole | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const previewSeqRef = useRef<Record<FontRole, number>>({ cjk: 0, latin: 0, mono: 0 })
@@ -151,10 +168,10 @@ export function FontAppearancePanel() {
       mono: userPickedRoleRef.current.mono ? prev.mono : nextActive.mono,
     }))
     setDraftBodyWeight(clampBodyWeight(data.body_weight))
-    setDraftBoldWeight(
-      clampBoldWeight(data.bold_weight, data.bold_style === 'standard' ? 'standard' : 'restrained'),
+    setDraftBoldWeight(clampBoldWeight(data.bold_weight, DEFAULT_BOLD_STYLE))
+    void applyFontSettings(
+      data.bold_style === DEFAULT_BOLD_STYLE ? data : { ...data, bold_style: DEFAULT_BOLD_STYLE },
     )
-    void applyFontSettings(data)
   }, [data])
 
   useEffect(() => {
@@ -163,6 +180,7 @@ export function FontAppearancePanel() {
         window.clearTimeout(sliderSaveTimerRef.current)
       }
       clearPreviewFontFaces()
+      clearCardSpecimenFaces()
     }
   }, [])
 
@@ -195,6 +213,10 @@ export function FontAppearancePanel() {
       })
   }
 
+  const packInventoryKey = (data?.packs ?? [])
+    .map((p) => `${p.id}:${p.installed ? 1 : 0}:${p.installed_bytes}`)
+    .join('|')
+
   useEffect(() => {
     if (!data) return
     syncRolePreview('cjk', previewByRole.cjk)
@@ -202,15 +224,36 @@ export function FontAppearancePanel() {
     syncRolePreview('mono', previewByRole.mono)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    data,
+    Boolean(data),
+    packInventoryKey,
     previewByRole.cjk,
     previewByRole.latin,
     previewByRole.mono,
   ])
 
+  useEffect(() => {
+    if (!data) return
+    let alive = true
+    const packsForRole = data.packs.filter((p) => packRole(p) === roleTab)
+    for (const pack of packsForRole) {
+      void loadCardSpecimenPack(pack.id, { installed: pack.installed })
+        .then((familyToken) => {
+          if (!alive || !familyToken) return
+          setCardFamilies((prev) => (
+            prev[pack.id] === familyToken ? prev : { ...prev, [pack.id]: familyToken }
+          ))
+        })
+        .catch(() => { /* keep fallback specimen quietly if offline or preview unavailable */ })
+    }
+    return () => { alive = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [Boolean(data), packInventoryKey, roleTab])
+
   const applyAndCache = async (next: FontSettings) => {
     qc.setQueryData(queryKeys.appearance.fonts, next)
-    await applyFontSettings(next)
+    await applyFontSettings(
+      next.bold_style === DEFAULT_BOLD_STYLE ? next : { ...next, bold_style: DEFAULT_BOLD_STYLE },
+    )
   }
 
   const handleSelectPreview = (role: FontRole, packId: string) => {
@@ -294,6 +337,13 @@ export function FontAppearancePanel() {
       if (!ok) return
       setBusyId(`delete:${pack.id}`)
       const next = await fontApi.deletePack(pack.id)
+      clearCardSpecimenFaces(pack.id)
+      setCardFamilies((prev) => {
+        if (!(pack.id in prev)) return prev
+        const nextMap = { ...prev }
+        delete nextMap[pack.id]
+        return nextMap
+      })
       const r = packRole(pack)
       if (previewByRole[r] === pack.id) {
         userPickedRoleRef.current[r] = false
@@ -316,26 +366,6 @@ export function FontAppearancePanel() {
     }
   }
 
-  const handleBoldStyle = async (nextStyle: BoldStyle) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusyId(`bold:${nextStyle}`)
-    if (sliderSaveTimerRef.current !== null) {
-      window.clearTimeout(sliderSaveTimerRef.current)
-      sliderSaveTimerRef.current = null
-    }
-    try {
-      const next = await fontApi.updatePreferences({ bold_style: nextStyle })
-      setDraftBoldWeight(clampBoldWeight(next.bold_weight, nextStyle))
-      await applyAndCache(next)
-    } catch (error) {
-      toast.error('更新字重策略失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
-  }
-
   const scheduleWeightPersist = (nextBodyWeight: number, nextBoldWeight: number) => {
     applyLiveWeightVars({
       boldStyle,
@@ -347,11 +377,12 @@ export function FontAppearancePanel() {
     }
     sliderSaveTimerRef.current = window.setTimeout(() => {
       sliderSaveTimerRef.current = null
+      const payload =
+        data?.bold_style && data.bold_style !== DEFAULT_BOLD_STYLE
+          ? { bold_style: DEFAULT_BOLD_STYLE, body_weight: nextBodyWeight, bold_weight: nextBoldWeight }
+          : { body_weight: nextBodyWeight, bold_weight: nextBoldWeight }
       void fontApi
-        .updatePreferences({
-          body_weight: nextBodyWeight,
-          bold_weight: nextBoldWeight,
-        })
+        .updatePreferences(payload)
         .then((next) => applyAndCache(next))
         .catch((error) => {
           toast.error('保存字重微调失败：' + errorMessageFromError(error))
@@ -379,6 +410,13 @@ export function FontAppearancePanel() {
     setImporting(true)
     try {
       const next = await fontApi.importFile(file, roleTab)
+      clearCardSpecimenFaces('custom')
+      setCardFamilies((prev) => {
+        if (!('custom' in prev)) return prev
+        const nextMap = { ...prev }
+        delete nextMap.custom
+        return nextMap
+      })
       userPickedRoleRef.current[roleTab] = false
       setPreviewByRole((prev) => ({ ...prev, [roleTab]: 'custom' }))
       await applyAndCache(next)
@@ -415,14 +453,6 @@ export function FontAppearancePanel() {
   const activeTabMeta = ROLE_TABS.find((t) => t.role === roleTab)!
   const rolePacks = (data?.packs ?? []).filter((p) => packRole(p) === roleTab)
 
-  const previewSupportsVariable =
-    (previewByRole.cjk !== 'system' && Boolean(data?.packs.find((p) => p.id === previewByRole.cjk)?.variable)) ||
-    (previewByRole.latin !== 'system' && Boolean(data?.packs.find((p) => p.id === previewByRole.latin)?.variable)) ||
-    (previewByRole.mono !== 'system' && Boolean(data?.packs.find((p) => p.id === previewByRole.mono)?.variable))
-
-  const defaultBoldWeightForStyle =
-    boldStyle === 'standard' ? BOLD_WEIGHT_DEFAULT_STANDARD : BOLD_WEIGHT_DEFAULT_RESTRAINED
-
   const previewVars = computeFontWeightCssVars({
     mode: composedPreview.mode,
     boldStyle,
@@ -447,158 +477,94 @@ export function FontAppearancePanel() {
   const uninstalledBytes = uninstalledPacks.reduce((sum, p) => sum + (p.approx_bytes || 0), 0)
   const isBatchDownloading = downloading?.pack_id === 'all' || busyId === 'download-all'
 
+  const weightControls = [
+    {
+      key: 'body',
+      label: '正文字重',
+      ariaLabel: '正文字重无级调节',
+      min: BODY_WEIGHT_MIN,
+      max: BODY_WEIGHT_MAX,
+      step: BODY_WEIGHT_STEP,
+      value: draftBodyWeight,
+      def: BODY_WEIGHT_DEFAULT,
+      resetTitle: `恢复默认正文字重 (${BODY_WEIGHT_DEFAULT})`,
+      onChange: handleBodyWeightChange,
+    },
+    {
+      key: 'bold',
+      label: '加粗对比',
+      ariaLabel: '加粗字重无级调节',
+      min: BOLD_WEIGHT_MIN,
+      max: BOLD_WEIGHT_MAX,
+      step: BOLD_WEIGHT_STEP,
+      value: draftBoldWeight,
+      def: BOLD_WEIGHT_DEFAULT_RESTRAINED,
+      resetTitle: `恢复默认加粗字重 (${BOLD_WEIGHT_DEFAULT_RESTRAINED})`,
+      onChange: handleBoldWeightChange,
+    },
+  ] as const
+
+  const globalActions = (
+    <>
+      {uninstalledPacks.length > 0 && (
+        <button
+          type="button"
+          disabled={anyDownloading || busyOrLocked}
+          onClick={() => { void handleDownloadAll() }}
+          title={`一次下载全部 ${uninstalledPacks.length} 个未安装字体（约 ${formatMegabytes(uninstalledBytes)}），不改变当前已启用字体`}
+          className="ga-btn-sm-primary"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>
+            {isBatchDownloading
+              ? '一键下载中…'
+              : `一键下载全部 (${uninstalledPacks.length})`}
+          </span>
+        </button>
+      )}
+      {hasAnyCustomPack && (
+        <button
+          type="button"
+          disabled={busyOrLocked}
+          onClick={() => { void handleActivate('system') }}
+          className="ga-btn-sm"
+        >
+          {busyId === 'activate:system' ? '切换中…' : '切回系统默认'}
+        </button>
+      )}
+      <button
+        type="button"
+        disabled={busyOrLocked || anyDownloading}
+        onClick={() => fileRef.current?.click()}
+        className="ga-btn-sm"
+      >
+        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>{importing ? '导入中…' : '导入本地字体…'}</span>
+      </button>
+    </>
+  )
+
   return (
-    <div className="ga-paper-card p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-sm font-semibold text-ink">字体方案与无级字重</div>
-          <div className="text-[11px] text-ink-faint">
-            中文 {shortNameById(activeCjk)} · 英文 {shortNameById(activeLatin)} · 代码 {shortNameById(activeMono)} · 字重 {serverBodyWeight}/{serverBoldWeight}
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {uninstalledPacks.length > 0 && (
-            <button
-              type="button"
-              disabled={anyDownloading || busyOrLocked}
-              onClick={() => { void handleDownloadAll() }}
-              title={`一次下载全部 ${uninstalledPacks.length} 个未安装字体（约 ${formatMegabytes(uninstalledBytes)}），不改变当前已启用字体`}
-              className="ga-btn-sm-primary"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {isBatchDownloading
-                  ? '一键下载中…'
-                  : `一键下载全部 (${uninstalledPacks.length})`}
-              </span>
-            </button>
-          )}
-          {hasAnyCustomPack && (
-            <button
-              type="button"
-              disabled={busyOrLocked}
-              onClick={() => { void handleActivate('system') }}
-              className="ga-btn-sm"
-            >
-              {busyId === 'activate:system' ? '切换中…' : '切回系统默认'}
-            </button>
-          )}
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".woff2,.ttf,.otf"
-            onChange={(e) => { void handleImportChange(e) }}
-            className="hidden"
-          />
-          <button
-            type="button"
-            disabled={busyOrLocked || anyDownloading}
-            onClick={() => fileRef.current?.click()}
-            className="ga-btn-sm"
-          >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{importing ? '导入中…' : '导入本地字体…'}</span>
-          </button>
-        </div>
-      </div>
+    <div className="space-y-3">
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".woff2,.ttf,.otf"
+        onChange={(e) => { void handleImportChange(e) }}
+        className="hidden"
+      />
 
-      {/* 无级字重微调区 */}
-      <div className="rounded-xl border border-line/70 bg-bg-soft/45 p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium text-ink">加粗表现</span>
-            <span className="text-[11px] text-ink-faint">· 支持下方滑块无级细调</span>
+      {headerActionsTarget
+        ? createPortal(globalActions, headerActionsTarget)
+        : (
+          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+            {globalActions}
           </div>
-          <div className="ga-segmented text-xs" role="group" aria-label="加粗策略">
-            {([
-              ['restrained', '克制防膨胀（推荐）'],
-              ['standard', '原生标准粗体'],
-            ] as const).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                disabled={busyOrLocked}
-                aria-pressed={boldStyle === value}
-                onClick={() => { void handleBoldStyle(value) }}
-                className={`ga-segmented-btn ${
-                  boldStyle === value ? 'ga-segmented-btn-active' : ''
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 border-t border-line/55 pt-2.5">
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-ink">正文字重（无级）</span>
-              <div className="flex items-center gap-1.5">
-                <output className="w-10 text-right text-xs font-mono font-medium tabular-nums text-accent">
-                  {draftBodyWeight}
-                </output>
-                <button
-                  type="button"
-                  disabled={busyOrLocked || draftBodyWeight === BODY_WEIGHT_DEFAULT}
-                  onClick={() => handleBodyWeightChange(BODY_WEIGHT_DEFAULT)}
-                  className="ga-btn-sm px-2 py-0.5 text-[11px]"
-                  title="恢复默认正文字重 (400)"
-                >
-                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  <span>默认</span>
-                </button>
-              </div>
-            </div>
-            <input
-              type="range"
-              min={BODY_WEIGHT_MIN}
-              max={BODY_WEIGHT_MAX}
-              step={BODY_WEIGHT_STEP}
-              value={draftBodyWeight}
-              disabled={busyOrLocked}
-              onChange={(e) => handleBodyWeightChange(Number(e.target.value))}
-              aria-label="正文字重无级调节"
-              className="w-full accent-accent"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-ink">加粗对比（无级）</span>
-              <div className="flex items-center gap-1.5">
-                <output className="w-10 text-right text-xs font-mono font-medium tabular-nums text-accent">
-                  {draftBoldWeight}
-                </output>
-                <button
-                  type="button"
-                  disabled={busyOrLocked || draftBoldWeight === defaultBoldWeightForStyle}
-                  onClick={() => handleBoldWeightChange(defaultBoldWeightForStyle)}
-                  className="ga-btn-sm px-2 py-0.5 text-[11px]"
-                  title={`恢复当前策略默认 (${defaultBoldWeightForStyle})`}
-                >
-                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  <span>默认</span>
-                </button>
-              </div>
-            </div>
-            <input
-              type="range"
-              min={BOLD_WEIGHT_MIN}
-              max={BOLD_WEIGHT_MAX}
-              step={BOLD_WEIGHT_STEP}
-              value={draftBoldWeight}
-              disabled={busyOrLocked}
-              onChange={(e) => handleBoldWeightChange(Number(e.target.value))}
-              aria-label="加粗字重无级调节"
-              className="w-full accent-accent"
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* 独立混排效果预览画布（中文 / 英文 / 代码三层独立组合试看） */}
-      <div
+      {/* 1. 效果展示区 */}
+      <section
+        aria-label="字体效果展示"
         data-font-preview-canvas={currentTabPreviewId}
         data-preview-cjk={previewByRole.cjk}
         data-preview-latin={previewByRole.latin}
@@ -608,76 +574,74 @@ export function FontAppearancePanel() {
         style={previewCanvasStyle}
         className="ga-paper-canvas rounded-xl border border-line/80 p-3.5 space-y-2.5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <span className="inline-flex items-center gap-1 font-medium text-ink-faint">
-              <Eye className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-              <span>混排预览：</span>
-            </span>
-            <span className="font-medium text-ink">
-              中 {shortNameById(previewByRole.cjk)} · 英 {shortNameById(previewByRole.latin)} · 码 {shortNameById(previewByRole.mono)}
-            </span>
+        <div
+          style={CHROME_RESET_STYLE}
+          className="flex h-7 items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
             {!previewIsModified ? (
-              <span className="rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[10px] font-medium text-status-success">
+              <span className="shrink-0 rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-success">
                 当前生效中
               </span>
             ) : (
-              <span className="rounded-md bg-accent-soft/70 border border-accent/40 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+              <span className="shrink-0 rounded-md bg-accent-soft/70 border border-accent/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
                 试看中 · 尚未应用到全局
               </span>
             )}
-            {previewSupportsVariable && (
-              <span className="inline-flex items-center gap-0.5 rounded-md bg-bg-card border border-line/60 px-1.5 py-0.5 text-[10px] text-ink-muted">
-                <Sparkles className="h-2.5 w-2.5 text-accent" aria-hidden="true" />
-                <span>原生无级字重</span>
-              </span>
-            )}
+            <span
+              className="min-w-0 truncate text-ink-muted"
+              title={`中文 ${shortNameById(previewByRole.cjk)} · 英文 ${shortNameById(previewByRole.latin)} · 代码 ${shortNameById(previewByRole.mono)}`}
+            >
+              中 {shortNameById(previewByRole.cjk)} · 英 {shortNameById(previewByRole.latin)} · 码 {shortNameById(previewByRole.mono)}
+            </span>
             {previewLoadingRole && (
-              <span className="text-[11px] text-status-info">正在加载预览切片…</span>
+              <span className="shrink-0 text-[10px] text-status-info">加载切片中…</span>
             )}
           </div>
 
-          {previewIsModified && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={handleResetAllPreview}
-                className="ga-btn-sm px-2 py-0.5 text-[11px]"
-              >
-                回到当前字体
-              </button>
-              {currentTabPreviewId !== currentTabActiveId && (
-                currentTabPreviewId === 'system' ? (
-                  <button
-                    type="button"
-                    disabled={busyOrLocked}
-                    onClick={() => { void handleActivate('system', roleTab) }}
-                    className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                  >
-                    应用系统默认
-                  </button>
-                ) : currentTabPreviewInstalled ? (
-                  <button
-                    type="button"
-                    disabled={anyDownloading || busyOrLocked}
-                    onClick={() => { void handleActivate(currentTabPreviewId, roleTab) }}
-                    className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                  >
-                    应用此字体
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={anyDownloading || busyOrLocked}
-                    onClick={() => { void handleDownload(currentTabPreviewId) }}
-                    className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                  >
-                    下载并应用
-                  </button>
-                )
-              )}
-            </div>
-          )}
+          <div className="flex h-7 shrink-0 items-center gap-1.5">
+            {previewIsModified && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleResetAllPreview}
+                  className="ga-btn-sm px-2 py-0.5 text-[11px]"
+                >
+                  回到当前字体
+                </button>
+                {currentTabPreviewId !== currentTabActiveId && (
+                  currentTabPreviewId === 'system' ? (
+                    <button
+                      type="button"
+                      disabled={busyOrLocked}
+                      onClick={() => { void handleActivate('system', roleTab) }}
+                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
+                    >
+                      应用系统默认
+                    </button>
+                  ) : currentTabPreviewInstalled ? (
+                    <button
+                      type="button"
+                      disabled={anyDownloading || busyOrLocked}
+                      onClick={() => { void handleActivate(currentTabPreviewId, roleTab) }}
+                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
+                    >
+                      应用此字体
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={anyDownloading || busyOrLocked}
+                      onClick={() => { void handleDownload(currentTabPreviewId) }}
+                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
+                    >
+                      下载并应用
+                    </button>
+                  )
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         {previewError && (
@@ -686,23 +650,75 @@ export function FontAppearancePanel() {
           </div>
         )}
 
-        <div className="rounded-lg border border-line/70 bg-bg-card px-3.5 py-2.5 space-y-1.5 text-sm leading-relaxed text-ink">
-          <p className="m-0">
-            中英文混排示例：Gyra Studio 2026 采用独立字体栈，让汉字阅读质感与 Western Typography 各司其职。
-          </p>
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+        <div
+          data-font-preview-sample
+          className="rounded-lg border border-line/70 bg-bg-card px-3.5 py-2.5 space-y-1.5 text-ink"
+        >
+          <div className="flex h-6 items-center overflow-hidden text-sm leading-6">
+            <p className="m-0 whitespace-nowrap truncate">
+              汉字阅读质感与 Western Typography 混排对照（Gyra 2026）
+            </p>
+          </div>
+          <div className="flex h-6 items-center gap-3 overflow-hidden whitespace-nowrap text-xs leading-6 tabular-nums">
             <span>正文 Regular ({draftBodyWeight})</span>
             <span className="text-ink-faint">·</span>
-            <span className="font-medium">Medium 次标题 ({previewMediumWeight})</span>
+            <span className="font-medium">次标题 Medium ({previewMediumWeight})</span>
             <span className="text-ink-faint">·</span>
-            <strong>Bold 粗体强调 ({draftBoldWeight})</strong>
+            <strong>粗体 Bold ({draftBoldWeight})</strong>
             <span className="text-ink-faint">·</span>
-            <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-bg-soft border border-line/70 tabular-nums">
-              0123456789 · fn preview() =&gt; ok
+            <span className="italic text-ink-muted">Italic 斜体</span>
+          </div>
+          <div className="flex h-7 items-center overflow-hidden whitespace-nowrap text-xs leading-6">
+            <code className="font-mono text-[11px] px-2 py-0.5 rounded bg-bg-soft border border-line/70 tabular-nums">
+              0123456789 · fn preview(a, b) =&gt; a !== b
             </code>
           </div>
         </div>
-      </div>
+      </section>
+
+      {/* 2. 比例调整区（默认防膨胀策略） */}
+      <section
+        aria-label="字重比例调节"
+        data-font-weight-controls
+        className="ga-paper-card px-3.5 py-2.5"
+      >
+        <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-line/45">
+          {weightControls.map((ctrl, idx) => (
+            <div
+              key={ctrl.key}
+              className={`flex items-center gap-2.5 ${
+                idx === 0 ? 'pb-2 md:pb-0 md:pr-4' : 'pt-2 md:pt-0 md:pl-4'
+              }`}
+            >
+              <span className="shrink-0 text-xs font-medium text-ink">{ctrl.label}</span>
+              <input
+                type="range"
+                min={ctrl.min}
+                max={ctrl.max}
+                step={ctrl.step}
+                value={ctrl.value}
+                disabled={busyOrLocked}
+                onChange={(e) => ctrl.onChange(Number(e.target.value))}
+                aria-label={ctrl.ariaLabel}
+                className="w-0 min-w-0 flex-1 accent-accent"
+              />
+              <output className="w-8 shrink-0 text-right text-xs font-mono font-medium tabular-nums text-accent">
+                {ctrl.value}
+              </output>
+              <button
+                type="button"
+                disabled={busyOrLocked || ctrl.value === ctrl.def}
+                onClick={() => ctrl.onChange(ctrl.def)}
+                className="ga-btn-icon-ghost h-6 w-6 disabled:opacity-35"
+                title={ctrl.resetTitle}
+                aria-label={ctrl.resetTitle}
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {downloading && (
         <div role="status" className="rounded-lg border border-status-info-line bg-status-info-soft px-3 py-2.5 space-y-1.5 text-xs text-status-info">
@@ -732,8 +748,8 @@ export function FontAppearancePanel() {
         </div>
       )}
 
-      {/* 中文 / 英文 / 代码 独立分栏切换 */}
-      <div className="space-y-2.5">
+      {/* 3. 字体选择区 */}
+      <section aria-label="字体选择" className="ga-paper-card p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="ga-segmented text-xs" role="tablist" aria-label="字体类别">
             {ROLE_TABS.map((tab) => {
@@ -758,7 +774,7 @@ export function FontAppearancePanel() {
             })}
           </div>
           <span className="text-[11px] text-ink-faint">
-            点击下方卡片即可在上方预览，三类可自由组合搭配
+            点击卡片预览，三类独立组合
           </span>
         </div>
 
@@ -779,7 +795,7 @@ export function FontAppearancePanel() {
                 type="button"
                 aria-pressed={currentTabPreviewId === 'system'}
                 onClick={() => handleSelectPreview(roleTab, 'system')}
-                className="min-w-0 flex-1 space-y-0.5 text-left focus-visible:outline-none"
+                className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium text-ink">{activeTabMeta.systemTitle}</span>
@@ -798,7 +814,17 @@ export function FontAppearancePanel() {
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-ink-muted">{activeTabMeta.systemDesc}</p>
+                <p
+                  data-font-card-summary="system"
+                  style={{
+                    fontFamily: buildCardSpecimenFontFamily(roleTab, null),
+                    fontWeight: 400,
+                    WebkitTextStroke: '0px',
+                  }}
+                  className="text-[13px] leading-5 text-ink/85"
+                >
+                  {activeTabMeta.systemDesc}
+                </p>
               </button>
 
               <div className="flex shrink-0 items-center gap-2">
@@ -819,6 +845,8 @@ export function FontAppearancePanel() {
               const isDownloadingThis = downloading?.pack_id === pack.id
               const isPreviewing = currentTabPreviewId === pack.id
               const isActiveInSlot = currentTabActiveId === pack.id || pack.active
+              const specimenFamily = cardFamilies[pack.id] ?? null
+              const cardFontFamily = buildCardSpecimenFontFamily(packRole(pack), specimenFamily)
               return (
                 <div
                   key={pack.id}
@@ -835,7 +863,7 @@ export function FontAppearancePanel() {
                     type="button"
                     aria-pressed={isPreviewing}
                     onClick={() => handleSelectPreview(roleTab, pack.id)}
-                    className="min-w-0 flex-1 space-y-0.5 text-left focus-visible:outline-none"
+                    className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-medium text-ink">{pack.name}</span>
@@ -867,7 +895,20 @@ export function FontAppearancePanel() {
                         </span>
                       )}
                     </div>
-                    {pack.summary && <p className="text-xs text-ink-muted">{pack.summary}</p>}
+                    {pack.summary && (
+                      <p
+                        data-font-card-summary={pack.id}
+                        data-card-specimen-loaded={specimenFamily ? 'true' : 'false'}
+                        style={{
+                          fontFamily: cardFontFamily,
+                          fontWeight: 400,
+                          WebkitTextStroke: '0px',
+                        }}
+                        className="text-[13px] leading-5 text-ink/85"
+                      >
+                        {pack.summary}
+                      </p>
+                    )}
                   </button>
 
                   <div className="flex shrink-0 items-center gap-2">
@@ -913,7 +954,7 @@ export function FontAppearancePanel() {
             })}
           </div>
         </QueryLoadState>
-      </div>
+      </section>
     </div>
   )
 }

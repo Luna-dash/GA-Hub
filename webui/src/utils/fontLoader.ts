@@ -60,6 +60,8 @@ const previewPackKeyByRole: Record<FontRole, string> = {
   latin: '',
   mono: '',
 }
+const cardSpecimenFacesByPack = new Map<string, { key: string; faces: Set<FontFace> }>()
+const cardSpecimenInFlight = new Map<string, Promise<string | null>>()
 let syncInFlight: Promise<void> | null = null
 
 export function clampBodyWeight(value: unknown): number {
@@ -143,6 +145,23 @@ export function buildComposedFontStacks(opts: {
     sansFamily: parts.join(', '),
     monoFamily: monoParts.join(', '),
   }
+}
+
+export function buildCardSpecimenFontFamily(
+  role: FontRole,
+  specimenFamily: string | null,
+): string {
+  if (role === 'mono') {
+    return specimenFamily
+      ? `${specimenFamily}, ${SYSTEM_MONO_STACK}, ${SYSTEM_SANS_STACK}`
+      : `${SYSTEM_MONO_STACK}, ${SYSTEM_SANS_STACK}`
+  }
+  if (role === 'latin') {
+    return specimenFamily
+      ? `${specimenFamily}, ${SYSTEM_SANS_STACK}`
+      : `${SYSTEM_LATIN_BEFORE_CJK_STACK}, ${SYSTEM_SANS_STACK}`
+  }
+  return specimenFamily ? `${specimenFamily}, ${SYSTEM_SANS_STACK}` : SYSTEM_SANS_STACK
 }
 
 function readCache(): CachedFontAppearance {
@@ -241,13 +260,30 @@ export function clearPreviewFontFaces(role?: FontRole): void {
   previewPackKeyByRole.mono = ''
 }
 
-function registerRoleManifest(manifest: FontPackManifest, role: FontRole): void {
+export function clearCardSpecimenFaces(packId?: string): void {
+  if (packId) {
+    const entry = cardSpecimenFacesByPack.get(packId)
+    if (entry) {
+      deleteFaceSet(entry.faces)
+      cardSpecimenFacesByPack.delete(packId)
+    }
+    return
+  }
+  for (const entry of cardSpecimenFacesByPack.values()) {
+    deleteFaceSet(entry.faces)
+  }
+  cardSpecimenFacesByPack.clear()
+}
+
+function addManifestFaces(
+  manifest: FontPackManifest,
+  target: Set<FontFace>,
+  opts: { pathSegment: 'files' | 'preview-files'; familyOverride?: string },
+): void {
   if (typeof document === 'undefined' || typeof FontFace === 'undefined' || !document.fonts) return
-  if (loadedPackKeyByRole[role] === manifest.pack_id && registeredFacesByRole[role].size > 0) return
-  clearRegisteredRole(role)
   for (const entry of manifest.faces) {
     const url = resolveApiUrl(
-      `/api/appearance/fonts/packs/${encodeURIComponent(manifest.pack_id)}/files/${encodeURIComponent(entry.file)}`,
+      `/api/appearance/fonts/packs/${encodeURIComponent(manifest.pack_id)}/${opts.pathSegment}/${encodeURIComponent(entry.file)}`,
     )
     const descriptors: FontFaceDescriptors = {
       weight: entry.weight,
@@ -255,10 +291,21 @@ function registerRoleManifest(manifest: FontPackManifest, role: FontRole): void 
       display: 'swap',
       ...(entry.unicodeRange ? { unicodeRange: entry.unicodeRange } : {}),
     }
-    const face = new FontFace(entry.family, `url("${url}") format("${entry.format}")`, descriptors)
+    const face = new FontFace(
+      opts.familyOverride ?? entry.family,
+      `url("${url}") format("${entry.format}")`,
+      descriptors,
+    )
     document.fonts.add(face)
-    registeredFacesByRole[role].add(face)
+    target.add(face)
   }
+}
+
+function registerRoleManifest(manifest: FontPackManifest, role: FontRole): void {
+  if (typeof document === 'undefined' || typeof FontFace === 'undefined' || !document.fonts) return
+  if (loadedPackKeyByRole[role] === manifest.pack_id && registeredFacesByRole[role].size > 0) return
+  clearRegisteredRole(role)
+  addManifestFaces(manifest, registeredFacesByRole[role], { pathSegment: 'files' })
   loadedPackKeyByRole[role] = manifest.pack_id
 }
 
@@ -283,25 +330,53 @@ export async function loadPreviewRolePack(
 
   if (typeof document !== 'undefined' && typeof FontFace !== 'undefined' && document.fonts) {
     clearPreviewFontFaces(role)
-    const pathSegment = opts.installed ? 'files' : 'preview-files'
-    for (const entry of manifest.faces) {
-      const targetFamily = previewFamily
-      const url = resolveApiUrl(
-        `/api/appearance/fonts/packs/${encodeURIComponent(manifest.pack_id)}/${pathSegment}/${encodeURIComponent(entry.file)}`,
-      )
-      const descriptors: FontFaceDescriptors = {
-        weight: entry.weight,
-        style: entry.style,
-        display: 'swap',
-        ...(entry.unicodeRange ? { unicodeRange: entry.unicodeRange } : {}),
-      }
-      const face = new FontFace(targetFamily, `url("${url}") format("${entry.format}")`, descriptors)
-      document.fonts.add(face)
-      previewFacesByRole[role].add(face)
-    }
+    addManifestFaces(manifest, previewFacesByRole[role], {
+      pathSegment: opts.installed ? 'files' : 'preview-files',
+      familyOverride: previewFamily,
+    })
     previewPackKeyByRole[role] = cacheKey
   }
   return `'${previewFamily}'`
+}
+
+export async function loadCardSpecimenPack(
+  packId: string,
+  opts: { installed: boolean },
+): Promise<string | null> {
+  if (packId === 'system') return null
+  const specimenFamily = `GA Card ${packId}`
+  const cacheKey = `${packId}:${opts.installed ? 'local' : 'remote'}`
+  const existing = cardSpecimenFacesByPack.get(packId)
+  if (existing && existing.key === cacheKey && existing.faces.size > 0) {
+    return `'${specimenFamily}'`
+  }
+
+  const pending = cardSpecimenInFlight.get(cacheKey)
+  if (pending) return pending
+
+  const task = (async () => {
+    try {
+      const fetcher = opts.installed ? fontApi?.manifest : fontApi?.previewManifest
+      if (typeof fetcher !== 'function') return null
+      const manifest = await fetcher(packId)
+      if (!manifest?.faces?.length) return null
+      if (typeof document !== 'undefined' && typeof FontFace !== 'undefined' && document.fonts) {
+        clearCardSpecimenFaces(packId)
+        const faces = new Set<FontFace>()
+        addManifestFaces(manifest, faces, {
+          pathSegment: opts.installed ? 'files' : 'preview-files',
+          familyOverride: specimenFamily,
+        })
+        cardSpecimenFacesByPack.set(packId, { key: cacheKey, faces })
+      }
+      return `'${specimenFamily}'`
+    } finally {
+      cardSpecimenInFlight.delete(cacheKey)
+    }
+  })()
+
+  cardSpecimenInFlight.set(cacheKey, task)
+  return task
 }
 
 export async function loadPreviewFontPack(

@@ -152,7 +152,7 @@ describe('Settings functional tabs', () => {
     expect(host.querySelector('[role="tablist"]')?.getAttribute('aria-orientation')).toBe('vertical')
     expect(host.querySelectorAll('[role="tab"]')).toHaveLength(11)
     for (const [id, text] of [
-      ['general', '选择目录与执行环境'], ['display', '会话显示'], ['fonts', '字体方案'],
+      ['general', '选择目录与执行环境'], ['display', '会话显示'], ['fonts', '中文字体'],
       ['navigation', '导航栏'], ['chat', '实时聊天自动重试'], ['remote', 'Nova'],
       ['updates', '桌面程序更新'], ['network', 'Agy ACP 代理'], ['storage', '本地缓存与运行数据'], ['sync', 'mykey 同步'], ['notifications', '桌面通知'],
     ]) {
@@ -160,6 +160,12 @@ describe('Settings functional tabs', () => {
       expect(host.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1)
       expect(panel().id).toBe(tab(id).getAttribute('aria-controls'))
       expect(panel().textContent).toContain(text)
+      if (id === 'fonts') {
+        const titleBarActions = host.querySelector('[data-settings-tab-actions]')
+        expect(titleBarActions?.textContent).toContain('一键下载全部 (1)')
+        expect(titleBarActions?.textContent).toContain('导入本地字体…')
+        expect(panel().textContent).not.toContain('字体方案与无级字重')
+      }
       if (id === 'remote') expect(panel().textContent).not.toContain('桌面程序更新')
       if (id === 'updates') expect(panel().textContent).not.toContain('Nova')
       expect(tab(id).getAttribute('aria-selected')).toBe('true')

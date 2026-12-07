@@ -382,7 +382,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="inter",
         role="latin",
         name="Inter 可变体",
-        summary="高可读性现代界面西文字体（100–900 连续可变 · 含斜体，约 100 KB），开启 cv02/03/04/11 字符优化。",
+        summary="Clean UI sans-serif 0123456789 · 高可读性现代界面西文（100–900 连续可变 · 含斜体，约 100 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=100_088,
@@ -394,7 +394,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="geist",
         role="latin",
         name="Geist 可变体",
-        summary="Vercel 现代线性无衬线西文（100–900 连续可变 · 含斜体，约 60 KB），利落紧凑。",
+        summary="Modern linear sans 0123456789 · Vercel 利落紧凑无衬线西文（100–900 连续可变 · 含斜体，约 60 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=60_408,
@@ -406,7 +406,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="plus-jakarta-sans",
         role="latin",
         name="Plus Jakarta Sans 可变体",
-        summary="温润几何人文西文（200–800 连续可变 · 含斜体，约 57 KB），搭配楷体或宋体更显柔和。",
+        summary="Warm geometric sans 0123456789 · 温润几何人文西文（200–800 连续可变 · 含斜体，约 57 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=56_948,
@@ -418,7 +418,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="ibm-plex-sans",
         role="latin",
         name="IBM Plex Sans 可变体",
-        summary="理性工整的技术文档西文（100–700 连续可变 · 含斜体，约 96 KB），字符区分度高。",
+        summary="Technical doc typography 0123456789 · 理性工整技术西文（100–700 连续可变 · 含斜体，约 96 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=95_896,
@@ -431,7 +431,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="jetbrains-mono",
         role="mono",
         name="JetBrains Mono 可变体",
-        summary="为长代码与数字对齐设计的等宽字体（100–800 连续可变，仅约 40 KB），x 字高饱满易读。",
+        summary="fn main() -> 0123 != ok · 为长代码与数字对齐设计的等宽字体（100–800 连续可变，仅约 40 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=40_404,
@@ -443,7 +443,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="geist-mono",
         role="mono",
         name="Geist Mono 可变体",
-        summary="与 Geist 风格匹配的现代线性等宽字体（100–900 连续可变，仅约 23 KB）。",
+        summary="const ui = (x: 0123) => x !== 0; · 现代线性等宽字体（100–900 连续可变，仅约 23 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=23_128,
@@ -455,7 +455,7 @@ CATALOG: tuple[FontPackSpec, ...] = (
         id="fira-code",
         role="mono",
         name="Fira Code 可变体",
-        summary="经典程序员等宽字体（300–700 连续可变，仅约 36 KB），行内代码与运算符符号清晰。",
+        summary="let res = a !== b && c >= 0123; · 经典程序员等宽字体（300–700 连续可变，仅约 36 KB）。",
         license="OFL-1.1",
         mode="latin-enhanced",
         approx_bytes=36_276,
@@ -938,11 +938,18 @@ class FontManager:
             crole = str(custom_manifest.get("role") or "cjk")
             if crole not in FONT_ROLES:
                 crole = "cjk"
+            custom_summary = (
+                "Gyra Studio 0123456789 · 从本机导入的自定义西文字体文件。"
+                if crole == "latin"
+                else "const font = 0123 => ok; · 从本机导入的自定义等宽字体文件。"
+                if crole == "mono"
+                else "从本机导入的自定义字体文件。"
+            )
             packs.append({
                 "id": "custom",
                 "role": crole,
                 "name": str(custom_manifest.get("name") or "本地导入字体"),
-                "summary": "从本机导入的自定义字体文件。",
+                "summary": custom_summary,
                 "license": "Local",
                 "mode": str(custom_manifest.get("mode") or "enhanced"),
                 "approx_bytes": _dir_size(cdir),

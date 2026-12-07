@@ -20,7 +20,11 @@ const fontApiMock = vi.hoisted(() => ({
 const fontLoaderMock = vi.hoisted(() => ({
   applyFontSettings: vi.fn(async () => {}),
   applyLiveWeightVars: vi.fn(),
+  clearCardSpecimenFaces: vi.fn(),
   clearPreviewFontFaces: vi.fn(),
+  loadCardSpecimenPack: vi.fn(async (packId: string) =>
+    packId === 'system' ? null : `'GA Card ${packId}'`,
+  ),
   loadPreviewRolePack: vi.fn(async (role: 'cjk' | 'latin' | 'mono', packId: string) =>
     packId === 'system' ? null : `'GA Preview ${role.toUpperCase()} ${packId}'`,
   ),
@@ -36,7 +40,9 @@ vi.mock('@/utils/fontLoader', async () => {
     ...actual,
     applyFontSettings: fontLoaderMock.applyFontSettings,
     applyLiveWeightVars: fontLoaderMock.applyLiveWeightVars,
+    clearCardSpecimenFaces: fontLoaderMock.clearCardSpecimenFaces,
     clearPreviewFontFaces: fontLoaderMock.clearPreviewFontFaces,
+    loadCardSpecimenPack: fontLoaderMock.loadCardSpecimenPack,
     loadPreviewRolePack: fontLoaderMock.loadPreviewRolePack,
   }
 })
@@ -81,6 +87,9 @@ describe('FontAppearancePanel', () => {
     vi.resetAllMocks()
     fontApiMock.settings.mockResolvedValue(baseSettings)
     fontLoaderMock.applyFontSettings.mockResolvedValue(undefined)
+    fontLoaderMock.loadCardSpecimenPack.mockImplementation(async (packId) =>
+      packId === 'system' ? null : `'GA Card ${packId}'`,
+    )
     fontLoaderMock.loadPreviewRolePack.mockImplementation(async (role, packId) =>
       packId === 'system' ? null : `'GA Preview ${role.toUpperCase()} ${packId}'`,
     )
@@ -179,12 +188,10 @@ describe('FontAppearancePanel', () => {
     let rejectActivate!: (err: Error) => void
     let rejectDelete!: (err: Error) => void
     let rejectDownload!: (err: Error) => void
-    let rejectBold!: (err: Error) => void
     let resolveImport!: (next: FontSettings) => void
     fontApiMock.activate.mockImplementation(() => new Promise((_, reject) => { rejectActivate = reject }))
     fontApiMock.deletePack.mockImplementation(() => new Promise((_, reject) => { rejectDelete = reject }))
     fontApiMock.download.mockImplementation(() => new Promise((_, reject) => { rejectDownload = reject }))
-    fontApiMock.updatePreferences.mockImplementation(() => new Promise((_, reject) => { rejectBold = reject }))
     fontApiMock.importFile.mockImplementation(() => new Promise<FontSettings>((resolve) => { resolveImport = resolve }))
 
     await renderPanel()
@@ -229,18 +236,7 @@ describe('FontAppearancePanel', () => {
     await act(async () => { rejectDownload(new Error('download fail')); await Promise.resolve() })
     expect(button('导入本地字体…').disabled).toBe(false)
 
-    // 4. handleBoldStyle same-tick double-click + rejection unlocks
-    const boldBtn = button('原生标准粗体')
-    await act(async () => {
-      boldBtn.click()
-      boldBtn.click()
-    })
-    expect(fontApiMock.updatePreferences).toHaveBeenCalledTimes(1)
-    expect(button('导入本地字体…').disabled).toBe(true)
-    await act(async () => { rejectBold(new Error('bold fail')); await Promise.resolve() })
-    expect(button('导入本地字体…').disabled).toBe(false)
-
-    // 5. handleImportChange disables pack and bold buttons while importing
+    // 4. handleImportChange disables pack and weight slider controls while importing
     const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!
     const fontFile = new File(['font'], 'custom.woff2', { type: 'font/woff2' })
     Object.defineProperty(fileInput, 'files', { value: [fontFile], configurable: true })
@@ -249,13 +245,13 @@ describe('FontAppearancePanel', () => {
     })
     expect(fontApiMock.importFile).toHaveBeenCalledTimes(1)
     expect(button('导入中…').disabled).toBe(true)
-    expect(button('原生标准粗体').disabled).toBe(true)
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="正文字重无级调节"]')!.disabled).toBe(true)
     expect(button('下载并启用').disabled).toBe(true)
     expect(button('移除').disabled).toBe(true)
     expect(button('切回系统默认').disabled).toBe(true)
     await act(async () => { resolveImport(withDownloadable); await Promise.resolve() })
     expect(button('导入本地字体…').disabled).toBe(false)
-    expect(button('原生标准粗体').disabled).toBe(false)
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="正文字重无级调节"]')!.disabled).toBe(false)
   })
 
   it('renders QueryLoadState with retry on fontsQuery error and recovers on click', async () => {
@@ -513,5 +509,112 @@ describe('FontAppearancePanel', () => {
     })
 
     expect(host.querySelector('[role="status"]')?.textContent).toContain('正在一键下载（1/2）：Noto Sans SC 可变体')
+  })
+
+  it('orders preview -> weight controls -> font selector without duplicate subtitles or strategy toggle', async () => {
+    await renderPanel()
+
+    expect(host.textContent).not.toContain('字体方案与无级字重')
+    expect(host.textContent).not.toContain('加粗表现')
+    expect(host.textContent).not.toContain('原生标准粗体')
+    expect(host.textContent).not.toContain('克制防膨胀')
+
+    const previewSection = host.querySelector<HTMLElement>('[data-font-preview-canvas]')!
+    const weightSection = host.querySelector<HTMLElement>('[data-font-weight-controls]')!
+    const roleTablist = host.querySelector<HTMLElement>('[role="tablist"]')!
+
+    expect(previewSection.dataset.previewBoldStyle).toBe('restrained')
+    expect(previewSection.compareDocumentPosition(weightSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(weightSection.compareDocumentPosition(roleTablist) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    const sampleBox = previewSection.querySelector<HTMLElement>('[data-font-preview-sample]')!
+    expect(sampleBox).toBeTruthy()
+    expect(sampleBox.querySelector('p')?.className).toContain('whitespace-nowrap')
+  })
+
+  it('portals global buttons to headerActionsTarget and styles card comments with their corresponding fonts', async () => {
+    const headerTarget = document.createElement('div')
+    document.body.appendChild(headerTarget)
+    fontApiMock.settings.mockResolvedValue({
+      ...baseSettings,
+      active_pack: 'lxgw',
+      active_cjk_pack: 'lxgw',
+      packs: [
+        ...baseSettings.packs.map((p) => ({ ...p, active: true })),
+        {
+          id: 'geist',
+          role: 'latin',
+          name: 'Geist 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: 'Modern linear sans 0123456789 · 利落紧凑',
+          installed: false,
+          active: false,
+          removable: true,
+          installed_bytes: 0,
+          approx_bytes: 60_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '西文',
+        },
+        {
+          id: 'fira-code',
+          role: 'mono',
+          name: 'Fira Code 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: 'let res = a !== b && 0123; · 代码等宽',
+          installed: true,
+          active: false,
+          removable: true,
+          installed_bytes: 36_000,
+          approx_bytes: 36_000,
+          variable: true,
+          weight_range: '300 700',
+          category: '等宽',
+        },
+      ],
+    })
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <FontAppearancePanel headerActionsTarget={headerTarget} />
+          </QueryClientProvider>,
+        )
+      })
+      await act(async () => { await new Promise((r) => setTimeout(r, 20)) })
+
+      expect(headerTarget.textContent).toContain('一键下载全部 (1)')
+      expect(headerTarget.textContent).toContain('切回系统默认')
+      expect(headerTarget.textContent).toContain('导入本地字体…')
+      expect(host.textContent).not.toContain('导入本地字体…')
+
+      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('lxgw', { installed: true })
+      const lxgwSummary = host.querySelector<HTMLElement>('[data-font-card-summary="lxgw"]')!
+      expect(lxgwSummary.style.fontFamily).toContain('GA Card lxgw')
+
+      const cjkSystemSummary = host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!
+      expect(cjkSystemSummary.style.fontFamily).toContain('PingFang SC')
+
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-font-role-tab="latin"]')!.click()
+        await new Promise((r) => setTimeout(r, 20))
+      })
+      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('geist', { installed: false })
+      expect(host.querySelector<HTMLElement>('[data-font-card-summary="geist"]')!.style.fontFamily).toContain('GA Card geist')
+      expect(host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!.style.fontFamily).toContain('Segoe UI')
+
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-font-role-tab="mono"]')!.click()
+        await new Promise((r) => setTimeout(r, 20))
+      })
+      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('fira-code', { installed: true })
+      expect(host.querySelector<HTMLElement>('[data-font-card-summary="fira-code"]')!.style.fontFamily).toContain('GA Card fira-code')
+      expect(host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!.style.fontFamily).toContain('Cascadia Mono')
+    } finally {
+      headerTarget.remove()
+    }
   })
 })
