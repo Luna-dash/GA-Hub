@@ -54,6 +54,8 @@ export const storageKeys = {
   chatPerformance: 'gahub.chatPerformance',
   /** AntiTaskProgress: 'summary' | 'bilingual' | 'original' for Agy thought blocks. */
   agyThoughtTranslationMode: 'gahub.agyThoughtTranslationMode.v1',
+  /** AntiTaskProgress: persisted summary/bilingual thought translations LRU. */
+  agyThoughtTranslations: 'gahub.agyThoughtTranslations.v1',
   /** ThemeTasks: per-session report expanded state ('open'/'closed'). */
   themeCompletions: 'gahub.themeCompletions.v1',
   themeReportPrefix: 'gahub.theme-report:',

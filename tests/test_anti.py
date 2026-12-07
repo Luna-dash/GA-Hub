@@ -2831,3 +2831,65 @@ def test_anti_run_emits_translated_thought_ticker_and_summary(tmp_path, monkeypa
     summaries = [e["step"]["thought_summary"] for e in evts if isinstance(e.get("step"), dict) and e["step"].get("thought_summary")]
     assert tickers and tickers[-1] == ["正在检查构建脚本。", "准备验证单测通过。"]
     assert summaries == ["检查构建脚本后验证了单测通过。"]
+
+
+def test_anti_events_hydrates_legacy_thoughts_from_persistent_cache(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    from server.services import thought_translate
+
+    workspace = tmp_path / "project"
+    workspace.mkdir(parents=True)
+    db = tmp_path / "anti_hydrate.db"
+    cache_db = tmp_path / "thought_cache.sqlite3"
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    thought_text = "Inspecting legacy archive records and verifying persistent cache hydration."
+
+    def run_without_summary(self, *, on_event, **kwargs):
+        on_event({"seq": 1, "type": "step.update", "step": {"index": 0, "kind": "thought", "state": "ACTIVE", "text_delta": thought_text}})
+        on_event({"seq": 2, "type": "step.update", "step": {"index": 0, "kind": "thought", "state": "DONE"}})
+        on_event({"seq": 3, "type": "message.delta", "text": "done"})
+        return {"status": "success", "conversation_id": "conv-h", "answer": "done", "usage": {}}
+
+    monkeypatch.setattr(FakeWorker, "run_turn", run_without_summary)
+    svc1 = engine.AntiSessions(db, FakeRuntime(), thought_translator=None)
+    sess = svc1.create("project", "Legacy Hydrate")
+    run = svc1.submit(sess["id"], "op-h", "Check legacy record")
+    for _ in range(100):
+        cur = svc1.run(sess["id"], run["id"])
+        if cur["status"] in engine.TERMINAL:
+            break
+        time.sleep(0.02)
+    assert cur["status"] == "success"
+    raw_evts = svc1.events(sess["id"], run["id"])
+    assert not any(isinstance(e.get("step"), dict) and e["step"].get("thought_summary") for e in raw_evts)
+
+    # First on-demand translation populates persistent SQLite cache.
+    def handler(_request: httpx.Request) -> httpx.Response:
+        sse = (
+            f'data: {json.dumps({"choices": [{"delta": {"content": "检查历史归档与持久化注入。"}}]}, ensure_ascii=False)}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    t1 = thought_translate.ThoughtTranslator(
+        cache_db=cache_db,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    translated, cached = asyncio.run(t1.translate_text(thought_text, "summary"))
+    assert translated == "检查历史归档与持久化注入。" and cached is False
+
+    # After restart, opening the old run immediately returns hydrated thought_summary with zero LLM calls.
+    def fail_handler(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Should not invoke upstream LLM when persistent cache matches")
+
+    t2 = thought_translate.ThoughtTranslator(
+        cache_db=cache_db,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)),
+    )
+    svc2 = engine.AntiSessions(db, FakeRuntime(), thought_translator=t2)
+    hydrated_evts = svc2.events(sess["id"], run["id"])
+    summaries = [e["step"]["thought_summary"] for e in hydrated_evts if isinstance(e.get("step"), dict) and e["step"].get("thought_summary")]
+    assert summaries == ["检查历史归档与持久化注入。"]

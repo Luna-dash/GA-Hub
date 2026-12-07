@@ -886,7 +886,11 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
             )}
             {step.kind === 'thought' ? (
               step.description && (
-                <AntiThoughtView description={step.description} active={step.state === 'ACTIVE'} />
+                <AntiThoughtView
+                  description={step.description}
+                  active={step.state === 'ACTIVE'}
+                  summary={step.thought_summary}
+                />
               )
             ) : descriptionParagraphs.length > 0 && (
               <div

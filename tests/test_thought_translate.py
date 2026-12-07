@@ -191,3 +191,66 @@ def test_thought_translator_ticker_mode():
         assert bad_mode.status_code == 422
     finally:
         thought_translate._TRANSLATOR = orig
+
+
+def test_thought_translator_persists_across_restarts_in_sqlite(tmp_path):
+    cache_db = tmp_path / "thought_cache.sqlite3"
+    upstream_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        upstream_calls.append(body["messages"][0]["content"])
+        sse = (
+            'data: {"choices":[{"delta":{"content":"持久化思考摘要译文。"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    t1 = thought_translate.ThoughtTranslator(
+        cache_db=cache_db,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = FastAPI()
+    app.include_router(anti.router)
+    client = TestClient(app)
+
+    orig = thought_translate._TRANSLATOR
+    thought_translate._TRANSLATOR = t1
+    try:
+        text = "First inspect the thought translator implementation carefully.\n\nThen verify SQLite cache persistence across restarts."
+        r1 = client.post("/api/anti/thoughts/translate", json={"text": text, "mode": "summary"})
+        assert r1.status_code == 200
+        assert r1.json() == {"mode": "summary", "translation": "持久化思考摘要译文。", "cached": False}
+
+        r_bi = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "bilingual"})
+        assert r_bi.status_code == 200
+        assert len(upstream_calls) == 3  # 1 summary + 2 bilingual paragraphs
+
+        # Simulate process restart with a brand new ThoughtTranslator pointing at the same SQLite file.
+        def fail_handler(_request: httpx.Request) -> httpx.Response:
+            raise AssertionError("Expected persistent SQLite cache hit with zero HTTP calls")
+
+        t2 = thought_translate.ThoughtTranslator(
+            cache_db=cache_db,
+            client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)),
+        )
+        thought_translate._TRANSLATOR = t2
+
+        r2 = client.post("/api/anti/thoughts/translate", json={"text": text, "mode": "summary"})
+        assert r2.status_code == 200
+        assert r2.json() == {"mode": "summary", "translation": "持久化思考摘要译文。", "cached": True}
+
+        r2_bi = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "bilingual"})
+        assert r2_bi.status_code == 200
+        events_bi = _parse_sse_events(r2_bi.text)
+        assert events_bi == [
+            {
+                "type": "done",
+                "mode": "bilingual",
+                "paragraphs": ["持久化思考摘要译文。", "持久化思考摘要译文。"],
+                "cached": True,
+            }
+        ]
+        assert t2.get_cached_map("summary", [text]) == {text: "持久化思考摘要译文。"}
+    finally:
+        thought_translate._TRANSLATOR = orig

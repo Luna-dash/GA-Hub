@@ -61,14 +61,18 @@ export function AntiThoughtModeControls({
 export function AntiThoughtView({
   description,
   active,
+  summary,
 }: {
   description: string
   active: boolean
+  summary?: string | null
 }) {
   const paragraphs = useMemo(() => splitThoughtParagraphs(description), [description])
   const translatable = useMemo(() => needsThoughtTranslation(description), [description])
   const mode = useThoughtTranslationStore((state) => state.mode)
   const ensureTranslation = useThoughtTranslationStore((state) => state.ensureTranslation)
+  const syncedSummary = typeof summary === 'string' ? summary.trim() : ''
+  const hasSyncedSummary = mode === 'summary' && Boolean(syncedSummary)
   const cacheKey = translatable && mode !== 'original' ? translationCacheKey(mode, description) : null
   const entry = useThoughtTranslationStore((state) => (cacheKey ? state.entries[cacheKey] : undefined))
   const [rawExpanded, setRawExpanded] = useState(false)
@@ -78,9 +82,9 @@ export function AntiThoughtView({
   }, [description])
 
   useEffect(() => {
-    if (!translatable || active || mode === 'original') return
+    if (!translatable || active || mode === 'original' || hasSyncedSummary) return
     ensureTranslation(description, mode)
-  }, [active, description, ensureTranslation, mode, translatable])
+  }, [active, description, ensureTranslation, hasSyncedSummary, mode, translatable])
 
   if (paragraphs.length === 0) return null
 
@@ -108,9 +112,10 @@ export function AntiThoughtView({
   }
 
   if (mode === 'summary') {
-    const summaryParagraphs = entry?.summaryText ? splitThoughtParagraphs(entry.summaryText) : []
-    const isStreaming = entry?.status === 'streaming'
-    const isError = entry?.status === 'error'
+    const effectiveSummary = syncedSummary || entry?.summaryText || ''
+    const summaryParagraphs = effectiveSummary ? splitThoughtParagraphs(effectiveSummary) : []
+    const isStreaming = !hasSyncedSummary && entry?.status === 'streaming'
+    const isError = !hasSyncedSummary && entry?.status === 'error'
     const showFallbackOriginal = isError && summaryParagraphs.length === 0
 
     return (

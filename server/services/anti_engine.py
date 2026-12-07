@@ -3904,6 +3904,70 @@ class AntiSessions:
                 recovered += 1
         return recovered
 
+    def _hydrate_thought_summaries(self, events: list[dict], *, terminal: bool = False) -> list[dict]:
+        """Attach persistently cached `thought_summary` onto closed thought steps lacking one."""
+        translator = self._thought_translator
+        if translator is None or not events or not hasattr(translator, "get_cached_map"):
+            return events
+
+        tracker: dict[int, dict[str, Any]] = {}
+        for pos, evt in enumerate(events):
+            if evt.get("type") != "step.update":
+                continue
+            step = evt.get("step")
+            if not isinstance(step, dict) or step.get("kind") != "thought":
+                continue
+            idx = step.get("index")
+            if not isinstance(idx, int):
+                continue
+            info = tracker.setdefault(
+                idx,
+                {"chunks": [], "closed": False, "has_summary": False, "target_pos": pos},
+            )
+            info["target_pos"] = pos
+            delta = step.get("text_delta")
+            if isinstance(delta, str) and delta:
+                info["chunks"].append(delta)
+            else:
+                desc = step.get("description")
+                if isinstance(desc, str) and desc and not info["chunks"]:
+                    info["chunks"].append(desc)
+            if isinstance(step.get("thought_summary"), str) and step["thought_summary"].strip():
+                info["has_summary"] = True
+            if step.get("state") in ("DONE", "FAILED", "ERROR", "CANCELLED"):
+                info["closed"] = True
+
+        candidates: list[tuple[int, str]] = []
+        for info in tracker.values():
+            if info["has_summary"] or not (info["closed"] or terminal):
+                continue
+            full_text = "".join(info["chunks"]).strip()
+            if full_text and thought_translate.needs_translation(full_text):
+                candidates.append((int(info["target_pos"]), full_text))
+
+        if not candidates:
+            return events
+
+        cached_map = translator.get_cached_map("summary", [text for _, text in candidates])
+        if not cached_map:
+            return events
+
+        patched: list[dict] | None = None
+        for pos, full_text in candidates:
+            translated = cached_map.get(full_text)
+            if not isinstance(translated, str) or not translated.strip():
+                continue
+            if patched is None:
+                patched = list(events)
+            orig_evt = patched[pos]
+            orig_step = orig_evt.get("step")
+            if isinstance(orig_step, dict):
+                patched[pos] = {
+                    **orig_evt,
+                    "step": {**orig_step, "thought_summary": translated.strip()},
+                }
+        return patched if patched is not None else events
+
     def events(self, sid: str, rid: str, after: int = 0) -> list[dict]:
         key = (self._db_key, rid)
         with self._local_lock:
@@ -3917,9 +3981,11 @@ class AntiSessions:
                 if owner_sid == sid and (evicted_before <= 1 or after >= evicted_before - 1):
                     if live_seqs is not None and len(live_seqs) == len(live_buf):
                         idx = bisect_right(live_seqs, after)
-                        return list(live_buf[idx:])
-                    return [evt for evt in live_buf if int(evt.get("seq", 0)) > after]
-        self.run(sid, rid)
+                        return self._hydrate_thought_summaries(list(live_buf[idx:]))
+                    return self._hydrate_thought_summaries(
+                        [evt for evt in live_buf if int(evt.get("seq", 0)) > after]
+                    )
+        run_row = self.run(sid, rid)
         with self.connect() as db:
             rows = db.execute(
                 "SELECT payload_json FROM run_events WHERE run_id=? AND seq>? ORDER BY seq",
@@ -3933,7 +3999,8 @@ class AntiSessions:
                     out.append(parsed)
             except ValueError:
                 continue
-        return out
+        is_terminal = str(run_row.get("status") or "") in TERMINAL
+        return self._hydrate_thought_summaries(out, terminal=is_terminal)
 
     def try_poll_stream_step_fast(
         self, sid: str, rid: str, cursor: int = 0, eph_cursor: int = 0,

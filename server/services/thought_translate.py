@@ -5,14 +5,20 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import os
+from pathlib import Path
 import re
+import sqlite3
 import threading
-from typing import Any, AsyncIterator, Callable, Literal
+import time
+from typing import Any, AsyncIterator, Callable, Iterable, Literal
 
 import httpx
 
-from .. import constants
+from .. import _paths, constants
+
+log = logging.getLogger(__name__)
 
 ThoughtTranslateMode = Literal["summary", "bilingual", "ticker"]
 
@@ -20,6 +26,8 @@ DEFAULT_TRANSLATE_BASE_URL = "https://index-translate.bilibili.com/v1"
 DEFAULT_TRANSLATE_MODEL = "index-mt-9b"
 DEFAULT_TRANSLATE_API_KEY = "empty"
 MAX_CACHE_ENTRIES = 256
+MAX_PERSISTENT_ENTRIES = 10_000
+_DB_PRUNE_INTERVAL = 200
 MAX_SUMMARY_CHUNK_CHARS = 8000
 
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
@@ -124,31 +132,212 @@ class ThoughtTranslator:
         default_factory=lambda: os.environ.get(constants.ENV_THOUGHT_TRANSLATE_API_KEY) or DEFAULT_TRANSLATE_API_KEY
     )
     client_factory: Callable[[], httpx.AsyncClient] | None = None
+    cache_db: Path | bool | None = False
     _cache: OrderedDict[tuple[ThoughtTranslateMode, str], str | list[str]] = field(
         default_factory=OrderedDict,
         init=False,
         repr=False,
     )
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _db_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _db_writes: int = field(default=0, init=False, repr=False)
     _inflight: dict[tuple[ThoughtTranslateMode, str], threading.Event] = field(
         default_factory=dict,
         init=False,
         repr=False,
     )
 
-    def _get_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
+    def _resolve_db_path(self) -> Path | None:
+        if self.cache_db is True:
+            return _paths.ADMIN_DATA / "thought_translate_cache.sqlite3"
+        if isinstance(self.cache_db, Path):
+            return self.cache_db
+        return None
+
+    def _connect_db(self) -> sqlite3.Connection | None:
+        db_file = self._resolve_db_path()
+        if db_file is None:
+            return None
+        try:
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_file), timeout=1.5)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS thought_translations (
+                    mode TEXT NOT NULL,
+                    text_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (mode, text_hash)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_thought_translations_updated "
+                "ON thought_translations(updated_at DESC)"
+            )
+            return conn
+        except (OSError, sqlite3.Error) as exc:
+            log.debug("thought_translate_cache unavailable: %s", exc)
+            return None
+
+    @staticmethod
+    def _decode_payload(mode: ThoughtTranslateMode, raw: str) -> str | list[str] | None:
+        try:
+            value = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if mode == "bilingual":
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                return value
+            return None
+        if isinstance(value, str) and value.strip():
+            return value
+        return None
+
+    def _get_mem_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
         with self._lock:
             value = self._cache.get(key)
             if value is not None:
                 self._cache.move_to_end(key)
             return value
 
-    def _set_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+    def _set_mem_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
         with self._lock:
             self._cache[key] = value
             self._cache.move_to_end(key)
             while len(self._cache) > MAX_CACHE_ENTRIES:
                 self._cache.popitem(last=False)
+
+    def _read_disk_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
+        if self._resolve_db_path() is None:
+            return None
+        mode, digest = key
+        with self._db_lock:
+            conn = self._connect_db()
+            if conn is None:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT payload_json FROM thought_translations WHERE mode=? AND text_hash=?",
+                    (mode, digest),
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._decode_payload(mode, str(row[0]))
+            except sqlite3.Error as exc:
+                log.debug("thought_translate_cache read failed: %s", exc)
+                return None
+            finally:
+                conn.close()
+
+    def _write_disk_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+        if self._resolve_db_path() is None:
+            return
+        mode, digest = key
+        encoded = json.dumps(value, ensure_ascii=False)
+        now = time.time()
+        with self._db_lock:
+            conn = self._connect_db()
+            if conn is None:
+                return
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO thought_translations (mode, text_hash, payload_json, updated_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (mode, digest, encoded, now),
+                    )
+                    self._db_writes += 1
+                    if self._db_writes >= _DB_PRUNE_INTERVAL:
+                        self._db_writes = 0
+                        conn.execute(
+                            "DELETE FROM thought_translations WHERE (mode, text_hash) IN ("
+                            "SELECT mode, text_hash FROM thought_translations "
+                            "ORDER BY updated_at DESC LIMIT -1 OFFSET ?"
+                            ")",
+                            (MAX_PERSISTENT_ENTRIES,),
+                        )
+            except sqlite3.Error as exc:
+                log.debug("thought_translate_cache write failed: %s", exc)
+            finally:
+                conn.close()
+
+    def _get_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
+        value = self._get_mem_cached(key)
+        if value is not None:
+            return value
+        disk_val = self._read_disk_cached(key)
+        if disk_val is not None:
+            self._set_mem_cached(key, disk_val)
+        return disk_val
+
+    def _set_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+        self._set_mem_cached(key, value)
+        self._write_disk_cached(key, value)
+
+    def get_cached_map(
+        self,
+        mode: ThoughtTranslateMode,
+        texts: Iterable[str],
+    ) -> dict[str, str | list[str]]:
+        """Batch-fetch cached translations (memory + SQLite) keyed by stripped input text."""
+        cleaned_to_hash: dict[str, str] = {}
+        for raw in texts:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip()
+            if cleaned and cleaned not in cleaned_to_hash:
+                cleaned_to_hash[cleaned] = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        if not cleaned_to_hash:
+            return {}
+
+        results: dict[str, str | list[str]] = {}
+        missing_hashes: dict[str, list[str]] = {}
+        with self._lock:
+            for cleaned, digest in cleaned_to_hash.items():
+                key = (mode, digest)
+                val = self._cache.get(key)
+                if val is not None:
+                    self._cache.move_to_end(key)
+                    results[cleaned] = val
+                else:
+                    missing_hashes.setdefault(digest, []).append(cleaned)
+
+        if not missing_hashes or self._resolve_db_path() is None:
+            return results
+
+        digest_list = list(missing_hashes)
+        disk_hits: dict[str, str | list[str]] = {}
+        with self._db_lock:
+            conn = self._connect_db()
+            if conn is None:
+                return results
+            try:
+                for start in range(0, len(digest_list), 200):
+                    chunk = digest_list[start : start + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT text_hash, payload_json FROM thought_translations "
+                        f"WHERE mode=? AND text_hash IN ({placeholders})",
+                        (mode, *chunk),
+                    ).fetchall()
+                    for row_hash, payload_json in rows:
+                        decoded = self._decode_payload(mode, str(payload_json))
+                        if decoded is not None:
+                            disk_hits[str(row_hash)] = decoded
+            except sqlite3.Error as exc:
+                log.debug("thought_translate_cache batch read failed: %s", exc)
+            finally:
+                conn.close()
+
+        for digest, decoded in disk_hits.items():
+            self._set_mem_cached((mode, digest), decoded)
+            for cleaned in missing_hashes.get(digest, ()):
+                results[cleaned] = decoded
+        return results
 
     def _make_client(self) -> httpx.AsyncClient:
         if self.client_factory is not None:
@@ -229,6 +418,10 @@ class ThoughtTranslator:
             await asyncio.to_thread(wait_ev.wait, 65.0)
 
         try:
+            disk_cached = self._read_disk_cached(key)
+            if disk_cached is not None and isinstance(disk_cached, str):
+                self._set_mem_cached(key, disk_cached)
+                return disk_cached, True
             prompt_fn = _build_ticker_prompt if mode == "ticker" else _build_summary_prompt
             chunks = _chunk_text_by_paragraphs(cleaned)
             parts: list[str] = []
@@ -316,7 +509,7 @@ class ThoughtTranslator:
             yield _format_sse({"type": "error", "message": str(exc) or "思考翻译请求失败"})
 
 
-_TRANSLATOR = ThoughtTranslator()
+_TRANSLATOR = ThoughtTranslator(cache_db=True)
 
 
 def get_thought_translator() -> ThoughtTranslator:

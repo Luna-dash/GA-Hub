@@ -199,4 +199,36 @@ describe('AntiThoughtView', () => {
     })
     expect(host.querySelector('[data-anti-live-thought-ticker]')).toBeNull()
   })
+
+  it('uses pre-synced summary prop without calling stream API and persists fetched summaries across localStorage', async () => {
+    const english = 'Inspect synced history summary and localStorage persistence cleanly.'
+    await act(async () => {
+      root.render(
+        <AntiThoughtView
+          description={english}
+          active={false}
+          summary="已持久化思考摘要：直接命中缓存展示。"
+        />,
+      )
+    })
+    expect(mockTranslateStream).not.toHaveBeenCalled()
+    expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('已持久化思考摘要：直接命中缓存展示。')
+
+    mockTranslateStream.mockImplementationOnce(
+      async (
+        _body: { text: string; mode: string },
+        options: { onEvent: (event: Record<string, unknown>) => void },
+      ) => {
+        options.onEvent({ type: 'done', mode: 'summary', translation: '首轮翻译并保存到本地。' })
+      },
+    )
+    const english2 = 'Second English thought that should persist cleanly in browser localStorage.'
+    await act(async () => {
+      root.render(<AntiThoughtView description={english2} active={false} />)
+    })
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('首轮翻译并保存到本地。')
+    })
+    expect(window.localStorage.getItem(storageKeys.agyThoughtTranslations)).toContain('首轮翻译并保存到本地。')
+  })
 })

@@ -15,6 +15,7 @@ export interface ThoughtTranslationEntry {
 const VALID_MODES = new Set<ThoughtDisplayMode>(['summary', 'bilingual', 'original'])
 const DEFAULT_MODE: ThoughtDisplayMode = 'summary'
 const MAX_CACHE_ENTRIES = 200
+const MAX_PERSISTED_ENTRIES = 120
 const TICKER_MAX_RECENT_STEPS = 3
 
 const PROSE_WORD_RE = /^[A-Za-z]+(?:['’-][A-Za-z]+)*[.,!?;:)]*$/
@@ -100,6 +101,71 @@ function writeStoredMode(mode: ThoughtDisplayMode): void {
   }
 }
 
+function readStoredEntries(): { entries: Record<string, ThoughtTranslationEntry>; order: string[] } {
+  try {
+    const raw = window.localStorage.getItem(storageKeys.agyThoughtTranslations)
+    if (!raw) return { entries: {}, order: [] }
+    const parsed = JSON.parse(raw) as {
+      order?: unknown
+      entries?: Record<string, { summaryText?: unknown; paragraphs?: unknown }>
+    } | null
+    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+      return { entries: {}, order: [] }
+    }
+    const entries: Record<string, ThoughtTranslationEntry> = {}
+    const rawOrder = Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.entries)
+    const order: string[] = []
+    for (const key of rawOrder) {
+      if (typeof key !== 'string' || key.startsWith('ticker:') || Object.hasOwn(entries, key)) continue
+      const item = parsed.entries[key]
+      if (!item || typeof item !== 'object') continue
+      const summaryText = typeof item.summaryText === 'string' ? item.summaryText : ''
+      const paragraphs = Array.isArray(item.paragraphs)
+        ? item.paragraphs.filter((p): p is string => typeof p === 'string')
+        : []
+      if (!summaryText.trim() && !paragraphs.some((p) => p.trim())) continue
+      entries[key] = { status: 'done', summaryText, paragraphs, errorMessage: null }
+      order.push(key)
+    }
+    while (order.length > MAX_PERSISTED_ENTRIES) {
+      const evicted = order.shift()
+      if (evicted) delete entries[evicted]
+    }
+    return { entries, order }
+  } catch {
+    return { entries: {}, order: [] }
+  }
+}
+
+function writeStoredEntries(entries: Record<string, ThoughtTranslationEntry>, order: string[]): void {
+  try {
+    const persistedOrder: string[] = []
+    const persistedEntries: Record<string, { summaryText?: string; paragraphs?: string[] }> = {}
+    for (const key of order) {
+      if (key.startsWith('ticker:')) continue
+      const item = entries[key]
+      if (!item || item.status !== 'done') continue
+      const hasSummary = Boolean(item.summaryText.trim())
+      const hasParas = item.paragraphs.some((p) => p.trim())
+      if (!hasSummary && !hasParas) continue
+      persistedOrder.push(key)
+      persistedEntries[key] = hasParas
+        ? { paragraphs: item.paragraphs }
+        : { summaryText: item.summaryText }
+    }
+    while (persistedOrder.length > MAX_PERSISTED_ENTRIES) {
+      const evicted = persistedOrder.shift()
+      if (evicted) delete persistedEntries[evicted]
+    }
+    window.localStorage.setItem(
+      storageKeys.agyThoughtTranslations,
+      JSON.stringify({ order: persistedOrder, entries: persistedEntries }),
+    )
+  } catch {
+    // Ignore storage quota or privacy-mode failures.
+  }
+}
+
 function hashText(text: string): string {
   // Deterministic 64-bit FNV-1a pair to avoid retaining raw large strings in map keys.
   let h1 = 0x811c9dc5
@@ -132,10 +198,12 @@ interface ThoughtTranslationStoreState {
   resetCacheForTests: () => void
 }
 
-export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((set, get) => ({
+export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((set, get) => {
+  const initialStored = readStoredEntries()
+  return {
   mode: readStoredMode(),
-  entries: {},
-  order: [],
+  entries: initialStored.entries,
+  order: initialStored.order,
   setMode: (next) => {
     if (!VALID_MODES.has(next)) return
     writeStoredMode(next)
@@ -167,6 +235,9 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         while (nextOrder.length > MAX_CACHE_ENTRIES) {
           const evicted = nextOrder.shift()
           if (evicted) delete nextEntries[evicted]
+        }
+        if (nextEntry.status === 'done' && !key.startsWith('ticker:')) {
+          writeStoredEntries(nextEntries, nextOrder)
         }
         return { entries: nextEntries, order: nextOrder }
       })
@@ -320,9 +391,14 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
   resetCacheForTests: () => {
     inFlightRequests.clear()
     tickerQueueTail = Promise.resolve()
+    try {
+      window.localStorage.removeItem(storageKeys.agyThoughtTranslations)
+    } catch {
+      // Ignore storage cleanup failures.
+    }
     set({ entries: {}, order: [], mode: readStoredMode() })
   },
-}))
+}})
 
 if (typeof window !== 'undefined') {
   window.addEventListener(UI_SETTINGS_HYDRATED_EVENT, () => {
