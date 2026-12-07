@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AntiQuotaProgressList, quotaBarTone, quotaTone } from './AntiQuotaProgressList'
+import { AntiQuotaProgressList, formatQuotaTime, quotaBarTone, quotaTone } from './AntiQuotaProgressList'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -81,6 +81,41 @@ describe('AntiQuotaProgressList', () => {
       expect(host.textContent).toContain('95%')
       expect(host.textContent).not.toContain('40%')
       expect(host.textContent).not.toContain('25%')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('treats epoch-zero reset timestamps as untouched full buckets', async () => {
+    expect(formatQuotaTime('1970-01-01T00:00:00Z')).toBeNull()
+    expect(formatQuotaTime('0001-01-01T00:00:00Z')).toBeNull()
+    expect(formatQuotaTime('2026-12-07T14:30:00Z')).not.toBeNull()
+
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(
+          <AntiQuotaProgressList
+            rows={[
+              {
+                model: 'Claude & GPT (shared)',
+                limit: 'Weekly Limit Remaining',
+                remaining_pct: 100,
+                resets_at: '1970-01-01T00:00:00Z',
+              },
+            ]}
+          />,
+        )
+      })
+
+      const item = host.querySelector('[data-anti-quota-bars] > li')
+      expect(item).not.toBeNull()
+      expect(item?.querySelector('time')).toBeNull()
+      expect(item?.textContent).toContain('满额未消耗')
+      expect(item?.textContent).not.toContain('1月1日')
     } finally {
       await act(async () => root.unmount())
     }

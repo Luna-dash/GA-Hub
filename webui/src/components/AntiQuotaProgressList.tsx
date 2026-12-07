@@ -16,10 +16,13 @@ const quotaResetFormat = new Intl.DateTimeFormat('zh-CN', {
   hourCycle: 'h23',
 })
 
+const MIN_VALID_RESET_MS = Date.UTC(1971, 0, 1)
+
 export function formatQuotaTime(raw?: string | null): string | null {
   if (!raw) return null
   const ms = Date.parse(raw)
-  return Number.isFinite(ms) ? quotaResetFormat.format(ms) : null
+  if (!Number.isFinite(ms) || ms < MIN_VALID_RESET_MS) return null
+  return quotaResetFormat.format(ms)
 }
 
 export function quotaTone(pct: number): string {

@@ -1,12 +1,14 @@
 """Official Antigravity CLI quota probing & local SQLite usage ledger.
 
-Queries official quota via the Antigravity CLI (`agy -p /usage --output-format json`,
-manual single-account invocation only — zero direct calls to internal CloudCode or
+Queries official quota via the Antigravity CLI (`agy usage --json` on CLI >= 1.5.22,
+falling back to `agy -p /usage --output-format json` on older builds; manual
+single-account invocation only — zero direct calls to internal CloudCode or
 OAuth HTTP endpoints) and maintains GA-Hub's local SQLite 5h/7d quota pool,
 circuit-breaker, calibration, and token/cost bookkeeping.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -30,8 +32,8 @@ log = logging.getLogger(__name__)
 
 _ACTIVE_LEDGER_STATUSES = frozenset({"submitting", "queued", "running", "unknown"})
 CLI_REFRESH_TIMEOUT = 8.0
-CLI_USAGE_TIMEOUT = 18.0
-CLI_USAGE_PRINT_TIMEOUT = "15s"
+CLI_USAGE_TIMEOUT = 32.0
+CLI_USAGE_PRINT_TIMEOUT = "28s"
 _SUMMARY_WINDOW_MINS = {"5h": 5 * 60, "weekly": 7 * 24 * 60}
 _AUTH_ERR_TOKENS = (
     "authentication required",
@@ -43,6 +45,26 @@ _AUTH_ERR_TOKENS = (
     "unauthenticated",
     "token expired",
 )
+_NETWORK_ERR_TOKENS = (
+    "tls handshake timeout",
+    "context deadline exceeded",
+    "connection refused",
+    "forcibly closed",
+    "proxyconnect",
+    "no such host",
+    "i/o timeout",
+    "network is unreachable",
+    "unexpected eof",
+)
+_UNSUPPORTED_SUBCMD_TOKENS = (
+    "unknown command",
+    "unrecognized command",
+    "invalid command",
+    "unknown flag",
+    "flag provided but not defined",
+)
+_usage_probe_lock = threading.Lock()
+_usage_probe_inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
 
 _QUOTA_GROUPS: dict[str, dict[str, Any]] = {
     "gemini-4": {
@@ -313,21 +335,55 @@ def _is_auth_error_text(text: str | None) -> bool:
     return any(tok in lower for tok in _AUTH_ERR_TOKENS)
 
 
+def _is_network_error_text(text: str | None) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(tok in lower for tok in _NETWORK_ERR_TOKENS)
+
+
+def _is_unsupported_subcommand_error(text: str | None) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(tok in lower for tok in _UNSUPPORTED_SUBCMD_TOKENS)
+
+
+def _sanitize_cli_log_snippet(text: str | None, limit: int = 240) -> str:
+    if not text:
+        return ""
+    collapsed = " ".join(text.split())
+    collapsed = re.sub(r"(?i)(bearer\s+)[a-z0-9._\-+/=]+", r"\1[REDACTED]", collapsed)
+    collapsed = re.sub(
+        r"(?i)(access_token|refresh_token|id_token|api_key|key)=([^\s&]+)",
+        r"\1=[REDACTED]",
+        collapsed,
+    )
+    if len(collapsed) > limit:
+        return collapsed[: limit - 1] + "…"
+    return collapsed
+
+
 def _summary_reset_time(bucket: dict[str, Any], window: str, requested_at: datetime) -> str | None:
-    """Suppress rolling full-window reset timestamps for untouched 100% buckets."""
+    """Suppress placeholder epoch-zero or rolling full-window reset timestamps."""
     raw_reset = bucket.get("reset_time") if "reset_time" in bucket else bucket.get("resetTime")
+    parsed = _parse_iso(raw_reset) if isinstance(raw_reset, str) else None
+    if parsed is None:
+        return None
+    parsed_utc = parsed.astimezone(timezone.utc)
+    # Official agy CLI >= 1.5.22 emits 1970-01-01T00:00:00Z (or Go zero time) for untouched buckets.
+    if parsed_utc.year <= 1970:
+        return None
     mins = _SUMMARY_WINDOW_MINS.get(window)
     frac = bucket.get("remaining_fraction") if "remaining_fraction" in bucket else bucket.get("remainingFraction")
     if (
         frac == 1
         and bucket.get("description") is None
         and mins is not None
-        and isinstance(raw_reset, str)
+        and abs((parsed_utc - requested_at).total_seconds() - mins * 60) <= 300.0
     ):
-        parsed = _parse_iso(raw_reset)
-        if parsed is not None and abs((parsed - requested_at).total_seconds() - mins * 60) <= 300.0:
-            return None
-    return _iso_utc_optional(raw_reset if isinstance(raw_reset, str) else None)
+        return None
+    return parsed_utc.isoformat().replace("+00:00", "Z")
 
 
 def _normalize_group_family(bid: str, group_name: str) -> str:
@@ -496,6 +552,31 @@ def _normalize_account_tier(
     return None, None
 
 
+def extract_acp_account_tier(
+    setup_result: dict[str, Any] | None,
+    *,
+    auth_type: str = "oauth-personal",
+) -> tuple[str | None, str | None]:
+    """Extract normalized `(tier, tier_name)` from ACP `session/new` or `session/resume` result."""
+    if isinstance(setup_result, dict):
+        meta = setup_result.get("_meta")
+        if isinstance(meta, dict):
+            anti_meta = meta.get("antigravity")
+            if isinstance(anti_meta, dict):
+                tier, tier_name = _normalize_account_tier(anti_meta, auth_type="oauth-personal")
+                if tier is not None:
+                    return tier, tier_name
+            tier, tier_name = _normalize_account_tier(meta, auth_type="oauth-personal")
+            if tier is not None:
+                return tier, tier_name
+        tier, tier_name = _normalize_account_tier(setup_result, auth_type="oauth-personal")
+        if tier is not None:
+            return tier, tier_name
+    if auth_type == "oauth-business":
+        return "enterprise", "Enterprise"
+    return None, None
+
+
 def _extract_json_envelope(raw_stdout: str) -> dict[str, Any] | None:
     text = (raw_stdout or "").strip()
     if not text:
@@ -516,19 +597,37 @@ def _extract_json_envelope(raw_stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _run_cli_usage_command(
-    profile_id: str,
-    *,
-    timeout: float = CLI_USAGE_TIMEOUT,
-) -> tuple[str, int | None, str, str]:
-    """Execute official `agy -p /usage --output-format json` inside the profile vault.
+def _legacy_usage_cli_command(executable: str) -> list[str]:
+    return [
+        executable,
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        CLI_USAGE_PRINT_TIMEOUT,
+    ]
 
-    Returns `(outcome, returncode, stdout, stderr)` where `outcome` is one of
-    `"ok"`, `"auth_required"`, `"timeout"`, or `"unavailable"`.
-    """
-    executable = agy_profile.agy_executable_or_none()
-    if not executable:
-        return "unavailable", None, "", ""
+
+def _resolve_usage_cli_command(executable: str) -> tuple[list[str], bool]:
+    """Choose `agy usage --json` on CLI >= 1.5.22, else legacy `-p /usage --output-format json`."""
+    try:
+        probed = agy_profile.probe_agy_executable(executable)
+        version = probed.get("version") if isinstance(probed, dict) and probed.get("valid") else None
+    except Exception:
+        version = None
+    if agy_profile._supports_usage_subcommand(version):
+        return [executable, "usage", "--json"], True
+    return _legacy_usage_cli_command(executable), False
+
+
+def _exec_cli_usage_once(
+    profile_id: str,
+    executable: str,
+    cmd: list[str],
+    *,
+    timeout: float,
+) -> tuple[str, int | None, str, str]:
     temp_dir = agy_profile.make_runtime_temp_dir(profile_id)
     gemini_dir = agy_profile.profile_vault_gemini_dir(profile_id)
     proc: subprocess.Popen | None = None
@@ -539,15 +638,6 @@ def _run_cli_usage_command(
     try:
         gemini_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         env = agy_profile.clean_agy_env(profile_id, temp_dir=temp_dir, vault_only=True)
-        cmd = [
-            executable,
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            CLI_USAGE_PRINT_TIMEOUT,
-        ]
         proc = child_job.spawn(
             cmd,
             kind="agy-usage-probe",
@@ -622,8 +712,50 @@ def _run_cli_usage_command(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def probe_account_usage(profile_id: str) -> dict[str, Any]:
-    """Query official quota windows strictly via local `agy -p /usage --output-format json`."""
+def _run_cli_usage_command(
+    profile_id: str,
+    *,
+    timeout: float | None = None,
+) -> tuple[str, int | None, str, str]:
+    """Execute official `agy usage --json` (or legacy `-p /usage`) inside the profile vault.
+
+    Returns `(outcome, returncode, stdout, stderr)` where `outcome` is one of
+    `"ok"`, `"auth_required"`, `"timeout"`, or `"unavailable"`.
+    """
+    executable = agy_profile.agy_executable_or_none()
+    if not executable:
+        return "unavailable", None, "", ""
+    eff_timeout = CLI_USAGE_TIMEOUT if timeout is None else float(timeout)
+    cmd, is_subcommand = _resolve_usage_cli_command(executable)
+    outcome, returncode, stdout_text, stderr_text = _exec_cli_usage_once(
+        profile_id,
+        executable,
+        cmd,
+        timeout=eff_timeout,
+    )
+    if (
+        is_subcommand
+        and outcome == "ok"
+        and returncode != 0
+        and _extract_json_envelope(stdout_text) is None
+        and _is_unsupported_subcommand_error(f"{stderr_text}\n{stdout_text}")
+    ):
+        log.info(
+            "agy usage subcommand unsupported (rc=%s), falling back to legacy -p /usage (profile=%s)",
+            returncode,
+            profile_id,
+        )
+        return _exec_cli_usage_once(
+            profile_id,
+            executable,
+            _legacy_usage_cli_command(executable),
+            timeout=eff_timeout,
+        )
+    return outcome, returncode, stdout_text, stderr_text
+
+
+def _probe_account_usage_once(profile_id: str) -> dict[str, Any]:
+    """Single-flight body querying official quota windows via local `agy` CLI."""
     try:
         agy_profile.sync_workspace_credentials_to_vault(profile_id)
     except Exception:
@@ -642,6 +774,7 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
     try:
         agy_profile.require_agy_proxy()
     except agy_profile.AgyProfileError as exc:
+        log.warning("agy usage probe aborted (proxy required) profile=%s detail=%s", profile_id, exc.detail)
         return {
             "state": "unverified",
             "rows": [],
@@ -649,20 +782,42 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
         }
 
     requested_at = datetime.now(timezone.utc)
+    started = time.monotonic()
     outcome, returncode, stdout_text, stderr_text = _run_cli_usage_command(profile_id)
+    elapsed = time.monotonic() - started
     if outcome == "unavailable":
+        log.warning("agy usage probe unavailable profile=%s elapsed=%.2fs", profile_id, elapsed)
         return {
             "state": "unverified",
             "rows": [],
             "detail": "未找到可用的官方 agy CLI，请先安装或检查 agy 路径后重试。",
         }
     if outcome == "timeout":
+        stderr_snippet = _sanitize_cli_log_snippet(stderr_text)
+        log.warning(
+            "agy usage probe timeout profile=%s elapsed=%.2fs stderr=%s",
+            profile_id,
+            elapsed,
+            stderr_snippet or "<empty>",
+        )
+        detail = (
+            "调用官方 agy 额度查询超时（代理或上游 TLS 握手超时），请检查代理节点稳定性后重试。"
+            if _is_network_error_text(stderr_text)
+            else "调用官方 agy 额度查询超时，请检查网络与代理设置后重试。"
+        )
         return {
             "state": "unverified",
             "rows": [],
-            "detail": "调用官方 agy /usage 超时，请检查网络与代理设置后重试。",
+            "detail": detail,
         }
     if outcome == "auth_required":
+        log.warning(
+            "agy usage probe auth_required profile=%s elapsed=%.2fs rc=%s stderr=%s",
+            profile_id,
+            elapsed,
+            returncode,
+            _sanitize_cli_log_snippet(stderr_text) or "<empty>",
+        )
         agy_profile.record_auth_state(profile_id, "login_required")
         return {
             "state": "login_required",
@@ -674,16 +829,36 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
     if envelope is None:
         combined_err = f"{stderr_text}\n{stdout_text}"
         if _is_auth_error_text(combined_err):
+            log.warning(
+                "agy usage probe auth_error profile=%s elapsed=%.2fs rc=%s stderr=%s",
+                profile_id,
+                elapsed,
+                returncode,
+                _sanitize_cli_log_snippet(combined_err) or "<empty>",
+            )
             agy_profile.record_auth_state(profile_id, "login_required")
             return {
                 "state": "login_required",
                 "rows": [],
                 "detail": "当前账号登录态已失效，请重新登录 Agy 账号。",
             }
+        log.warning(
+            "agy usage probe invalid_output profile=%s elapsed=%.2fs rc=%s stderr=%s stdout=%s",
+            profile_id,
+            elapsed,
+            returncode,
+            _sanitize_cli_log_snippet(stderr_text) or "<empty>",
+            _sanitize_cli_log_snippet(stdout_text) or "<empty>",
+        )
+        detail = (
+            "调用官方 agy 额度查询连接失败（代理或上游网络超时/断开），请检查代理节点后重试。"
+            if _is_network_error_text(combined_err)
+            else "官方 agy 额度查询未返回有效数据，请检查网络或升级 agy CLI 后重试。"
+        )
         return {
             "state": "unverified",
             "rows": [],
-            "detail": "官方 agy /usage 未返回有效额度数据，请检查网络或升级 agy CLI 后重试。",
+            "detail": detail,
         }
 
     status_str = str(envelope.get("status") or "").strip().upper()
@@ -692,16 +867,33 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
     if returncode != 0 or (status_str and status_str != "SUCCESS"):
         combined_err = f"{err_text}\n{resp_text}\n{stderr_text}"
         if _is_auth_error_text(combined_err):
+            log.warning(
+                "agy usage probe envelope_auth_error profile=%s elapsed=%.2fs rc=%s status=%s err=%s",
+                profile_id,
+                elapsed,
+                returncode,
+                status_str or "<none>",
+                _sanitize_cli_log_snippet(combined_err) or "<empty>",
+            )
             agy_profile.record_auth_state(profile_id, "login_required")
             return {
                 "state": "login_required",
                 "rows": [],
                 "detail": "当前账号登录态已失效，请重新登录 Agy 账号。",
             }
+        log.warning(
+            "agy usage probe failed profile=%s elapsed=%.2fs rc=%s status=%s err=%s stderr=%s",
+            profile_id,
+            elapsed,
+            returncode,
+            status_str or "<none>",
+            _sanitize_cli_log_snippet(err_text) or "<empty>",
+            _sanitize_cli_log_snippet(stderr_text) or "<empty>",
+        )
         return {
             "state": "unverified",
             "rows": [],
-            "detail": err_text or "调用官方 agy /usage 失败，请检查网络与代理设置后重试。",
+            "detail": err_text or "调用官方 agy 额度查询失败，请检查网络与代理设置后重试。",
         }
 
     cmd_obj = envelope.get("command")
@@ -722,8 +914,43 @@ def probe_account_usage(profile_id: str) -> dict[str, Any]:
             result["account_tier_name"] = tier_name
     agy_profile.record_auth_state(profile_id, "authenticated")
     if not rows:
-        result["detail"] = "官方 agy /usage 未返回该账号的可用额度窗口。"
+        result["detail"] = "官方 agy 额度查询未返回该账号的可用额度窗口。"
     return result
+
+
+def probe_account_usage(profile_id: str) -> dict[str, Any]:
+    """Query official quota windows via local `agy` CLI with per-profile singleflight coalescing."""
+    is_leader = False
+    with _usage_probe_lock:
+        existing = _usage_probe_inflight.get(profile_id)
+        if existing is None:
+            ev = threading.Event()
+            box: dict[str, Any] = {}
+            _usage_probe_inflight[profile_id] = (ev, box)
+            is_leader = True
+        else:
+            ev, box = existing
+
+    if not is_leader:
+        ev.wait(timeout=max(5.0, float(CLI_USAGE_TIMEOUT) + 10.0))
+        shared = box.get("result")
+        if isinstance(shared, dict):
+            return copy.deepcopy(shared)
+        return {
+            "state": "unverified",
+            "rows": [],
+            "detail": "官方 agy 额度查询未能完成，请稍后重试。",
+        }
+
+    try:
+        result = _probe_account_usage_once(profile_id)
+        box["result"] = result
+        return copy.deepcopy(result)
+    finally:
+        with _usage_probe_lock:
+            if _usage_probe_inflight.get(profile_id) == (ev, box):
+                _usage_probe_inflight.pop(profile_id, None)
+        ev.set()
 
 
 def normalize_ledger_input(

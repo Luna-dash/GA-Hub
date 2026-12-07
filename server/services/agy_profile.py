@@ -722,6 +722,49 @@ def record_usage(
             pass
 
 
+def record_account_tier(
+    profile_id: str,
+    account_tier: str | None,
+    *,
+    account_tier_name: str | None = None,
+) -> bool:
+    """Persist auto-detected account tier unless user manually pinned one."""
+    if not re.fullmatch(PROFILE_ID, profile_id):
+        return False
+    cleaned_tier = (account_tier or "").strip().lower()
+    if not cleaned_tier:
+        return False
+    cleaned_name = (
+        account_tier_name.strip()[:64]
+        if isinstance(account_tier_name, str) and account_tier_name.strip()
+        else None
+    )
+    with _profile_metadata_lock:
+        try:
+            active, profiles, meta = _load_raw()
+        except AgyProfileError:
+            return False
+        if not any(p.id == profile_id for p in profiles):
+            return False
+        entry = dict(meta.get(profile_id) or {})
+        if entry.get("account_tier_manual"):
+            return False
+        prev_tier = entry.get("account_tier")
+        prev_name = entry.get("account_tier_name")
+        if prev_tier == cleaned_tier and prev_name == cleaned_name:
+            return False
+        entry["account_tier"] = cleaned_tier
+        if cleaned_name is not None:
+            entry["account_tier_name"] = cleaned_name
+        else:
+            entry.pop("account_tier_name", None)
+        meta[profile_id] = entry
+        try:
+            _save(active, profiles, meta)
+            return True
+        except AgyProfileError:
+            return False
+
 
 def _parse_agy_version(text: str | None) -> str | None:
     if not text:
@@ -738,6 +781,16 @@ def _supports_steering(version: str | None) -> bool | None:
     except ValueError:
         return None
     return parts >= (1, 5, 0) if len(parts) == 3 else None
+
+
+def _supports_usage_subcommand(version: str | None) -> bool | None:
+    if not version:
+        return None
+    try:
+        parts = tuple(int(p) for p in version.split(".")[:3])
+    except ValueError:
+        return None
+    return parts >= (1, 5, 22) if len(parts) == 3 else None
 
 
 def _saved_agy_path() -> str | None:

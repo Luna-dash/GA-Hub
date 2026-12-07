@@ -436,6 +436,9 @@ class AntiSessions:
         set_session_mode = getattr(self.runtime, "set_session_mode_handler", None)
         if callable(set_session_mode):
             set_session_mode(str(self._db_key), self._handle_worker_session_mode)
+        set_session_context = getattr(self.runtime, "set_session_context_handler", None)
+        if callable(set_session_context):
+            set_session_context(str(self._db_key), self._handle_worker_session_context)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -2811,6 +2814,58 @@ class AntiSessions:
         run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
         w_perm = getattr(worker, "_policy_permission_mode", None)
         self._apply_upstream_mode(sid, mode, permission_mode=w_perm, status=status, run_id=run_id)
+
+    def _handle_worker_session_context(self, worker: Any, used: int, size: int) -> None:
+        sid = str(getattr(worker, "session_id", "") or "")
+        if not sid or used < 0 or size <= 0:
+            return
+        resumed_fallback = bool(getattr(worker, "resumed_fallback", False))
+        updated = False
+        eff_used = used
+        eff_size = size
+        try:
+            with self.connect() as db, db:
+                row = db.execute(
+                    "SELECT context_used, context_size FROM sessions WHERE id=?",
+                    (sid,),
+                ).fetchone()
+                if row is None:
+                    return
+                existing_used = row["context_used"]
+                existing_size = row["context_size"]
+                # Avoid clobbering an existing non-zero session context with an initial
+                # `used=0` frame unless the worker explicitly fell back to a fresh session.
+                if (
+                    used == 0
+                    and isinstance(existing_used, int)
+                    and existing_used > 0
+                    and not resumed_fallback
+                ):
+                    eff_used = existing_used
+                if existing_used == eff_used and existing_size == eff_size:
+                    return
+                db.execute(
+                    "UPDATE sessions SET context_used=?, context_size=? WHERE id=?",
+                    (eff_used, eff_size, sid),
+                )
+                updated = True
+        except sqlite3.Error:
+            log.debug("Failed updating idle session context for %s", sid, exc_info=True)
+            return
+        if updated:
+            with self._local_lock:
+                self._session_contexts[(self._db_key, sid)] = (eff_used, eff_size)
+            active_turn = getattr(worker, "active_turn", None)
+            status = "running" if active_turn is not None else "idle"
+            run_id = getattr(active_turn, "run_id", None) if active_turn is not None else None
+            self._publish_anti_runtime({
+                "session_id": sid,
+                "event_kind": "patch",
+                "status": status,
+                "run_id": run_id,
+                "context_used": eff_used,
+                "context_size": eff_size,
+            })
 
     def _handle_worker_approval_changed(self, worker: Any) -> None:
         sid = str(getattr(worker, "session_id", "") or "")

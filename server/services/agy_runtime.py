@@ -738,6 +738,17 @@ def _submit_rpc_task(method: Any, fn: Callable[..., Any], *args: Any) -> None:
         log.debug("Skipping Agy RPC %s during executor shutdown", method)
 
 
+def _sync_profile_tier_from_setup(profile_id: str, setup_result: dict[str, Any] | None) -> None:
+    if not isinstance(setup_result, dict):
+        return
+    try:
+        tier, tier_name = agy_usage.extract_acp_account_tier(setup_result)
+        if tier:
+            agy_profile.record_account_tier(profile_id, tier, account_tier_name=tier_name)
+    except Exception:
+        log.debug("Failed syncing account tier from ACP setup for profile %s", profile_id, exc_info=True)
+
+
 class AgySessionWorker:
     """Long-lived JSON-RPC over stdio worker bound to one `(profile_id, session_id)`."""
 
@@ -760,6 +771,7 @@ class AgySessionWorker:
         on_watch_state_changed: Callable[["AgySessionWorker", dict[str, Any]], None] | None = None,
         on_session_title: Callable[["AgySessionWorker", str], None] | None = None,
         on_session_mode: Callable[["AgySessionWorker", str], None] | None = None,
+        on_session_context: Callable[["AgySessionWorker", int, int], None] | None = None,
     ):
         self.profile_id = profile_id
         self.session_id = session_id
@@ -776,6 +788,8 @@ class AgySessionWorker:
         self._on_watch_state_changed = on_watch_state_changed
         self._on_session_title = on_session_title
         self._on_session_mode = on_session_mode
+        self._on_session_context = on_session_context
+        self.last_context: tuple[int, int] | None = None
 
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
@@ -1161,6 +1175,20 @@ class AgySessionWorker:
                 self._on_commands(cmds)
         idle_title: str | None = None
         idle_mode: str | None = None
+        idle_context: tuple[int, int] | None = None
+        parsed_context: tuple[int, int] | None = None
+        if update_kind == "usage_update":
+            raw_used = update.get("used")
+            raw_size = update.get("size")
+            if (
+                isinstance(raw_used, int)
+                and not isinstance(raw_used, bool)
+                and isinstance(raw_size, int)
+                and not isinstance(raw_size, bool)
+                and raw_used >= 0
+                and raw_size > 0
+            ):
+                parsed_context = (raw_used, raw_size)
         mapped_mode = (
             map_acp_mode_to_hub_mode(update.get("currentModeId"))
             if update_kind == "current_mode_update"
@@ -1170,6 +1198,13 @@ class AgySessionWorker:
         wake_ctx: dict[str, Any] | None = None
         with self._watch_lock:
             turn = self.active_turn
+            if parsed_context is not None:
+                if turn is None:
+                    if parsed_context != self.last_context:
+                        self.last_context = parsed_context
+                        idle_context = parsed_context
+                else:
+                    self.last_context = parsed_context
             if mapped_mode is not None:
                 prev_mode = self._policy_mode
                 prev_perm = self._policy_permission_mode
@@ -1208,7 +1243,7 @@ class AgySessionWorker:
                     self._watch_buffer.append(dict(update))
                     if self._watch_state == "watching":
                         wake_cb, wake_ctx = self._trigger_watch_wakeup_locked()
-                elif idle_title is None and idle_mode is None:
+                elif idle_title is None and idle_mode is None and idle_context is None:
                     return
         if turn is not None:
             self._deliver_update_to_turn(turn, update)
@@ -1226,6 +1261,13 @@ class AgySessionWorker:
                     cb_mode(self, idle_mode)
                 except Exception:
                     log.debug("Failed notifying session mode update for session %s", self.session_id, exc_info=True)
+        elif idle_context is not None:
+            cb_ctx = self._on_session_context
+            if cb_ctx is not None:
+                try:
+                    cb_ctx(self, idle_context[0], idle_context[1])
+                except Exception:
+                    log.debug("Failed notifying session context update for session %s", self.session_id, exc_info=True)
         elif wake_cb is not None and wake_ctx is not None:
             threading.Thread(
                 target=wake_cb,
@@ -1616,6 +1658,7 @@ class AgySessionWorker:
                     raise AgyProfileError(502, "Agy ACP 未返回有效的 sessionId")
                 self.acp_session_id = sid
                 self.setup_result = started
+                _sync_profile_tier_from_setup(self.profile_id, started)
                 models = extract_enriched_model_catalog_from_setup(started)
                 if models and self._on_models:
                     self._on_models(models)
@@ -3846,6 +3889,7 @@ class AgySessionWorker:
                 self._process_group = None
             sid = self.acp_session_id
             self.acp_session_id = None
+            self.last_context = None
             if proc is not None:
                 if not force and sid and proc.stdin and proc.poll() is None:
                     try:
@@ -3996,6 +4040,7 @@ class AgyRuntimeManager:
         self._watch_state_handlers: dict[str, Callable[[AgySessionWorker, dict[str, Any]], None]] = {}
         self._session_title_handlers: dict[str, Callable[[AgySessionWorker, str], None]] = {}
         self._session_mode_handlers: dict[str, Callable[[AgySessionWorker, str], None]] = {}
+        self._session_context_handlers: dict[str, Callable[[AgySessionWorker, int, int], None]] = {}
         self._stopped_manually = False
         self._draining_workers = False
         self._active_submissions = 0
@@ -4959,6 +5004,11 @@ class AgyRuntimeManager:
                             if db_key in self._session_mode_handlers
                             else None
                         ),
+                        on_session_context=(
+                            (lambda w, used, size, key_db=db_key: self._dispatch_session_context(key_db, w, used, size))
+                            if db_key in self._session_context_handlers
+                            else None
+                        ),
                     )
                     worker._config_epoch = self._config_epoch
                     self._workers[key] = worker
@@ -5202,6 +5252,40 @@ class AgyRuntimeManager:
                 handler(worker, mode)
             except Exception:
                 log.debug("Session mode handler failed for session %s", worker.session_id, exc_info=True)
+
+    def set_session_context_handler(
+        self,
+        db_key: str,
+        handler: Callable[[AgySessionWorker, int, int], None] | None,
+    ) -> None:
+        with self._lock:
+            if handler is None:
+                self._session_context_handlers.pop(db_key, None)
+            else:
+                self._session_context_handlers[db_key] = handler
+            for (w_db, _, _), worker in self._workers.items():
+                if w_db != db_key:
+                    continue
+                worker._on_session_context = (
+                    (lambda w, used, size, key_db=db_key: self._dispatch_session_context(key_db, w, used, size))
+                    if handler is not None
+                    else None
+                )
+
+    def _dispatch_session_context(
+        self,
+        db_key: str,
+        worker: AgySessionWorker,
+        used: int,
+        size: int,
+    ) -> None:
+        with self._lock:
+            handler = self._session_context_handlers.get(db_key)
+        if handler is not None:
+            try:
+                handler(worker, used, size)
+            except Exception:
+                log.debug("Session context handler failed for session %s", worker.session_id, exc_info=True)
 
     def set_watch_state_handler(
         self,
@@ -5712,6 +5796,7 @@ class AgyRuntimeManager:
                 {"cwd": str(probe_ws), "mcpServers": []},
                 timeout=12.0,
             )
+            _sync_profile_tier_from_setup(pid, started)
             items = extract_enriched_model_catalog_from_setup(started)
         except AgyProfileError:
             raise

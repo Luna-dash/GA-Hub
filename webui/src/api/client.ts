@@ -882,7 +882,7 @@ export const antiApi = {
       undefined,
       {
         headers: { 'X-GA-Hub-Action': 'check-anti-usage' },
-        timeoutMs: 25_000,
+        timeoutMs: 38_000,
       },
     ),
   quota: (signal?: AbortSignal, profileId?: string) =>

@@ -2084,7 +2084,15 @@ def test_usage_probe_uses_official_cli_json_and_suppresses_untouched_reset(tmp_p
 
     def fake_spawn(cmd, **kwargs):
         spawned.append((cmd, kwargs))
-        assert cmd == ["C:/fake/agy.exe", "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"]
+        assert cmd == [
+            "C:/fake/agy.exe",
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            agy_usage.CLI_USAGE_PRINT_TIMEOUT,
+        ]
         assert kwargs["stdin"] == subprocess.DEVNULL
         assert kwargs["env"]["GEMINI_HOME"] == str(agy_profile.profile_vault_gemini_dir(work.id))
         return SimpleNamespace(
@@ -6898,5 +6906,404 @@ def test_run_turn_releases_background_wait_after_schedule_cancel_and_manage_task
     ]
     assert not wait_states or wait_states[-1] == "DONE"
     mgr.shutdown()
+
+
+def test_usage_probe_suppresses_epoch_zero_reset_time():
+    from datetime import datetime, timezone
+
+    req_at = datetime(2026, 12, 7, 10, 0, 0, tzinfo=timezone.utc)
+    payload = {
+        "groups": [
+            {
+                "name": "Gemini",
+                "buckets": [
+                    {
+                        "id": "gemini-5h",
+                        "window": "5h",
+                        "remaining_fraction": 0.85,
+                        "reset_time": "2026-12-07T14:30:00Z",
+                    },
+                    {
+                        "id": "gemini-weekly",
+                        "window": "weekly",
+                        "remaining_fraction": 1.0,
+                        "reset_time": "2026-12-14T10:00:00Z",
+                    },
+                ],
+            },
+            {
+                "name": "Claude & GPT",
+                "buckets": [
+                    {
+                        "id": "3p-5h",
+                        "window": "5h",
+                        "remaining_fraction": 1.0,
+                        "reset_time": "1970-01-01T00:00:00Z",
+                    },
+                    {
+                        "id": "3p-weekly",
+                        "window": "weekly",
+                        "remaining_fraction": 1.0,
+                        "reset_time": "0001-01-01T00:00:00Z",
+                    },
+                ],
+            },
+        ]
+    }
+    rows = agy_usage._parse_cli_usage_buckets(payload, requested_at=req_at)
+    by_key = {(r["model"], r["limit"]): r for r in rows}
+    assert by_key[("Gemini", "Five Hour Limit Remaining")]["resets_at"] == "2026-12-07T14:30:00Z"
+    assert by_key[("Gemini", "Weekly Limit Remaining")]["resets_at"] is None
+    assert by_key[("Claude & GPT (shared)", "Five Hour Limit Remaining")]["resets_at"] is None
+    assert by_key[("Claude & GPT (shared)", "Weekly Limit Remaining")]["resets_at"] is None
+    # Timezone-shifted epoch zero is also suppressed safely on Windows without OSError.
+    assert (
+        agy_usage._summary_reset_time(
+            {"remaining_fraction": 1.0, "reset_time": "1970-01-01T08:00:00+08:00"},
+            "weekly",
+            req_at,
+        )
+        is None
+    )
+
+
+def test_usage_probe_cli_version_dispatch_and_subcommand_fallback(tmp_path, monkeypatch):
+    import io
+    import json
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_profile, "require_agy_proxy", lambda **kw: None)
+
+    prof = agy_profile.add("Version Dispatch")
+    app_dir = agy_profile.profile_app_data_dir(prof.id)
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "tok", "refresh_token": "rtok"}}),
+        encoding="utf-8",
+    )
+
+    ok_payload = json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini",
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.9,
+                                "reset_time": "2026-12-07T15:00:00Z",
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    })
+
+    seen_cmds: list[list[str]] = []
+
+    class FakeGroup:
+        def terminate(self, pid):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(agy_usage.child_job, "create_process_group", lambda proc: FakeGroup())
+    monkeypatch.setattr(agy_usage.child_job, "forget", lambda pid: None)
+
+    # 1. CLI >= 1.5.22 uses `agy usage --json`.
+    monkeypatch.setattr(
+        agy_profile,
+        "probe_agy_executable",
+        lambda path, **kw: {"valid": True, "version": "1.5.25"},
+    )
+
+    def spawn_ok(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(
+            pid=9101,
+            returncode=0,
+            stdout=io.StringIO(ok_payload),
+            stderr=io.StringIO(""),
+            wait=lambda timeout=None: 0,
+        )
+
+    monkeypatch.setattr(agy_usage.child_job, "spawn", spawn_ok)
+    rep_new = agy_usage.probe_account_usage(prof.id)
+    assert rep_new["state"] == "authenticated"
+    assert len(rep_new["rows"]) == 1
+    assert seen_cmds == [["C:/fake/agy.exe", "usage", "--json"]]
+
+    # 2. CLI < 1.5.22 uses legacy `agy -p /usage --output-format json --print-timeout ...`.
+    seen_cmds.clear()
+    monkeypatch.setattr(
+        agy_profile,
+        "probe_agy_executable",
+        lambda path, **kw: {"valid": True, "version": "1.5.21"},
+    )
+    rep_old = agy_usage.probe_account_usage(prof.id)
+    assert rep_old["state"] == "authenticated"
+    assert seen_cmds == [[
+        "C:/fake/agy.exe",
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        agy_usage.CLI_USAGE_PRINT_TIMEOUT,
+    ]]
+
+    # 3. Unsupported subcommand error triggers transparent fallback to legacy `-p /usage`.
+    seen_cmds.clear()
+    monkeypatch.setattr(
+        agy_profile,
+        "probe_agy_executable",
+        lambda path, **kw: {"valid": True, "version": "1.5.22"},
+    )
+
+    def spawn_fallback(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd[1] == "usage":
+            return SimpleNamespace(
+                pid=9102,
+                returncode=2,
+                stdout=io.StringIO(""),
+                stderr=io.StringIO('Error: unknown command "usage" for "agy"\n'),
+                wait=lambda timeout=None: 2,
+            )
+        return SimpleNamespace(
+            pid=9103,
+            returncode=0,
+            stdout=io.StringIO(ok_payload),
+            stderr=io.StringIO(""),
+            wait=lambda timeout=None: 0,
+        )
+
+    monkeypatch.setattr(agy_usage.child_job, "spawn", spawn_fallback)
+    rep_fb = agy_usage.probe_account_usage(prof.id)
+    assert rep_fb["state"] == "authenticated"
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0] == ["C:/fake/agy.exe", "usage", "--json"]
+    assert seen_cmds[1][:3] == ["C:/fake/agy.exe", "-p", "/usage"]
+
+
+def test_usage_probe_singleflight_and_network_timeout_logging(tmp_path, monkeypatch, caplog):
+    import io
+    import json
+    import logging
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_profile, "require_agy_proxy", lambda **kw: None)
+    monkeypatch.setattr(
+        agy_profile,
+        "probe_agy_executable",
+        lambda path, **kw: {"valid": True, "version": "1.5.25"},
+    )
+
+    prof = agy_profile.add("Singleflight Account")
+    app_dir = agy_profile.profile_app_data_dir(prof.id)
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "tok", "refresh_token": "rtok"}}),
+        encoding="utf-8",
+    )
+
+    class FakeGroup:
+        def terminate(self, pid):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(agy_usage.child_job, "create_process_group", lambda proc: FakeGroup())
+    monkeypatch.setattr(agy_usage.child_job, "forget", lambda pid: None)
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    spawn_calls = 0
+
+    ok_payload = json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini",
+                        "buckets": [
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-07T16:00:00Z"}
+                        ],
+                    }
+                ]
+            },
+        },
+    })
+
+    def spawn_slow(cmd, **kwargs):
+        nonlocal spawn_calls
+        spawn_calls += 1
+
+        def wait_slow(timeout=None):
+            started_ev.set()
+            release_ev.wait(timeout=3.0)
+            return 0
+
+        return SimpleNamespace(
+            pid=9201,
+            returncode=0,
+            stdout=io.StringIO(ok_payload),
+            stderr=io.StringIO(""),
+            wait=wait_slow,
+        )
+
+    monkeypatch.setattr(agy_usage.child_job, "spawn", spawn_slow)
+
+    results: list[dict] = []
+
+    def worker():
+        results.append(agy_usage.probe_account_usage(prof.id))
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    assert started_ev.wait(timeout=2.0)
+    t2.start()
+    # Allow t2 to join the in-flight waiter before releasing t1.
+    threading.Event().wait(0.05)
+    release_ev.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert spawn_calls == 1
+    assert len(results) == 2
+    assert results[0]["state"] == "authenticated"
+    assert results[1]["state"] == "authenticated"
+    # Mutating one caller's result must not mutate the other caller's copy.
+    results[0]["rows"].clear()
+    assert len(results[1]["rows"]) == 1
+
+    # Timeout with TLS handshake error emits a WARNING log and descriptive Chinese detail.
+    def spawn_tls_timeout(cmd, **kwargs):
+        def wait_timeout(timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout or 32)
+
+        return SimpleNamespace(
+            pid=9202,
+            returncode=None,
+            stdout=io.StringIO(""),
+            stderr=io.StringIO("Post https://cloudcode-pa.googleapis.com: net/http: TLS handshake timeout\n"),
+            wait=wait_timeout,
+        )
+
+    monkeypatch.setattr(agy_usage.child_job, "spawn", spawn_tls_timeout)
+    with caplog.at_level(logging.WARNING, logger=agy_usage.__name__):
+        timeout_res = agy_usage.probe_account_usage(prof.id)
+    assert timeout_res["state"] == "unverified"
+    assert "超时" in (timeout_res.get("detail") or "")
+    assert "TLS" in (timeout_res.get("detail") or "")
+    assert any("agy usage probe timeout" in rec.message and "TLS handshake timeout" in rec.message for rec in caplog.records)
+
+
+def test_acp_setup_tier_extraction_and_manual_override_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+
+    prof = agy_profile.add("Ultra Account")
+    setup_result = {
+        "sessionId": "sid-tier-1",
+        "_meta": {
+            "antigravity": {
+                "tier": {
+                    "name": "Google AI Ultra",
+                    "id": "g1-ultra-tier",
+                    "upgradeUri": "",
+                }
+            }
+        },
+    }
+    assert agy_usage.extract_acp_account_tier(setup_result) == ("ultra", "Google AI Ultra")
+
+    agy_runtime._sync_profile_tier_from_setup(prof.id, setup_result)
+    _, details = agy_profile.snapshot_details()
+    entry = next(p for p in details if p["id"] == prof.id)
+    assert entry["account_tier"] == "ultra"
+    assert entry["account_tier_name"] == "Google AI Ultra"
+
+    # Repeating the identical tier is a no-op returning False.
+    assert agy_profile.record_account_tier(prof.id, "ultra", account_tier_name="Google AI Ultra") is False
+
+    # Manual override must NOT be overwritten by subsequent ACP setup metadata.
+    agy_profile.set_account_tier(prof.id, "pro")
+    agy_runtime._sync_profile_tier_from_setup(prof.id, setup_result)
+    _, details_after = agy_profile.snapshot_details()
+    entry_after = next(p for p in details_after if p["id"] == prof.id)
+    assert entry_after["account_tier"] == "pro"
+    assert "account_tier_name" not in entry_after
+    _, _, raw_meta = agy_profile._load_raw()
+    assert raw_meta[prof.id].get("account_tier_manual") is True
+
+
+def test_idle_usage_update_updates_session_context_without_clobbering_nonzero(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.25")
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    art = tmp_path / "art"
+    art.mkdir()
+    monkeypatch.setattr(anti_engine, "project", lambda name: (ws, art))
+
+    db = tmp_path / "anti.sqlite"
+    mgr = agy_runtime.AgyRuntimeManager(reaper_interval=3600)
+    engine = anti_engine.AntiSessions(db=db, runtime=mgr)
+    published: list[dict] = []
+    monkeypatch.setattr(engine, "_publish_anti_runtime", lambda payload: published.append(dict(payload)))
+
+    sess = engine.create("demo", "Idle Context Session")
+    sid = sess["id"]
+
+    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws)
+
+    # 1. Initial idle `usage_update` after session/new persists (0, 1048576) and deduplicates repeats.
+    worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}})
+    worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}})
+    assert len(published) == 1
+    row1 = engine.session(sid)
+    assert row1["context_used"] == 0
+    assert row1["context_size"] == 1048576
+    assert published[-1]["context_used"] == 0
+    assert published[-1]["context_size"] == 1048576
+
+    # 2. Non-zero idle `usage_update` (e.g. after session/resume) updates DB and publishes patch.
+    worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 45000, "size": 1048576}})
+    row2 = engine.session(sid)
+    assert row2["context_used"] == 45000
+    assert row2["context_size"] == 1048576
+
+    # 3. Transient zero frame without resumed_fallback does NOT clobber non-zero context_used.
+    worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}})
+    row3 = engine.session(sid)
+    assert row3["context_used"] == 45000
+    assert row3["context_size"] == 1048576
+
+    # 4. Explicit resumed_fallback=True allows resetting context_used back to 0 for the fresh session.
+    worker.resumed_fallback = True
+    worker.last_context = None
+    worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}})
+    row4 = engine.session(sid)
+    assert row4["context_used"] == 0
+    assert row4["context_size"] == 1048576
+    mgr.shutdown()
+
 
 
