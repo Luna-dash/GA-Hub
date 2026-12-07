@@ -1612,17 +1612,52 @@ fn ensure_safe_update_fallback(updates_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// Old shortcuts follow only a completed, hash-verified update. Candidate health
-// and rollback launches carry a nonce and must never be redirected.
 #[cfg(windows)]
-fn follow_current_update() -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
-    if std::env::var_os("GA_HUB_UPDATE_NONCE").is_some() { return Ok(false); }
-    let admin = std::env::var_os("GA_ADMIN_DATA").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join(".genericagent-admin")))
-        .ok_or("Cannot locate admin data")?;
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateRedirectLauncher {
+    Helper(PathBuf),
+    DirectExecutable(PathBuf),
+}
+
+#[cfg(windows)]
+fn select_update_redirect_launcher(current_exe: &Path, target_exe: &Path) -> UpdateRedirectLauncher {
+    let current_helper = current_exe.with_file_name("ga-hub-update.exe");
+    if current_helper.is_file() {
+        return UpdateRedirectLauncher::Helper(current_helper);
+    }
+    // Old dev/build directories can lose their sibling ga-hub-update.exe while the
+    // installed version directory still bundles a verified copy; fall back to it
+    // (or direct launch) rather than silently booting the stale executable.
+    let target_helper = target_exe.with_file_name("ga-hub-update.exe");
+    if target_helper.is_file() {
+        return UpdateRedirectLauncher::Helper(target_helper);
+    }
+    UpdateRedirectLauncher::DirectExecutable(target_exe.to_path_buf())
+}
+
+#[cfg(windows)]
+fn spawn_detached_windows(mut build_cmd: impl FnMut() -> Command) -> Result<Child, String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    // Break away from any permissive caller Job (e.g. IDE terminal or shell
+    // wrapper) so ga-hub-update.exe passes outside_job() instead of refusing
+    // silently behind CREATE_NO_WINDOW; fall back when breakaway is disallowed.
+    let mut primary = build_cmd();
+    primary.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+    match primary.spawn() {
+        Ok(child) => Ok(child),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut fallback = build_cmd();
+            fallback.creation_flags(CREATE_NO_WINDOW);
+            fallback.spawn().map_err(|e| e.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn follow_current_update_from(admin: &Path, current: &Path) -> Result<bool, String> {
     let updates_dir = admin.join("updates");
     ensure_safe_update_fallback(&updates_dir)?;
     let pointer = updates_dir.join("current.json");
@@ -1639,45 +1674,63 @@ fn follow_current_update() -> Result<bool, String> {
         ));
         return Ok(false);
     }
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    if std::fs::canonicalize(target_path).map_err(|e| e.to_string())? == std::fs::canonicalize(&current).map_err(|e| e.to_string())? {
+    if std::fs::canonicalize(target_path).map_err(|e| e.to_string())?
+        == std::fs::canonicalize(current).map_err(|e| e.to_string())?
+    {
         return Ok(false);
     }
-    let helper = current.with_file_name("ga-hub-update.exe");
-    if !helper.is_file() {
-        record_startup_diagnostic(&format!(
-            "follow_current_update: helper missing ({}), continuing with current executable",
-            helper.display()
-        ));
-        return Ok(false);
-    }
-    record_startup_diagnostic(&format!(
-        "follow_current_update: redirecting {} -> {target} via {}",
-        current.display(),
-        helper.display()
-    ));
-    let launcher_pid = std::process::id().to_string();
-    // Break away from any permissive caller Job (e.g. IDE terminal or shell
-    // wrapper) so ga-hub-update.exe passes outside_job() instead of refusing
-    // silently behind CREATE_NO_WINDOW; fall back when breakaway is disallowed.
-    let spawn_with_flags = |flags: u32| {
-        std::process::Command::new(&helper)
-            .arg("--admin-data")
-            .arg(&admin)
-            .arg("launch")
-            .arg("--launcher-pid")
-            .arg(&launcher_pid)
-            .creation_flags(flags)
-            .spawn()
-    };
-    let _child = match spawn_with_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
-        Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            spawn_with_flags(CREATE_NO_WINDOW).map_err(|e| e.to_string())?
+    match select_update_redirect_launcher(current, target_path) {
+        UpdateRedirectLauncher::Helper(helper) => {
+            record_startup_diagnostic(&format!(
+                "follow_current_update: redirecting {} -> {target} via {}",
+                current.display(),
+                helper.display()
+            ));
+            let launcher_pid = std::process::id().to_string();
+            let _child = spawn_detached_windows(|| {
+                let mut cmd = Command::new(&helper);
+                cmd.arg("--admin-data")
+                    .arg(admin)
+                    .arg("launch")
+                    .arg("--launcher-pid")
+                    .arg(&launcher_pid)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd
+            })?;
         }
-        Err(err) => return Err(err.to_string()),
-    };
+        UpdateRedirectLauncher::DirectExecutable(exe) => {
+            record_startup_diagnostic(&format!(
+                "follow_current_update: helper missing beside {} and {target}, launching target directly",
+                current.display()
+            ));
+            let _child = spawn_detached_windows(|| {
+                let mut cmd = Command::new(&exe);
+                if let Some(parent) = exe.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.env("GA_ADMIN_DATA", admin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                cmd
+            })?;
+        }
+    }
     Ok(true)
+}
+
+// Old shortcuts follow only a completed, hash-verified update. Candidate health
+// and rollback launches carry a nonce and must never be redirected.
+#[cfg(windows)]
+fn follow_current_update() -> Result<bool, String> {
+    if std::env::var_os("GA_HUB_UPDATE_NONCE").is_some() { return Ok(false); }
+    let admin = std::env::var_os("GA_ADMIN_DATA").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join(".genericagent-admin")))
+        .ok_or("Cannot locate admin data")?;
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    follow_current_update_from(&admin, &current)
 }
 
 #[cfg(windows)]
@@ -2377,5 +2430,104 @@ mod tests {
         assert!(ensure_safe_update_fallback(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redirect_launcher_falls_back_to_target_helper_then_direct_exe() {
+        let root = env::temp_dir().join(format!("gahub-redirect-test-{}", Uuid::new_v4()));
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let old_exe = old_dir.join("ga-hub-desktop.exe");
+        let new_exe = new_dir.join("ga-hub-desktop.exe");
+        let old_helper = old_dir.join("ga-hub-update.exe");
+        let new_helper = new_dir.join("ga-hub-update.exe");
+        fs::write(&old_exe, b"old").unwrap();
+        fs::write(&new_exe, b"new").unwrap();
+
+        // 1. Neither helper present -> direct target executable launch.
+        assert_eq!(
+            select_update_redirect_launcher(&old_exe, &new_exe),
+            UpdateRedirectLauncher::DirectExecutable(new_exe.clone())
+        );
+
+        // 2. Old sibling helper missing, target version helper present -> use target helper.
+        fs::write(&new_helper, b"new-helper").unwrap();
+        assert_eq!(
+            select_update_redirect_launcher(&old_exe, &new_exe),
+            UpdateRedirectLauncher::Helper(new_helper.clone())
+        );
+
+        // 3. Both helpers present -> prefer current executable's sibling helper.
+        fs::write(&old_helper, b"old-helper").unwrap();
+        assert_eq!(
+            select_update_redirect_launcher(&old_exe, &new_exe),
+            UpdateRedirectLauncher::Helper(old_helper)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn follow_current_update_from_handles_same_exe_missing_target_and_direct_redirect() {
+        let root = env::temp_dir().join(format!("gahub-follow-test-{}", Uuid::new_v4()));
+        let admin = root.join("admin");
+        let updates = admin.join("updates");
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        fs::create_dir_all(&updates).unwrap();
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        let old_exe = old_dir.join("ga-hub-desktop.exe");
+        fs::write(&old_exe, b"old").unwrap();
+
+        // No current.json -> stay on current executable.
+        assert_eq!(follow_current_update_from(&admin, &old_exe), Ok(false));
+
+        // Missing target -> stay on current executable.
+        let missing_target = new_dir.join("missing.exe");
+        fs::write(
+            updates.join("current.json"),
+            serde_json::to_string(&serde_json::json!({
+                "executable": missing_target.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(follow_current_update_from(&admin, &old_exe), Ok(false));
+
+        // Pointing at itself -> no redirect loop.
+        fs::write(
+            updates.join("current.json"),
+            serde_json::to_string(&serde_json::json!({
+                "executable": old_exe.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(follow_current_update_from(&admin, &old_exe), Ok(false));
+
+        // Pointing at a real executable without any ga-hub-update.exe -> direct redirect succeeds.
+        let where_exe = PathBuf::from(r"C:\Windows\System32\where.exe");
+        if where_exe.is_file() {
+            let dummy_target = new_dir.join("ga-hub-desktop.exe");
+            fs::copy(&where_exe, &dummy_target).unwrap();
+            fs::write(
+                updates.join("current.json"),
+                serde_json::to_string(&serde_json::json!({
+                    "executable": dummy_target.to_string_lossy()
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(follow_current_update_from(&admin, &old_exe), Ok(true));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
