@@ -45,7 +45,7 @@ describe('AntiModelSelector helpers and component', () => {
     const planners = getOfficialOrchestratorRoleFamilies(SAMPLE_ITEMS, 'planner').map(f => f.key)
     const executors = getOfficialOrchestratorRoleFamilies(SAMPLE_ITEMS, 'executor').map(f => f.key)
     expect(planners).toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'claude-opus-5-5'])
-    expect(executors).toEqual(['gemini-4-hydrogen', 'claude-sonnet-5-5'])
+    expect(executors).toEqual(['gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'])
   })
 
   it('maps presets to upstream Orchestrator IDs accurately', () => {

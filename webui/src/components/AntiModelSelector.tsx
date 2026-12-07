@@ -36,6 +36,7 @@ export const OFFICIAL_ORCH_PLANNER_FAMILIES = [
 
 export const OFFICIAL_ORCH_EXECUTOR_FAMILIES = [
   'gemini-4-hydrogen',
+  'gemini-4-neon',
   'claude-sonnet-5-5',
 ] as const
 
