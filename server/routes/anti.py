@@ -1482,13 +1482,32 @@ class AntiThoughtTranslateReq(BaseModel):
 class AntiThoughtTranslateJsonReq(BaseModel):
     model_config = {"extra": "forbid"}
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48000)]
-    mode: Literal["summary", "ticker"] = "summary"
+    mode: Literal["summary", "ticker", "progress"] = "summary"
 
 
 class AntiThoughtTranslateResp(BaseModel):
-    mode: Literal["summary", "ticker"]
+    mode: Literal["summary", "ticker", "progress"]
     translation: str
     cached: bool = False
+
+
+class AntiProgressTranslateReq(BaseModel):
+    model_config = {"extra": "forbid"}
+    texts: Annotated[
+        list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]],
+        Field(min_length=1, max_length=40),
+    ]
+
+
+class AntiProgressTranslateResp(BaseModel):
+    translations: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/progress/translate", response_model=AntiProgressTranslateResp)
+async def translate_progress(body: AntiProgressTranslateReq):
+    translator = thought_translate.get_thought_translator()
+    translations = await translator.translate_progress_batch(body.texts)
+    return AntiProgressTranslateResp(translations=translations)
 
 
 @router.post("/thoughts/translate", response_model=AntiThoughtTranslateResp)

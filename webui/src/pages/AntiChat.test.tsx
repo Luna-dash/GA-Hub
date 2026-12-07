@@ -7459,3 +7459,115 @@ it('releases tail pinning on header disclosure expand so cards open downward wit
     vi.unstubAllGlobals()
   }
 })
+
+it('auto-translates English task_steps and updates header pill tooltip while falling back on error', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const { useThoughtTranslationStore } = await import('@/stores/thoughtTranslationStore')
+  useThoughtTranslationStore.getState().resetCacheForTests()
+
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-steps-translate',
+    project: 'demo',
+    title: '英文进度翻译',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-07T08:00:00Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    acp_connected: true,
+    task_steps: [
+      { title: 'Inspect backend routes', status: 'done' },
+      { title: 'Unreachable fallback item', status: 'failed' },
+    ],
+    task_focus: 'Verifying checklist translation',
+    engine: 'anti',
+  }
+  const doneRun = {
+    id: 'run-steps-tr',
+    session_id: session.id,
+    operation: 'op-steps-tr',
+    prompt: 'check progress translation',
+    status: 'cli_error',
+    error: 'step failed',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    started_at: '2026-12-07T08:00:00Z',
+    finished_at: '2026-12-07T08:00:10Z',
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [doneRun], outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([doneRun])
+    if (path.endsWith('/events')) {
+      return reply([{
+        seq: 1,
+        type: 'steps.update',
+        steps: session.task_steps,
+        focus: session.task_focus,
+      }])
+    }
+    if (path === '/api/anti/progress/translate') {
+      const body = JSON.parse(String(init?.body || '{}')) as { texts?: string[] }
+      expect(body.texts).toContain('Inspect backend routes')
+      expect(body.texts).toContain('Unreachable fallback item')
+      expect(body.texts).toContain('Verifying checklist translation')
+      return reply({
+        translations: {
+          'Inspect backend routes': '检查后端路由',
+          'Verifying checklist translation': '验证清单翻译',
+        },
+      })
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(r => setTimeout(r, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const headerPill = host.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-checklist-toggle]')
+      expect(headerPill).not.toBeNull()
+      // Unreachable fallback item had no translation so failed headline keeps original text
+      expect(headerPill?.getAttribute('title')).toBe('步骤失败：Unreachable fallback item')
+    })
+
+    const headerPill = host.querySelector<HTMLButtonElement>('[data-chat-box-chrome] [data-anti-checklist-toggle]')!
+    await act(async () => { headerPill.click() })
+    await flush()
+
+    await vi.waitFor(() => {
+      const dock = host.querySelector('[data-anti-task-checklist]')!
+      expect(dock).not.toBeNull()
+      expect(dock.textContent).toContain('检查后端路由')
+      expect(dock.textContent).toContain('Unreachable fallback item')
+      expect(dock.querySelector('[data-anti-checklist-focus]')?.textContent).toContain('验证清单翻译')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

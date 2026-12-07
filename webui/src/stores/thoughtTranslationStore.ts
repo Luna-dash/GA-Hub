@@ -16,9 +16,16 @@ const VALID_MODES = new Set<ThoughtDisplayMode>(['summary', 'bilingual', 'origin
 const DEFAULT_MODE: ThoughtDisplayMode = 'summary'
 const MAX_CACHE_ENTRIES = 200
 const MAX_PERSISTED_ENTRIES = 120
+const MAX_PROGRESS_CACHE_ENTRIES = 300
+const MAX_PROGRESS_PERSISTED_ENTRIES = 200
+const PROGRESS_BATCH_LIMIT = 40
+const PROGRESS_FAILURE_COOLDOWN_MS = 60_000
 const TICKER_MAX_RECENT_STEPS = 3
 
 const PROSE_WORD_RE = /^[A-Za-z]+(?:['’-][A-Za-z]+)*[.,!?;:)]*$/
+const PROGRESS_WORD_RE = /^[A-Za-z]+(?:['’-][A-Za-z]+)*$/
+const PROGRESS_TOKEN_TRIM_RE = /^[\s`"'\(\[\{<.,!?;:]+|[\s`"'\)\]\}>.,!?;:]+$/g
+const LOWERCASE_ASCII_RE = /[a-z]/
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/g
 
 export interface SealedThoughtSegment {
@@ -79,6 +86,27 @@ export function needsThoughtTranslation(text: string): boolean {
   }
   const proseWords = stripped.split(/\s+/).filter((token) => PROSE_WORD_RE.test(token))
   return proseWords.length >= 3
+}
+
+export function needsProgressTranslation(text: string): boolean {
+  const stripped = text.trim()
+  if (!stripped) return false
+  const cjkMatches = stripped.match(CJK_CHAR_RE)
+  const cjkCount = cjkMatches ? cjkMatches.length : 0
+  const proseWords: string[] = []
+  for (const rawToken of stripped.split(/\s+/)) {
+    const cleaned = rawToken.replace(PROGRESS_TOKEN_TRIM_RE, '')
+    if (cleaned.length >= 2 && PROGRESS_WORD_RE.test(cleaned)) {
+      proseWords.push(cleaned)
+    }
+  }
+  if (cjkCount >= 1 && proseWords.length <= 1) return false
+  if (cjkCount >= 2 && proseWords.length <= 2) return false
+  if (cjkCount > 0 && cjkCount >= Math.max(3, Math.floor(stripped.length * 0.15))) {
+    return false
+  }
+  if (proseWords.length >= 2) return true
+  return proseWords.some((word) => LOWERCASE_ASCII_RE.test(word))
 }
 
 function readStoredMode(): ThoughtDisplayMode {
@@ -166,6 +194,61 @@ function writeStoredEntries(entries: Record<string, ThoughtTranslationEntry>, or
   }
 }
 
+function readStoredProgressTranslations(): { entries: Record<string, string>; order: string[] } {
+  try {
+    const raw = window.localStorage.getItem(storageKeys.agyProgressTranslations)
+    if (!raw) return { entries: {}, order: [] }
+    const parsed = JSON.parse(raw) as {
+      order?: unknown
+      entries?: Record<string, unknown>
+    } | null
+    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+      return { entries: {}, order: [] }
+    }
+    const entries: Record<string, string> = {}
+    const rawOrder = Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.entries)
+    const order: string[] = []
+    for (const key of rawOrder) {
+      if (typeof key !== 'string' || !key.startsWith('progress:') || Object.hasOwn(entries, key)) continue
+      const val = parsed.entries[key]
+      if (typeof val !== 'string' || !val.trim()) continue
+      entries[key] = val.trim()
+      order.push(key)
+    }
+    while (order.length > MAX_PROGRESS_PERSISTED_ENTRIES) {
+      const evicted = order.shift()
+      if (evicted) delete entries[evicted]
+    }
+    return { entries, order }
+  } catch {
+    return { entries: {}, order: [] }
+  }
+}
+
+function writeStoredProgressTranslations(entries: Record<string, string>, order: string[]): void {
+  try {
+    const persistedOrder: string[] = []
+    const persistedEntries: Record<string, string> = {}
+    for (const key of order) {
+      if (!key.startsWith('progress:')) continue
+      const val = entries[key]
+      if (typeof val !== 'string' || !val.trim()) continue
+      persistedOrder.push(key)
+      persistedEntries[key] = val.trim()
+    }
+    while (persistedOrder.length > MAX_PROGRESS_PERSISTED_ENTRIES) {
+      const evicted = persistedOrder.shift()
+      if (evicted) delete persistedEntries[evicted]
+    }
+    window.localStorage.setItem(
+      storageKeys.agyProgressTranslations,
+      JSON.stringify({ order: persistedOrder, entries: persistedEntries }),
+    )
+  } catch {
+    // Ignore storage quota or privacy-mode failures.
+  }
+}
+
 function hashText(text: string): string {
   // Deterministic 64-bit FNV-1a pair to avoid retaining raw large strings in map keys.
   let h1 = 0x811c9dc5
@@ -184,26 +267,48 @@ export function translationCacheKey(mode: AntiThoughtTranslateMode, text: string
   return `${mode}:${hashText(text.trim())}`
 }
 
+export function progressTranslationKey(text: string): string {
+  return `progress:${hashText(text.trim())}`
+}
+
+export function getProgressTranslation(
+  progressTranslations: Record<string, string>,
+  rawText: string | null | undefined,
+): string | null {
+  const cleaned = typeof rawText === 'string' ? rawText.trim() : ''
+  if (!cleaned || !needsProgressTranslation(cleaned)) return null
+  const hit = progressTranslations[progressTranslationKey(cleaned)]
+  return typeof hit === 'string' && hit.trim() ? hit.trim() : null
+}
+
 const inFlightRequests = new Map<string, Promise<void>>()
+const inFlightProgressKeys = new Set<string>()
+const progressCooldownUntil = new Map<string, number>()
 let tickerQueueTail: Promise<void> = Promise.resolve()
 
 interface ThoughtTranslationStoreState {
   mode: ThoughtDisplayMode
   entries: Record<string, ThoughtTranslationEntry>
   order: string[]
+  progressTranslations: Record<string, string>
+  progressOrder: string[]
   setMode: (next: ThoughtDisplayMode) => void
   syncModeFromStorage: () => void
   ensureTranslation: (text: string, mode: AntiThoughtTranslateMode, forceRetry?: boolean) => void
   enqueueTickerTranslation: (text: string, signal?: AbortSignal) => void
+  ensureProgressTranslations: (texts: ReadonlyArray<string>) => Promise<void>
   resetCacheForTests: () => void
 }
 
 export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((set, get) => {
   const initialStored = readStoredEntries()
+  const initialProgress = readStoredProgressTranslations()
   return {
   mode: readStoredMode(),
   entries: initialStored.entries,
   order: initialStored.order,
+  progressTranslations: initialProgress.entries,
+  progressOrder: initialProgress.order,
   setMode: (next) => {
     if (!VALID_MODES.has(next)) return
     writeStoredMode(next)
@@ -334,7 +439,7 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         }
         if (!finished) {
           upsert((prev) => {
-            const hasContent = mode === 'summary' || mode === 'ticker'
+            const hasContent = mode !== 'bilingual'
               ? Boolean(prev?.summaryText.trim())
               : Boolean(prev?.paragraphs.some((p) => p.trim()))
             if (hasContent) {
@@ -388,15 +493,89 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
       })
     tickerQueueTail = queued
   },
+  ensureProgressTranslations: async (texts) => {
+    if (typeof antiApi.translateProgress !== 'function') return
+    const now = Date.now()
+    const currentMap = get().progressTranslations
+    const toFetch: Array<{ text: string; key: string }> = []
+    const seen = new Set<string>()
+    for (const raw of texts) {
+      if (typeof raw !== 'string') continue
+      const cleaned = raw.trim()
+      if (!cleaned || seen.has(cleaned) || !needsProgressTranslation(cleaned)) continue
+      seen.add(cleaned)
+      const key = progressTranslationKey(cleaned)
+      if (Object.hasOwn(currentMap, key)) continue
+      if (inFlightProgressKeys.has(key)) continue
+      const cooldown = progressCooldownUntil.get(key)
+      if (cooldown !== undefined && cooldown > now) continue
+      toFetch.push({ text: cleaned, key })
+    }
+    if (toFetch.length === 0) return
+
+    for (const item of toFetch) {
+      inFlightProgressKeys.add(item.key)
+    }
+
+    for (let start = 0; start < toFetch.length; start += PROGRESS_BATCH_LIMIT) {
+      const chunk = toFetch.slice(start, start + PROGRESS_BATCH_LIMIT)
+      try {
+        const res = await antiApi.translateProgress(chunk.map((item) => item.text))
+        const translations = res && typeof res === 'object' && res.translations && typeof res.translations === 'object'
+          ? res.translations
+          : {}
+        const resolved: Array<{ key: string; value: string }> = []
+        const failedAt = Date.now() + PROGRESS_FAILURE_COOLDOWN_MS
+        for (const item of chunk) {
+          const rawZh = translations[item.text]
+          const zh = typeof rawZh === 'string' ? rawZh.trim() : ''
+          if (zh) {
+            progressCooldownUntil.delete(item.key)
+            resolved.push({ key: item.key, value: zh })
+          } else {
+            progressCooldownUntil.set(item.key, failedAt)
+          }
+        }
+        if (resolved.length > 0) {
+          set((state) => {
+            const nextMap = { ...state.progressTranslations }
+            let nextOrder = state.progressOrder.filter((k) => !resolved.some((r) => r.key === k))
+            for (const { key, value } of resolved) {
+              nextMap[key] = value
+              nextOrder.push(key)
+            }
+            while (nextOrder.length > MAX_PROGRESS_CACHE_ENTRIES) {
+              const evicted = nextOrder.shift()
+              if (evicted) delete nextMap[evicted]
+            }
+            writeStoredProgressTranslations(nextMap, nextOrder)
+            return { progressTranslations: nextMap, progressOrder: nextOrder }
+          })
+        }
+      } catch {
+        const failedAt = Date.now() + PROGRESS_FAILURE_COOLDOWN_MS
+        for (const item of chunk) {
+          progressCooldownUntil.set(item.key, failedAt)
+        }
+      } finally {
+        for (const item of chunk) {
+          inFlightProgressKeys.delete(item.key)
+        }
+      }
+    }
+  },
   resetCacheForTests: () => {
     inFlightRequests.clear()
+    inFlightProgressKeys.clear()
+    progressCooldownUntil.clear()
     tickerQueueTail = Promise.resolve()
     try {
       window.localStorage.removeItem(storageKeys.agyThoughtTranslations)
+      window.localStorage.removeItem(storageKeys.agyProgressTranslations)
     } catch {
       // Ignore storage cleanup failures.
     }
-    set({ entries: {}, order: [], mode: readStoredMode() })
+    set({ entries: {}, order: [], progressTranslations: {}, progressOrder: [], mode: readStoredMode() })
   },
 }})
 

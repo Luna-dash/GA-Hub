@@ -56,6 +56,8 @@ export const storageKeys = {
   agyThoughtTranslationMode: 'gahub.agyThoughtTranslationMode.v1',
   /** AntiTaskProgress: persisted summary/bilingual thought translations LRU. */
   agyThoughtTranslations: 'gahub.agyThoughtTranslations.v1',
+  /** AntiTaskChecklistDock: persisted Chinese progress step/focus translations LRU. */
+  agyProgressTranslations: 'gahub.agyProgressTranslations.v1',
   /** ThemeTasks: per-session report expanded state ('open'/'closed'). */
   themeCompletions: 'gahub.themeCompletions.v1',
   themeReportPrefix: 'gahub.theme-report:',

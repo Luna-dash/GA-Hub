@@ -8774,6 +8774,47 @@
         }
       }
     },
+    "/api/anti/progress/translate": {
+      "post": {
+        "tags": [
+          "anti"
+        ],
+        "summary": "Translate Progress",
+        "operationId": "translate_progress_api_anti_progress_translate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AntiProgressTranslateReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntiProgressTranslateResp"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/anti/thoughts/translate": {
       "post": {
         "tags": [
@@ -11671,6 +11712,40 @@
         "type": "object",
         "title": "AntiPermissionAllowlistResp"
       },
+      "AntiProgressTranslateReq": {
+        "properties": {
+          "texts": {
+            "items": {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 40,
+            "minItems": 1,
+            "title": "Texts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "texts"
+        ],
+        "title": "AntiProgressTranslateReq"
+      },
+      "AntiProgressTranslateResp": {
+        "properties": {
+          "translations": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Translations"
+          }
+        },
+        "type": "object",
+        "title": "AntiProgressTranslateResp"
+      },
       "AntiQuestionOption": {
         "properties": {
           "id": {
@@ -13807,7 +13882,8 @@
             "type": "string",
             "enum": [
               "summary",
-              "ticker"
+              "ticker",
+              "progress"
             ],
             "title": "Mode",
             "default": "summary"
@@ -13833,7 +13909,8 @@
             "enum": [
               "summary",
               "bilingual",
-              "ticker"
+              "ticker",
+              "progress"
             ],
             "title": "Mode",
             "default": "summary"
@@ -13852,7 +13929,8 @@
             "type": "string",
             "enum": [
               "summary",
-              "ticker"
+              "ticker",
+              "progress"
             ],
             "title": "Mode"
           },

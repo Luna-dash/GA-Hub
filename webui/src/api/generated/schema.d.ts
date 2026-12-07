@@ -3418,6 +3418,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/anti/progress/translate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Translate Progress */
+        post: operations["translate_progress_api_anti_progress_translate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/anti/thoughts/translate": {
         parameters: {
             query?: never;
@@ -4447,6 +4464,18 @@ export interface components {
             /** Settings Path */
             settings_path?: string | null;
         };
+        /** AntiProgressTranslateReq */
+        AntiProgressTranslateReq: {
+            /** Texts */
+            texts: string[];
+        };
+        /** AntiProgressTranslateResp */
+        AntiProgressTranslateResp: {
+            /** Translations */
+            translations?: {
+                [key: string]: string;
+            };
+        };
         /** AntiQuestionOption */
         AntiQuestionOption: {
             /** Id */
@@ -5109,7 +5138,7 @@ export interface components {
              * @default summary
              * @enum {string}
              */
-            mode: "summary" | "ticker";
+            mode: "summary" | "ticker" | "progress";
         };
         /** AntiThoughtTranslateReq */
         AntiThoughtTranslateReq: {
@@ -5120,7 +5149,7 @@ export interface components {
              * @default summary
              * @enum {string}
              */
-            mode: "summary" | "bilingual" | "ticker";
+            mode: "summary" | "bilingual" | "ticker" | "progress";
         };
         /** AntiThoughtTranslateResp */
         AntiThoughtTranslateResp: {
@@ -5128,7 +5157,7 @@ export interface components {
              * Mode
              * @enum {string}
              */
-            mode: "summary" | "ticker";
+            mode: "summary" | "ticker" | "progress";
             /** Translation */
             translation: string;
             /**
@@ -15070,6 +15099,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiQueuePromoteResp"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    translate_progress_api_anti_progress_translate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntiProgressTranslateReq"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AntiProgressTranslateResp"];
                 };
             };
             /** @description Validation Error */

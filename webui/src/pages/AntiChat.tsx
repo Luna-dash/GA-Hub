@@ -23,7 +23,7 @@ import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiDockTray } from '@/components/AntiDockTray'
 import { AntiSubagentStrip, type AntiSubagentStripProps } from '@/components/AntiSubagentStrip'
-import { summarizeChecklist } from '@/components/AntiTaskChecklistDock'
+import { summarizeChecklist, useTranslatedChecklist } from '@/components/AntiTaskChecklistDock'
 import {
   AntiModelSelector,
   buildSelectorFamilies,
@@ -1082,9 +1082,10 @@ const AntiTurnCard = memo(function AntiTurnCard({
     setChecklistExpanded(false)
   }, [])
   const checklistSteps = checklistState?.steps ?? []
+  const translatedChecklist = useTranslatedChecklist(checklistSteps, checklistState?.focus)
   const checklistSummary = useMemo(
-    () => summarizeChecklist(checklistSteps, checklistState?.focus),
-    [checklistSteps, checklistState?.focus],
+    () => summarizeChecklist(translatedChecklist.displaySteps, translatedChecklist.displayFocus),
+    [translatedChecklist.displayFocus, translatedChecklist.displaySteps],
   )
   const persistedProgressCount = displayRun.progress_messages?.length ?? 0
   const headerProgressCount = persistedProgressCount > 0 ? persistedProgressCount : processMeta.liveProgressCount

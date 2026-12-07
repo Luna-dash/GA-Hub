@@ -1,7 +1,107 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Check, ChevronDown, ChevronUp, Flag, ListChecks, Minus, X } from 'lucide-react'
 import clsx from 'clsx'
 import type { AntiTaskStep } from '@/api/client'
+import {
+  getProgressTranslation,
+  needsProgressTranslation,
+  useThoughtTranslationStore,
+} from '@/stores/thoughtTranslationStore'
+
+export interface TranslatedChecklistItem {
+  originalTitle: string
+  displayTitle: string
+  status: AntiTaskStep['status']
+  translated: boolean
+}
+
+export interface TranslatedChecklistResult {
+  items: TranslatedChecklistItem[]
+  displaySteps: AntiTaskStep[]
+  originalFocus: string | null
+  displayFocus: string | null
+  focusTranslated: boolean
+  hasAnyTranslation: boolean
+}
+
+export function useTranslatedChecklist(
+  steps: ReadonlyArray<AntiTaskStep>,
+  focus?: string | null,
+  enabled = true,
+): TranslatedChecklistResult {
+  const progressTranslations = useThoughtTranslationStore((state) => state.progressTranslations)
+  const ensureProgressTranslations = useThoughtTranslationStore((state) => state.ensureProgressTranslations)
+
+  const textsPayload = useMemo(() => {
+    if (!enabled) return ''
+    const parts: string[] = []
+    const seen = new Set<string>()
+    const rawFocus = typeof focus === 'string' ? focus.trim() : ''
+    if (rawFocus && needsProgressTranslation(rawFocus)) {
+      seen.add(rawFocus)
+      parts.push(rawFocus)
+    }
+    for (const step of steps) {
+      const rawTitle = typeof step.title === 'string' ? step.title.trim() : ''
+      if (rawTitle && !seen.has(rawTitle) && needsProgressTranslation(rawTitle)) {
+        seen.add(rawTitle)
+        parts.push(rawTitle)
+      }
+    }
+    return parts.length > 0 ? JSON.stringify(parts) : ''
+  }, [enabled, focus, steps])
+
+  useEffect(() => {
+    if (!enabled || !textsPayload) return
+    try {
+      const parsed = JSON.parse(textsPayload) as unknown
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        void ensureProgressTranslations(parsed.filter((item): item is string => typeof item === 'string'))
+      }
+    } catch {
+      // Ignore unexpected JSON payload issues.
+    }
+  }, [enabled, ensureProgressTranslations, textsPayload])
+
+  return useMemo(() => {
+    const originalFocus = typeof focus === 'string' && focus.trim() ? focus.trim() : null
+    const translatedFocus = enabled && originalFocus
+      ? getProgressTranslation(progressTranslations, originalFocus)
+      : null
+    const focusTranslated = Boolean(translatedFocus && originalFocus && translatedFocus !== originalFocus)
+    let hasAnyTranslation = focusTranslated
+
+    const items: TranslatedChecklistItem[] = steps.map((step) => {
+      const originalTitle = step.title
+      const translatedTitle = enabled
+        ? getProgressTranslation(progressTranslations, originalTitle)
+        : null
+      const translated = Boolean(translatedTitle && translatedTitle !== originalTitle.trim())
+      if (translated) hasAnyTranslation = true
+      return {
+        originalTitle,
+        displayTitle: translatedTitle ?? originalTitle,
+        status: step.status,
+        translated,
+      }
+    })
+
+    const displaySteps: AntiTaskStep[] = items.map((item) => (
+      item.displayTitle === item.originalTitle
+        ? { title: item.originalTitle, status: item.status }
+        : { title: item.displayTitle, status: item.status }
+    ))
+
+    return {
+      items,
+      displaySteps,
+      originalFocus,
+      displayFocus: translatedFocus ?? originalFocus,
+      focusTranslated,
+      hasAnyTranslation,
+    }
+  }, [enabled, focus, progressTranslations, steps])
+}
 
 export interface AntiTaskChecklistDockProps {
   steps: AntiTaskStep[]
@@ -42,7 +142,14 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
   embedded = false,
   onMinimize,
 }: AntiTaskChecklistDockProps) {
-  const { total, doneCount, failedStep, activeStep, allCompleted, statusTag } = summarizeChecklist(steps, focus)
+  const translated = useTranslatedChecklist(steps, focus)
+  const [showOriginal, setShowOriginal] = useState(false)
+  const effectiveSteps = showOriginal ? steps : translated.displaySteps
+  const effectiveFocus = showOriginal ? translated.originalFocus : translated.displayFocus
+  const { total, doneCount, failedStep, activeStep, allCompleted, statusTag } = summarizeChecklist(
+    effectiveSteps,
+    effectiveFocus,
+  )
 
   const [collapsed, setCollapsed] = useState(allCompleted && !running)
   const [userToggled, setUserToggled] = useState(false)
@@ -51,6 +158,7 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
   // Only reset manual toggle lock when switching session or starting a brand-new checklist from empty.
   useEffect(() => {
     setUserToggled(false)
+    setShowOriginal(false)
     setCollapsed(allCompleted && !running)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionKey])
@@ -137,14 +245,14 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
             aria-hidden="true"
             className="hidden items-center gap-[3px] sm:inline-flex"
           >
-            {steps.map((step, idx) => {
+            {translated.items.map((step, idx) => {
               const isDone = step.status === 'done'
               const isInProgress = step.status === 'in_progress'
               const isFailed = step.status === 'failed'
               const isSkipped = step.status === 'skipped'
               return (
                 <span
-                  key={`${idx}-${step.title}`}
+                  key={`${idx}-${step.originalTitle}`}
                   data-anti-checklist-seg={step.status}
                   className={clsx(
                     segWidthClass,
@@ -174,6 +282,18 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
           >
             {doneCount}/{total}
           </span>
+          {translated.hasAnyTranslation && (
+            <button
+              type="button"
+              data-anti-checklist-lang-toggle
+              aria-pressed={showOriginal}
+              title={showOriginal ? '切换为自动中文译文' : '查看英文原文'}
+              onClick={() => setShowOriginal(prev => !prev)}
+              className="ga-btn-link inline-flex shrink-0 items-center px-1 py-0.5 text-[11px] text-ink-faint hover:text-ink"
+            >
+              {showOriginal ? '译文' : '原文'}
+            </button>
+          )}
           <button
             type="button"
             data-anti-dock-minimize={onMinimize ? 'checklist' : undefined}
@@ -209,20 +329,29 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
                 : 'border-t border-line/45',
           )}
         >
-          {focus && (
-            <p className="mb-1.5 truncate text-[11px] text-ink-muted" title={focus}>
-              当前焦点：{focus}
+          {effectiveFocus && (
+            <p
+              data-anti-checklist-focus
+              className="mb-1.5 truncate text-[11px] text-ink-muted"
+              title={
+                !showOriginal && translated.focusTranslated && translated.originalFocus
+                  ? `${effectiveFocus}\n原文：${translated.originalFocus}`
+                  : effectiveFocus
+              }
+            >
+              当前焦点：{effectiveFocus}
             </p>
           )}
           <ol className="space-y-1.5" aria-label="任务步骤列表">
-            {steps.map((step, idx) => {
+            {translated.items.map((step, idx) => {
               const isDone = step.status === 'done'
               const isInProgress = step.status === 'in_progress'
               const isFailed = step.status === 'failed'
               const isSkipped = step.status === 'skipped'
+              const shownTitle = showOriginal ? step.originalTitle : step.displayTitle
               return (
                 <li
-                  key={`${idx}-${step.title}`}
+                  key={`${idx}-${step.originalTitle}`}
                   data-anti-checklist-item={step.status}
                   className="flex items-start gap-2 leading-snug"
                 >
@@ -261,6 +390,7 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
                     />
                   )}
                   <span
+                    title={!showOriginal && step.translated ? `原文：${step.originalTitle}` : undefined}
                     className={clsx(
                       'min-w-0 flex-auto break-words text-[12px]',
                       isDone && 'text-ink/80',
@@ -269,7 +399,7 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
                       !isDone && !isInProgress && !isFailed && 'text-ink-faint',
                     )}
                   >
-                    {step.title}
+                    {shownTitle}
                   </span>
                 </li>
               )

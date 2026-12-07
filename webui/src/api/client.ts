@@ -772,12 +772,13 @@ export type AntiQueueState = ApiComponents['schemas']['AntiQueueStateResp']
 export type AntiQueuePromoteResponse = ApiComponents['schemas']['AntiQueuePromoteResp']
 export type AntiMode = 'plan' | 'accept-edits'
 export type AntiPermissionMode = 'approval-required' | 'auto-accept-edits' | 'full-access'
-export type AntiThoughtTranslateMode = 'summary' | 'bilingual' | 'ticker'
+export type AntiThoughtTranslateMode = 'summary' | 'bilingual' | 'ticker' | 'progress'
+export type AntiProgressTranslateResponse = ApiComponents['schemas']['AntiProgressTranslateResp']
 export type AntiThoughtTranslateStreamEvent =
   | { type: 'delta'; delta: string }
   | { type: 'paragraph_delta'; index: number; delta: string }
   | { type: 'paragraph_done'; index: number; translation: string }
-  | { type: 'done'; mode: 'summary' | 'ticker'; translation: string; cached?: boolean }
+  | { type: 'done'; mode: 'summary' | 'ticker' | 'progress'; translation: string; cached?: boolean }
   | { type: 'done'; mode: 'bilingual'; paragraphs: string[]; cached?: boolean }
   | { type: 'error'; message: string }
 export type AntiSubmission = {
@@ -1095,6 +1096,8 @@ export const antiApi = {
       undefined,
       { headers: { 'X-GA-Hub-Action': 'approve-agy' } },
     ),
+  translateProgress: (texts: string[], signal?: AbortSignal) =>
+    antiHttp<AntiProgressTranslateResponse>('POST', '/api/anti/progress/translate', { texts }, { signal }),
   translateThoughtStream: async (
     body: { text: string; mode: AntiThoughtTranslateMode },
     options: {

@@ -20,7 +20,7 @@ from .. import _paths, constants
 
 log = logging.getLogger(__name__)
 
-ThoughtTranslateMode = Literal["summary", "bilingual", "ticker"]
+ThoughtTranslateMode = Literal["summary", "bilingual", "ticker", "progress"]
 
 DEFAULT_TRANSLATE_BASE_URL = "https://index-translate.bilibili.com/v1"
 DEFAULT_TRANSLATE_MODEL = "index-mt-9b"
@@ -29,10 +29,22 @@ MAX_CACHE_ENTRIES = 256
 MAX_PERSISTENT_ENTRIES = 10_000
 _DB_PRUNE_INTERVAL = 200
 MAX_SUMMARY_CHUNK_CHARS = 8000
+MAX_PROGRESS_TRANSLATE_CHARS = 300
 
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
 _PROSE_WORD_RE = re.compile(r"^[A-Za-z]+(?:['’-][A-Za-z]+)*[.,!?;:)]*$")
+_PROGRESS_WORD_RE = re.compile(r"^[A-Za-z]+(?:['’-][A-Za-z]+)*$")
+_PROGRESS_TOKEN_TRIM = " \t\r\n`\"'()[]{}<>.,!?;:"
+_LOWERCASE_ASCII_RE = re.compile(r"[a-z]")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_PROGRESS_QUOTE_PAIRS = (
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("《", "》"),
+)
 
 
 def split_thought_paragraphs(text: str) -> list[str]:
@@ -55,6 +67,28 @@ def needs_translation(text: str) -> bool:
     return len(prose_words) >= 3
 
 
+def needs_progress_translation(text: str) -> bool:
+    """Return True when a short task progress step/focus is English prose worth translating."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    cjk_chars = len(_CJK_CHAR_RE.findall(stripped))
+    prose_words: list[str] = []
+    for raw_token in stripped.split():
+        cleaned = raw_token.strip(_PROGRESS_TOKEN_TRIM)
+        if len(cleaned) >= 2 and _PROGRESS_WORD_RE.match(cleaned):
+            prose_words.append(cleaned)
+    if cjk_chars >= 1 and len(prose_words) <= 1:
+        return False
+    if cjk_chars >= 2 and len(prose_words) <= 2:
+        return False
+    if cjk_chars > 0 and cjk_chars >= max(3, int(len(stripped) * 0.15)):
+        return False
+    if len(prose_words) >= 2:
+        return True
+    return any(_LOWERCASE_ASCII_RE.search(word) for word in prose_words)
+
+
 def _build_summary_prompt(text: str) -> str:
     return (
         "把下面这段英文思考过程用精简凝练的简体中文翻译并总结"
@@ -71,8 +105,50 @@ def _build_ticker_prompt(text: str) -> str:
     )
 
 
+def _build_progress_prompt(text: str) -> str:
+    return (
+        "把下面这条英文任务进度或步骤标题准确翻译成简短自然的简体中文"
+        "（只输出译文，保留关键文件名、命令名、函数名和代码符号，不要添加解释或多余引号）：\n"
+        f"{text}"
+    )
+
+
+def _normalize_progress_translation(raw: str, source: str) -> str:
+    collapsed = " ".join(raw.split()).strip()
+    if not collapsed:
+        return ""
+    src = source.strip()
+    for left, right in _PROGRESS_QUOTE_PAIRS:
+        if (
+            len(collapsed) >= len(left) + len(right) + 1
+            and collapsed.startswith(left)
+            and collapsed.endswith(right)
+            and not (src.startswith(left) and src.endswith(right))
+        ):
+            unwrapped = collapsed[len(left) : -len(right)].strip()
+            if unwrapped:
+                collapsed = unwrapped
+            break
+    if len(collapsed) > MAX_PROGRESS_TRANSLATE_CHARS:
+        collapsed = collapsed[: MAX_PROGRESS_TRANSLATE_CHARS - 3].rstrip() + "..."
+    return collapsed
+
+
 def _build_bilingual_prompt(paragraph: str) -> str:
     return f"把下面这段话翻译成简体中文：\n{paragraph}"
+
+
+def _build_text_prompt(mode: Literal["summary", "ticker", "progress"], text: str) -> str:
+    if mode == "ticker":
+        return _build_ticker_prompt(text)
+    if mode == "progress":
+        return _build_progress_prompt(text)
+    return _build_summary_prompt(text)
+
+
+def _finalize_text_translation(mode: Literal["summary", "ticker", "progress"], raw: str, source: str) -> str:
+    trimmed = raw.strip()
+    return _normalize_progress_translation(trimmed, source) if mode == "progress" else trimmed
 
 
 def _chunk_text_by_paragraphs(text: str, limit: int = MAX_SUMMARY_CHUNK_CHARS) -> list[str]:
@@ -385,18 +461,35 @@ class ThoughtTranslator:
                 if isinstance(content, str) and content:
                     yield content
 
+    async def _collect_text_completion(
+        self,
+        client: httpx.AsyncClient,
+        mode: Literal["summary", "ticker", "progress"],
+        cleaned: str,
+    ) -> str:
+        chunks = [cleaned] if mode == "progress" else _chunk_text_by_paragraphs(cleaned)
+        parts: list[str] = []
+        for idx, chunk_text in enumerate(chunks):
+            if idx > 0:
+                parts.append("\n\n")
+            async for piece in self._stream_completion(client, _build_text_prompt(mode, chunk_text)):
+                parts.append(piece)
+        return _finalize_text_translation(mode, "".join(parts), cleaned)
+
     async def translate_text(
         self,
         text: str,
-        mode: Literal["summary", "ticker"],
+        mode: Literal["summary", "ticker", "progress"],
+        *,
+        client: httpx.AsyncClient | None = None,
     ) -> tuple[str, bool]:
-        """Translate a thought block in summary or ticker mode, reusing cache across loops."""
+        """Translate a thought block or progress item, reusing memory/SQLite cache and inflight dedup."""
         import asyncio
 
         cleaned = text.strip()
         if not cleaned:
             raise ValueError("思考内容为空")
-        if mode not in ("summary", "ticker"):
+        if mode not in ("summary", "ticker", "progress"):
             raise ValueError(f"Unsupported mode for text translation: {mode}")
 
         key = _cache_key(mode, cleaned)
@@ -422,16 +515,11 @@ class ThoughtTranslator:
             if disk_cached is not None and isinstance(disk_cached, str):
                 self._set_mem_cached(key, disk_cached)
                 return disk_cached, True
-            prompt_fn = _build_ticker_prompt if mode == "ticker" else _build_summary_prompt
-            chunks = _chunk_text_by_paragraphs(cleaned)
-            parts: list[str] = []
-            async with self._make_client() as client:
-                for idx, chunk_text in enumerate(chunks):
-                    if idx > 0:
-                        parts.append("\n\n")
-                    async for piece in self._stream_completion(client, prompt_fn(chunk_text)):
-                        parts.append(piece)
-            full_translation = "".join(parts).strip()
+            if client is not None:
+                full_translation = await self._collect_text_completion(client, mode, cleaned)
+            else:
+                async with self._make_client() as own_client:
+                    full_translation = await self._collect_text_completion(own_client, mode, cleaned)
             if not full_translation:
                 raise RuntimeError("翻译服务未返回有效内容")
             self._set_cached(key, full_translation)
@@ -442,8 +530,62 @@ class ThoughtTranslator:
                     self._inflight.pop(key, None)
             wait_ev.set()
 
+    async def translate_progress_batch(
+        self,
+        texts: Iterable[str],
+        *,
+        concurrency: int = 4,
+    ) -> dict[str, str]:
+        """Best-effort batch translation for task progress steps/focus; failed items fall back to original."""
+        import asyncio
+
+        unique_texts: list[str] = []
+        seen: set[str] = set()
+        for raw in texts:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip()
+            if not cleaned or cleaned in seen or not needs_progress_translation(cleaned):
+                continue
+            seen.add(cleaned)
+            unique_texts.append(cleaned)
+        if not unique_texts:
+            return {}
+
+        cached_map = self.get_cached_map("progress", unique_texts)
+        results: dict[str, str] = {
+            text: val
+            for text, val in cached_map.items()
+            if isinstance(val, str) and val.strip()
+        }
+        missing = [text for text in unique_texts if text not in results]
+        if not missing:
+            return results
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+        try:
+            async with self._make_client() as client:
+                async def _translate_one(item: str) -> tuple[str, str | None]:
+                    async with sem:
+                        try:
+                            translated, _cached = await self.translate_text(item, "progress", client=client)
+                            return item, translated
+                        except Exception as exc:
+                            log.debug("Progress translation failed for %r: %s", item, exc)
+                            return item, None
+
+                pairs = await asyncio.gather(*(_translate_one(item) for item in missing))
+        except Exception as exc:
+            log.debug("Progress batch client initialization failed: %s", exc)
+            return results
+
+        for item, translated in pairs:
+            if isinstance(translated, str) and translated.strip():
+                results[item] = translated.strip()
+        return results
+
     async def stream_sse(self, text: str, mode: ThoughtTranslateMode) -> AsyncIterator[str]:
-        """Yield SSE events translating a thought block in summary or bilingual mode."""
+        """Yield SSE events translating a thought block in summary, ticker, progress, or bilingual mode."""
         cleaned = text.strip()
         if not cleaned:
             yield _format_sse({"type": "error", "message": "思考内容为空"})
@@ -452,7 +594,7 @@ class ThoughtTranslator:
         key = _cache_key(mode, cleaned)
         cached = self._get_cached(key)
         if cached is not None:
-            if mode in ("summary", "ticker") and isinstance(cached, str):
+            if mode in ("summary", "ticker", "progress") and isinstance(cached, str):
                 yield _format_sse({"type": "done", "mode": mode, "translation": cached, "cached": True})
                 return
             if mode == "bilingual" and isinstance(cached, list):
@@ -461,18 +603,17 @@ class ThoughtTranslator:
 
         try:
             async with self._make_client() as client:
-                if mode in ("summary", "ticker"):
-                    prompt_fn = _build_ticker_prompt if mode == "ticker" else _build_summary_prompt
-                    chunks = _chunk_text_by_paragraphs(cleaned)
+                if mode in ("summary", "ticker", "progress"):
+                    chunks = [cleaned] if mode == "progress" else _chunk_text_by_paragraphs(cleaned)
                     parts: list[str] = []
                     for idx, chunk_text in enumerate(chunks):
                         if idx > 0:
                             parts.append("\n\n")
                             yield _format_sse({"type": "delta", "delta": "\n\n"})
-                        async for piece in self._stream_completion(client, prompt_fn(chunk_text)):
+                        async for piece in self._stream_completion(client, _build_text_prompt(mode, chunk_text)):
                             parts.append(piece)
                             yield _format_sse({"type": "delta", "delta": piece})
-                    full_translation = "".join(parts).strip()
+                    full_translation = _finalize_text_translation(mode, "".join(parts), cleaned)
                     if not full_translation:
                         raise RuntimeError("翻译服务未返回有效内容")
                     self._set_cached(key, full_translation)

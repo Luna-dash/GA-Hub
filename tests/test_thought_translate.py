@@ -254,3 +254,111 @@ def test_thought_translator_persists_across_restarts_in_sqlite(tmp_path):
         assert t2.get_cached_map("summary", [text]) == {text: "持久化思考摘要译文。"}
     finally:
         thought_translate._TRANSLATOR = orig
+
+
+def test_needs_progress_translation_handles_short_english_and_mixed_chinese():
+    assert thought_translate.needs_progress_translation("Run tests") is True
+    assert thought_translate.needs_progress_translation("Inspect codebase") is True
+    assert thought_translate.needs_progress_translation("Check server/routes/anti.py") is True
+    assert thought_translate.needs_progress_translation("Update `AntiTaskChecklistDock.tsx`") is True
+    assert thought_translate.needs_progress_translation("Refactoring") is True
+    assert thought_translate.needs_progress_translation("分析协议格式") is False
+    assert thought_translate.needs_progress_translation("完成") is False
+    assert thought_translate.needs_progress_translation("修复 bug") is False
+    assert thought_translate.needs_progress_translation("检查 AntiChat.tsx") is False
+    assert thought_translate.needs_progress_translation("跑通 pytest 测试") is False
+    assert thought_translate.needs_progress_translation("server/routes/anti.py") is False
+    assert thought_translate.needs_progress_translation("API") is False
+    assert thought_translate.needs_progress_translation("12345") is False
+    assert thought_translate.needs_progress_translation("") is False
+
+
+def test_thought_translator_progress_mode_and_batch_fallback(tmp_path):
+    cache_db = tmp_path / "progress_cache.sqlite3"
+    upstream_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body["messages"][0]["content"]
+        upstream_calls.append(prompt)
+        if "Failing step title" in prompt:
+            return httpx.Response(502, text="upstream down")
+        if "Inspect codebase" in prompt:
+            reply = '“检查代码库”\n'
+        elif "Run pytest" in prompt:
+            reply = "运行 pytest"
+        elif "Building checklist UI" in prompt:
+            reply = "构建清单界面"
+        else:
+            reply = "已翻译步骤"
+        sse = (
+            f'data: {json.dumps({"choices": [{"delta": {"content": reply}}]}, ensure_ascii=False)}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    t1 = thought_translate.ThoughtTranslator(
+        cache_db=cache_db,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = FastAPI()
+    app.include_router(anti.router)
+    client = TestClient(app)
+
+    orig = thought_translate._TRANSLATOR
+    thought_translate._TRANSLATOR = t1
+    try:
+        # Single endpoint supports progress mode with quote unwrapping + whitespace normalization.
+        single = client.post("/api/anti/thoughts/translate", json={"text": "Inspect codebase", "mode": "progress"})
+        assert single.status_code == 200
+        assert single.json() == {"mode": "progress", "translation": "检查代码库", "cached": False}
+
+        # Batch endpoint skips Chinese / bare paths, hits cache for Inspect codebase,
+        # translates new English items, and safely omits failing items so callers fall back to original.
+        batch = client.post(
+            "/api/anti/progress/translate",
+            json={
+                "texts": [
+                    "Inspect codebase",
+                    "Inspect codebase",
+                    "Run pytest",
+                    "Building checklist UI",
+                    "Failing step title",
+                    "修复 bug",
+                    "server/routes/anti.py",
+                ]
+            },
+        )
+        assert batch.status_code == 200
+        assert batch.json() == {
+            "translations": {
+                "Inspect codebase": "检查代码库",
+                "Run pytest": "运行 pytest",
+                "Building checklist UI": "构建清单界面",
+            }
+        }
+        assert len(upstream_calls) == 4  # 1 Inspect + 1 Run pytest + 1 Building + 1 Failing
+
+        # After restart, cached progress items return from SQLite with zero upstream calls.
+        def fail_handler(_request: httpx.Request) -> httpx.Response:
+            raise AssertionError("Expected SQLite cache hit with zero HTTP calls")
+
+        t2 = thought_translate.ThoughtTranslator(
+            cache_db=cache_db,
+            client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)),
+        )
+        thought_translate._TRANSLATOR = t2
+        cached_batch = client.post(
+            "/api/anti/progress/translate",
+            json={"texts": ["Inspect codebase", "Run pytest", "Building checklist UI"]},
+        )
+        assert cached_batch.status_code == 200
+        assert cached_batch.json() == {
+            "translations": {
+                "Inspect codebase": "检查代码库",
+                "Run pytest": "运行 pytest",
+                "Building checklist UI": "构建清单界面",
+            }
+        }
+    finally:
+        thought_translate._TRANSLATOR = orig
