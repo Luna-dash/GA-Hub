@@ -173,7 +173,7 @@ describe('AntiTaskChecklistDock auto-translation', () => {
     expect(host.textContent).toContain('Investigate network failure')
   })
 
-  it('skips translation calls for Chinese or mixed CJK checklists', async () => {
+  it('skips translation calls for Chinese or mixed CJK checklists and keeps embedded card compact & left-aligned', async () => {
     await act(async () => {
       root.render(
         <AntiTaskChecklistDock
@@ -184,11 +184,17 @@ describe('AntiTaskChecklistDock auto-translation', () => {
           ]}
           focus="构建底部任务进度条"
           running
+          embedded
           sessionKey="s-zh"
         />,
       )
     })
 
+    const dock = host.querySelector('[data-anti-task-checklist]')
+    expect(dock?.classList.contains('w-fit')).toBe(true)
+    expect(dock?.classList.contains('max-w-full')).toBe(true)
+    expect(dock?.classList.contains('w-full')).toBe(false)
+    expect(dock?.classList.contains('mx-auto')).toBe(false)
     expect(mockTranslateProgress).not.toHaveBeenCalled()
     expect(host.querySelector('[data-anti-checklist-lang-toggle]')).toBeNull()
   })

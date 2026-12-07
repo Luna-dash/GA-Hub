@@ -204,8 +204,8 @@ export const AntiTaskChecklistDock = memo(function AntiTaskChecklistDock({
       aria-label="任务进度清单"
       data-anti-task-checklist={statusTag}
       className={clsx(
-        'flex max-w-full flex-col border',
-        embedded ? 'w-full rounded-lg' : 'mx-auto mb-1.5 w-fit rounded-xl shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
+        'flex w-fit max-w-full flex-col border',
+        embedded ? 'rounded-lg' : 'mx-auto mb-1.5 rounded-xl shadow-[0_-4px_16px_rgba(45,34,22,0.06)]',
         failedStep
           ? 'border-status-danger-line/80 bg-status-danger-soft/25'
           : allCompleted
