@@ -2428,6 +2428,7 @@ class AgySessionWorker:
                     log.debug("Failed persisting Agy usage snapshot for run %s", run_id, exc_info=True)
 
             timed_out = False
+            timeout_diag = ""
             disk_settled_in_loop1 = False
             handoff_to_background = False
             disk_child_working = False
@@ -2498,6 +2499,14 @@ class AgySessionWorker:
                         )
                         if silent_tool > wait_budget:
                             timed_out = True
+                            timeout_diag = (
+                                f"kind=bg_wait silent={silent_tool:.1f}s budget={wait_budget:.1f}s "
+                                f"inactivity_paused={turn.inactivity_paused()} "
+                                f"disk_tasks={disk_state.running_task_count} "
+                                f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                                f"child_working={disk_child_working} "
+                                f"wait_rem={disk_state.wait_remaining_seconds}"
+                            )
                             self._dirty = True
                             turn.cancel_pending(force=True)
                             break
@@ -2554,6 +2563,11 @@ class AgySessionWorker:
                     elapsed = now_mono - turn.last_activity
                     if elapsed > INACTIVITY_TIMEOUT:
                         timed_out = True
+                        timeout_diag = (
+                            f"kind=inactivity elapsed={elapsed:.1f}s budget={INACTIVITY_TIMEOUT:.1f}s "
+                            f"silent_progress={now_mono - turn.last_progress_at:.1f}s "
+                            f"disk_tasks={disk_state.running_task_count}"
+                        )
                         self._dirty = True
                         turn.cancel_pending(force=True)
                         break
@@ -2703,6 +2717,13 @@ class AgySessionWorker:
                                 now_mono,
                             )
                             if silent >= hold_budget:
+                                _append_log(
+                                    f"post-settle hold budget reached session={self.session_id} acp_sid={acp_sid} "
+                                    f"run_id={run_id} silent={silent:.1f}s budget={hold_budget:.1f}s "
+                                    f"disk_tasks={disk_state.running_task_count} "
+                                    f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                                    f"child_working={disk_child_working}"
+                                )
                                 break
                             can_handoff_bg = (
                                 self._on_async_wakeup is not None
@@ -2867,6 +2888,10 @@ class AgySessionWorker:
             assert req_id is not None and ev is not None
 
             if timed_out:
+                _append_log(
+                    f"turn timeout session={self.session_id} acp_sid={acp_sid} run_id={run_id} "
+                    f"{timeout_diag or 'kind=unknown'}"
+                )
                 with self._rpc_lock:
                     self._pending_rpcs.pop(req_id, None)
                     for sup_id, _, _ in turn.superseded_prompts:
@@ -3400,6 +3425,10 @@ class AgySessionWorker:
                             turn.pause_inactivity()
                         elif (now_m - turn.last_activity) >= INACTIVITY_TIMEOUT:
                             steer_timed_out = True
+                            _append_log(
+                                f"steer timeout session={self.session_id} acp_sid={acp_sid} run_id={run_id} "
+                                f"elapsed={now_m - turn.last_activity:.1f}s budget={INACTIVITY_TIMEOUT:.1f}s"
+                            )
                             self._dirty = True
                             notices.append("插话等待响应超时，已结束本轮续跑")
                             break
@@ -3483,6 +3512,13 @@ class AgySessionWorker:
                         now_mono,
                     )
                     if silent >= hold_budget:
+                        _append_log(
+                            f"continuation hold budget reached session={self.session_id} acp_sid={acp_sid} "
+                            f"run_id={run_id} silent={silent:.1f}s budget={hold_budget:.1f}s "
+                            f"disk_tasks={disk_state.running_task_count} "
+                            f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                            f"child_working={disk_child_working}"
+                        )
                         break
                     can_handoff_bg = (
                         self._on_async_wakeup is not None

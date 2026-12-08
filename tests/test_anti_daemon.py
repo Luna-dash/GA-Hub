@@ -7306,4 +7306,229 @@ def test_idle_usage_update_updates_session_context_without_clobbering_nonzero(tm
     mgr.shutdown()
 
 
+def test_run_turn_survives_still_running_notification_with_log_growth_and_logs_timeout_diag(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+    from server.services import agy_protocol
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.25")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.15)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.22)
+    monkeypatch.setattr(agy_runtime, "SCHEDULE_WAIT_GRACE", 0.04)
+    monkeypatch.setattr(agy_protocol, "_SCHEDULE_WAIT_GRACE_SECONDS", 0.04)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.04)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 0.5)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 0.05)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "13131313-2424-3535-4646-575757575757"
+    logs_dir = app_dir / "brain" / acp_sid / ".system_generated" / "logs"
+    tasks_dir = app_dir / "brain" / acp_sid / ".system_generated" / "tasks"
+    msg_dir = app_dir / "brain" / acp_sid / ".system_generated" / "messages"
+    for d in (logs_dir, tasks_dir, msg_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-still-running", tmp_path)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.25"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=7921, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-still-running", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-still-running", prompt_text="run long training", model="gemini-4-neon",
+            effort="xhigh", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=events.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-train",
+                "kind": "execute",
+                "title": "run_command",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "python -u train.py", "NotificationTimeoutSeconds": 0.05},
+            }
+        })
+        task_log = tasks_dir / "task-1169.log"
+        task_log.write_text("start\n", encoding="utf-8")
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {acp_sid}/task-1169\nTask Description: train.py",
+            }) + "\n")
+        time.sleep(0.05)
+
+        # Deliver the interim "still running" notification via BOTH messages/*.json and transcript SYSTEM_MESSAGE.
+        (msg_dir / "hb.json").write_text(
+            json.dumps({
+                "sender": f"{acp_sid}/task-1169",
+                "priority": "MESSAGE_PRIORITY_HIGH",
+                "content": "Background command is still running after 900s: python -u train.py",
+            }),
+            encoding="utf-8",
+        )
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f"[Message] sender={acp_sid}/task-1169 priority=MESSAGE_PRIORITY_HIGH "
+                    "content=Background command is still running after 900s: python -u train.py"
+                ),
+            }) + "\n")
+
+        # Keep growing task-1169.log across ~0.54s (> 2x ACTIVE_TOOL_SILENT_TIMEOUT = 0.22s),
+        # with gaps > WAIT_HEARTBEAT_INITIAL_DELAY (0.05s) so task wait heartbeats also fire.
+        for step in range(6):
+            time.sleep(0.09)
+            with task_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"update {step}\n")
+        assert t.is_alive()
+
+        # Finish the task and settle the turn cleanly.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f'[Message] sender={acp_sid}/task-1169 priority=MESSAGE_PRIORITY_HIGH '
+                    f'content=Task id "{acp_sid}/task-1169" finished with result:\nCommand exited with code 0.'
+                ),
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "训练已完成",
+            }) + "\n")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-train", "status": "completed"}
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "训练已完成"}}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-still-running")
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "训练已完成"
+    assert any(
+        e.get("type") == "step.update"
+        and e.get("step", {}).get("tool") == "agy_wait"
+        and e.get("step", {}).get("wait_kind") == "task"
+        for e in events
+    )
+
+    # Part 2: When a background task genuinely stalls with zero log writes past ACTIVE_TOOL_SILENT_TIMEOUT,
+    # timeout retirement logs structured diagnostics to agy-acp.log.
+    log_lines: list[str] = []
+    monkeypatch.setattr(agy_runtime, "_append_log", log_lines.append)
+    worker2 = mgr.get_worker(str(db), "default", "s-stall-diag", tmp_path)
+    worker2.acp_session_id = acp_sid
+    worker2.init_result = {"agentInfo": {"version": "1.5.25"}}
+    worker2.setup_result = {"sessionId": acp_sid}
+    worker2.proc = SimpleNamespace(pid=7922, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker2, "ensure_started", lambda **kw: acp_sid)
+    prompt_sent2 = threading.Event()
+
+    def fake_send2(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_sent2.set()
+        elif "id" in frame and method is not None:
+            with worker2._rpc_lock:
+                entry = worker2._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker2, "_send_frame", fake_send2)
+    monkeypatch.setattr(worker2, "_retire", lambda force=True: None)
+    box2: dict = {}
+    mgr.register_turn(db, "r-stall-diag", worker2)
+    t2 = threading.Thread(
+        target=lambda: box2.setdefault("result", worker2.run_turn(
+            run_id="r-stall-diag", prompt_text="hung test", model="gemini-4-neon",
+            effort="xhigh", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=lambda e: None,
+        )),
+        daemon=True,
+    )
+    t2.start()
+    try:
+        assert prompt_sent2.wait(2.0)
+        worker2._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-hung",
+                "kind": "execute",
+                "title": "run_command",
+                "status": "in_progress",
+            }
+        })
+        t2.join(timeout=3.0)
+        assert not t2.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-stall-diag")
+
+    assert box2["result"]["status"] == "timeout"
+    assert any(
+        "turn timeout" in line and "kind=bg_wait" in line and "run_id=r-stall-diag" in line
+        for line in log_lines
+    )
+    mgr.shutdown()
+
+
+
 

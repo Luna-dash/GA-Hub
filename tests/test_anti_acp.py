@@ -3423,4 +3423,267 @@ def test_subagent_went_idle_without_reporting_transitions_to_standby_and_support
     assert child in snap3.reported_subagents
 
 
+def test_disk_tracker_keeps_running_task_across_still_running_heartbeat_and_read_file(tmp_path):
+    import json
+
+    app_dir = tmp_path / "app"
+    root = "33333333-4444-5555-6666-777777777777"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    tasks_dir = app_dir / "brain" / root / ".system_generated" / "tasks"
+    msg_dir = app_dir / "brain" / root / ".system_generated" / "messages"
+    for d in (logs_dir, tasks_dir, msg_dir):
+        d.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    wall = [1_764_000_000.0]
+    norm = proto.SessionUpdateNormalizer(clock=lambda: wall[0])
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+
+    # 1. Start a long-running background command (task-1169) and two timers (never vs any).
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-1169\nTask Description: train.py",
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "tool_calls": [
+                {"name": "schedule", "args": {"DurationSeconds": 1800, "TimerCondition": "never", "Prompt": "keep"}},
+                {"name": "schedule", "args": {"DurationSeconds": 1800, "TimerCondition": "any", "Prompt": "cancel_any"}},
+            ],
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 3,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-1170\nTask Description: Timer: 1800s, Prompt: keep",
+        }) + "\n")
+        fh.write(json.dumps({
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:46:40+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-1171\nTask Description: Timer: 1800s, Prompt: cancel_any",
+        }) + "\n")
+    task_log = tasks_dir / "task-1169.log"
+    task_log.write_text("epoch 1\n", encoding="utf-8")
+    snap1 = tracker.poll()
+    assert snap1.has_running_command_tasks is True
+    assert snap1.running_task_count == 3
+
+    # 2. "Background command is still running after 900s" arrives via BOTH messages/*.json and SYSTEM_MESSAGE.
+    #    It must NOT pop task-1169, must NOT blacklist task-1169.log, and must keep TimerCondition="never" timer alive.
+    wall[0] = 1_764_000_900.0
+    (msg_dir / "heartbeat-1169.json").write_text(
+        json.dumps({
+            "id": "hb-1169",
+            "timestamp": "2025-11-24T18:01:40+00:00",
+            "sender": f"{root}/task-1169",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "content": "Background command is still running after 900s: python -u train.py",
+        }),
+        encoding="utf-8",
+    )
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 5,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2025-11-24T18:01:40+00:00",
+            "content": (
+                "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n"
+                f"[Message] timestamp=2025-11-24T18:01:40Z sender={root}/task-1169 priority=MESSAGE_PRIORITY_HIGH "
+                "content=Background command is still running after 900s: python -u train.py\n"
+                "</SYSTEM_MESSAGE>"
+            ),
+        }) + "\n")
+    snap2 = tracker.poll()
+    assert snap2.has_running_command_tasks is True
+    assert snap2.has_running_tasks is True
+    # task-1171 (TimerCondition="any") was cancelled; task-1169 (command) + task-1170 (never) remain.
+    assert snap2.running_task_count == 2
+    assert snap2.wait_remaining_seconds is not None and snap2.wait_remaining_seconds > 800.0
+    seq_after_first_hb = snap2.timer_clear_seq
+
+    # A second still-running heartbeat must NOT bump timer_clear_seq when only the "never" timer remains.
+    wall[0] = 1_764_001_000.0
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 6,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2025-11-24T18:03:20+00:00",
+            "content": (
+                f"[Message] timestamp=2025-11-24T18:03:20Z sender={root}/task-1169 priority=MESSAGE_PRIORITY_HIGH "
+                "content=Background command is still running after 1000s: python -u train.py"
+            ),
+        }) + "\n")
+    snap2b = tracker.poll()
+    assert snap2b.timer_clear_seq == seq_after_first_hb
+    assert snap2b.running_task_count == 2
+
+    # Appending to task-1169.log MUST still register disk progress.
+    with task_log.open("a", encoding="utf-8") as fh:
+        fh.write("epoch 2\n")
+    assert tracker.poll().progressed is True
+
+    # 3. read_file output quoting sender= or Task id ... finished must NOT clear task-1169.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2025-11-24T18:03:30+00:00",
+            "content": (
+                "Created At: 2025-11-24T18:03:30Z\nCompleted At: 2025-11-24T18:03:30Z\n"
+                "Showing lines 1-2 of 2\n"
+                f'1: sender={root}/task-1169\n2: Task id "{root}/task-1169" finished with result: fake'
+            ),
+        }) + "\n")
+    assert tracker.poll().has_running_command_tasks is True
+
+    # 4. manage_task(status) returning Status: RUNNING re-arms a prior-turn command (task-1120)
+    #    even if its log snippet contains "Task id ... finished".
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-status-1120",
+        "kind": "other",
+        "title": "manage_task",
+        "status": "completed",
+        "rawInput": {"Action": "status", "TaskId": f"{root}/task-1120"},
+        "rawOutput": {
+            "output": (
+                f"Task: {root}/task-1120\nStatus: RUNNING\nLog output:\n"
+                f'Task id "{root}/task-1169" finished in earlier sample\n'
+            )
+        },
+    })
+    _, wire_evts = norm.drain_wire_task_events(0)
+    assert tracker.reconcile_wire_events(wire_evts) is True
+    snap4 = tracker.poll()
+    assert snap4.has_running_command_tasks is True
+    # task-1169 stayed alive, task-1120 was restored, task-1170 timer cleared by manage_task.
+    assert snap4.running_task_count == 2
+
+    # 5. Finishing task-1120 whose stdout quotes "Background command is still running" MUST still pop task-1120.
+    wall[0] = 1_764_001_200.0
+    (msg_dir / "done-1120.json").write_text(
+        json.dumps({
+            "id": "done-1120",
+            "timestamp": "2025-11-24T18:06:40+00:00",
+            "sender": f"{root}/task-1120",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "content": (
+                f'Task id "{root}/task-1120" finished with result:\nCommand exited with code 0.\n\n'
+                "Command output:\ntest matched: Background command is still running after 900s"
+            ),
+        }),
+        encoding="utf-8",
+    )
+    snap5 = tracker.poll()
+    assert snap5.running_task_count == 1
+    assert snap5.has_running_command_tasks is True
+
+    # 6. Chronological inbox replay: an older heartbeat and a newer finish arriving in the same poll
+    #    must leave task-1169 finished (never resurrected by the older heartbeat).
+    wall[0] = 1_764_001_500.0
+    (msg_dir / "aaa-done-1169.json").write_text(
+        json.dumps({
+            "id": "done-1169",
+            "timestamp": "2025-11-24T18:11:40+00:00",
+            "sender": f"{root}/task-1169",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "content": f'Task id "{root}/task-1169" finished with result:\nCommand exited with code 0.',
+        }),
+        encoding="utf-8",
+    )
+    (msg_dir / "zzz-older-hb-1169.json").write_text(
+        json.dumps({
+            "id": "hb-old-1169",
+            "timestamp": "2025-11-24T18:08:20+00:00",
+            "sender": f"{root}/task-1169",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "content": "Background command is still running after 1300s: python -u train.py",
+        }),
+        encoding="utf-8",
+    )
+    snap6 = tracker.poll()
+    assert snap6.has_running_tasks is False
+    assert snap6.has_running_command_tasks is False
+
+
+def test_disk_tracker_dir_scan_prioritizes_active_tasks_and_newest_messages_over_limit(tmp_path):
+    import json
+    import os
+
+    app_dir = tmp_path / "app"
+    root = "88888888-9999-aaaa-bbbb-cccccccccccc"
+    logs_dir = app_dir / "brain" / root / ".system_generated" / "logs"
+    tasks_dir = app_dir / "brain" / root / ".system_generated" / "tasks"
+    msg_dir = app_dir / "brain" / root / ".system_generated" / "messages"
+    for d in (logs_dir, tasks_dir, msg_dir):
+        d.mkdir(parents=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    base_ts = 1_764_000_000.0
+    # Populate > _MAX_DISK_TASKS_FILES (256) older files whose names sort before task-999 / zzzz-latest.
+    for i in range(265):
+        tf = tasks_dir / f"task-{i:04d}.log"
+        tf.write_text("old\n", encoding="utf-8")
+        os.utime(tf, (base_ts + i, base_ts + i))
+        mf = msg_dir / f"0000-{i:04d}.json"
+        mf.write_text(json.dumps({"sender": "other", "content": "old"}), encoding="utf-8")
+        os.utime(mf, (base_ts + i, base_ts + i))
+
+    wall = [base_ts + 500.0]
+    tracker = proto.DiskTaskActivityTracker(app_dir, root, wall_clock=lambda: wall[0])
+    tracker.prepare()
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2025-11-24T17:55:00+00:00",
+            "content": f"Tool is running as a background task with task id: {root}/task-999\nTask Description: active",
+        }) + "\n")
+    active_log = tasks_dir / "task-999.log"
+    active_log.write_text("step 1\n", encoding="utf-8")
+    os.utime(active_log, (base_ts + 600.0, base_ts + 600.0))
+    snap1 = tracker.poll()
+    assert snap1.has_running_command_tasks is True
+
+    # Even if active_log has an older mtime than 265 other logs, priority_names keeps it monitored!
+    active_log.write_text("step 1\nstep 2\n", encoding="utf-8")
+    os.utime(active_log, (base_ts - 10.0, base_ts - 10.0))
+    assert tracker.poll().progressed is True
+
+    # A brand-new UUID message named zzzz-finish.json (alphabetically after 265 files) is still picked up via mtime_desc.
+    finish_msg = msg_dir / "zzzz-finish.json"
+    finish_msg.write_text(
+        json.dumps({
+            "sender": f"{root}/task-999",
+            "timestamp": "2025-11-24T17:56:00+00:00",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "content": f'Task id "{root}/task-999" finished with result:\nCommand exited with code 0.',
+        }),
+        encoding="utf-8",
+    )
+    os.utime(finish_msg, (base_ts + 700.0, base_ts + 700.0))
+    snap2 = tracker.poll()
+    assert snap2.has_running_tasks is False
+    assert snap2.has_running_command_tasks is False
+
+
+
 

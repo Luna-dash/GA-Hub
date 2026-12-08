@@ -1589,11 +1589,24 @@ class SessionUpdateNormalizer:
                     task_id = tid_match.group(1)
                     self._record_wire_task_event((tid, f"finish:{task_id}"), "finish", {"task_id": task_id})
             elif action == "status" and mapped_status != "ACTIVE" and out_str:
-                if (
-                    not _BG_TASK_RUNNING_STATUS_RE.search(out_str)
-                    and _BG_TASK_TERMINAL_STATUS_RE.search(out_str)
-                ):
-                    raw_tid = str(_unquote_transcript_arg(raw_input.get("TaskId") or raw_input.get("taskId") or "") or "").strip()
+                raw_tid = str(_unquote_transcript_arg(raw_input.get("TaskId") or raw_input.get("taskId") or "") or "").strip()
+                header_match = _BG_TASK_STATUS_HEADER_RE.search(out_str)
+                task_sid = header_match.group(1) if header_match else ""
+                if not task_sid and "/" in raw_tid:
+                    cand_sid, _, _ = raw_tid.rpartition("/")
+                    if _NATIVE_ID_RE.fullmatch(cand_sid):
+                        task_sid = cand_sid
+                if _BG_TASK_RUNNING_STATUS_RE.search(out_str):
+                    tid_short = raw_tid.rsplit("/", 1)[-1] if "/" in raw_tid else raw_tid
+                    tid_match = _BG_TASK_ID_ONLY_RE.search(tid_short) or (header_match and _BG_TASK_ID_ONLY_RE.search(header_match.group(2)))
+                    if tid_match:
+                        task_id = tid_match.group(1)
+                        payload: dict[str, Any] = {"task_id": task_id}
+                        if task_sid:
+                            payload["session_id"] = task_sid
+                        self._record_wire_task_event((tid, f"running:{task_id}"), "running", payload)
+                    return
+                if _BG_TASK_TERMINAL_STATUS_RE.search(out_str):
                     if "/" in raw_tid:
                         raw_tid = raw_tid.rsplit("/", 1)[-1]
                     tid_match = _BG_TASK_ID_ONLY_RE.search(raw_tid) or _BG_TASK_ID_ONLY_RE.search(out_str)
@@ -3064,6 +3077,8 @@ def _iter_managed_dir_files(
     suffix: str = "",
     exclude_names: set[str] | frozenset[str] = frozenset(),
     sort: bool = False,
+    sort_by: Literal["name", "mtime_desc"] = "name",
+    priority_names: set[str] | frozenset[str] = frozenset(),
     limit: int | None = None,
     strict: bool = False,
 ) -> list[tuple[str, Path, os.stat_result]] | None:
@@ -3100,7 +3115,15 @@ def _iter_managed_dir_files(
     except OSError:
         return None
     if sort:
-        rows.sort(key=lambda r: r[0])
+        if sort_by == "mtime_desc":
+            if priority_names:
+                rows.sort(key=lambda r: (0 if r[0] in priority_names else 1, -_stat_sig(r[2])[1], r[0]))
+            else:
+                rows.sort(key=lambda r: (-_stat_sig(r[2])[1], r[0]))
+        elif priority_names:
+            rows.sort(key=lambda r: (0 if r[0] in priority_names else 1, r[0]))
+        else:
+            rows.sort(key=lambda r: r[0])
     if limit is not None and len(rows) > limit:
         rows = rows[:limit]
     return rows
@@ -5056,6 +5079,8 @@ def summarize_session_subagents_on_disk(
             msg_dir,
             suffix=".json",
             exclude_names={"read.json"},
+            sort=True,
+            sort_by="mtime_desc",
             limit=_MAX_MESSAGE_FILES,
         )
         for _, m_path, m_st in msg_rows or ():
@@ -5162,13 +5187,59 @@ _BG_TASK_TERMINAL_STATUS_RE = re.compile(
     r"|^\s*(?:Error\s*:\s*)?(?:Task\b[^\n]*not found|No such task\b))",
     re.MULTILINE | re.IGNORECASE,
 )
+_BG_TASK_STATUS_HEADER_RE = re.compile(r"^\s*Task\s*:\s*([\w-]+)/(task-\d+)\b", re.MULTILINE)
+_BG_TASK_STILL_RUNNING_PREFIX_RE = re.compile(
+    r"^\s*(?:Background\s+)?(?:command|task)\s+is\s+still\s+running\b",
+    re.IGNORECASE,
+)
+_READ_FILE_OUTPUT_RE = re.compile(
+    r"^(?:\s*(?:Created At|Completed At)\s*:[^\n]*\n)*\s*Showing lines \d+-\d+ of \d+\b"
+)
 _BG_SENDER_RE = re.compile(r"\bsender=([\w-]+)/(task-\d+)\b")
+_SYS_MSG_SENDER_ANY_RE = re.compile(r"\bsender=([^\s<>]+)")
+_SYS_MSG_CONTENT_RE = re.compile(r"\bcontent=(.*)$", re.DOTALL)
+_SYS_MSG_SPLIT_RE = re.compile(r"(?m)(?=^\[Message\]\s+)")
 _BG_TASK_ID_ONLY_RE = re.compile(r"\b(task-\d+)\b")
 _SUBAGENT_SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9_-]+)(?=\s|$)")
 _SUBAGENT_IDLE_WITHOUT_REPORT_RE = re.compile(
     r"\bSubagent\s+([A-Za-z0-9_-]+)\s+went\s+idle\s+without\s+reporting\b"
 )
 _SERVER_RESTART_STOPPED_MARKER = "All your subagents and background tasks have been stopped"
+
+
+def _is_bg_task_still_running_content(text: str) -> bool:
+    """Return True when a task message body is a non-terminal 'still running' heartbeat."""
+    return bool(text and _BG_TASK_STILL_RUNNING_PREFIX_RE.search(text))
+
+
+def _parse_system_message_entries(content: str) -> list[tuple[str | None, bool, str]]:
+    """Split a transcript `SYSTEM_MESSAGE` into `(sender, is_high_priority, body)` entries."""
+    if not content:
+        return []
+    inner = content
+    start_tag = inner.find("<SYSTEM_MESSAGE>")
+    if start_tag >= 0:
+        inner = inner[start_tag + len("<SYSTEM_MESSAGE>") :]
+        end_tag = inner.rfind("</SYSTEM_MESSAGE>")
+        if end_tag >= 0:
+            inner = inner[:end_tag]
+    inner = inner.strip()
+    if not inner:
+        return []
+    parts = [p.strip() for p in _SYS_MSG_SPLIT_RE.split(inner) if p.strip()]
+    if not parts:
+        parts = [inner]
+    entries: list[tuple[str | None, bool, str]] = []
+    for seg in parts:
+        # Restrict header parsing to the prefix before `content=` so quoted logs inside body cannot spoof sender/priority.
+        content_match = _SYS_MSG_CONTENT_RE.search(seg)
+        header = seg[: content_match.start()] if content_match else seg
+        body = content_match.group(1).strip() if content_match else seg
+        sender_match = _SYS_MSG_SENDER_ANY_RE.search(header)
+        sender = sender_match.group(1).strip() if sender_match else None
+        is_high = _HIGH_PRIORITY_MESSAGE in header
+        entries.append((sender, is_high, body))
+    return entries
 
 
 def _extract_idle_without_report_subagents(text: str, root_session_id: str) -> list[str]:
@@ -5264,6 +5335,7 @@ class DiskTaskActivityTracker:
         self._timer_clear_seq = 0
         self._daemon_task_ids: set[str] = set()
         self._finished_task_ids: set[str] = set()
+        self._task_terminal_ts: dict[str, float] = {}
         self._pending_daemon_commands: list[tuple[str, str]] = []
         self._pending_schedules: list[dict[str, Any]] = []
         self._wire_timer_hints: dict[str, dict[str, Any]] = {}
@@ -5364,6 +5436,7 @@ class DiskTaskActivityTracker:
         self._timer_clear_seq = 0
         self._daemon_task_ids.clear()
         self._finished_task_ids.clear()
+        self._task_terminal_ts.clear()
         self._pending_daemon_commands.clear()
         self._pending_schedules.clear()
         self._wire_timer_hints.clear()
@@ -5392,6 +5465,7 @@ class DiskTaskActivityTracker:
         out: dict[str, tuple[int, int]],
         *,
         exclude_names: set[str] | frozenset[str] = frozenset(),
+        priority_names: set[str] | frozenset[str] = frozenset(),
     ) -> None:
         rows = _iter_managed_dir_files(
             self.app_data_dir,
@@ -5399,6 +5473,8 @@ class DiskTaskActivityTracker:
             suffix=suffix,
             exclude_names=exclude_names,
             sort=True,
+            sort_by="mtime_desc",
+            priority_names=priority_names,
             limit=_MAX_DISK_TASKS_FILES,
         )
         if not rows:
@@ -5413,33 +5489,106 @@ class DiskTaskActivityTracker:
     def mark_prompt_unsettled(self) -> None:
         self._prompt_settled = False
 
-    def _pop_task(self, task_id: str) -> None:
+    def _pop_task(self, task_id: str, *, terminal_ts: float | None = None) -> None:
         info = self._tasks.pop(task_id, None)
         self._wire_timer_hints.pop(task_id, None)
         self._finished_task_ids.add(task_id)
+        ts = float(self._wall_clock()) if terminal_ts is None else float(terminal_ts)
+        prev = self._task_terminal_ts.get(task_id)
+        if prev is None or ts > prev:
+            self._task_terminal_ts[task_id] = ts
         if info is not None and info.get("kind") == "timer":
             self._timer_clear_seq += 1
 
-    def _pop_tasks_from_text(self, text: str) -> bool:
+    def _ensure_command_task_running(self, task_id: str, event_ts: float) -> bool:
+        """Keep or restore a live background command task when a non-terminal heartbeat/status arrives."""
+        if not task_id or task_id in self._daemon_task_ids:
+            return False
+        if task_id in self._finished_task_ids:
+            term_ts = self._task_terminal_ts.get(task_id)
+            if term_ts is not None and event_ts <= term_ts:
+                return False
+            self._finished_task_ids.discard(task_id)
+        if task_id not in self._tasks:
+            self._tasks[task_id] = {"kind": "command", "created_ts": float(event_ts)}
+            return True
+        return False
+
+    def _pop_tasks_from_text(self, text: str, *, terminal_ts: float | None = None) -> bool:
         if not text:
             return False
         popped = False
-        for pat in (_BG_SENDER_RE, _BG_TASK_FINISH_MSG_RE, _BG_TASK_DONE_TEXT_RE):
+        for pat in (_BG_TASK_FINISH_MSG_RE, _BG_TASK_DONE_TEXT_RE):
             for m in pat.finditer(text):
                 if m.group(1) == self.session_id:
-                    self._pop_task(m.group(2))
+                    self._pop_task(m.group(2), terminal_ts=terminal_ts)
                     popped = True
         return popped
 
-    def _clear_all_tasks(self, *, exclude_ids: set[str] | frozenset[str] = frozenset()) -> bool:
+    def _process_inbox_message(
+        self,
+        sender: str | None,
+        msg_content: str,
+        *,
+        is_high_priority: bool,
+        msg_ts: float,
+    ) -> bool:
+        """Apply task/timer lifecycle updates for a single inbox or transcript message.
+
+        Returns True when this message is a non-heartbeat high-priority or timer-expired signal.
+        """
+        is_still_running = _is_bg_task_still_running_content(msg_content)
+        if isinstance(sender, str) and "/" in sender:
+            s_sid, _, s_tid = sender.partition("/")
+            if s_sid == self.session_id and _BG_TASK_ID_ONLY_RE.fullmatch(s_tid):
+                if is_still_running:
+                    self._ensure_command_task_running(s_tid, msg_ts)
+                else:
+                    self._pop_task(s_tid, terminal_ts=msg_ts)
+        if not is_still_running and msg_content:
+            self._pop_tasks_from_text(msg_content, terminal_ts=msg_ts)
+
+        is_expired = "timer has expired" in msg_content.lower()
+        if is_still_running:
+            # Progress heartbeats carry MESSAGE_PRIORITY_HIGH in agy, but must only cancel timers
+            # whose TimerCondition explicitly matches this sender (or "any"), never "never" timers.
+            if isinstance(sender, str) and sender and sender != self.session_id:
+                self._clear_timers_for_sender(sender, msg_ts, is_high_priority=False)
+            return False
+
+        is_high_or_expired = bool(is_high_priority or is_expired)
+        if isinstance(sender, str) and sender and sender != self.session_id:
+            self._clear_timers_for_sender(sender, msg_ts, is_high_priority=is_high_or_expired)
+        elif is_high_or_expired:
+            cleared = False
+            for tid, info in list(self._tasks.items()):
+                if info.get("kind") == "timer" and float(info.get("created_ts", 0.0)) <= msg_ts:
+                    self._tasks.pop(tid, None)
+                    self._finished_task_ids.add(tid)
+                    self._task_terminal_ts[tid] = msg_ts
+                    cleared = True
+            if cleared:
+                self._timer_clear_seq += 1
+        return is_high_or_expired
+
+    def _clear_all_tasks(
+        self,
+        *,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        terminal_ts: float | None = None,
+    ) -> bool:
         cleared_any = False
         cleared_timer = False
+        ts = float(self._wall_clock()) if terminal_ts is None else float(terminal_ts)
         for tid, info in list(self._tasks.items()):
             if tid in exclude_ids:
                 continue
             self._tasks.pop(tid, None)
             self._wire_timer_hints.pop(tid, None)
             self._finished_task_ids.add(tid)
+            prev = self._task_terminal_ts.get(tid)
+            if prev is None or ts > prev:
+                self._task_terminal_ts[tid] = ts
             cleared_any = True
             if info.get("kind") == "timer":
                 cleared_timer = True
@@ -5447,6 +5596,9 @@ class DiskTaskActivityTracker:
             if tid not in exclude_ids:
                 self._wire_timer_hints.pop(tid, None)
                 self._finished_task_ids.add(tid)
+                prev = self._task_terminal_ts.get(tid)
+                if prev is None or ts > prev:
+                    self._task_terminal_ts[tid] = ts
         if cleared_timer:
             self._timer_clear_seq += 1
         return cleared_any
@@ -5546,11 +5698,15 @@ class DiskTaskActivityTracker:
                         "timer_condition": timer_cond,
                         "armed_in_prompt": armed_in_prompt,
                     }
+            elif kind == "running":
+                task_id = str(payload.get("task_id") or "")
+                if task_id and self._ensure_command_task_running(task_id, now_wall):
+                    changed = True
             elif kind == "finish":
                 task_id = str(payload.get("task_id") or "")
                 if task_id:
                     had = task_id in self._tasks
-                    self._pop_task(task_id)
+                    self._pop_task(task_id, terminal_ts=now_wall)
                     if had:
                         changed = True
             elif kind == "clear_timers":
@@ -5579,20 +5735,23 @@ class DiskTaskActivityTracker:
             elif kind == "clear_all":
                 protected: set[str] = set()
                 for later_seq, later_kind, later_payload in events[idx + 1 :]:
-                    if later_seq > seq and later_kind in ("start", "timer"):
+                    if later_seq > seq and later_kind in ("start", "timer", "running"):
                         l_sid = later_payload.get("session_id")
                         if isinstance(l_sid, str) and l_sid and l_sid != self.session_id:
                             continue
                         l_tid = str(later_payload.get("task_id") or "")
                         if l_tid:
                             protected.add(l_tid)
-                if self._clear_all_tasks(exclude_ids=protected):
+                if self._clear_all_tasks(exclude_ids=protected, terminal_ts=now_wall):
                     changed = True
                 seen = payload.get("seen_task_ids")
                 if isinstance(seen, (set, frozenset)):
                     for seen_tid in seen:
                         if isinstance(seen_tid, str) and seen_tid and seen_tid not in protected:
                             self._finished_task_ids.add(seen_tid)
+                            prev = self._task_terminal_ts.get(seen_tid)
+                            if prev is None or now_wall > prev:
+                                self._task_terminal_ts[seen_tid] = now_wall
         return changed
 
     def _match_pending_schedule(self, content: str) -> dict[str, Any] | None:
@@ -5721,9 +5880,18 @@ class DiskTaskActivityTracker:
             return
 
         if step_type == "GENERIC" and status in ("DONE", "ERROR", "INVALID"):
-            self._pop_tasks_from_text(content)
-            if status == "DONE" and _BG_NO_RUNNING_TASKS_RE.search(content):
-                self._clear_all_tasks()
+            status_hdr = _BG_TASK_STATUS_HEADER_RE.search(content)
+            if status_hdr and status_hdr.group(1) == self.session_id:
+                s_tid = status_hdr.group(2)
+                if _BG_TASK_RUNNING_STATUS_RE.search(content):
+                    self._ensure_command_task_running(s_tid, created_ts)
+                    return
+                if _BG_TASK_TERMINAL_STATUS_RE.search(content):
+                    self._pop_task(s_tid, terminal_ts=created_ts)
+            if not _READ_FILE_OUTPUT_RE.match(content):
+                self._pop_tasks_from_text(content, terminal_ts=created_ts)
+                if status == "DONE" and _BG_NO_RUNNING_TASKS_RE.search(content):
+                    self._clear_all_tasks(terminal_ts=created_ts)
             return
 
         if step_type == "SYSTEM_MESSAGE":
@@ -5739,25 +5907,22 @@ class DiskTaskActivityTracker:
             if restart_stopped:
                 for tid in list(self._tasks):
                     self._finished_task_ids.add(tid)
+                    self._task_terminal_ts[tid] = created_ts
                 self._tasks.clear()
                 self._wire_timer_hints.clear()
                 self._timer_clear_seq += 1
                 return
-            self._pop_tasks_from_text(content)
-            # Clear timers whose TimerCondition matched the arriving sender or superseded by high-priority wake.
-            is_high_or_expired = _HIGH_PRIORITY_MESSAGE in content or "timer has expired" in content.lower()
-            senders = [m.group(1) for m in _SUBAGENT_SENDER_RE.finditer(content)]
-            senders.extend(f"{m.group(1)}/{m.group(2)}" for m in _BG_SENDER_RE.finditer(content))
             seq_before = self._timer_clear_seq
-            if senders:
-                for s in senders:
-                    self._clear_timers_for_sender(s, created_ts, is_high_priority=is_high_or_expired)
-            elif is_high_or_expired:
-                for tid, info in list(self._tasks.items()):
-                    if info.get("kind") == "timer" and float(info.get("created_ts", 0.0)) <= created_ts:
-                        self._tasks.pop(tid, None)
-                        self._finished_task_ids.add(tid)
-            if is_high_or_expired and self._timer_clear_seq == seq_before:
+            any_high_wake = False
+            for entry_sender, entry_high, entry_body in _parse_system_message_entries(content):
+                if self._process_inbox_message(
+                    entry_sender,
+                    entry_body,
+                    is_high_priority=entry_high,
+                    msg_ts=created_ts,
+                ):
+                    any_high_wake = True
+            if any_high_wake and self._timer_clear_seq == seq_before:
                 self._timer_clear_seq += 1
             if _is_wake_system_message(obj):
                 self._terminal_reply_observed = False
@@ -5897,12 +6062,14 @@ class DiskTaskActivityTracker:
             self._timer_clear_seq += 1
 
         ignored_task_logs = {f"{tid}.log" for tid in (self._daemon_task_ids | self._finished_task_ids)}
+        active_task_logs = {f"{tid}.log" for tid in self._tasks}
         cur_sigs: dict[str, tuple[int, int]] = {}
         self._collect_dir_sigs(
             ("brain", self.session_id, ".system_generated", "tasks"),
             ".log",
             cur_sigs,
             exclude_names=ignored_task_logs,
+            priority_names=active_task_logs,
         )
         self._collect_dir_sigs(
             ("brain", self.session_id, ".system_generated", "messages"),
@@ -5947,6 +6114,7 @@ class DiskTaskActivityTracker:
 
         if self._baseline_ready:
             msg_prefix = f"brain/{self.session_id}/.system_generated/messages/"
+            parsed_msgs: list[tuple[float, int, str, dict[str, Any]]] = []
             for key, sig in cur_sigs.items():
                 if not key.startswith(msg_prefix) or sig == self._file_sigs.get(key):
                     continue
@@ -5964,16 +6132,20 @@ class DiskTaskActivityTracker:
                     continue
                 if not isinstance(msg_obj, dict):
                     continue
+                msg_ts = _parse_iso_epoch(msg_obj.get("timestamp") or msg_obj.get("created_at")) or now_wall
+                parsed_msgs.append((msg_ts, sig[1], msg_name, msg_obj))
+            # Replay newly arrived inbox messages chronologically so older heartbeats cannot override newer completions.
+            parsed_msgs.sort(key=lambda item: (item[0], item[1], item[2]))
+            for msg_ts, _, _, msg_obj in parsed_msgs:
                 sender = msg_obj.get("sender")
                 msg_content = str(msg_obj.get("content") or msg_obj.get("message") or "")
                 msg_priority = str(msg_obj.get("priority") or "").strip()
-                msg_ts = _parse_iso_epoch(msg_obj.get("timestamp") or msg_obj.get("created_at")) or now_wall
-                if isinstance(sender, str) and "/" in sender:
-                    s_sid, _, s_tid = sender.partition("/")
-                    if s_sid == self.session_id and _BG_TASK_ID_ONLY_RE.fullmatch(s_tid):
-                        self._pop_task(s_tid)
-                if msg_content:
-                    self._pop_tasks_from_text(msg_content)
+                self._process_inbox_message(
+                    sender if isinstance(sender, str) else None,
+                    msg_content,
+                    is_high_priority=(msg_priority == _HIGH_PRIORITY_MESSAGE),
+                    msg_ts=msg_ts,
+                )
                 if (
                     isinstance(sender, str)
                     and sender != self.session_id
@@ -5987,9 +6159,6 @@ class DiskTaskActivityTracker:
                     self._reported_subagents.add(idle_cid)
                     self._turn_reported_subagents.add(idle_cid)
                     self._awakened_subagents.discard(idle_cid)
-                if isinstance(sender, str) and sender and sender != self.session_id:
-                    is_high = msg_priority == _HIGH_PRIORITY_MESSAGE or "timer has expired" in msg_content.lower()
-                    self._clear_timers_for_sender(sender, msg_ts, is_high_priority=is_high)
 
         progressed = self._baseline_ready and cur_sigs != self._file_sigs
         root_transcript_progressed = self._baseline_ready and cur_root_sig != self._last_root_transcript_sig
