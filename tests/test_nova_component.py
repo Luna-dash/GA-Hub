@@ -398,8 +398,33 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
                 return {'items': [{'name': 'compact', 'description': '压缩上下文', 'hint': None}]}
             if path == '/restart?force=true':
                 return {'state': 'running', 'managed': True, 'active_count': 0, 'supports_steering': True, 'auth_state': 'authenticated'}
-            if path == '/acp/config':
-                return {'effective_auto_compact_override': '256K'}
+            if path == '/acp/config' and method == 'GET':
+                return {
+                    'saved_path': 'C:/secret/agy.exe',
+                    'resolved_path': 'C:/secret/agy.exe',
+                    'supports_steering': True,
+                    'effective_auto_compact_override': '256K',
+                    'compact_idle_minutes': 30,
+                    'compact_cold_minutes': 45,
+                    'compact_idle_model': 'gemini-3-flash',
+                    'compact_idle_auto': False,
+                    'compact_idle_min_tokens': '256K',
+                }
+            if path == '/acp/config' and method == 'PUT':
+                return {
+                    'resolved_path': 'C:/secret/agy.exe',
+                    'supports_steering': True,
+                    'effective_auto_compact_override': '256K',
+                    'compact_idle_minutes': payload.get('compact_idle_minutes', 30),
+                    'compact_cold_minutes': payload.get('compact_cold_minutes', 45),
+                    'compact_idle_model': payload.get('compact_idle_model', ''),
+                    'compact_idle_auto': payload.get('compact_idle_auto', False),
+                    'compact_idle_min_tokens': payload.get('compact_idle_min_tokens', '256K'),
+                }
+            if path == '/thoughts/translate' and method == 'POST':
+                return {'mode': payload.get('mode', 'summary'), 'translation': '译文', 'cached': False}
+            if path == '/progress/translate' and method == 'POST':
+                return {'translations': {t: f'中文:{t}' for t in payload.get('texts', [])}}
             if path == '/sessions/s1/preferences':
                 return {
                     'id': 's1', 'project': 'demo', 'title': 'Demo', 'model': payload.get('model'),
@@ -493,6 +518,38 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
 
         r_compact = await gw.handle_agy(make_mocked_request('POST', '/api/agy/sessions/s1/compact', headers=headers))
         self.assertEqual(json.loads(r_compact.text)['id'], 'r2')
+
+        r_acp_get = await gw.handle_agy(make_mocked_request('GET', '/api/agy/acp/config', headers=headers))
+        acp_body = json.loads(r_acp_get.text)
+        self.assertEqual(acp_body['compact_idle_minutes'], 30)
+        self.assertEqual(acp_body['compact_idle_model'], 'gemini-3-flash')
+        self.assertNotIn('saved_path', acp_body)
+        self.assertNotIn('resolved_path', acp_body)
+
+        r_acp_put = await gw.handle_agy(json_req('PUT', '/api/agy/acp/config', {
+            'compact_idle_minutes': 20,
+            'compact_cold_minutes': 40,
+            'compact_idle_model': 'gemini-3-flash',
+            'compact_idle_auto': True,
+            'compact_idle_min_tokens': '200K',
+        }))
+        acp_put_body = json.loads(r_acp_put.text)
+        self.assertEqual(acp_put_body['compact_idle_minutes'], 20)
+        self.assertEqual(acp_put_body['compact_idle_auto'], True)
+        self.assertEqual(calls[-1][3], 'manage-anti-gateway')
+        self.assertNotIn('resolved_path', acp_put_body)
+
+        with self.assertRaises(web.HTTPBadRequest):
+            await gw.handle_agy(json_req('PUT', '/api/agy/acp/config', {'agy_path': 'C:/evil.exe'}))
+
+        r_tr_prog = await gw.handle_agy(json_req('POST', '/api/agy/thoughts/translate', {'text': 'Inspect tests', 'mode': 'progress'}))
+        self.assertEqual(json.loads(r_tr_prog.text)['mode'], 'progress')
+
+        r_prog_batch = await gw.handle_agy(json_req('POST', '/api/agy/progress/translate', {'texts': ['Inspect tests', 'Fix bug']}))
+        self.assertEqual(json.loads(r_prog_batch.text)['translations']['Fix bug'], '中文:Fix bug')
+
+        with self.assertRaises(web.HTTPBadRequest):
+            await gw.handle_agy(json_req('POST', '/api/agy/progress/translate', {'texts': []}))
 
         r_win = await gw.handle_agy(make_mocked_request('GET', '/api/agy/sessions/s1/runs/window?limit=40&include_outline=false', headers=headers))
         w_body = json.loads(r_win.text)

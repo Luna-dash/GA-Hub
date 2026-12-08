@@ -206,6 +206,17 @@ _ARTIFACT_KEYS = ('name', 'size', 'updated_at')
 _QUEUED_KEYS = ('id', 'session_id', 'position', 'prompt', 'model', 'effort', 'mode', 'permission_mode', 'created_at')
 _MODEL_KEYS = ('id', 'display_name', 'efforts', 'default_effort', 'is_default', 'is_orchestrator')
 _DAEMON_KEYS = ('state', 'managed', 'active_count', 'auth_state', 'agy_available', 'version', 'supports_steering', 'max_concurrency')
+_ACP_CONFIG_KEYS = (
+    'supports_steering',
+    'auto_compact_override',
+    'effective_auto_compact_override',
+    'auto_compact_env_override',
+    'compact_idle_minutes',
+    'compact_cold_minutes',
+    'compact_idle_model',
+    'compact_idle_auto',
+    'compact_idle_min_tokens',
+)
 _AGY_MODES = ('plan', 'accept-edits')
 _AGY_PERMISSION_MODES = ('approval-required', 'auto-accept-edits', 'full-access')
 _AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
@@ -738,6 +749,60 @@ class LocalGateway(gateway.Gateway):
             rows = await self.anti_json('GET', '/quota')
             return web.json_response([_public_dict(row, _QUOTA_KEYS) for row in rows if isinstance(row, dict)])
 
+        if method == 'GET' and path == '/acp/config':
+            if request.query_string:
+                raise web.HTTPForbidden()
+            cfg = await self.anti_json('GET', '/acp/config')
+            if isinstance(cfg, dict):
+                val = cfg.get('effective_auto_compact_override')
+                self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None
+                self._agy_compact_override_at = time.monotonic()
+            return web.json_response(_public_dict(cfg, _ACP_CONFIG_KEYS) or {})
+
+        if method == 'PUT' and path == '/acp/config':
+            if request.query_string:
+                raise web.HTTPForbidden()
+            allowed_fields = {
+                'compact_idle_minutes',
+                'compact_cold_minutes',
+                'compact_idle_model',
+                'compact_idle_auto',
+                'compact_idle_min_tokens',
+            }
+            body = await self.agy_body(request, set(), allowed_fields)
+            payload = {}
+            for key, label in (('compact_idle_minutes', '缓存超时'), ('compact_cold_minutes', '冷启动超时')):
+                if key in body and body[key] is not None:
+                    val = body[key]
+                    if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 1440:
+                        raise web.HTTPBadRequest(text=f'{label}须为 1–1440 的整数')
+                    payload[key] = val
+            if 'compact_idle_auto' in body and body['compact_idle_auto'] is not None:
+                if not isinstance(body['compact_idle_auto'], bool):
+                    raise web.HTTPBadRequest(text='冷启动自动压缩开关参数无效')
+                payload['compact_idle_auto'] = body['compact_idle_auto']
+            if 'compact_idle_model' in body:
+                raw_model = body['compact_idle_model']
+                if raw_model is None or raw_model == '':
+                    payload['compact_idle_model'] = ''
+                elif isinstance(raw_model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}', raw_model):
+                    payload['compact_idle_model'] = raw_model
+                else:
+                    raise web.HTTPBadRequest(text='无缓压缩模型无效')
+            if 'compact_idle_min_tokens' in body and body['compact_idle_min_tokens'] is not None:
+                raw_tok = body['compact_idle_min_tokens']
+                if not isinstance(raw_tok, str) or len(raw_tok.strip()) > 64 or not re.fullmatch(r'\d+(?:\.\d+)?[kKmM]?', raw_tok.strip()):
+                    raise web.HTTPBadRequest(text='冷启动窗口参数无效')
+                payload['compact_idle_min_tokens'] = raw_tok.strip()
+            if not payload:
+                raise web.HTTPBadRequest(text='至少需要更新一项压缩设置')
+            cfg = await self.anti_json('PUT', '/acp/config', payload, action='manage-anti-gateway')
+            if isinstance(cfg, dict):
+                val = cfg.get('effective_auto_compact_override')
+                self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None
+                self._agy_compact_override_at = time.monotonic()
+            return web.json_response(_public_dict(cfg, _ACP_CONFIG_KEYS) or {})
+
         if method == 'POST' and path == '/thoughts/translate':
             if request.query_string:
                 raise web.HTTPForbidden()
@@ -746,10 +811,31 @@ class LocalGateway(gateway.Gateway):
             mode = body.get('mode', 'summary')
             if not isinstance(text, str) or not text.strip() or len(text) > 48000:
                 raise web.HTTPBadRequest(text='思考内容无效或过长')
-            if mode not in ('summary', 'ticker'):
+            if mode not in ('summary', 'ticker', 'progress'):
                 raise web.HTTPBadRequest(text='不支持的思考翻译模式')
             result = await self.anti_json('POST', '/thoughts/translate', {'text': text, 'mode': mode})
             return web.json_response(_public_dict(result, ('mode', 'translation', 'cached')))
+
+        if method == 'POST' and path == '/progress/translate':
+            if request.query_string:
+                raise web.HTTPForbidden()
+            body = await self.agy_body(request, {'texts'})
+            raw_texts = body.get('texts')
+            if not isinstance(raw_texts, list) or not 1 <= len(raw_texts) <= 40:
+                raise web.HTTPBadRequest(text='任务进度翻译列表无效')
+            cleaned_texts = []
+            for item in raw_texts:
+                if not isinstance(item, str) or not 1 <= len(item.strip()) <= 500:
+                    raise web.HTTPBadRequest(text='任务进度文本无效或过长')
+                cleaned_texts.append(item.strip())
+            result = await self.anti_json('POST', '/progress/translate', {'texts': cleaned_texts})
+            raw_map = result.get('translations') if isinstance(result, dict) else {}
+            clean_map = {
+                k: v.strip()
+                for k, v in (raw_map.items() if isinstance(raw_map, dict) else ())
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            return web.json_response({'translations': clean_map})
 
         if method == 'GET' and path == '/projects':
             if request.query_string:
