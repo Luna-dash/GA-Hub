@@ -4,7 +4,7 @@
 ::   1) Python：pip install -r requirements.txt（构建配方、钉版本）
 ::   2) 前端：  npm install && npm run build  （统一 npm）
 ::
-:: 跑完后双击 start.bat 即可。
+:: 已有安装版请双击 start.bat；从源码构建桌面版请先运行 build_all.bat，再运行 start.bat --local-build。
 
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
@@ -73,8 +73,8 @@ if not exist "webui\dist\index.html" (
 
 echo.
 echo ===========================================
-echo  Done. To start:  double-click start.bat
-echo                  (desktop build: build_all.bat)
+echo  Installed desktop: double-click start.bat
+echo  Local build: run build_all.bat, then start.bat --local-build
 echo  Browser mode :  %PY% -m server.run
 echo ===========================================
 echo.

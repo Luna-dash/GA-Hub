@@ -31,7 +31,8 @@
 ```cmd
 install_webui.bat      :: 一次性装依赖 + 构建前端
 build_all.bat          :: 一键交付构建：前端 → sidecar → Tauri 壳 → 产物守卫
-start.bat              :: 启动桌面版（未构建时给出指引）
+start.bat              :: 启动更新器当前指向的已安装桌面版
+start.bat --local-build :: 显式启动本仓库构建产物
 ```
 
 ### macOS / Linux（浏览器模式）
@@ -110,8 +111,8 @@ Memory 保存会检测版本冲突并先备份；执行 `git pull` 前仍应先�
 `lsof -iTCP:8765 -iTCP:8766 -sTCP:LISTEN` 找到 PID 然后 `kill -9 <PID>`；
 或者改 GA 目录 `mykey.py` 里 `webui_port=...`（如果 GA 配了的话）。
 
-**Q: 启动后提示"Desktop app not built yet"？**
-桌面版需要先构建一次：运行 `build_all.bat`（Windows；构建纪律与排障见 `docs/BUILD.md`）。之后 `start.bat` 会直接启动它。
+**Q: 如何启动我刚构建的 Windows 桌面版？**
+运行 `build_all.bat`（构建纪律与排障见 `docs/BUILD.md`），然后运行 `start.bat --local-build`。不带参数的 `start.bat` 只启动更新指针中的已安装版本；指针缺失或失效时会报错，不会回退到仓库构建。
 
 **Q: 浏览器模式下保存 GA 目录后要重启？**
 浏览器模式请手动重启后端（Ctrl+C 后重新执行启动命令）。Tauri 桌面版在设置页保存后会出现「重启后端」按钮，点击即原地重启，无需关窗。
@@ -193,7 +194,7 @@ GA-Hub/                              # 本项目 — 完全独立
 ├── README.md
 ├── install_webui.sh / .bat          # 一键装依赖 + 构建前端
 ├── build_all.bat / .command         # 一键交付构建（前端→sidecar→Tauri→产物守卫）
-├── start.bat / start.command        # 双击启动（Windows=Tauri 桌面版；macOS/Linux=浏览器模式，桌面壳未交付）
+├── start.bat / start.command        # Windows=已安装桌面版；macOS/Linux=浏览器模式
 ├── scripts/
 │   ├── build_all.py                 # 交付构建链核心逻辑
 │   └── export_openapi.py            # OpenAPI 契约导出（docs/api/openapi.json）
