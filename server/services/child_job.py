@@ -71,6 +71,7 @@ _REAL_POPEN = subprocess.Popen
 
 # Job object: JOB_OBJECT_EXTENDED_LIMIT_INFORMATION (winnt.h) and the one limit
 # bit that turns "handle closed" into "members terminated".
+_JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _CREATE_SUSPENDED = 0x00000004
@@ -78,6 +79,7 @@ _CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _TH32CS_SNAPTHREAD = 0x00000004
 _THREAD_SUSPEND_RESUME = 0x0002
 _ERROR_ACCESS_DENIED = 5
+_ERROR_MORE_DATA = 234
 # The two rights AssignProcessToJobObject documents for the target handle.
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
@@ -162,6 +164,14 @@ class _WindowsJobApi:
             ctypes.c_uint32,
         )
         kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.QueryInformationJobObject.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        kernel32.QueryInformationJobObject.restype = ctypes.c_int
         kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
         kernel32.AssignProcessToJobObject.restype = ctypes.c_int
         kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
@@ -239,6 +249,43 @@ class _WindowsJobApi:
         if not job:
             return False
         return bool(self.kernel32.TerminateJobObject(job, int(exit_code)))
+
+    def list_member_pids(self, job: Any) -> Optional[list[int]]:
+        """Return live member PIDs inside ``job``, or ``None`` if the query fails."""
+        if not job:
+            return None
+        ctypes = self.ctypes
+        slots = 64
+        for _ in range(2):
+            class _BasicPidList(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", ctypes.c_uint32),
+                    ("NumberOfProcessIdsInList", ctypes.c_uint32),
+                    ("ProcessIdList", ctypes.c_size_t * slots),
+                ]
+
+            buf = _BasicPidList()
+            ret_len = ctypes.c_uint32(0)
+            ok = bool(
+                self.kernel32.QueryInformationJobObject(
+                    job,
+                    _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    ctypes.byref(buf),
+                    ctypes.sizeof(buf),
+                    ctypes.byref(ret_len),
+                )
+            )
+            err = 0 if ok else ctypes.get_last_error()
+            if not ok and err == _ERROR_MORE_DATA and slots < 1024:
+                needed = int(buf.NumberOfAssignedProcesses)
+                if needed > slots:
+                    slots = min(1024, max(needed + 16, slots * 2))
+                    continue
+            if not ok and err != _ERROR_MORE_DATA:
+                return None
+            count = min(int(buf.NumberOfProcessIdsInList), slots)
+            return [int(buf.ProcessIdList[i]) for i in range(count) if int(buf.ProcessIdList[i]) > 0]
+        return None
 
     def resume_process(self, pid: int) -> int:
         """Resume all suspended threads belonging to ``pid`` (used after CREATE_SUSPENDED caging)."""
@@ -929,6 +976,21 @@ class ProcessGroupHandle:
     def has_job(self) -> bool:
         with self._lock:
             return self._job is not None and self._api is not None
+
+    def live_member_pids(self) -> Optional[list[int]]:
+        """Return live PIDs assigned to this worker's Job Object, or ``None`` when unavailable."""
+        with self._lock:
+            api, job = self._api, self._job
+            if job is None or api is None:
+                return None
+            list_fn = getattr(api, "list_member_pids", None)
+            if not callable(list_fn):
+                return None
+            try:
+                return list_fn(job)
+            except Exception:
+                log.debug("QueryInformationJobObject failed for worker process group", exc_info=True)
+                return None
 
     def close(self) -> None:
         with self._lock:

@@ -7545,6 +7545,350 @@ def test_record_usage_excludes_hidden_claude_5h_from_min_remaining_pct(tmp_path,
     assert len(meta["usage"]["rows"]) == 4
 
 
+def test_silent_live_background_command_survives_past_active_tool_timeout_and_gracefully_exits(tmp_path, monkeypatch):
+    """Silent remote-blocking commands (e.g. Modal fc.get() writing 0 stdout for >30m) must not be killed while child OS processes are alive."""
+    import json
+    import threading
+    import time
+    from server.services import agy_protocol
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.25")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.12)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.16)
+    monkeypatch.setattr(agy_runtime, "LIVE_COMMAND_SILENT_TIMEOUT", 1.5)
+    monkeypatch.setattr(agy_runtime, "LIVE_COMMAND_PROBE_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "SCHEDULE_WAIT_GRACE", 0.03)
+    monkeypatch.setattr(agy_protocol, "_SCHEDULE_WAIT_GRACE_SECONDS", 0.03)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.04)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 0.5)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INTERVAL", 0.06)
+
+    agy_profile.ensure_workspace_ready()
+    app_dir = agy_profile.workspace_app_data_dir()
+    acp_sid = "33543354-1212-3434-5656-787878787878"
+    logs_dir = app_dir / "brain" / acp_sid / ".system_generated" / "logs"
+    tasks_dir = app_dir / "brain" / acp_sid / ".system_generated" / "tasks"
+    msg_dir = app_dir / "brain" / acp_sid / ".system_generated" / "messages"
+    for d in (logs_dir, tasks_dir, msg_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-silent-live", tmp_path)
+    worker.acp_session_id = acp_sid
+    worker.init_result = {"agentInfo": {"version": "1.5.25"}}
+    worker.setup_result = {"sessionId": acp_sid}
+    worker.proc = SimpleNamespace(pid=7950, stdin=None, stdout=None, poll=lambda: None)
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: acp_sid)
+
+    child_alive = {"value": True}
+    monkeypatch.setattr(worker, "_probe_live_command_children", lambda: child_alive["value"])
+
+    prompt_req: list[int] = []
+    prompt_sent = threading.Event()
+    events: list[dict] = []
+
+    def fake_send(frame):
+        method = frame.get("method")
+        if method == "session/prompt":
+            prompt_req.append(frame["id"])
+            prompt_sent.set()
+        elif "id" in frame and method is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(frame["id"], None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+    box: dict = {}
+    mgr.register_turn(db, "r-silent-live", worker)
+    t = threading.Thread(
+        target=lambda: box.setdefault("result", worker.run_turn(
+            run_id="r-silent-live", prompt_text="modal fc.get", model="gemini-4-neon",
+            effort="xhigh", mode="accept-edits", permission_mode="auto",
+            resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+            allowed_roots=[tmp_path], on_event=events.append,
+        )),
+        daemon=True,
+    )
+    t.start()
+    try:
+        assert prompt_sent.wait(2.0)
+        worker._handle_session_update({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-modal",
+                "kind": "execute",
+                "title": "run_command",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "python -u -c 'fc.get()'", "NotificationTimeoutSeconds": 0.04},
+            }
+        })
+        (tasks_dir / "task-3354.log").write_text("SPAWNED_FC_ID= fc-123\n", encoding="utf-8")
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {acp_sid}/task-3354\nTask Description: modal",
+            }) + "\n")
+        time.sleep(0.05)
+
+        # Deliver the one-shot "still running" notice, then produce ZERO log growth for >2.5x ACTIVE_TOOL_SILENT_TIMEOUT.
+        (msg_dir / "hb.json").write_text(
+            json.dumps({
+                "sender": f"{acp_sid}/task-3354",
+                "priority": "MESSAGE_PRIORITY_HIGH",
+                "content": "Background command is still running after 480s: python -u -c 'fc.get()'",
+            }),
+            encoding="utf-8",
+        )
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f"[Message] sender={acp_sid}/task-3354 priority=MESSAGE_PRIORITY_HIGH "
+                    "content=Background command is still running after 480s: python -u -c 'fc.get()'"
+                ),
+            }) + "\n")
+
+        time.sleep(0.42)
+        assert t.is_alive(), "live silent command must not be timed out at ACTIVE_TOOL_SILENT_TIMEOUT"
+
+        # Simulate the real completion race: OS child process exits BEFORE agy flushes completion message.
+        # Must NOT instantaneously false-timeout on the True -> False transition!
+        child_alive["value"] = False
+        time.sleep(0.09)
+        assert t.is_alive(), "exit transition must grant grace for agy to deliver completion"
+
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    f'[Message] sender={acp_sid}/task-3354 priority=MESSAGE_PRIORITY_HIGH '
+                    f'content=Task id "{acp_sid}/task-3354" finished with result:\nCommand exited with code 0.'
+                ),
+            }) + "\n")
+            fh.write(json.dumps({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Modal 云端训练全部完成",
+            }) + "\n")
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-modal", "status": "completed"}
+        })
+        worker._handle_session_update({
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Modal 云端训练全部完成"}}
+        })
+        with worker._rpc_lock:
+            entry = worker._pending_rpcs.pop(prompt_req[-1], None)
+        assert entry is not None
+        entry[1]["result"] = {"stopReason": "end_turn"}
+        entry[0].set()
+        if entry[2] is not None:
+            entry[2].set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    finally:
+        mgr.unregister_turn(db, "r-silent-live")
+
+    assert box["result"]["status"] == "success"
+    assert box["result"]["answer"] == "Modal 云端训练全部完成"
+    assert any(
+        e.get("type") == "step.update"
+        and e.get("step", {}).get("tool") == "agy_wait"
+        and "子进程活跃" in str(e.get("step", {}).get("detail") or "")
+        for e in events
+    )
+    mgr.shutdown()
+
+
+def test_silent_command_bounds_dead_child_deadlocked_child_and_non_command_tools(tmp_path, monkeypatch):
+    """Verify timeout safety rails: dead child recovers at ACTIVE_TOOL_SILENT_TIMEOUT; deadlocked child respects LIVE_COMMAND_SILENT_TIMEOUT; non-command tools are never extended."""
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.25")
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 0.10)
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.14)
+    monkeypatch.setattr(agy_runtime, "LIVE_COMMAND_SILENT_TIMEOUT", 0.35)
+    monkeypatch.setattr(agy_runtime, "LIVE_COMMAND_PROBE_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "DISK_PROGRESS_POLL_INTERVAL", 0.03)
+    monkeypatch.setattr(agy_runtime, "WAIT_HEARTBEAT_INITIAL_DELAY", 10.0)
+
+    log_lines: list[str] = []
+    monkeypatch.setattr(agy_runtime, "_append_log", log_lines.append)
+
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+
+    def _run_case(sid: str, run_id: str, update_payload: dict, probe_val: bool | None) -> tuple[dict, float]:
+        worker = mgr.get_worker(str(db), "default", sid, tmp_path)
+        worker.acp_session_id = f"acp-{sid}"
+        worker.init_result = {"agentInfo": {"version": "1.5.25"}}
+        worker.setup_result = {"sessionId": f"acp-{sid}"}
+        worker.proc = SimpleNamespace(pid=7960, stdin=None, stdout=None, poll=lambda: None)
+        monkeypatch.setattr(worker, "ensure_started", lambda **kw: f"acp-{sid}")
+        monkeypatch.setattr(worker, "_retire", lambda force=True: None)
+        monkeypatch.setattr(worker, "_probe_live_command_children", lambda: probe_val)
+        prompt_sent = threading.Event()
+
+        def fake_send(frame):
+            method = frame.get("method")
+            if method == "session/prompt":
+                prompt_sent.set()
+            elif "id" in frame and method is not None:
+                with worker._rpc_lock:
+                    entry = worker._pending_rpcs.pop(frame["id"], None)
+                if entry is not None:
+                    entry[1]["result"] = {}
+                    entry[0].set()
+
+        monkeypatch.setattr(worker, "_send_frame", fake_send)
+        box: dict = {}
+        mgr.register_turn(db, run_id, worker)
+        t0 = time.monotonic()
+        th = threading.Thread(
+            target=lambda: box.setdefault("result", worker.run_turn(
+                run_id=run_id, prompt_text="test", model="gemini-4-neon",
+                effort="xhigh", mode="accept-edits", permission_mode="auto",
+                resume_conversation=None, add_dirs=(), staged_paths=[], attachments=[],
+                allowed_roots=[tmp_path], on_event=lambda e: None,
+            )),
+            daemon=True,
+        )
+        th.start()
+        try:
+            assert prompt_sent.wait(2.0)
+            worker._handle_session_update({"update": update_payload})
+            th.join(timeout=3.0)
+            assert not th.is_alive()
+            dt = time.monotonic() - t0
+        finally:
+            mgr.unregister_turn(db, run_id)
+        return box["result"], dt
+
+    # 1. Dead command child (probe=False) -> recovers at ACTIVE_TOOL_SILENT_TIMEOUT (~0.14s), not 0.35s
+    res_dead, dt_dead = _run_case(
+        "s-dead-cmd",
+        "r-dead-cmd",
+        {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "execute", "title": "run_command", "status": "in_progress"},
+        False,
+    )
+    assert res_dead["status"] == "timeout"
+    assert dt_dead < 0.30
+    assert any("run_id=r-dead-cmd" in line and "live_cmd_children=False" in line for line in log_lines)
+
+    # 2. Genuinely deadlocked live command child (probe=True forever) -> respects finite LIVE_COMMAND_SILENT_TIMEOUT (~0.35s)
+    res_deadlock, dt_deadlock = _run_case(
+        "s-deadlock-cmd",
+        "r-deadlock-cmd",
+        {"sessionUpdate": "tool_call", "toolCallId": "tc-2", "kind": "execute", "title": "run_command", "status": "in_progress"},
+        True,
+    )
+    assert res_deadlock["status"] == "timeout"
+    assert dt_deadlock >= 0.32
+    assert any("run_id=r-deadlock-cmd" in line and "live_cmd_children=True" in line for line in log_lines)
+
+    # 3. Non-command tool (read_file) -> NOT extended even if probe would return True
+    res_read, dt_read = _run_case(
+        "s-read-hung",
+        "r-read-hung",
+        {"sessionUpdate": "tool_call", "toolCallId": "tc-3", "kind": "read", "title": "read_file", "status": "in_progress"},
+        True,
+    )
+    assert res_read["status"] == "timeout"
+    assert dt_read < 0.30
+    assert any("run_id=r-read-hung" in line and "has_cmd_wait=False" in line for line in log_lines)
+
+    mgr.shutdown()
+
+
+def test_worker_probe_live_command_children_on_real_subprocess_tree(tmp_path, monkeypatch):
+    """End-to-end OS probe test using a real Popen worker and real child subprocess."""
+    import subprocess
+    import sys
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
+    mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
+    db = tmp_path / "sessions.db"
+    worker = mgr.get_worker(str(db), "default", "s-real-probe", tmp_path)
+
+    parent_code = (
+        "import subprocess, sys, time; "
+        "print('READY', flush=True); "
+        "cmd = sys.stdin.readline().strip(); "
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+        "print(f'CHILD {c.pid}', flush=True); "
+        "sys.stdin.readline(); "
+        "c.terminate(); c.wait(timeout=5); "
+        "print('CHILD_GONE', flush=True); "
+        "sys.stdin.readline()"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    group = agy_runtime.child_job.create_process_group(proc)
+    try:
+        assert proc.stdout and proc.stdin
+        assert proc.stdout.readline().strip() == "READY"
+        worker.proc = proc
+        worker._process_group = group
+        worker._snapshot_baseline_children()
+        assert worker._probe_live_command_children() is False
+
+        # Spawn real silent child process inside worker subtree
+        proc.stdin.write("spawn\n")
+        proc.stdin.flush()
+        child_line = proc.stdout.readline().strip()
+        assert child_line.startswith("CHILD ")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if worker._probe_live_command_children() is True:
+                break
+            time.sleep(0.02)
+        assert worker._probe_live_command_children() is True
+
+        # Terminate child -> probe returns False
+        proc.stdin.write("stop\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "CHILD_GONE"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if worker._probe_live_command_children() is False:
+                break
+            time.sleep(0.02)
+        assert worker._probe_live_command_children() is False
+    finally:
+        worker.proc = None
+        worker._process_group = None
+        group.terminate(proc.pid, timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        mgr.shutdown()
+
+
 
 
 

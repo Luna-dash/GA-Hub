@@ -3685,5 +3685,66 @@ def test_disk_tracker_dir_scan_prioritizes_active_tasks_and_newest_messages_over
     assert snap2.has_running_command_tasks is False
 
 
+def test_normalizer_has_active_command_tools_filters_daemons_mcp_and_non_commands():
+    norm = proto.SessionUpdateNormalizer()
+    assert norm.has_active_command_tools() is False
+
+    # Non-command read tool -> False
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-read",
+        "kind": "read",
+        "title": "read_file",
+        "status": "in_progress",
+    })
+    assert norm.has_active_command_tools() is False
+
+    # MCP execute tool -> False
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-mcp",
+        "kind": "execute",
+        "title": "mcp_exec",
+        "status": "in_progress",
+        "_meta": {"is_mcp_tool_call": True},
+    })
+    assert norm.has_active_command_tools() is False
+
+    # Daemon run_command (IsDaemon=True) -> False
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-daemon",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "in_progress",
+        "rawInput": {"CommandLine": "npm run dev", "IsDaemon": True},
+    })
+    assert norm.has_active_command_tools() is False
+
+    # Regular non-daemon run_command -> True while ACTIVE, False once completed
+    norm.normalize({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-train",
+        "kind": "execute",
+        "title": "run_command",
+        "status": "in_progress",
+        "rawInput": {"CommandLine": "python -u train.py"},
+    })
+    assert norm.has_active_command_tools() is True
+
+    norm.normalize({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc-train",
+        "status": "completed",
+    })
+    assert norm.has_active_command_tools() is False
+
+    # Open unlinked terminal -> True until exitStatus arrives
+    norm.normalize({"sessionUpdate": "terminal_update", "terminalId": "term-1", "command": "python train.py"})
+    assert norm.has_active_command_tools() is True
+    norm.normalize({"sessionUpdate": "terminal_update", "terminalId": "term-1", "exitStatus": {"exitCode": 0}})
+    assert norm.has_active_command_tools() is False
+
+
 
 

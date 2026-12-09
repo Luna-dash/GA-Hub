@@ -617,3 +617,67 @@ def test_process_group_kills_real_subprocess_when_job_falls_back(monkeypatch):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_process_group_live_member_pids_tracks_descendants_and_clears_on_close():
+    import subprocess
+    import time
+
+    # 1. Mock API path (works on all platforms)
+    class _PidApi:
+        def __init__(self):
+            self.pids = [100, 200]
+            self.closed = []
+
+        def list_member_pids(self, job):
+            return list(self.pids)
+
+        def close_job(self, job):
+            self.closed.append(job)
+
+    mock_api = _PidApi()
+    mock_handle = child_job.ProcessGroupHandle(mock_api, 0xCAFE)
+    assert mock_handle.live_member_pids() == [100, 200]
+    mock_handle.close()
+    assert mock_handle.live_member_pids() is None
+    assert mock_api.closed == [0xCAFE]
+
+    # 2. Real Windows Job Object path: sees both parent and spawned grandchild PIDs.
+    if os.name != "nt":
+        return
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                "print(c.pid, flush=True); "
+                "time.sleep(30)"
+            ),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    handle = child_job.create_process_group(proc)
+    try:
+        assert handle.has_job is True
+        child_line = proc.stdout.readline().strip() if proc.stdout else ""
+        child_pid = int(child_line)
+        deadline = time.monotonic() + 2.0
+        pids: list[int] = []
+        while time.monotonic() < deadline:
+            pids = handle.live_member_pids() or []
+            if proc.pid in pids and child_pid in pids:
+                break
+            time.sleep(0.02)
+        assert proc.pid in pids
+        assert child_pid in pids
+    finally:
+        handle.terminate(proc.pid, timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        assert handle.live_member_pids() is None

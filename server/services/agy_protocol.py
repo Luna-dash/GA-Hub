@@ -1735,6 +1735,41 @@ class SessionUpdateNormalizer:
                 return True
         return False
 
+    def has_active_command_tools(self) -> bool:
+        """Return True when a non-MCP, non-daemon command execution tool or terminal is currently active."""
+        for snap in list(self._tool_snapshots.values()):
+            if _map_tool_status(snap.get("status")) != "ACTIVE":
+                continue
+            if _is_mcp_tool_call(snap):
+                continue
+            raw_input = snap.get("rawInput") if isinstance(snap.get("rawInput"), dict) else {}
+            if _is_truthy_arg(raw_input.get("IsDaemon") or raw_input.get("isDaemon")):
+                continue
+            kind = str(snap.get("kind") or "").strip().lower()
+            title_low = str(snap.get("title") or "").strip().lower()
+            raw_tool = str(raw_input.get("ToolName") or raw_input.get("tool") or "").strip().lower()
+            if (
+                kind == "execute"
+                or raw_tool == "run_command"
+                or title_low in ("run_command", "terminal")
+                or any(k in raw_input for k in ("CommandLine", "commandLine", "command", "cmd"))
+            ):
+                return True
+        for term_id, term in list(self._terminals.items()):
+            if term.get("exit_status") is not None:
+                continue
+            linked = list(self._terminal_to_tools.get(term_id) or ())
+            if not linked:
+                return True
+            for tid in linked:
+                snap = self._tool_snapshots.get(tid) or {}
+                if _is_mcp_tool_call(snap):
+                    continue
+                raw_input = snap.get("rawInput") if isinstance(snap.get("rawInput"), dict) else {}
+                if not _is_truthy_arg(raw_input.get("IsDaemon") or raw_input.get("isDaemon")):
+                    return True
+        return False
+
     def has_outliving_non_schedule_work(self) -> bool:
         for snap in self._tool_snapshots.values():
             if _is_schedule_tool(snap):

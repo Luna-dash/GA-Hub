@@ -79,6 +79,8 @@ AntiAuthState = Literal["checking", "authenticated", "login_required", "unverifi
 
 INACTIVITY_TIMEOUT = 900.0
 ACTIVE_TOOL_SILENT_TIMEOUT = 1800.0
+LIVE_COMMAND_SILENT_TIMEOUT = 21600.0
+LIVE_COMMAND_PROBE_INTERVAL = 5.0
 LOOP1_DISK_SETTLE_GRACE = 15.0
 POST_SETTLE_DEBOUNCE = 3.0
 POST_SETTLE_REPLY_QUIET_LIMIT = 120.0
@@ -92,7 +94,8 @@ BLANK_REPLY_UNRESOLVED_NOTICE = "模型本次未返回可见正文（仅输出�
 _MAX_WATCH_BUFFER_FRAMES = 512
 _WATCH_PERMISSION_ATTACH_TIMEOUT = 5.0
 SCHEDULE_WAIT_GRACE = 120.0
-MAX_BACKGROUND_WAIT_TIMEOUT = 14400.0
+MAX_BACKGROUND_WAIT_TIMEOUT = 21600.0
+_CONSOLE_HELPER_PROCESS_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
 DISK_PROGRESS_POLL_INTERVAL = 1.0
 WAIT_HEARTBEAT_INITIAL_DELAY = 60.0
 WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD = 60.0
@@ -128,9 +131,13 @@ def _compute_background_timeout(
     turn: "_ActiveTurn",
     disk_state: DiskActivitySnapshot,
     now_mono: float,
+    *,
+    live_command_alive: bool = False,
 ) -> float:
-    """Extend silent-wait budget cleanly across explicit `schedule` / notification deadlines."""
+    """Extend silent-wait budget cleanly across explicit `schedule` deadlines and proven-alive command processes."""
     budget = float(base_timeout)
+    if live_command_alive and LIVE_COMMAND_SILENT_TIMEOUT > budget:
+        budget = float(LIVE_COMMAND_SILENT_TIMEOUT)
     ext_deadline = turn.normalizer.next_wait_deadline(now_mono)
     if disk_state.wait_remaining_seconds is not None:
         disk_deadline = now_mono + max(0.0, float(disk_state.wait_remaining_seconds))
@@ -205,6 +212,7 @@ def _format_wait_heartbeat(
     now_mono: float,
     *,
     subagent_summary: SubagentDiskSummary | None = None,
+    live_command_alive: bool = False,
 ) -> str:
     elapsed_label = _format_elapsed_cn(int(round(now_mono - turn.last_progress_at)))
     if subagent_summary is not None and subagent_summary.state == "blocked":
@@ -225,7 +233,11 @@ def _format_wait_heartbeat(
             return f"子智能体运行中（{working_count} 个：{names}，已静默 {elapsed_label}）"
         return f"子智能体运行中（{working_count} 个，已静默 {elapsed_label}）"
     if disk_state.has_running_tasks:
+        if live_command_alive and disk_state.has_running_command_tasks:
+            return f"后台任务运行中（{disk_state.running_task_count} 项，子进程活跃，已静默 {elapsed_label}）"
         return f"后台任务运行中（{disk_state.running_task_count} 项，已静默 {elapsed_label}）"
+    if live_command_alive:
+        return f"后台命令运行中（子进程活跃，已静默 {elapsed_label}）"
     return f"正在等待后台工具执行（已等待 {elapsed_label}）"
 
 
@@ -280,6 +292,7 @@ def _emit_wait_heartbeat_if_due(
     last_heartbeat: float,
     *,
     subagent_summary: SubagentDiskSummary | None = None,
+    live_command_alive: bool = False,
 ) -> float:
     with turn.event_lock:
         has_active_hb = turn.normalizer._wait_heartbeat_idx is not None
@@ -300,7 +313,13 @@ def _emit_wait_heartbeat_if_due(
                 or now_mono - last_heartbeat < WAIT_HEARTBEAT_INTERVAL
             ):
                 return last_heartbeat
-        detail = _format_wait_heartbeat(turn, disk_state, now_mono, subagent_summary=subagent_summary)
+        detail = _format_wait_heartbeat(
+            turn,
+            disk_state,
+            now_mono,
+            subagent_summary=subagent_summary,
+            live_command_alive=live_command_alive,
+        )
         evt = turn.normalizer.emit_wait_heartbeat(detail, wait_kind=wait_kind, wait_until=wait_until)
         try:
             turn.on_event(evt)
@@ -703,6 +722,43 @@ class _ActiveTurn:
         self.wake_event.set()
 
 
+class _LiveCommandMonitor:
+    """Throttled OS child-process liveness tracker for silent background command waits."""
+
+    def __init__(self, worker: "AgySessionWorker") -> None:
+        self._worker = worker
+        self._last_probe_at: float = -1e9
+        self._last_result: bool | None = None
+        self._was_live: bool = False
+
+    def check(
+        self,
+        now_mono: float,
+        *,
+        has_cmd_wait: bool,
+        turn: _ActiveTurn,
+        force: bool = False,
+    ) -> tuple[bool | None, bool]:
+        """Return `(probe_result, live_command_alive)` and touch progress once on live->exited edge."""
+        if not has_cmd_wait:
+            if self._was_live:
+                turn.touch_progress()
+                self._was_live = False
+            self._last_result = None
+            return None, False
+        interval = max(0.05, float(LIVE_COMMAND_PROBE_INTERVAL))
+        if force or self._last_probe_at < 0.0 or (now_mono - self._last_probe_at) >= interval:
+            self._last_probe_at = now_mono
+            self._last_result = self._worker._probe_live_command_children()
+        live_now = self._last_result is True
+        if self._was_live and not live_now:
+            # Child process exited (or probe lost visibility) after a long silent wait; grant a fresh
+            # progress window so agy can flush exit status / completion without tripping a race timeout.
+            turn.touch_progress()
+        self._was_live = live_now
+        return self._last_result, live_now
+
+
 _RPC_EXECUTOR_LOCK = threading.Lock()
 _RPC_IO_EXECUTOR: ThreadPoolExecutor | None = None
 _RPC_APPROVAL_EXECUTOR: ThreadPoolExecutor | None = None
@@ -801,6 +857,7 @@ class AgySessionWorker:
 
         self.proc: subprocess.Popen | None = None
         self._process_group: child_job.ProcessGroupHandle | None = None
+        self._baseline_child_pids: set[int] = set()
         self.temp_dir: Path | None = None
         self._lock_id: str = profile_id
         self._profile_lock_held = False
@@ -837,6 +894,85 @@ class AgySessionWorker:
 
     def is_alive(self) -> bool:
         return not self._closed and self.proc is not None and self.proc.poll() is None and bool(self.acp_session_id)
+
+    def _list_worker_descendant_pids(self) -> list[int] | None:
+        """Return live descendant PIDs of the ACP worker, or None when OS probing is unavailable."""
+        with self._proc_lock:
+            proc = self.proc
+            group = self._process_group
+        if proc is None:
+            return None
+        root_pid = getattr(proc, "pid", None)
+        if not isinstance(root_pid, int) or root_pid <= 0:
+            return None
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn):
+            try:
+                if poll_fn() is not None:
+                    return []
+            except Exception:
+                pass
+        if group is not None and group.has_job:
+            member_pids = group.live_member_pids()
+            if member_pids is not None:
+                return [p for p in member_pids if p > 0 and p != root_pid]
+        if not isinstance(proc, subprocess.Popen):
+            return None
+        try:
+            import psutil
+
+            children = psutil.Process(root_pid).children(recursive=True)
+        except Exception as exc:
+            if exc.__class__.__name__ == "NoSuchProcess":
+                return []
+            return None
+        out: list[int] = []
+        for child in children:
+            c_pid = getattr(child, "pid", None)
+            if isinstance(c_pid, int) and c_pid > 0 and c_pid != root_pid:
+                out.append(c_pid)
+        return out
+
+    def _snapshot_baseline_children(self) -> None:
+        pids = self._list_worker_descendant_pids()
+        self._baseline_child_pids = set(pids) if pids else set()
+
+    def _probe_live_command_children(self) -> bool | None:
+        """Return True if the ACP worker has live non-baseline, non-console child processes.
+
+        Returns False when OS inspection cleanly finds zero active command children,
+        or None when OS inspection is unavailable (e.g. mocked test workers / access denied).
+        """
+        pids = self._list_worker_descendant_pids()
+        if pids is None:
+            return None
+        baseline = self._baseline_child_pids
+        candidates = [p for p in pids if p not in baseline]
+        if not candidates:
+            return False
+        try:
+            import psutil
+        except Exception:
+            return True
+        zombie_status = getattr(psutil, "STATUS_ZOMBIE", "zombie")
+        for pid in candidates:
+            try:
+                proc_info = psutil.Process(pid)
+                if proc_info.status() == zombie_status:
+                    continue
+                name = str(proc_info.name() or "").strip().lower()
+                if name in _CONSOLE_HELPER_PROCESS_NAMES:
+                    continue
+                return True
+            except psutil.NoSuchProcess:
+                continue
+            except getattr(psutil, "ZombieProcess", Exception):
+                continue
+            except psutil.AccessDenied:
+                return True
+            except Exception:
+                return True
+        return False
 
     def is_background_watching(self) -> bool:
         with self._watch_lock:
@@ -1658,6 +1794,7 @@ class AgySessionWorker:
                     raise AgyProfileError(502, "Agy ACP 未返回有效的 sessionId")
                 self.acp_session_id = sid
                 self.setup_result = started
+                self._snapshot_baseline_children()
                 _sync_profile_tier_from_setup(self.profile_id, started)
                 models = extract_enriched_model_catalog_from_setup(started)
                 if models and self._on_models:
@@ -2437,6 +2574,7 @@ class AgySessionWorker:
             last_disk_poll = time.monotonic()
             last_post_settle_probe = -1e9
             last_heartbeat = turn.last_progress_at
+            live_cmd_monitor = _LiveCommandMonitor(self)
             snap_wake_cap = max(0.02, float(USAGE_SNAPSHOT_INTERVAL)) if on_usage_snapshot is not None else 1.0
             while True:
                 req_id, ev, box, cur_seq = turn.current_prompt_state()
@@ -2490,13 +2628,38 @@ class AgySessionWorker:
                     )
                     if has_bg_wait:
                         turn.last_activity = now_mono
+                        has_cmd_wait = (
+                            disk_state.has_running_command_tasks
+                            or turn.normalizer.has_active_command_tools()
+                        )
+                        live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                            now_mono,
+                            has_cmd_wait=has_cmd_wait,
+                            turn=turn,
+                        )
                         silent_tool = now_mono - turn.last_progress_at
                         wait_budget = _compute_background_timeout(
                             ACTIVE_TOOL_SILENT_TIMEOUT,
                             turn,
                             disk_state,
                             now_mono,
+                            live_command_alive=live_command_alive,
                         )
+                        if silent_tool > wait_budget and has_cmd_wait and not live_command_alive:
+                            live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                                now_mono,
+                                has_cmd_wait=True,
+                                turn=turn,
+                                force=True,
+                            )
+                            silent_tool = now_mono - turn.last_progress_at
+                            wait_budget = _compute_background_timeout(
+                                ACTIVE_TOOL_SILENT_TIMEOUT,
+                                turn,
+                                disk_state,
+                                now_mono,
+                                live_command_alive=live_command_alive,
+                            )
                         if silent_tool > wait_budget:
                             timed_out = True
                             timeout_diag = (
@@ -2504,6 +2667,8 @@ class AgySessionWorker:
                                 f"inactivity_paused={turn.inactivity_paused()} "
                                 f"disk_tasks={disk_state.running_task_count} "
                                 f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                                f"has_cmd_wait={has_cmd_wait} "
+                                f"live_cmd_children={live_cmd_probe} "
                                 f"child_working={disk_child_working} "
                                 f"wait_rem={disk_state.wait_remaining_seconds}"
                             )
@@ -2516,6 +2681,7 @@ class AgySessionWorker:
                             now_mono,
                             last_heartbeat,
                             subagent_summary=subagent_summary,
+                            live_command_alive=live_command_alive,
                         )
                         remaining = wait_budget - silent_tool
                         wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
@@ -2523,6 +2689,7 @@ class AgySessionWorker:
                             min(1.0, DISK_PROGRESS_POLL_INTERVAL, snap_wake_cap, wake_step, max(0.02, remaining))
                         )
                         continue
+                    live_cmd_monitor.check(now_mono, has_cmd_wait=False, turn=turn)
                     _close_wait_heartbeat_if_active(turn)
                     allow_loop1_disk_settle = not _supports_native_subagent_prompt_hold(self.init_result, self.version)
                     if allow_loop1_disk_settle and disk_state.terminal_reply_observed and turn.current_approval() is None:
@@ -2709,19 +2876,46 @@ class AgySessionWorker:
                             wait_for = 0.25
                         elif in_bg_hold:
                             else_entered_at = None
+                            has_cmd_wait = (
+                                disk_state.has_running_command_tasks
+                                or turn.normalizer.has_active_command_tools()
+                            )
+                            live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                                now_mono,
+                                has_cmd_wait=has_cmd_wait,
+                                turn=turn,
+                            )
                             silent = now_mono - turn.last_progress_at
                             hold_budget = _compute_background_timeout(
                                 POST_SETTLE_COMMAND_HOLD_TIMEOUT,
                                 turn,
                                 disk_state,
                                 now_mono,
+                                live_command_alive=live_command_alive,
                             )
+                            if silent >= hold_budget and has_cmd_wait and not live_command_alive:
+                                live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                                    now_mono,
+                                    has_cmd_wait=True,
+                                    turn=turn,
+                                    force=True,
+                                )
+                                silent = now_mono - turn.last_progress_at
+                                hold_budget = _compute_background_timeout(
+                                    POST_SETTLE_COMMAND_HOLD_TIMEOUT,
+                                    turn,
+                                    disk_state,
+                                    now_mono,
+                                    live_command_alive=live_command_alive,
+                                )
                             if silent >= hold_budget:
                                 _append_log(
                                     f"post-settle hold budget reached session={self.session_id} acp_sid={acp_sid} "
                                     f"run_id={run_id} silent={silent:.1f}s budget={hold_budget:.1f}s "
                                     f"disk_tasks={disk_state.running_task_count} "
                                     f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                                    f"has_cmd_wait={has_cmd_wait} "
+                                    f"live_cmd_children={live_cmd_probe} "
                                     f"child_working={disk_child_working}"
                                 )
                                 break
@@ -2750,6 +2944,7 @@ class AgySessionWorker:
                                 now_mono,
                                 last_heartbeat,
                                 subagent_summary=subagent_summary,
+                                live_command_alive=live_command_alive,
                             )
                             wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                             wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
@@ -2757,6 +2952,7 @@ class AgySessionWorker:
                                 handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
                                 wait_for = min(wait_for, max(0.02, handoff_rem))
                         else:
+                            live_cmd_monitor.check(now_mono, has_cmd_wait=False, turn=turn)
                             bg_handoff_since = None
                             _close_wait_heartbeat_if_active(turn)
                             if disk_state.terminal_reply_observed and not disk_pending_reply:
@@ -3378,6 +3574,7 @@ class AgySessionWorker:
 
             wall_mono_gap = time.time() - time.monotonic()
             last_heartbeat = turn.last_progress_at
+            live_cmd_monitor = _LiveCommandMonitor(self)
             handoff_to_background = False
             disconnected_during_hold = False
             disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_state_snapshot()
@@ -3504,19 +3701,46 @@ class AgySessionWorker:
                     wait_for = 0.25
                 elif in_bg_hold:
                     else_entered_at = None
+                    has_cmd_wait = (
+                        disk_state.has_running_command_tasks
+                        or turn.normalizer.has_active_command_tools()
+                    )
+                    live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                        now_mono,
+                        has_cmd_wait=has_cmd_wait,
+                        turn=turn,
+                    )
                     silent = now_mono - turn.last_progress_at
                     hold_budget = _compute_background_timeout(
                         POST_SETTLE_COMMAND_HOLD_TIMEOUT,
                         turn,
                         disk_state,
                         now_mono,
+                        live_command_alive=live_command_alive,
                     )
+                    if silent >= hold_budget and has_cmd_wait and not live_command_alive:
+                        live_cmd_probe, live_command_alive = live_cmd_monitor.check(
+                            now_mono,
+                            has_cmd_wait=True,
+                            turn=turn,
+                            force=True,
+                        )
+                        silent = now_mono - turn.last_progress_at
+                        hold_budget = _compute_background_timeout(
+                            POST_SETTLE_COMMAND_HOLD_TIMEOUT,
+                            turn,
+                            disk_state,
+                            now_mono,
+                            live_command_alive=live_command_alive,
+                        )
                     if silent >= hold_budget:
                         _append_log(
                             f"continuation hold budget reached session={self.session_id} acp_sid={acp_sid} "
                             f"run_id={run_id} silent={silent:.1f}s budget={hold_budget:.1f}s "
                             f"disk_tasks={disk_state.running_task_count} "
                             f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
+                            f"has_cmd_wait={has_cmd_wait} "
+                            f"live_cmd_children={live_cmd_probe} "
                             f"child_working={disk_child_working}"
                         )
                         break
@@ -3545,6 +3769,7 @@ class AgySessionWorker:
                         now_mono,
                         last_heartbeat,
                         subagent_summary=subagent_summary,
+                        live_command_alive=live_command_alive,
                     )
                     wake_step = _wait_heartbeat_wake_step(turn, disk_state, now_mono)
                     wait_for = min(0.25, wake_step, max(0.02, hold_budget - silent))
@@ -3552,6 +3777,7 @@ class AgySessionWorker:
                         handoff_rem = POST_SETTLE_INLINE_SUBAGENT_GRACE - (now_mono - bg_handoff_since)
                         wait_for = min(wait_for, max(0.02, handoff_rem))
                 else:
+                    live_cmd_monitor.check(now_mono, has_cmd_wait=False, turn=turn)
                     bg_handoff_since = None
                     _close_wait_heartbeat_if_active(turn)
                     if disk_state.terminal_reply_observed and not disk_pending_reply:
@@ -3923,6 +4149,7 @@ class AgySessionWorker:
                 self.proc = None
                 group = self._process_group
                 self._process_group = None
+                self._baseline_child_pids.clear()
             sid = self.acp_session_id
             self.acp_session_id = None
             self.last_context = None
