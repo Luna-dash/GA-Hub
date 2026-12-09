@@ -7530,5 +7530,21 @@ def test_run_turn_survives_still_running_notification_with_log_growth_and_logs_t
     mgr.shutdown()
 
 
+def test_record_usage_excludes_hidden_claude_5h_from_min_remaining_pct(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    prof = agy_profile.add("Quota Filter")
+    rows = [
+        {"model": "Gemini", "limit": "Five Hour Limit Remaining", "remaining_pct": 99.0, "resets_at": "2026-12-09T05:56:49Z"},
+        {"model": "Gemini", "limit": "Weekly Limit Remaining", "remaining_pct": 49.0, "resets_at": "2026-12-12T21:56:49Z"},
+        {"model": "Claude & GPT (shared)", "limit": "Five Hour Limit Remaining", "remaining_pct": 6.4, "resets_at": "2026-12-09T03:25:31Z"},
+        {"model": "Claude & GPT (shared)", "limit": "Weekly Limit Remaining", "remaining_pct": 23.8, "resets_at": "2026-12-15T15:26:21Z"},
+    ]
+    agy_profile.record_usage(prof.id, "authenticated", rows)
+    meta = agy_profile.profile_meta(prof.id)
+    assert meta["usage"]["min_remaining_pct"] == 23.8
+    assert len(meta["usage"]["rows"]) == 4
+
+
+
 
 

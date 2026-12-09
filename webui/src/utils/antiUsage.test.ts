@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   currentHourStartMs,
+  fiveHourRemainingPct,
   formatCompactStepUsageSummary,
   formatCompactTokens,
   formatEstimatedUsd,
@@ -11,6 +12,7 @@ import {
   geminiQuotaSummary,
   isUsageStaleForHour,
   mergeAntiRunUsage,
+  minVisibleRemainingPct,
   modelRoleLabel,
   nextTopOfHourMs,
   quotaLimitDisplayLabel,
@@ -156,6 +158,67 @@ describe('geminiQuotaSummary and hourly slot helpers', () => {
     expect(singleRow.fiveHour?.remaining_pct).toBe(42)
     expect(singleRow.weekly?.remaining_pct).toBe(60)
     expect(geminiQuotaSummary(null)).toEqual({ fiveHour: null, weekly: null })
+  })
+
+  it('picks primary Gemini 5h quota directly for fiveHourRemainingPct instead of cross-model minimum', () => {
+    const usage = {
+      min_remaining_pct: 6.4,
+      rows: [
+        { model: 'Gemini Argon', limit: 'Five Hour Limit Remaining', remaining_pct: 40, resets_at: '2026-12-09T05:56:49Z' },
+        { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 99, resets_at: '2026-12-09T05:56:49Z' },
+        { model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 49, resets_at: '2026-12-12T21:56:49Z' },
+        { model: 'GPT', limit: 'Five Hour Limit Remaining', remaining_pct: 12, resets_at: '2026-12-09T03:25:31Z' },
+        { model: 'Claude & GPT (shared)', limit: 'Five Hour Limit Remaining', remaining_pct: 6.4, resets_at: '2026-12-09T03:25:31Z' },
+        { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 23.8, resets_at: '2026-12-15T15:26:21Z' },
+      ],
+    }
+    // Always shows primary Gemini 5h (99%), not Gemini Argon (40%), GPT (12%), or Claude 5h (6.4%)
+    expect(fiveHourRemainingPct(usage)).toBe(99)
+    expect(minVisibleRemainingPct(usage)).toBe(12)
+
+    // Non-Gemini 5h rows alone do not populate the Gemini 5h pill
+    expect(fiveHourRemainingPct({
+      rows: [
+        { model: 'GPT', limit: 'Five Hour Limit Remaining', remaining_pct: 25 },
+        { model: 'Claude & GPT (shared)', limit: 'Five Hour Limit Remaining', remaining_pct: 6.4 },
+      ],
+    })).toBeNull()
+
+    // Gemini weekly-only rows do not populate the 5h pill
+    expect(fiveHourRemainingPct({
+      rows: [{ model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 49 }],
+    })).toBeNull()
+
+    // Falls back to Gemini Reported Quota when no explicit 5h row exists
+    expect(fiveHourRemainingPct({
+      rows: [
+        { model: 'Claude', limit: 'Reported Quota', remaining_pct: 15 },
+        { model: 'Gemini', limit: 'Reported Quota', remaining_pct: 76 },
+      ],
+    })).toBe(76)
+
+    // When only Claude rows exist, hidden Claude 5h must not leak into 5h or fallback summary
+    const claudeOnly = {
+      rows: [
+        { model: 'Claude & GPT (shared)', limit: 'Five Hour Limit Remaining', remaining_pct: 6.4 },
+        { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 23.8 },
+      ],
+    }
+    expect(fiveHourRemainingPct(claudeOnly)).toBeNull()
+    expect(minVisibleRemainingPct(claudeOnly)).toBe(23.8)
+    expect(geminiQuotaSummary(claudeOnly)).toEqual({
+      fiveHour: null,
+      weekly: {
+        remaining_pct: 23.8,
+        resets_at: null,
+        model: 'Claude & GPT (shared)',
+        limit: 'Weekly Limit Remaining',
+      },
+    })
+
+    // Falls back to min_remaining_pct when rows are absent
+    expect(minVisibleRemainingPct({ min_remaining_pct: 42 })).toBe(42)
+    expect(minVisibleRemainingPct(null)).toBeNull()
   })
 
   it('detects hour boundaries and usage staleness', () => {

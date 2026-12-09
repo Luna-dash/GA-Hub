@@ -16,6 +16,8 @@ import { resolveApiUrl } from '@/runtime/runtimeConfig'
 import {
   filterDisplayQuotaRows,
   fiveHourRemainingPct,
+  formatQuotaPct,
+  minVisibleRemainingPct,
   resolveAccountTier,
   sortQuotaRows,
   type AgyAccountTier,
@@ -253,6 +255,29 @@ export function AntiAgyProfiles({
         setMessage(`已清除「${args.profile.name}」凭据（保留会话记录）。`)
       } else if (args.kind === 'check-usage') {
         const usage = await antiApi.accountUsage(args.profileId)
+        if (usage.rows.length > 0) {
+          const sortedRows = sortQuotaRows(usage.rows)
+          const nowIso = new Date().toISOString()
+          const minPct = minVisibleRemainingPct({ rows: sortedRows })
+          cache.setQueryData<Profiles>(key, old => {
+            if (!old) return old
+            const targetId = args.profileId ?? old.active
+            return {
+              ...old,
+              profiles: old.profiles.map(p => (p.id !== targetId ? p : {
+                ...p,
+                auth_state: 'authenticated',
+                ...(usage.account_tier ? { account_tier: usage.account_tier } : {}),
+                ...(usage.account_tier_name ? { account_tier_name: usage.account_tier_name } : {}),
+                usage: {
+                  checked_at: nowIso,
+                  min_remaining_pct: minPct,
+                  rows: sortedRows,
+                },
+              })),
+            }
+          })
+        }
         if (args.profileId) {
           setExpandedIds(prev => ({ ...prev, [args.profileId!]: true }))
         }
@@ -996,7 +1021,7 @@ export function AntiAgyProfiles({
   } else if (activeNeedLogin) {
     triggerParts.push('需要登录')
   } else if (typeof activeFiveHourPct === 'number') {
-    triggerParts.push(`5h 剩余 ${activeFiveHourPct}%`)
+    triggerParts.push(`Gemini 5h 剩余 ${formatQuotaPct(activeFiveHourPct)}`)
   }
   const triggerTitle = triggerParts.join(' · ')
 
@@ -1051,7 +1076,7 @@ export function AntiAgyProfiles({
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-danger" aria-hidden="true" />
       ) : typeof activeFiveHourPct === 'number' ? (
         <span className={clsx('shrink-0 text-[11px] font-semibold tabular-nums', quotaTone(activeFiveHourPct))}>
-          {activeFiveHourPct}%
+          {formatQuotaPct(activeFiveHourPct)}
         </span>
       ) : null}
     </button>

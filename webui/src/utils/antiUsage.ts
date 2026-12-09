@@ -108,26 +108,68 @@ export function sortQuotaRows<
   })
 }
 
+function pickGeminiQuotaRow<
+  T extends { model?: string | null; limit?: string | null; remaining_pct: number },
+>(rows: ReadonlyArray<T>): T | null {
+  if (!rows.length) return null
+  const primary = rows.find(row => (row.model ?? '').trim().toLowerCase() === 'gemini')
+  if (primary) return primary
+  return [...rows].sort((a, b) => {
+    const aModel = (a.model ?? '').trim().toLowerCase()
+    const bModel = (b.model ?? '').trim().toLowerCase()
+    const aRank = QUOTA_MODEL_RANK[aModel] ?? 6
+    const bRank = QUOTA_MODEL_RANK[bModel] ?? 6
+    if (aRank !== bRank) return aRank - bRank
+    return aModel.localeCompare(bModel)
+  })[0]
+}
+
 /**
- * Pick the minimum remaining percentage for the 5-hour quota window from a profile usage snapshot.
- * Falls back to non-weekly rows (e.g. `Reported Quota`) when upstream only reports a single quota row,
- * and returns `null` when only weekly rows are present so weekly limits are never shown as 5h.
+ * Pick the Gemini 5-hour remaining percentage from a profile usage snapshot.
+ * Uses the primary `Gemini` 5h bucket directly instead of taking a cross-model minimum;
+ * falls back to another Gemini 5h row or Gemini non-weekly row (e.g. `Reported Quota`),
+ * and returns `null` when only non-Gemini or weekly rows exist.
  */
 export function fiveHourRemainingPct(
-  usage?: { rows?: ReadonlyArray<{ limit?: string | null; remaining_pct?: number | null }> } | null,
+  usage?: { rows?: ReadonlyArray<{ model?: string | null; limit?: string | null; remaining_pct?: number | null }> } | null,
 ): number | null {
   const rows = usage?.rows
   if (!rows?.length) return null
-  const valid = rows.filter(
-    (row): row is { limit?: string | null; remaining_pct: number } =>
-      typeof row.remaining_pct === 'number' && Number.isFinite(row.remaining_pct),
+  const geminiValid = rows.filter(
+    (row): row is { model?: string | null; limit?: string | null; remaining_pct: number } =>
+      /gemini/i.test(row.model ?? '')
+      && typeof row.remaining_pct === 'number'
+      && Number.isFinite(row.remaining_pct),
   )
-  if (!valid.length) return null
-  const fiveHour = valid.filter(row => quotaWindowShortLabel(row.limit) === '5h')
-  if (fiveHour.length) return Math.min(...fiveHour.map(row => row.remaining_pct))
-  const nonWeekly = valid.filter(row => quotaWindowShortLabel(row.limit) !== '周')
-  if (nonWeekly.length) return Math.min(...nonWeekly.map(row => row.remaining_pct))
-  return null
+  if (!geminiValid.length) return null
+  const fiveHour = geminiValid.filter(row => quotaWindowShortLabel(row.limit) === '5h')
+  const picked = pickGeminiQuotaRow(fiveHour)
+    ?? pickGeminiQuotaRow(geminiValid.filter(row => quotaWindowShortLabel(row.limit) !== '周'))
+  return picked ? picked.remaining_pct : null
+}
+
+/**
+ * Pick the minimum remaining percentage across visible quota rows (excluding hidden Claude 5h rows),
+ * falling back to `usage.min_remaining_pct` when row details are unavailable.
+ */
+export function minVisibleRemainingPct(
+  usage?: {
+    min_remaining_pct?: number | null
+    rows?: ReadonlyArray<{ model?: string | null; limit?: string | null; remaining_pct?: number | null }>
+  } | null,
+): number | null {
+  const rows = usage?.rows
+  if (rows?.length) {
+    const visible = filterDisplayQuotaRows(rows)
+    const source = visible.length ? visible : rows
+    const pcts = source
+      .map(row => row.remaining_pct)
+      .filter((pct): pct is number => typeof pct === 'number' && Number.isFinite(pct))
+    if (pcts.length) return Math.min(...pcts)
+  }
+  return typeof usage?.min_remaining_pct === 'number' && Number.isFinite(usage.min_remaining_pct)
+    ? usage.min_remaining_pct
+    : null
 }
 
 export interface QuotaWindowReading {
@@ -167,7 +209,7 @@ export function geminiQuotaSummary(
 ): GeminiQuotaSummary {
   const rows = usage?.rows
   if (!rows?.length) return { fiveHour: null, weekly: null }
-  const valid = rows.filter(
+  const valid = filterDisplayQuotaRows(rows).filter(
     (row): row is { model?: string | null; limit?: string | null; remaining_pct: number; resets_at?: string | null } =>
       typeof row.remaining_pct === 'number' && Number.isFinite(row.remaining_pct),
   )

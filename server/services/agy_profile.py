@@ -679,6 +679,17 @@ def profile_meta(profile_id: str) -> dict[str, Any]:
         return {}
 
 
+_CLAUDE_5H_LIMIT_RE = re.compile(r"five\s*hour|\b5h\b", flags=re.IGNORECASE)
+
+
+def _is_hidden_claude_five_hour_row(row: dict[str, Any]) -> bool:
+    model = str(row.get("model") or "")
+    limit = str(row.get("limit") or "")
+    return "claude" in model.lower() and (
+        limit == "Five Hour Limit Remaining" or bool(_CLAUDE_5H_LIMIT_RE.search(limit))
+    )
+
+
 def record_usage(
     profile_id: str,
     auth_state: str,
@@ -697,7 +708,9 @@ def record_usage(
         if not any(p.id == profile_id for p in profiles):
             return
         now_iso = datetime.now(timezone.utc).isoformat()
-        pcts = [float(r["remaining_pct"]) for r in rows if isinstance(r.get("remaining_pct"), (int, float))]
+        visible_rows = [r for r in rows if not _is_hidden_claude_five_hour_row(r)]
+        pct_rows = visible_rows if visible_rows else rows
+        pcts = [float(r["remaining_pct"]) for r in pct_rows if isinstance(r.get("remaining_pct"), (int, float))]
         entry = dict(meta.get(profile_id) or {})
         entry["auth_state"] = auth_state
         entry["auth_state_at"] = now_iso

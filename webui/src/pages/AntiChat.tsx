@@ -57,7 +57,7 @@ import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { deletePageStateByPrefix, usePageState } from '@/utils/pageState'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
-import { formatRunUsage, mergeAntiRunUsage } from '@/utils/antiUsage'
+import { formatRunUsage, mergeAntiRunUsage, minVisibleRemainingPct } from '@/utils/antiUsage'
 import { extractErrorMessage, markErrorHandled } from '@/utils/errors'
 import { antiSessionToRuntime, sessionActivity } from '@/utils/sessionUi'
 import { markSessionRead } from '@/stores/sessionUnreadStore'
@@ -605,8 +605,8 @@ function pickBestFallbackProfile(profilesData: AgyProfiles | undefined, currentP
     .filter(p => p.auth_state === 'authenticated' || p.has_credentials === true || p.id === 'default')
   if (!candidates.length) return null
   candidates.sort((a, b) => {
-    const pa = a.usage?.min_remaining_pct
-    const pb = b.usage?.min_remaining_pct
+    const pa = minVisibleRemainingPct(a.usage)
+    const pb = minVisibleRemainingPct(b.usage)
     if (typeof pa === 'number' && typeof pb === 'number' && pb !== pa) return pb - pa
     if (typeof pa === 'number' && typeof pb !== 'number') return -1
     if (typeof pa !== 'number' && typeof pb === 'number') return 1
@@ -615,7 +615,7 @@ function pickBestFallbackProfile(profilesData: AgyProfiles | undefined, currentP
     return 0
   })
   const chosen = candidates[0]
-  return { profile: chosen, pct: chosen.usage?.min_remaining_pct }
+  return { profile: chosen, pct: minVisibleRemainingPct(chosen.usage) ?? undefined }
 }
 
 function Errors({ items }: { items: (Error | null)[] }) {

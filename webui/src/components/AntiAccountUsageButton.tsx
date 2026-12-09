@@ -20,6 +20,7 @@ import {
   filterDisplayQuotaRows,
   formatCompactTokens,
   formatEstimatedUsd,
+  minVisibleRemainingPct,
   sortQuotaRows,
 } from '@/utils/antiUsage'
 import { AntiQuotaProgressList, formatQuotaTime } from './AntiQuotaProgressList'
@@ -76,9 +77,7 @@ export function AntiAccountUsageButton({
       const nowMs = Date.now()
       const nowIso = new Date(nowMs).toISOString()
       setLiveSnapshot({ rows: sortedRows, checkedAt: nowIso, checkedAtMs: nowMs })
-      const pcts = sortedRows
-        .map(row => row.remaining_pct)
-        .filter((pct): pct is number => typeof pct === 'number' && Number.isFinite(pct))
+      const minPct = minVisibleRemainingPct({ rows: sortedRows })
       qc.setQueryData<AgyProfiles>(['agy-profiles'], old => {
         if (!old) return old
         const targetId = profileId ?? old.active
@@ -91,7 +90,7 @@ export function AntiAccountUsageButton({
             ...(data.account_tier_name ? { account_tier_name: data.account_tier_name } : {}),
             usage: {
               checked_at: nowIso,
-              min_remaining_pct: pcts.length ? Math.min(...pcts) : null,
+              min_remaining_pct: minPct,
               rows: sortedRows,
             },
           })),

@@ -3332,12 +3332,13 @@ it('renders layered account cards with Gemini 5h/weekly bars, single card settin
       expect(host.querySelector('[data-anti-account-pill]')).not.toBeNull()
     })
 
-    // Outer pill keeps cached 5h percentage & tier visual effect without tier text label
+    // Outer pill keeps cached visible 5h percentage (ignoring hidden Claude 5h) & tier visual effect without tier text label
     const outerPill = host.querySelector<HTMLButtonElement>('[data-anti-account-pill]')!
     expect(outerPill.dataset.accountTier).toBe('ultra')
     expect(outerPill.className).toContain('ga-account-pill--ultra')
     expect(outerPill.getAttribute('title')).toContain('Google AI Ultra')
-    expect(outerPill.textContent).toContain('40%')
+    expect(outerPill.textContent).toContain('82%')
+    expect(outerPill.textContent).not.toContain('40%')
     expect(outerPill.textContent).not.toMatch(/ultra/i)
 
     // Open Account Management modal -> NO automatic refresh-all or quota probe, and 'default' is excluded from cards
