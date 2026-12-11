@@ -15,6 +15,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -2282,7 +2283,7 @@ class CodeLoginFlow:
                 self.process_group.close()
             child_job.forget(self.process.pid)
             if self.temp_dir is not None:
-                shutil.rmtree(self.temp_dir, ignore_errors=True)
+                retire_runtime_temp_dir(self.temp_dir)
         with self._lock:
             if self.phase not in ("cancelled", "failed"):
                 if code == 0:

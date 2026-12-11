@@ -775,7 +775,7 @@ _RPC_EXECUTOR_LOCK = threading.Lock()
 _RPC_IO_EXECUTOR: ThreadPoolExecutor | None = None
 _RPC_APPROVAL_EXECUTOR: ThreadPoolExecutor | None = None
 _RPC_IO_MAX_WORKERS = 12
-_RPC_APPROVAL_MAX_WORKERS = 16
+_RPC_APPROVAL_MAX_WORKERS = 64
 
 
 def _get_rpc_executor(method: Any) -> ThreadPoolExecutor:
@@ -905,7 +905,13 @@ class AgySessionWorker:
         self._watch_attach_event = threading.Event()
 
     def is_alive(self) -> bool:
-        return not self._closed and self.proc is not None and self.proc.poll() is None and bool(self.acp_session_id)
+        return (
+            not self._closed
+            and not self._disconnected_event.is_set()
+            and self.proc is not None
+            and self.proc.poll() is None
+            and bool(self.acp_session_id)
+        )
 
     def _list_worker_descendant_pids(self) -> list[int] | None:
         """Return live descendant PIDs of the ACP worker, or None when OS probing is unavailable."""
@@ -1239,11 +1245,18 @@ class AgySessionWorker:
                     # Dispatch incoming requests onto bounded executors split between
                     # fast I/O RPCs and blocking approvals so stdout never blocks and
                     # tool bursts never spawn unbounded OS threads.
-                    _submit_rpc_task(method, self._handle_incoming_request, frame["id"], method, params)
+                    if method == "session/request_permission":
+                        # Evaluate fast allow/deny & enqueue UI approvals on the non-blocking I/O pool
+                        # so saturated blocking approval slots never starve unrelated sessions or hide prompts.
+                        _submit_rpc_task("session/request_permission:eval", self._dispatch_permission_request, frame["id"], params)
+                    else:
+                        _submit_rpc_task(method, self._handle_incoming_request, frame["id"], method, params)
                 elif method == "session/update":
                     self._handle_session_update(params)
         except OSError:
             pass
+        except Exception:
+            log.exception("Unhandled error in Agy ACP read loop for session %s", self.session_id)
         finally:
             rc = None
             poll_fn = getattr(proc, "poll", None)
@@ -1257,6 +1270,8 @@ class AgySessionWorker:
                 f"acp reader eof session={self.session_id} acp_sid={self.acp_session_id} "
                 f"rc={rc} active_turn={turn is not None} abort={self._abort_event.is_set()} closed={self._closed}"
             )
+            if not self._closed:
+                self._dirty = True
             self._disconnected_event.set()
             with self._watch_lock:
                 was_watching = self._watch_state in ("handoff_pending", "watching", "waking")
@@ -1362,16 +1377,14 @@ class AgySessionWorker:
                         self._pre_plan_permission_mode = prev_perm
                     new_perm = "approval-required"
                     self._policy_permission_mode = new_perm
-                    if self.skip_permissions:
+                    if self.skip_permissions and self._watch_state == "none":
                         # A --dangerously-skip-permissions worker cannot intercept tool approvals;
-                        # mark dirty so the next turn respawns with a standard supervised worker.
+                        # mark dirty when not actively background-watching so protection isn't dropped mid-watch.
                         self._dirty = True
                 elif prev_mode == "plan":
                     restored = self._pre_plan_permission_mode
                     if restored not in ("auto-accept-edits", "approval-required", "full-access"):
                         restored = "full-access" if self.skip_permissions else "auto-accept-edits"
-                    elif restored == "full-access" and not self.skip_permissions:
-                        restored = "auto-accept-edits"
                     self._policy_permission_mode = restored
                 if turn is not None:
                     turn.mode = mapped_mode
@@ -1469,199 +1482,296 @@ class AgySessionWorker:
             return
 
         if method == "session/request_permission":
-            if self._closed or self._abort_event.is_set():
-                return
-            if turn is not None and turn.cancelled:
-                self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                return
-
-            eff_mode = turn.mode if turn is not None else self._policy_mode
-            eff_perm = turn.permission_mode if turn is not None else self._policy_permission_mode
-            eff_roots = list(turn.allowed_roots) if turn is not None else list(self._policy_allowed_roots)
-            eff_workspace = turn.workspace if turn is not None else self.workspace
-
-            if turn is not None:
-                turn.begin_incoming_request()
-            try:
-                disposition = evaluate_permission(
-                    eff_mode,
-                    eff_perm,
-                    params,
-                    self.grants,
-                    eff_workspace,
-                    eff_roots[1:],
-                )
-                prompt_info = extract_permission_prompt(
-                    params,
-                    make_pre_edit_reader(eff_workspace),
-                    app_data_dir=agy_profile.workspace_app_data_dir(),
-                    root_session_id=self.acp_session_id,
-                    workspace=eff_workspace,
-                )
-                option_map = prompt_info["option_map"]
-
-                if disposition == "allow":
-                    allow_oid = option_map.get("allow") or option_map.get("allow_always")
-                    if allow_oid:
-                        self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": allow_oid}})
-                        return
-                if disposition == "deny":
-                    if turn is not None:
-                        turn.had_denied_approval = True
-                    if prompt_info.get("prompt_type") == "question":
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                        return
-                    reject_oid = (
-                        option_map.get("reject")
-                        or option_map.get("reject_always")
-                        or prompt_info.get("default_option")
-                    )
-                    log.warning(
-                        "Agy ACP auto-denied catastrophic request session=%s kind=%s title=%s command=%s",
-                        self.acp_session_id or "",
-                        prompt_info.get("tool_kind"),
-                        prompt_info.get("title"),
-                        str(prompt_info.get("command") or "")[:200],
-                    )
-                    if reject_oid:
-                        self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
-                    else:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    return
-
-                # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.
-                pending = self.approvals.enqueue(prompt_info, raw_params=params)
-                timed_out = False
-                try:
-                    view = pending.public_view()
-                    queue_views = self.approvals.list_views()
-                    active_turn = self.active_turn
-                    if active_turn is not None and not active_turn.cancelled:
-                        active_turn.touch()
-                        active_turn.on_event({"seq": 0, "type": "approval.requested", "approval": view})
-                        active_turn.on_event({"seq": 0, "type": "approval.queue_updated", "approvals": queue_views})
-                    self._notify_approval_changed()
-
-                    timed_out = not pending.event.wait(APPROVAL_TIMEOUT)
-                finally:
-                    self.approvals.remove(pending.id)
-                    active_turn = self.active_turn
-                    if active_turn is not None:
-                        active_turn.touch()
-                        if not active_turn.cancelled:
-                            active_turn.on_event({
-                                "seq": 0,
-                                "type": "approval.queue_updated",
-                                "approvals": self.approvals.list_views(),
-                            })
-                    self._notify_approval_changed()
-
-                active_turn = self.active_turn
-                if pending.decision == "cancel" or self._closed or self._abort_event.is_set() or (active_turn is not None and active_turn.cancelled):
-                    if active_turn is not None and pending.decision == "cancel":
-                        active_turn.had_denied_approval = True
-                    if not self._closed:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    return
-
-                if timed_out and pending.decision is None and not pending.option_id:
-                    if active_turn is not None:
-                        active_turn.had_denied_approval = True
-                        active_turn.had_timed_out_approval = True
-                    is_question = prompt_info.get("prompt_type") == "question"
-                    title = str(prompt_info.get("title") or "").strip()
-                    wait_label = _format_elapsed_cn(int(round(APPROVAL_TIMEOUT)))
-                    subject = "问题回答" if is_question else "审批"
-                    suffix = f"（{title}）" if title else ""
-                    notice_msg = f"{subject}等待超过 {wait_label} 未响应，已自动取消该操作{suffix}"
-                    reject_oid: str | None = None
-                    if not is_question:
-                        allow_oids = {
-                            oid
-                            for oid in (option_map.get("allow"), option_map.get("allow_always"))
-                            if oid
-                        }
-                        default_oid = prompt_info.get("default_option")
-                        reject_oid = (
-                            option_map.get("reject")
-                            or option_map.get("reject_always")
-                            or (default_oid if default_oid and default_oid not in allow_oids else None)
-                        )
-                    _append_log(
-                        f"approval timeout ({APPROVAL_TIMEOUT:.0f}s) auto-{'rejected' if reject_oid else 'cancelled'} "
-                        f"for session {self.session_id}: {title or pending.id}"
-                    )
-                    if active_turn is not None and not active_turn.cancelled:
-                        with active_turn.event_lock:
-                            evt = active_turn.normalizer.emit_notice("runtime_notice", notice_msg)
-                            active_turn.on_event(evt)
-                    if not self._closed:
-                        if reject_oid:
-                            # Reject only this timed-out tool call instead of sending ACP outcome="cancelled",
-                            # which aborts the entire prompt turn and drops any completed background work.
-                            self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
-                        else:
-                            self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    return
-
-                chosen_oid: str | None = None
-                if pending.option_id and pending.option_id in option_map:
-                    chosen_oid = option_map[pending.option_id]
-                elif prompt_info.get("prompt_type") == "question":
-                    # Interactive questions without a valid chosen option must always cancel rather than
-                    # accidentally selecting the last option.
-                    if not self._closed:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    return
-                elif pending.decision == "allow_always":
-                    chosen_oid = option_map.get("allow_always") or option_map.get("allow")
-                    if chosen_oid:
-                        self.grants.record(str(prompt_info.get("tool_kind") or "other"))
-                        if pending.persist:
-                            rule = prompt_info.get("persistable_rule")
-                            if isinstance(rule, str) and rule.strip():
-                                try:
-                                    agy_profile.append_workspace_permission_allow(rule)
-                                except Exception:
-                                    log.warning(
-                                        "Failed persisting workspace permission rule %r for session %s",
-                                        rule,
-                                        self.session_id,
-                                        exc_info=True,
-                                    )
-                elif pending.decision == "allow":
-                    chosen_oid = option_map.get("allow") or option_map.get("allow_always")
-                elif pending.decision is None and not pending.option_id:
-                    if active_turn is not None:
-                        active_turn.had_denied_approval = True
-                    if not self._closed:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    return
-                if not chosen_oid:
-                    chosen_oid = prompt_info.get("default_option") or "reject"
-                if active_turn is not None and (
-                    pending.decision in ("reject", "reject_always", "deny")
-                    or (
-                        chosen_oid in (option_map.get("reject"), option_map.get("reject_always"), "reject")
-                        and chosen_oid not in (option_map.get("allow"), option_map.get("allow_always"))
-                    )
-                ):
-                    active_turn.had_denied_approval = True
-
-                self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": chosen_oid}})
-            except Exception:
-                log.exception("Unhandled error handling session/request_permission for session %s", self.session_id)
-                if not self._closed:
-                    try:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
-                    except Exception:
-                        pass
-            finally:
-                if turn is not None:
-                    turn.end_incoming_request()
+            self._handle_permission_request(req_id, params, async_wait=False)
             return
 
         self._reply(req_id, error={"code": -32601, "message": f"Method not implemented: {method}"})
+
+    def _dispatch_permission_request(self, req_id: Any, params: dict[str, Any]) -> None:
+        self._handle_permission_request(req_id, params, async_wait=True)
+
+    def _handle_permission_request(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        *,
+        async_wait: bool,
+    ) -> None:
+        turn = self.active_turn
+        if self._closed or self._abort_event.is_set():
+            return
+        if turn is not None and turn.cancelled:
+            self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+            return
+
+        eff_mode = turn.mode if turn is not None else self._policy_mode
+        eff_perm = turn.permission_mode if turn is not None else self._policy_permission_mode
+        eff_roots = list(turn.allowed_roots) if turn is not None else list(self._policy_allowed_roots)
+        eff_workspace = turn.workspace if turn is not None else self.workspace
+
+        if turn is not None:
+            turn.begin_incoming_request()
+        handed_off = False
+        try:
+            disposition = evaluate_permission(
+                eff_mode,
+                eff_perm,
+                params,
+                self.grants,
+                eff_workspace,
+                eff_roots[1:],
+            )
+            prompt_info = extract_permission_prompt(
+                params,
+                make_pre_edit_reader(eff_workspace),
+                app_data_dir=agy_profile.workspace_app_data_dir(),
+                root_session_id=self.acp_session_id,
+                workspace=eff_workspace,
+            )
+            option_map = prompt_info["option_map"]
+
+            if disposition == "allow":
+                allow_oid = option_map.get("allow") or option_map.get("allow_always")
+                if allow_oid:
+                    self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": allow_oid}})
+                    return
+            if disposition == "deny":
+                if turn is not None:
+                    turn.had_denied_approval = True
+                if prompt_info.get("prompt_type") == "question":
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                    return
+                allow_oids = {
+                    oid
+                    for oid in (option_map.get("allow"), option_map.get("allow_always"))
+                    if oid
+                }
+                default_oid = prompt_info.get("default_option")
+                reject_oid = (
+                    option_map.get("reject")
+                    or option_map.get("reject_always")
+                    or (default_oid if default_oid and default_oid not in allow_oids else None)
+                )
+                log.warning(
+                    "Agy ACP auto-denied catastrophic request session=%s kind=%s title=%s command=%s",
+                    self.acp_session_id or "",
+                    prompt_info.get("tool_kind"),
+                    prompt_info.get("title"),
+                    str(prompt_info.get("command") or "")[:200],
+                )
+                if reject_oid:
+                    self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
+                else:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+
+            # Concurrent FIFO queue on worker: supports parallel subagents & background watch without overwrite.
+            pending = self.approvals.enqueue(prompt_info, raw_params=params)
+            view = pending.public_view()
+            queue_views = self.approvals.list_views()
+            active_turn = self.active_turn
+            if active_turn is not None and not active_turn.cancelled:
+                active_turn.touch()
+                active_turn.on_event({"seq": 0, "type": "approval.requested", "approval": view})
+                active_turn.on_event({"seq": 0, "type": "approval.queue_updated", "approvals": queue_views})
+            self._notify_approval_changed()
+
+            if async_wait:
+                handed_off = True
+                try:
+                    _get_rpc_executor("session/request_permission").submit(
+                        self._await_and_reply_permission,
+                        req_id,
+                        pending,
+                        prompt_info,
+                        turn,
+                    )
+                except RuntimeError:
+                    handed_off = False
+                    self.approvals.remove(pending.id)
+                    self._notify_approval_changed()
+                return
+
+            handed_off = True
+            self._await_and_reply_permission(req_id, pending, prompt_info, turn)
+        except Exception:
+            log.exception("Unhandled error handling session/request_permission for session %s", self.session_id)
+            if not self._closed:
+                try:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                except Exception:
+                    pass
+        finally:
+            if turn is not None and not handed_off:
+                turn.end_incoming_request()
+
+    def _await_and_reply_permission(
+        self,
+        req_id: Any,
+        pending: Any,
+        prompt_info: dict[str, Any],
+        turn: _ActiveTurn | None,
+    ) -> None:
+        option_map = prompt_info["option_map"]
+        try:
+            timed_out = False
+            try:
+                timed_out = not pending.event.wait(APPROVAL_TIMEOUT)
+            finally:
+                self.approvals.remove(pending.id)
+                active_turn = self.active_turn
+                if active_turn is not None:
+                    active_turn.touch()
+                    if not active_turn.cancelled:
+                        active_turn.on_event({
+                            "seq": 0,
+                            "type": "approval.queue_updated",
+                            "approvals": self.approvals.list_views(),
+                        })
+                self._notify_approval_changed()
+
+            active_turn = self.active_turn
+            if pending.decision == "cancel" or self._closed or self._abort_event.is_set() or (active_turn is not None and active_turn.cancelled):
+                if active_turn is not None and pending.decision == "cancel":
+                    active_turn.had_denied_approval = True
+                if not self._closed:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+
+            if timed_out and pending.decision is None and not pending.option_id:
+                if active_turn is not None:
+                    active_turn.had_denied_approval = True
+                    active_turn.had_timed_out_approval = True
+                is_question = prompt_info.get("prompt_type") == "question"
+                title = str(prompt_info.get("title") or "").strip()
+                wait_label = _format_elapsed_cn(int(round(APPROVAL_TIMEOUT)))
+                subject = "问题回答" if is_question else "审批"
+                suffix = f"（{title}）" if title else ""
+                notice_msg = f"{subject}等待超过 {wait_label} 未响应，已自动取消该操作{suffix}"
+                reject_oid: str | None = None
+                if not is_question:
+                    allow_oids = {
+                        oid
+                        for oid in (option_map.get("allow"), option_map.get("allow_always"))
+                        if oid
+                    }
+                    default_oid = prompt_info.get("default_option")
+                    reject_oid = (
+                        option_map.get("reject")
+                        or option_map.get("reject_always")
+                        or (default_oid if default_oid and default_oid not in allow_oids else None)
+                    )
+                _append_log(
+                    f"approval timeout ({APPROVAL_TIMEOUT:.0f}s) auto-{'rejected' if reject_oid else 'cancelled'} "
+                    f"for session {self.session_id}: {title or pending.id}"
+                )
+                if active_turn is not None and not active_turn.cancelled:
+                    with active_turn.event_lock:
+                        evt = active_turn.normalizer.emit_notice("runtime_notice", notice_msg)
+                        active_turn.on_event(evt)
+                if not self._closed:
+                    if reject_oid:
+                        # Reject only this timed-out tool call instead of sending ACP outcome="cancelled",
+                        # which aborts the entire prompt turn and drops any completed background work.
+                        self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
+                    else:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+
+            allow_oids = {
+                oid
+                for oid in (option_map.get("allow"), option_map.get("allow_always"))
+                if oid
+            }
+            default_oid = prompt_info.get("default_option")
+            safe_default_reject = default_oid if default_oid and default_oid not in allow_oids else None
+
+            chosen_oid: str | None = None
+            if pending.option_id and pending.option_id in option_map:
+                chosen_oid = option_map[pending.option_id]
+            elif prompt_info.get("prompt_type") == "question":
+                # Interactive questions without a valid chosen option must always cancel rather than
+                # accidentally selecting the last option.
+                if not self._closed:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+            elif pending.decision == "allow_always":
+                chosen_oid = option_map.get("allow_always") or option_map.get("allow")
+                if chosen_oid:
+                    granted_kind = str(prompt_info.get("tool_kind") or "other")
+                    self.grants.record(granted_kind)
+                    if pending.persist:
+                        rule = prompt_info.get("persistable_rule")
+                        if isinstance(rule, str) and rule.strip():
+                            try:
+                                agy_profile.append_workspace_permission_allow(rule)
+                            except Exception:
+                                log.warning(
+                                    "Failed persisting workspace permission rule %r for session %s",
+                                    rule,
+                                    self.session_id,
+                                    exc_info=True,
+                                )
+                    # Unblock any other queued approvals already permitted by the newly recorded grant.
+                    eff_m = active_turn.mode if active_turn is not None else self._policy_mode
+                    eff_p = active_turn.permission_mode if active_turn is not None else self._policy_permission_mode
+                    eff_r = list(active_turn.allowed_roots) if active_turn is not None else list(self._policy_allowed_roots)
+                    eff_ws = active_turn.workspace if active_turn is not None else self.workspace
+
+                    def _matches_new_grant(item: Any) -> bool:
+                        raw_p = getattr(item, "raw_params", None)
+                        if isinstance(raw_p, dict):
+                            return evaluate_permission(eff_m, eff_p, raw_p, self.grants, eff_ws, eff_r[1:]) == "allow"
+                        return False
+
+                    self.approvals.auto_approve_matching(_matches_new_grant)
+            elif pending.decision == "allow":
+                chosen_oid = option_map.get("allow") or option_map.get("allow_always")
+            elif pending.decision in ("reject", "reject_always", "deny"):
+                if active_turn is not None:
+                    active_turn.had_denied_approval = True
+                if pending.decision == "reject_always":
+                    chosen_oid = option_map.get("reject_always") or option_map.get("reject") or safe_default_reject
+                else:
+                    chosen_oid = option_map.get("reject") or option_map.get("reject_always") or safe_default_reject
+                if not chosen_oid:
+                    if not self._closed:
+                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                    return
+            elif pending.decision is None and not pending.option_id:
+                if active_turn is not None:
+                    active_turn.had_denied_approval = True
+                if not self._closed:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+            if not chosen_oid:
+                chosen_oid = safe_default_reject
+            if not chosen_oid:
+                if active_turn is not None:
+                    active_turn.had_denied_approval = True
+                if not self._closed:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                return
+            if active_turn is not None and (
+                pending.decision in ("reject", "reject_always", "deny")
+                or (
+                    chosen_oid in (option_map.get("reject"), option_map.get("reject_always"), "reject")
+                    and chosen_oid not in allow_oids
+                )
+            ):
+                active_turn.had_denied_approval = True
+
+            self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": chosen_oid}})
+        except Exception:
+            log.exception("Unhandled error handling session/request_permission for session %s", self.session_id)
+            if not self._closed:
+                try:
+                    self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                except Exception:
+                    pass
+        finally:
+            if turn is not None:
+                turn.end_incoming_request()
 
     def ensure_started(self, *, resume_conversation: str | None, add_dirs: tuple[str, ...]) -> str:
         """Start (or reuse) the persistent ACP process and return the native sessionId."""
@@ -2603,6 +2713,8 @@ class AgySessionWorker:
             timeout_diag = ""
             disk_settled_in_loop1 = False
             upstream_cancelled = False
+            disconnected_during_hold = False
+            disconnect_error_msg: str | None = None
             handoff_to_background = False
             disk_child_working = False
             subagent_summary: SubagentDiskSummary | None = None
@@ -2616,13 +2728,17 @@ class AgySessionWorker:
                 req_id, ev, box, cur_seq = turn.current_prompt_state()
                 assert req_id is not None and ev is not None
                 while not ev.is_set():
-                    if turn.cancelled or self._abort_event.is_set():
+                    if turn.cancelled or self._abort_event.is_set() or self._disconnected_event.is_set():
+                        if self._disconnected_event.is_set() and not ev.is_set() and "error" not in box:
+                            box["error"] = {"message": "Agy ACP 连接已关闭"}
                         break
                     _, _, _, latest_seq = turn.current_prompt_state()
                     if latest_seq != cur_seq:
                         break
                     turn.wake_event.clear()
-                    if ev.is_set() or turn.cancelled or self._abort_event.is_set():
+                    if ev.is_set() or turn.cancelled or self._abort_event.is_set() or self._disconnected_event.is_set():
+                        if self._disconnected_event.is_set() and not ev.is_set() and "error" not in box:
+                            box["error"] = {"message": "Agy ACP 连接已关闭"}
                         break
                     _, _, _, latest_seq = turn.current_prompt_state()
                     if latest_seq != cur_seq:
@@ -2969,6 +3085,10 @@ class AgySessionWorker:
                                     f"live_cmd_children={live_cmd_probe} "
                                     f"child_working={disk_child_working}"
                                 )
+                                timed_out = True
+                                timeout_diag = f"kind=post_settle_hold silent={silent:.1f}s budget={hold_budget:.1f}s"
+                                self._dirty = True
+                                notices.append("后台任务或子代理等待超时，已结束本轮等待")
                                 break
                             can_handoff_bg = (
                                 self._on_async_wakeup is not None
@@ -3050,8 +3170,12 @@ class AgySessionWorker:
                             f"post-settle hold aborted on acp disconnect session={self.session_id} "
                             f"acp_sid={acp_sid} in_bg_hold={in_bg_hold} child_working={disk_child_working}"
                         )
-                        if in_bg_hold or disk_child_working:
-                            notices.append("Agy 后台进程在等待子代理或后台任务期间断开连接")
+                        disconnect_error_msg = (
+                            "Agy 后台进程在等待子代理或后台任务期间断开连接"
+                            if (in_bg_hold or disk_child_working)
+                            else "Agy 后台进程在等待回复期间断开连接"
+                        )
+                        notices.append(disconnect_error_msg)
                     if steered_during_hold:
                         disk_tracker.reset_terminal_reply()
                         outcome_watcher.prepare(reset_turn=False)
@@ -3217,13 +3341,13 @@ class AgySessionWorker:
             usage = _finalize_usage(has_prompt_result_usage=has_prompt_result_usage)
             notice_text = "；".join(notices) if notices else None
             if turn.cancelled or upstream_cancelled:
-                if upstream_cancelled and not turn.cancelled and not notices:
+                if upstream_cancelled and not turn.cancelled:
                     cancel_notice = (
                         "审批等待超时未响应，Agy 已中止本轮执行"
                         if turn.had_timed_out_approval
                         else "Agy 上游返回 cancelled，本轮执行已中止"
                     )
-                    notice_text = cancel_notice
+                    notice_text = f"{notice_text}；{cancel_notice}" if notice_text else cancel_notice
                 return {
                     "status": "cancelled",
                     "conversation_id": acp_sid,
@@ -3314,6 +3438,18 @@ class AgySessionWorker:
                     "effective_model": effective_model,
                     "fallback_notice": notice_text,
                     "usage": usage,
+                }
+            if disconnected_during_hold:
+                return {
+                    "status": "cli_error",
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "error": disconnect_error_msg or "Agy 后台进程意外断开连接",
+                    "effective_model": effective_model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
                 }
             if handoff_to_background and not self._dirty and not self._disconnected_event.is_set():
                 pending_watch_ctx = {
@@ -3644,6 +3780,7 @@ class AgySessionWorker:
             in_bg_hold = False
             steered_req_seq = 0
             steer_timed_out = False
+            upstream_cancelled = False
             last_steer_req_id: int | None = None
             last_steer_ev: threading.Event | None = None
             last_steer_box: dict[str, Any] = {}
@@ -3665,18 +3802,35 @@ class AgySessionWorker:
                     disk_tracker.mark_prompt_unsettled()
                     turn.touch()
                     steer_wall_gap = time.time() - time.monotonic()
+                    superseded_steer = False
                     while (
                         not ev.is_set()
                         and not turn.cancelled
                         and not self._abort_event.is_set()
                         and not self._disconnected_event.is_set()
                     ):
+                        _, _, _, latest_seq = turn.current_prompt_state()
+                        if latest_seq != steered_req_seq:
+                            superseded_steer = True
+                            break
                         now_m = time.monotonic()
                         cur_g = time.time() - now_m
                         if abs(cur_g - steer_wall_gap) > HOST_SLEEP_TOLERANCE:
                             turn.touch()
                         steer_wall_gap = cur_g
-                        if turn.approvals.has_pending() or turn.inactivity_paused():
+                        if turn.approvals.has_pending():
+                            turn.pause_inactivity()
+                        elif turn.inactivity_paused():
+                            silent_pause = now_m - max(turn.last_progress_at, turn.last_acp_activity)
+                            if silent_pause >= ACTIVE_TOOL_SILENT_TIMEOUT:
+                                steer_timed_out = True
+                                _append_log(
+                                    f"steer active-tool timeout session={self.session_id} acp_sid={acp_sid} "
+                                    f"run_id={run_id} silent={silent_pause:.1f}s budget={ACTIVE_TOOL_SILENT_TIMEOUT:.1f}s"
+                                )
+                                self._dirty = True
+                                notices.append("插话等待工具执行超时，已结束本轮续跑")
+                                break
                             turn.pause_inactivity()
                         elif (now_m - turn.last_activity) >= INACTIVITY_TIMEOUT:
                             steer_timed_out = True
@@ -3688,12 +3842,30 @@ class AgySessionWorker:
                             notices.append("插话等待响应超时，已结束本轮续跑")
                             break
                         turn.wake_event.clear()
-                        if ev.is_set() or turn.cancelled or self._abort_event.is_set():
+                        _, _, _, latest_seq = turn.current_prompt_state()
+                        if (
+                            ev.is_set()
+                            or latest_seq != steered_req_seq
+                            or turn.cancelled
+                            or self._abort_event.is_set()
+                            or self._disconnected_event.is_set()
+                        ):
+                            if latest_seq != steered_req_seq:
+                                superseded_steer = True
                             break
                         turn.wake_event.wait(0.25)
+                    if superseded_steer:
+                        continue
                     turn.normalizer.prompt_settled = True
                     disk_tracker.mark_prompt_settled()
                     settled_acp_activity = turn.last_acp_activity
+                    if (
+                        ev.is_set()
+                        and isinstance(last_steer_box.get("result"), dict)
+                        and last_steer_box["result"].get("stopReason") == "cancelled"
+                    ):
+                        upstream_cancelled = True
+                        break
                     if steer_timed_out or "error" in last_steer_box:
                         break
                     disk_tracker.reset_terminal_reply()
@@ -3802,6 +3974,9 @@ class AgySessionWorker:
                             f"live_cmd_children={live_cmd_probe} "
                             f"child_working={disk_child_working}"
                         )
+                        steer_timed_out = True
+                        self._dirty = True
+                        notices.append("子代理续跑等待超时，已结束本轮等待")
                         break
                     can_handoff_bg = (
                         self._on_async_wakeup is not None
@@ -3871,9 +4046,11 @@ class AgySessionWorker:
 
             if self._disconnected_event.is_set() and not turn.cancelled:
                 disconnected_during_hold = True
+            disconnect_error_msg: str | None = None
             if disconnected_during_hold:
                 self._dirty = True
-                notices.append("Agy 后台进程在子代理汇总续跑期间断开连接")
+                disconnect_error_msg = "Agy 后台进程在子代理汇总续跑期间断开连接"
+                notices.append(disconnect_error_msg)
 
             if turn.cancelled and last_steer_ev is not None and not last_steer_ev.is_set():
                 if not turn.force_cancelled and not self._abort_event.is_set():
@@ -3903,6 +4080,9 @@ class AgySessionWorker:
                 not steer_timed_out
                 and not turn.cancelled
                 and not self._abort_event.is_set()
+                and not self._closed
+                and not self._disconnected_event.is_set()
+                and not self._dirty
                 and not handoff_to_background
                 and "error" not in last_steer_box
             ):
@@ -3968,7 +4148,14 @@ class AgySessionWorker:
                     "usage": usage,
                     "handoff_to_background": False,
                 }
-            if turn.cancelled:
+            if turn.cancelled or upstream_cancelled:
+                if upstream_cancelled and not turn.cancelled:
+                    cancel_notice = (
+                        "审批等待超时未响应，Agy 已中止本轮续跑"
+                        if turn.had_timed_out_approval
+                        else "Agy 上游返回 cancelled，本轮续跑已中止"
+                    )
+                    notice_text = f"{notice_text}；{cancel_notice}" if notice_text else cancel_notice
                 return {
                     "status": "cancelled",
                     "conversation_id": acp_sid,
@@ -4067,6 +4254,18 @@ class AgySessionWorker:
                     "error_code": hidden_outcome.get("code"),
                     "thread_broken": bool(hidden_outcome.get("thread_broken")),
                     "reset_seconds": hidden_outcome.get("reset_seconds"),
+                    "effective_model": model,
+                    "fallback_notice": notice_text,
+                    "usage": usage,
+                    "handoff_to_background": False,
+                }
+            if disconnected_during_hold:
+                return {
+                    "status": "cli_error",
+                    "conversation_id": acp_sid,
+                    "answer": answer or None,
+                    "progress_messages": progress_messages,
+                    "error": disconnect_error_msg or "Agy 后台进程在子代理汇总续跑期间断开连接",
                     "effective_model": model,
                     "fallback_notice": notice_text,
                     "usage": usage,
@@ -4664,11 +4863,15 @@ class AgyRuntimeManager:
                 else:
                     worker.close()
             except Exception as exc:
-                # Fail closed for this key, but still attempt to close the rest.
+                # Attempt force_abort and always mark closed so _retiring cannot stay locked forever.
                 log.exception("Failed to close Agy session %s", worker.session_id)
+                try:
+                    worker.force_abort()
+                except Exception:
+                    pass
                 if first_error is None:
                     first_error = exc
-            else:
+            finally:
                 closed.set()
         with self._lock:
             self._prune_retiring_locked()
@@ -4707,7 +4910,7 @@ class AgyRuntimeManager:
         for key, worker in self._workers.items():
             if profile_id is not None and key[1] != profile_id:
                 continue
-            reason = self._worker_protection_reason(worker, refresh_disk=False)
+            reason = self._worker_protection_reason(worker, refresh_disk=True)
             if reason is not None:
                 return reason
         return None
@@ -4932,7 +5135,7 @@ class AgyRuntimeManager:
                 sub_info.get("subagent_count", 0),
                 tuple(
                     (
-                        item.get("id"),
+                        item.get("conversation_id") or item.get("id"),
                         item.get("state"),
                         item.get("latest_activity"),
                         item.get("blocked_reason"),
@@ -4943,14 +5146,19 @@ class AgyRuntimeManager:
             prev_sig = getattr(worker, "_last_watch_reported_sig", None)
             prev_state = getattr(worker, "_last_watch_reported_state", None)
             if new_sig != prev_sig or new_state != prev_state:
-                worker._last_watch_reported_state = new_state
-                worker._last_watch_reported_sig = new_sig
-                self._dispatch_watch_state_changed(
-                    db_key,
-                    worker,
-                    {**sub_info, "background_watching": True, "orphan_exited": False},
-                )
-                transitions += 1
+                still_watching = False
+                with worker._watch_lock:
+                    if worker._watch_state == "watching" and worker.active_turn is None:
+                        worker._last_watch_reported_state = new_state
+                        worker._last_watch_reported_sig = new_sig
+                        still_watching = True
+                if still_watching:
+                    self._dispatch_watch_state_changed(
+                        db_key,
+                        worker,
+                        {**sub_info, "background_watching": True, "orphan_exited": False},
+                    )
+                    transitions += 1
         return transitions
 
     def _reaper_loop(self) -> None:
@@ -5990,6 +6198,7 @@ class AgyRuntimeManager:
             agy_profile._seed_default_vault_if_empty()
         agy_profile.prepare_profile(pid)
         temp_dir = agy_profile.make_runtime_temp_dir(pid)
+        agy_profile.register_runtime_temp_dir(temp_dir)
         probe_ws = temp_dir / "ws"
         probe_ws.mkdir(parents=True, exist_ok=True)
         proc: subprocess.Popen | None = None
@@ -6145,7 +6354,7 @@ class AgyRuntimeManager:
                 child_job.forget(proc.pid)
             elif group is not None:
                 group.close()
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            agy_profile.retire_runtime_temp_dir(temp_dir)
         if not items:
             raise AgyProfileError(502, "Agy ACP 未返回模型目录")
         return items
@@ -6157,6 +6366,7 @@ class AgyRuntimeManager:
             agy_profile._seed_default_vault_if_empty()
         agy_profile.prepare_profile(pid)
         temp_dir = agy_profile.make_runtime_temp_dir(pid)
+        agy_profile.register_runtime_temp_dir(temp_dir)
         try:
             env = agy_profile.clean_agy_env(pid, temp_dir=temp_dir, vault_only=True)
             result = subprocess.run(
@@ -6181,7 +6391,7 @@ class AgyRuntimeManager:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             raise AgyProfileError(503, "读取 Agy 模型目录失败，请检查 agy 安装和登录状态") from exc
         finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            agy_profile.retire_runtime_temp_dir(temp_dir)
         if not items:
             raise AgyProfileError(502, "Agy 返回了空的模型目录")
         return items
@@ -6409,8 +6619,17 @@ class AgyRuntimeManager:
                     agy_profile.sync_workspace_credentials_to_vault(active)
                 except Exception:
                     log.debug("Failed syncing previous account credentials before switch", exc_info=True)
-                agy_profile.select(profile_id)
+                # Activate workspace credentials BEFORE persisting selection so a Windows lock failure
+                # never tears profiles.json away from the active workspace credentials.
                 agy_profile.activate_profile_in_workspace(profile_id)
+                try:
+                    agy_profile.select(profile_id)
+                except Exception:
+                    try:
+                        agy_profile.activate_profile_in_workspace(active, force_reload=True)
+                    except Exception:
+                        log.warning("Failed rolling back workspace credentials to %s after select error", active, exc_info=True)
+                    raise
                 self._cached_models.pop(profile_id, None)
                 self._cached_commands.clear()
         finally:
@@ -6453,7 +6672,7 @@ class AgyRuntimeManager:
             else:
                 child_job.forget(proc.pid)
                 if flow is not None and flow.temp_dir is not None:
-                    shutil.rmtree(flow.temp_dir, ignore_errors=True)
+                    agy_profile.retire_runtime_temp_dir(flow.temp_dir)
                 agy_profile.release_profile_lock(profile_id)
             raise
 
@@ -6461,9 +6680,21 @@ class AgyRuntimeManager:
         if not agy_profile.has_local_credentials(profile_id):
             return
         agy_profile.record_auth_state(profile_id, "authenticated")
+        idle_workers: list[tuple[AgySessionWorker, threading.Event]] = []
         with self._lock:
             active, _ = agy_profile.snapshot()
             can_activate = active == profile_id and self._has_protected_workers_locked() is None
+            if can_activate:
+                idle_keys = [
+                    k for k, w in self._workers.items()
+                    if k[1] == profile_id and self._worker_protection_reason(w, refresh_disk=False) is None
+                ]
+                idle_workers = self._detach_workers_locked(idle_keys)
+        if idle_workers:
+            try:
+                self._close_detached(idle_workers)
+            except Exception:
+                log.warning("Failed retiring idle Agy workers after profile %s login", profile_id, exc_info=True)
         if can_activate:
             agy_profile.activate_profile_in_workspace(profile_id, force_reload=True)
 
@@ -6529,6 +6760,7 @@ class AgyRuntimeManager:
             try:
                 agy_profile.prepare_profile(profile_id)
                 temp_dir = agy_profile.make_runtime_temp_dir(profile_id)
+                agy_profile.register_runtime_temp_dir(temp_dir)
                 env = agy_profile.clean_agy_env(profile_id, temp_dir=temp_dir, headless_login=True)
                 cmd = agy_profile.acp_spawn_command(executable, profile_id, login=True)
                 proc = child_job.spawn(
@@ -6547,7 +6779,7 @@ class AgyRuntimeManager:
                 )
             except BaseException as exc:
                 if temp_dir is not None:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    agy_profile.retire_runtime_temp_dir(temp_dir)
                 agy_profile.release_profile_lock(profile_id)
                 if isinstance(exc, OSError):
                     raise AgyProfileError(503, "无法启动 agy 登录流程") from exc

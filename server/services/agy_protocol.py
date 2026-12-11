@@ -284,6 +284,8 @@ def extract_permission_prompt(
             warning = _security_warning(opt)
         elif okind == "reject_once" and "reject" not in option_map:
             option_map["reject"] = oid
+        elif okind == "reject_always" and "reject_always" not in option_map:
+            option_map["reject_always"] = oid
 
     title = str(tool_call.get("title") or "请求执行操作").strip()
     raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
@@ -314,6 +316,17 @@ def extract_permission_prompt(
     # session grants & workspace settings.json still support "always allow" for them.
     allow_always_capable = ("allow_always" in option_map) or (bool(source_subagent_id) and "allow" in option_map)
 
+    allow_oids = {
+        oid
+        for oid in (option_map.get("allow"), option_map.get("allow_always"))
+        if oid
+    }
+    fallback_default = option_map.get("reject") or option_map.get("reject_always")
+    if not fallback_default and options:
+        cand = str(options[-1]["optionId"])
+        if cand not in allow_oids:
+            fallback_default = cand
+
     result: dict[str, Any] = {
         "prompt_type": "approval",
         "tool_kind": kind,
@@ -324,7 +337,7 @@ def extract_permission_prompt(
         "command": cmd,
         "diff": diff_preview,
         "option_map": option_map,
-        "default_option": option_map.get("reject") or (str(options[-1]["optionId"]) if options else None),
+        "default_option": fallback_default,
     }
     if source_subagent_id:
         result["source_subagent_id"] = source_subagent_id
@@ -624,11 +637,12 @@ def _extract_diff_from_content(content: Any) -> str | None:
 
 
 def _map_tool_status(status: Any) -> str:
-    if status in ("completed", "done"):
+    norm = status.strip().lower() if isinstance(status, str) else ""
+    if norm in ("completed", "done", "finished", "succeeded", "success"):
         return "DONE"
-    if status in ("failed", "error"):
+    if norm in ("failed", "error"):
         return "FAILED"
-    if status in ("cancelled", "canceled"):
+    if norm in ("cancelled", "canceled"):
         return "CANCELLED"
     return "ACTIVE"
 
@@ -1328,6 +1342,7 @@ class SessionUpdateNormalizer:
         self._wait_heartbeat_idx: int | None = None
         self._trailing_blank_reply_signal = False
         self._saw_compaction = False
+        self._post_compaction_usage_grace = False
         self._saw_permission_denied = False
         self._last_message_delta_at: float | None = None
 
@@ -2032,6 +2047,24 @@ class SessionUpdateNormalizer:
                 )
             )
 
+    def _close_compaction(self, events: list[dict[str, Any]]) -> None:
+        if self._compaction_idx is None:
+            return
+        summary_text = "".join(self._compaction_summary_chunks).strip()
+        step: dict[str, Any] = {
+            "index": self._compaction_idx,
+            "kind": "tool_call",
+            "state": "DONE",
+            "tool": "compact",
+            "detail": "上下文压缩完成",
+        }
+        if summary_text:
+            step["output"] = _bound_text(summary_text, _TOOL_TEXT_LIMIT, tail=True)
+        events.append(self._emit("step.update", step=step))
+        self._compaction_idx = None
+        self._last_compaction_emit = None
+        self._compaction_summary_chunks.clear()
+
     def finish_turn(self) -> list[dict[str, Any]]:
         self._flush_generation_burst()
         self.clear_llm_wait()
@@ -2039,15 +2072,7 @@ class SessionUpdateNormalizer:
         self._close_wait_heartbeat(events)
         self.flush_pending_terminals(events)
         self._close_thought(events)
-        if self._compaction_idx is not None:
-            events.append(
-                self._emit(
-                    "step.update",
-                    step={"index": self._compaction_idx, "kind": "tool_call", "state": "DONE", "tool": "compact"},
-                )
-            )
-            self._compaction_idx = None
-            self._compaction_summary_chunks.clear()
+        self._close_compaction(events)
         if self._reply_idx is not None:
             events.append(self._emit("step.update", step={"index": self._reply_idx, "kind": "agent_response", "state": "DONE"}))
             self._reply_idx = None
@@ -2066,6 +2091,8 @@ class SessionUpdateNormalizer:
                 else:
                     self._trailing_blank_reply_signal = True
                 self._close_wait_heartbeat(events)
+                self._close_compaction(events)
+                self._post_compaction_usage_grace = False
                 self._record_ttft_if_waiting()
                 self._touch_generation_burst()
                 if self.prompt_settled:
@@ -2099,6 +2126,8 @@ class SessionUpdateNormalizer:
             if isinstance(text, str) and text:
                 self._trailing_blank_reply_signal = True
                 self._close_wait_heartbeat(events)
+                self._close_compaction(events)
+                self._post_compaction_usage_grace = False
                 self._record_ttft_if_waiting()
                 self._touch_generation_burst()
                 if self.prompt_settled:
@@ -2168,6 +2197,8 @@ class SessionUpdateNormalizer:
                 self._compaction_idx = None
                 self._last_compaction_emit = None
                 self._compaction_summary_chunks.clear()
+                if self.prompt_settled:
+                    self._post_compaction_usage_grace = True
             return events
 
         if kind == "tool_call_content_chunk":
@@ -2326,6 +2357,8 @@ class SessionUpdateNormalizer:
             )
             if kind == "tool_call":
                 self._close_wait_heartbeat(events)
+                self._close_compaction(events)
+                self._post_compaction_usage_grace = False
                 self.clear_llm_wait()
             if self.prompt_settled and kind == "tool_call":
                 self.reply_open = True
@@ -2512,7 +2545,12 @@ class SessionUpdateNormalizer:
                     self._last_context_sig = ctx_sig
                     events.append(self._emit("context.update", used=raw_used, size=raw_size))
             if self.prompt_settled and not self.has_active_compaction():
-                self.reply_open = False
+                if self._post_compaction_usage_grace:
+                    # Compaction completion is typically followed immediately by a context-reset
+                    # usage_update before the resumed reply begins; consume that once without closing reply_open.
+                    self._post_compaction_usage_grace = False
+                else:
+                    self.reply_open = False
             return events
 
         if kind == "available_commands_update":
@@ -4863,13 +4901,17 @@ def _apply_subagent_transcript_step(
                 revived.clear()
             next_stop = step_idx if step_idx is not None else (stop_step if stop_step is not None else 0)
             return next_stop, True
-        for m in _SUBAGENT_SENDER_RE.finditer(content):
+        matches = list(_SUBAGENT_SENDER_RE.finditer(content))
+        for idx_m, m in enumerate(matches):
             sender = m.group(1)
+            seg_start = m.start()
+            seg_end = matches[idx_m + 1].start() if (idx_m + 1) < len(matches) else len(content)
+            segment = content[seg_start:seg_end]
             if (
                 sender != root_session_id
                 and sender != "system"
                 and _NATIVE_ID_RE.fullmatch(sender)
-                and f"{sender}/task-" not in content
+                and f"{sender}/task-" not in segment
             ):
                 reported.add(sender)
                 if turn_reported is not None:
@@ -6064,16 +6106,25 @@ class DiskTaskActivityTracker:
             self._partial_line = b""
         if size == self._transcript_offset:
             return
+        max_bytes_per_poll = _TRANSCRIPT_BYTE_CAP * 16
+        chunks: list[bytes] = []
+        total_read = 0
         try:
             with path.open("rb") as fh:
                 if self._transcript_offset > 0:
                     fh.seek(self._transcript_offset)
-                chunk = fh.read(_TRANSCRIPT_BYTE_CAP)
-                self._transcript_offset += len(chunk)
+                while total_read < max_bytes_per_poll:
+                    part = fh.read(min(_TRANSCRIPT_BYTE_CAP, max_bytes_per_poll - total_read))
+                    if not part:
+                        break
+                    chunks.append(part)
+                    total_read += len(part)
+                self._transcript_offset += total_read
         except OSError:
             return
-        if not chunk:
+        if not chunks:
             return
+        chunk = b"".join(chunks)
         buf = self._partial_line + chunk
         lines = buf.splitlines(keepends=True)
         if lines and not lines[-1].endswith((b"\n", b"\r")):

@@ -270,6 +270,7 @@ def _refresh_cli_token_status(profile_id: str, timeout: float = CLI_REFRESH_TIME
     if profile_id == agy_profile.DEFAULT:
         agy_profile._seed_default_vault_if_empty()
     temp_dir = agy_profile.make_runtime_temp_dir(profile_id)
+    agy_profile.register_runtime_temp_dir(temp_dir)
     gemini_dir = agy_profile.profile_vault_gemini_dir(profile_id)
     proc: subprocess.Popen | None = None
     group: child_job.ProcessGroupHandle | None = None
@@ -306,7 +307,7 @@ def _refresh_cli_token_status(profile_id: str, timeout: float = CLI_REFRESH_TIME
             group.close()
         if proc is not None:
             child_job.forget(proc.pid)
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        agy_profile.retire_runtime_temp_dir(temp_dir)
 
 
 def refresh_profile_token(profile_id: str) -> str:
@@ -629,6 +630,7 @@ def _exec_cli_usage_once(
     timeout: float,
 ) -> tuple[str, int | None, str, str]:
     temp_dir = agy_profile.make_runtime_temp_dir(profile_id)
+    agy_profile.register_runtime_temp_dir(temp_dir)
     gemini_dir = agy_profile.profile_vault_gemini_dir(profile_id)
     proc: subprocess.Popen | None = None
     group: child_job.ProcessGroupHandle | None = None
@@ -709,7 +711,7 @@ def _exec_cli_usage_once(
             group.close()
         if proc is not None:
             child_job.forget(proc.pid)
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        agy_profile.retire_runtime_temp_dir(temp_dir)
 
 
 def _run_cli_usage_command(

@@ -1300,7 +1300,7 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
     initial_ver = anti_engine._EVENT_BUS.version(key)
     try:
         cursor, eph_cursor, initial_chunks, done = await asyncio.to_thread(
-            sessions_svc.poll_stream_step, sid, rid, after, 0
+            sessions_svc.poll_stream_step, sid, rid, after, 0, skip_initial_ephemeral=(after > 0)
         )
     except AntiError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -1312,6 +1312,7 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
             yield chunk
             last_emit = time.monotonic()
         if done:
+            yield "event: done\ndata: {}\n\n"
             return
         while not await request.is_disconnected():
             await anti_engine._EVENT_BUS.wait_async(
@@ -1341,6 +1342,7 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
                 yield ": keepalive\n\n"
                 last_emit = time.monotonic()
             if finished:
+                yield "event: done\ndata: {}\n\n"
                 return
 
     return StreamingResponse(iter_sse(), media_type="text/event-stream")

@@ -376,6 +376,7 @@ def _runtime_active_info(runtime: Any | None) -> tuple[set[str], set[str], int]:
 @dataclass
 class _HubSnapshot:
     db_exists: bool = False
+    db_readable: bool = False
     live_root_convs: set[str] = field(default_factory=set)
     conv_to_session: dict[str, dict[str, Any]] = field(default_factory=dict)
     busy_root_convs: set[str] = field(default_factory=set)
@@ -405,6 +406,7 @@ def _read_hub_snapshot(
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
+        log.warning("Failed opening hub sqlite snapshot; failing closed for orphan GC", exc_info=True)
         return snap
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -442,23 +444,28 @@ def _read_hub_snapshot(
                     if sid in busy_sids:
                         snap.busy_root_convs.add(conv)
 
+        snap.db_readable = True
+
         if "run_events" in tables and "runs" in tables:
-            placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATUSES)
-            row = conn.execute(
-                f"""
-                SELECT COUNT(*), COALESCE(SUM(length(re.payload_json)), 0)
-                FROM run_events re
-                JOIN runs r ON r.id = re.run_id
-                WHERE r.status NOT IN ({placeholders})
-                  AND r.finished_at IS NOT NULL
-                  AND r.finished_at != ''
-                  AND r.finished_at < ?
-                """,
-                (*_ACTIVE_RUN_STATUSES, l3_run_events_cutoff_iso),
-            ).fetchone()
-            if row:
-                snap.old_run_events_rows = int(row[0] or 0)
-                snap.old_run_events_bytes = int(row[1] or 0)
+            try:
+                placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATUSES)
+                row = conn.execute(
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM(length(re.payload_json)), 0)
+                    FROM run_events re
+                    JOIN runs r ON r.id = re.run_id
+                    WHERE r.status NOT IN ({placeholders})
+                      AND r.finished_at IS NOT NULL
+                      AND r.finished_at != ''
+                      AND r.finished_at < ?
+                    """,
+                    (*_ACTIVE_RUN_STATUSES, l3_run_events_cutoff_iso),
+                ).fetchone()
+                if row:
+                    snap.old_run_events_rows = int(row[0] or 0)
+                    snap.old_run_events_bytes = int(row[1] or 0)
+            except sqlite3.Error:
+                log.debug("Failed reading hub run_events metrics", exc_info=True)
 
         try:
             ps = int(conn.execute("PRAGMA page_size").fetchone()[0] or 0)
@@ -467,7 +474,8 @@ def _read_hub_snapshot(
         except sqlite3.Error:
             pass
     except sqlite3.Error:
-        log.debug("Failed reading hub sqlite snapshot", exc_info=True)
+        snap.db_readable = False
+        log.warning("Failed reading hub sqlite snapshot; failing closed for orphan GC", exc_info=True)
     finally:
         conn.close()
     return snap
@@ -521,44 +529,120 @@ def _read_summaries(cli_dir: Path) -> tuple[dict[str, str], dict[str, dict[str, 
     return parent_of, info_by_cid
 
 
-def _unreported_live_children(cli_dir: Path, parent_cid: str) -> set[str]:
-    """Return child IDs registered under ``parent_cid`` that are not killed and haven't reported back."""
-    sub_dir = cli_dir / "brain" / parent_cid / ".system_generated" / "subagents"
-    if not sub_dir.is_dir() or sub_dir.is_symlink():
-        return set()
-    reported: set[str] = set()
-    msg_dir = cli_dir / "brain" / parent_cid / ".system_generated" / "messages"
-    if msg_dir.is_dir() and not msg_dir.is_symlink():
+def _augment_parent_of_from_manifests(
+    cli_dir: Path,
+    seed_cids: set[str],
+    parent_of: dict[str, str],
+) -> None:
+    """Populate missing parent links by walking ``brain/<cid>/.system_generated/subagents/*.json``.
+
+    Protects live subagents and nested grandchildren even when ``conversation_summaries.db``
+    is missing, locked, or hasn't flushed yet.
+    """
+    visited: set[str] = set()
+    queue: list[str] = list(seed_cids)
+    while queue:
+        parent_cid = queue.pop()
+        if not parent_cid or parent_cid in visited:
+            continue
+        visited.add(parent_cid)
+        sub_dir = cli_dir / "brain" / parent_cid / ".system_generated" / "subagents"
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
         try:
-            for entry in msg_dir.iterdir():
-                if not entry.is_file() or entry.suffix != ".json" or entry.name == "read.json":
+            for entry in sub_dir.iterdir():
+                if not entry.is_file() or entry.suffix != ".json":
                     continue
-                try:
-                    data = json.loads(entry.read_text(encoding="utf-8"))
-                    sender = data.get("sender") if isinstance(data, dict) else None
-                    if isinstance(sender, str) and sender:
-                        reported.add(sender)
-                except (OSError, ValueError):
+                child_id = entry.stem
+                if not _NATIVE_ID_RE.fullmatch(child_id) or child_id == parent_cid:
                     continue
+                if not parent_of.get(child_id):
+                    parent_of[child_id] = parent_cid
+                if child_id not in visited:
+                    queue.append(child_id)
+        except OSError:
+            continue
+
+
+def _cid_from_storage_path(path: Path) -> str | None:
+    """Extract a native conversation ID from a conversation/brain/annotation path."""
+    name = path.name
+    for suffix in (".db-wal", ".db-shm", ".db-journal", ".db", ".pbtxt", ".pb"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if name and _NATIVE_ID_RE.fullmatch(name) and "." not in name:
+        return name
+    return None
+
+
+def _unreported_live_children(cli_dir: Path, parent_cid: str) -> set[str]:
+    """Return descendant IDs under ``parent_cid`` that are not killed and either haven't reported back or were re-awakened."""
+    from . import agy_protocol
+
+    unreported: set[str] = set()
+    visited: set[str] = set()
+    queue: list[str] = [parent_cid]
+    while queue:
+        cur_parent = queue.pop()
+        if not cur_parent or cur_parent in visited:
+            continue
+        visited.add(cur_parent)
+        sub_dir = cli_dir / "brain" / cur_parent / ".system_generated" / "subagents"
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        reported: set[str] = set()
+        awakened: set[str] = set()
+        killed: set[str] = set()
+        msg_dir = cli_dir / "brain" / cur_parent / ".system_generated" / "messages"
+        if msg_dir.is_dir() and not msg_dir.is_symlink():
+            try:
+                for entry in msg_dir.iterdir():
+                    if not entry.is_file() or entry.suffix != ".json" or entry.name == "read.json":
+                        continue
+                    try:
+                        data = json.loads(entry.read_text(encoding="utf-8"))
+                        sender = data.get("sender") if isinstance(data, dict) else None
+                        if isinstance(sender, str) and sender:
+                            reported.add(sender)
+                    except (OSError, ValueError):
+                        continue
+            except OSError:
+                pass
+        t_path = cli_dir / "brain" / cur_parent / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if t_path.is_file() and not t_path.is_symlink():
+                t_st = t_path.stat()
+                if t_st.st_size > 0:
+                    _, _, t_rep, t_awake, _, t_killed = agy_protocol._scan_transcript_subagent_state(
+                        t_path, t_st, cur_parent
+                    )
+                    reported.update(t_rep)
+                    awakened.update(t_awake)
+                    killed.update(t_killed)
         except OSError:
             pass
-    unreported: set[str] = set()
-    try:
-        for entry in sub_dir.iterdir():
-            if not entry.is_file() or entry.suffix != ".json":
-                continue
-            child_id = entry.stem
-            if not _NATIVE_ID_RE.fullmatch(child_id) or child_id in reported:
-                continue
-            try:
-                rec = json.loads(entry.read_text(encoding="utf-8"))
-                if isinstance(rec, dict) and rec.get("state") == "SUBAGENT_STATE_KILLED":
+        try:
+            for entry in sub_dir.iterdir():
+                if not entry.is_file() or entry.suffix != ".json":
                     continue
-            except (OSError, ValueError):
-                pass
-            unreported.add(child_id)
-    except OSError:
-        pass
+                child_id = entry.stem
+                if not _NATIVE_ID_RE.fullmatch(child_id) or child_id == cur_parent:
+                    continue
+                if child_id in killed:
+                    continue
+                try:
+                    rec = json.loads(entry.read_text(encoding="utf-8"))
+                    if isinstance(rec, dict) and rec.get("state") == "SUBAGENT_STATE_KILLED":
+                        continue
+                except (OSError, ValueError):
+                    pass
+                if child_id not in reported or child_id in awakened:
+                    unreported.add(child_id)
+                if child_id not in visited:
+                    queue.append(child_id)
+        except OSError:
+            continue
     return unreported
 
 
@@ -739,6 +823,7 @@ def scan_storage(
         l3_run_events_cutoff_iso=l3_events_cutoff,
     )
     parent_of, summaries = _read_summaries(eff_cli)
+    _augment_parent_of_from_manifests(eff_cli, set(hub.live_root_convs) | set(active_acp_sids), parent_of)
     pending_deletes = {
         c for c in (_load_state().get("pending_delete_cids") or [])
         if isinstance(c, str) and _NATIVE_ID_RE.fullmatch(c)
@@ -792,9 +877,11 @@ def scan_storage(
         if not is_live_tree:
             if is_busy:
                 continue
+            if hub.db_exists and not hub.db_readable:
+                continue
             explicit_pending = cid in pending_deletes or root in pending_deletes
             if not explicit_pending:
-                if not hub.db_exists:
+                if not hub.db_readable:
                     continue
                 act_ts = _conversation_activity_ts(eff_cli, cid, sinfo)
                 if act_ts > (now_ts - _ORPHAN_MTIME_SAFETY_SECONDS):
@@ -1084,15 +1171,29 @@ def _compact_hub_db(
             if cold_root_sids and "sessions" in tables:
                 sid_list = sorted(cold_root_sids)
                 placeholders = ",".join("?" for _ in sid_list)
-                conn.execute(
-                    f"UPDATE sessions SET conversation=NULL WHERE id IN ({placeholders})",
-                    sid_list,
-                )
-                if "profile_conversations" in tables:
+                if "runs" in tables:
+                    act_ph = ",".join("?" for _ in _ACTIVE_RUN_STATUSES)
                     conn.execute(
-                        f"DELETE FROM profile_conversations WHERE session_id IN ({placeholders})",
+                        f"UPDATE sessions SET conversation=NULL WHERE id IN ({placeholders}) "
+                        f"AND id NOT IN (SELECT DISTINCT session_id FROM runs WHERE status IN ({act_ph}))",
+                        (*sid_list, *_ACTIVE_RUN_STATUSES),
+                    )
+                    if "profile_conversations" in tables:
+                        conn.execute(
+                            f"DELETE FROM profile_conversations WHERE session_id IN ({placeholders}) "
+                            f"AND session_id NOT IN (SELECT DISTINCT session_id FROM runs WHERE status IN ({act_ph}))",
+                            (*sid_list, *_ACTIVE_RUN_STATUSES),
+                        )
+                else:
+                    conn.execute(
+                        f"UPDATE sessions SET conversation=NULL WHERE id IN ({placeholders})",
                         sid_list,
                     )
+                    if "profile_conversations" in tables:
+                        conn.execute(
+                            f"DELETE FROM profile_conversations WHERE session_id IN ({placeholders})",
+                            sid_list,
+                        )
             if "run_events" in tables and "runs" in tables:
                 placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATUSES)
                 cur = conn.execute(
@@ -1181,26 +1282,46 @@ def run_cleanup(
             "l3": report.l3,
         }
 
+        l3_busy_sids: set[str] = set()
+        l3_busy_cids: set[str] = set()
+        if "l3" in wanted and (report.l3.paths or report.l3.cold_root_sids):
+            live_hub_sids, live_acp_sids, _ = _runtime_active_info(runtime)
+            recheck_hub = _read_hub_snapshot(
+                report.hub_db,
+                active_hub_sids=live_hub_sids,
+                l3_run_events_cutoff_iso="1970-01-01T00:00:00+00:00",
+            )
+            l3_busy_cids = set(live_acp_sids) | set(recheck_hub.busy_root_convs)
+            l3_busy_sids = set(live_hub_sids)
+            for cid_k, s_info in recheck_hub.conv_to_session.items():
+                if cid_k in l3_busy_cids and isinstance(s_info.get("id"), str):
+                    l3_busy_sids.add(s_info["id"])
+
         for tier_name in ("l0", "l1", "l2", "l3"):
             if tier_name not in wanted:
                 continue
             plan = tier_plans[tier_name]
             for path in plan.paths:
+                if tier_name == "l3" and l3_busy_cids:
+                    cid_for_path = _cid_from_storage_path(path)
+                    if cid_for_path and cid_for_path in l3_busy_cids:
+                        continue
                 r_b, r_ok, r_err = _safe_remove(report.cli_dir, path)
                 reclaimed += r_b
                 removed += r_ok
                 failed += r_err
                 touched_paths.append(path)
-                if r_err > 0 and tier_name == "l0":
-                    # Track failed orphan CIDs for deferred retry.
-                    stem = path.name.split(".db")[0]
-                    if _NATIVE_ID_RE.fullmatch(stem):
-                        still_pending.add(stem)
-                elif r_err == 0 and tier_name == "l0":
-                    stem = path.name.split(".db")[0]
-                    if _NATIVE_ID_RE.fullmatch(stem):
-                        cleared_pending.add(stem)
-            summary_cids_to_prune.update(plan.summary_cids)
+                if tier_name == "l0":
+                    stem = _cid_from_storage_path(path)
+                    if stem:
+                        if r_err > 0:
+                            still_pending.add(stem)
+                        else:
+                            cleared_pending.add(stem)
+            if tier_name == "l3" and l3_busy_cids:
+                summary_cids_to_prune.update(plan.summary_cids - l3_busy_cids)
+            else:
+                summary_cids_to_prune.update(plan.summary_cids)
 
         _prune_empty_dirs(report.cli_dir, touched_paths)
 
@@ -1212,9 +1333,10 @@ def run_cleanup(
             # Prune old terminal `run_events` + checkpoint WAL during default L1 maintenance as well,
             # while only detaching cold root sessions when opt-in L3 is explicitly enabled.
             ev_cutoff = (now_dt - timedelta(days=report.policy["l3_run_events_retention_days"])).isoformat()
+            safe_cold_sids = (report.l3.cold_root_sids - l3_busy_sids) if "l3" in wanted else set()
             db_reclaimed, db_removed = _compact_hub_db(
                 report.hub_db,
-                cold_root_sids=report.l3.cold_root_sids if "l3" in wanted else set(),
+                cold_root_sids=safe_cold_sids,
                 run_events_cutoff_iso=ev_cutoff,
                 allow_vacuum=(report.active_turns == 0),
             )
@@ -1268,7 +1390,11 @@ def cleanup_deleted_conversations(
             active_hub_sids=active_hub_sids,
             l3_run_events_cutoff_iso="1970-01-01T00:00:00+00:00",
         )
+        if hub.db_exists and not hub.db_readable:
+            _record_pending_deletes(roots)
+            return {"reclaimed_bytes": 0, "removed_entries": 0, "failed_entries": 0}
         parent_of, _ = _read_summaries(eff_cli)
+        _augment_parent_of_from_manifests(eff_cli, roots | set(hub.live_root_convs) | set(active_acp_sids), parent_of)
         # Never touch anything still referenced by remaining Hub sessions or live workers.
         protected_roots = hub.live_root_convs | active_acp_sids
         candidate_roots = roots - protected_roots

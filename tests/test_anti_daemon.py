@@ -8081,6 +8081,527 @@ def test_mid_turn_compaction_keeps_post_settle_alive_and_allows_disk_backfill_an
         worker.active_turn = None
 
 
+def test_audit_batch1_deny_and_user_reject_never_select_allow_and_disconnect_returns_cli_error(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    agy_profile.ensure_workspace_ready()
+
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b1-perm",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+    replies: list[tuple[int, dict]] = []
+    monkeypatch.setattr(worker, "_reply", lambda rid, result=None, error=None: replies.append((rid, result)))
+    worker._policy_mode = "accept-edits"
+    worker._policy_permission_mode = "auto-accept-edits"
+
+    # 1. Catastrophic command with [reject_always, allow_always] selects reject_always
+    params_ra = {
+        "toolCall": {"kind": "execute", "title": "rm -rf /", "rawInput": {"CommandLine": "rm -rf /"}},
+        "options": [
+            {"optionId": "opt-reject-always", "name": "Reject Always", "kind": "reject_always"},
+            {"optionId": "opt-allow-always", "name": "Allow Always", "kind": "allow_always"},
+        ],
+    }
+    worker._handle_incoming_request(1, "session/request_permission", params_ra)
+    assert replies[-1] == (1, {"outcome": {"outcome": "selected", "optionId": "opt-reject-always"}})
+
+    # 2. Catastrophic command with ONLY allow options replies cancelled (never allow)
+    params_allow_only = {
+        "toolCall": {"kind": "execute", "title": "rm -rf /", "rawInput": {"CommandLine": "rm -rf /"}},
+        "options": [
+            {"optionId": "opt-allow-once", "name": "Allow Once", "kind": "allow_once"},
+            {"optionId": "opt-allow-always", "name": "Allow Always", "kind": "allow_always"},
+        ],
+    }
+    worker._handle_incoming_request(2, "session/request_permission", params_allow_only)
+    assert replies[-1] == (2, {"outcome": {"outcome": "cancelled"}})
+
+    # 3. User explicit reject with ONLY allow options replies cancelled (never allow)
+    params_user_reject = {
+        "toolCall": {"kind": "execute", "title": "git push --force", "rawInput": {"CommandLine": "git push --force"}},
+        "options": [
+            {"optionId": "opt-allow-once", "name": "Allow Once", "kind": "allow_once"},
+            {"optionId": "opt-allow-always", "name": "Allow Always", "kind": "allow_always"},
+        ],
+    }
+    th = threading.Thread(
+        target=worker._handle_incoming_request,
+        args=(3, "session/request_permission", params_user_reject),
+        daemon=True,
+    )
+    th.start()
+    deadline = time.time() + 2.0
+    while not worker.approvals.list_views() and time.time() < deadline:
+        time.sleep(0.01)
+    aid = worker.approvals.list_views()[0]["id"]
+    assert worker.approvals.decide(aid, "reject") is True
+    th.join(timeout=2.0)
+    assert replies[-1] == (3, {"outcome": {"outcome": "cancelled"}})
+
+    # 4. Disconnect during run_continuation_turn returns cli_error (not success)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.5)
+    worker2 = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b1-disc",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+    worker2.acp_session_id = "conv-b1-disc"
+    worker2._watch_state = "waking"
+    monkeypatch.setattr(worker2, "is_alive", lambda: True)
+    monkeypatch.setattr(worker2, "_retire", lambda **kw: None)
+
+    def _trigger_disconnect():
+        time.sleep(0.08)
+        worker2._disconnected_event.set()
+        if worker2.active_turn is not None:
+            worker2.active_turn.wake_event.set()
+
+    threading.Thread(target=_trigger_disconnect, daemon=True).start()
+    cont_res = worker2.run_continuation_turn(
+        run_id="run-b1-disc",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    assert cont_res["status"] == "cli_error"
+    assert "断开连接" in (cont_res.get("error") or "")
+    assert cont_res.get("handoff_to_background") is False
+    assert worker2._dirty is True
+
+
+def test_audit_batch2_worker_lifecycle_read_loop_retiring_switch_profile_and_steer(tmp_path, monkeypatch):
+    import io
+    import json
+    import threading
+    import time
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(agy_runtime.AgyRuntimeManager, "_probe_version_once", lambda *args: "1.5.20")
+    agy_profile.ensure_workspace_ready()
+
+    # 1. #7: _read_loop non-OSError exception marks _dirty=True and is_alive()=False
+    w_boom = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b2-boom",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+
+    class _DummyProc:
+        def __init__(self, lines):
+            self.stdout = io.StringIO("".join(lines))
+        def poll(self):
+            return None
+
+    w_boom.acp_session_id = "conv-boom"
+    w_boom.proc = _DummyProc([json.dumps({"method": "session/update", "params": {"update": {}}}) + "\n"])
+    monkeypatch.setattr(w_boom, "_handle_session_update", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+    w_boom._read_loop(w_boom.proc)
+    assert w_boom._disconnected_event.is_set() is True
+    assert w_boom._dirty is True
+    assert w_boom.is_alive() is False
+
+    # 2. #6: worker.close() exception does not wedge _retiring forever (409 lock)
+    mgr = agy_runtime.AgyRuntimeManager()
+    w_bad_close = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b2-retire",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+    monkeypatch.setattr(w_bad_close, "close", lambda **kw: (_ for _ in ()).throw(RuntimeError("close boom")))
+    monkeypatch.setattr(w_bad_close, "exit_pending", lambda: False)
+    key = ("db1", "default", "s-b2-retire")
+    mgr._workers[key] = w_bad_close
+    with pytest.raises(RuntimeError, match="close boom"):
+        mgr.close_session("db1", "s-b2-retire", force=True)
+    with mgr._lock:
+        assert key not in mgr._retiring
+
+    # 3. #14: switch_profile fails atomically without mutating profiles.json
+    p2 = agy_profile.add("Second Profile")
+    monkeypatch.setattr(
+        agy_profile,
+        "activate_profile_in_workspace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(agy_profile.AgyProfileError(503, "win lock")),
+    )
+    with pytest.raises(agy_profile.AgyProfileError):
+        mgr.switch_profile(p2.id)
+    active_after, _ = agy_profile.snapshot()
+    assert active_after == agy_profile.DEFAULT
+
+    # 4. #9: continuation steer supersedes old prompt_seq and honors active-tool timeout
+    monkeypatch.setattr(agy_runtime, "ACTIVE_TOOL_SILENT_TIMEOUT", 0.2)
+    monkeypatch.setattr(agy_runtime, "INACTIVITY_TIMEOUT", 2.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.08)
+    w_steer = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b2-steer",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+    w_steer.acp_session_id = "conv-b2-steer"
+    w_steer.init_result = {"agentInfo": {"version": "1.5.20"}}
+    w_steer._watch_state = "waking"
+    monkeypatch.setattr(w_steer, "is_alive", lambda: True)
+    monkeypatch.setattr(w_steer, "_retire", lambda **kw: None)
+
+    sent_ids: list[int] = []
+
+    def _fake_send(frame: dict):
+        if frame.get("method") == "session/prompt":
+            sent_ids.append(frame["id"])
+            if len(sent_ids) == 2:
+                # Immediately settle 2nd steer while 1st stays unsettled
+                with w_steer._rpc_lock:
+                    entry = w_steer._pending_rpcs.pop(frame["id"], None)
+                if entry is not None:
+                    entry[1]["result"] = {"stopReason": "end_turn"}
+                    entry[0].set()
+                    if len(entry) > 2 and entry[2] is not None:
+                        entry[2].set()
+
+    monkeypatch.setattr(w_steer, "_send_frame", _fake_send)
+
+    def _do_double_steer():
+        deadline = time.time() + 2.0
+        while w_steer.active_turn is None and time.time() < deadline:
+            time.sleep(0.01)
+        w_steer.steer_turn(prompt_text="steer 1", staged_paths=[], attachments=[], allowed_roots=[tmp_path])
+        time.sleep(0.05)
+        w_steer.steer_turn(prompt_text="steer 2", staged_paths=[], attachments=[], allowed_roots=[tmp_path])
+
+    threading.Thread(target=_do_double_steer, daemon=True).start()
+    res = w_steer.run_continuation_turn(
+        run_id="run-b2-steer",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    assert res["status"] == "success"
+    assert len(sent_ids) == 2
+    mgr.shutdown()
+
+
+def test_audit_batch2_early_cancel_releases_waking_and_auto_compact_checks_list_workers_and_handoff_order(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from server.services import anti_engine
+    from server.services.anti_engine import AntiSessions
+
+    monkeypatch.setattr(anti_engine, "project", lambda _name: (tmp_path, tmp_path))
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    agy_profile.ensure_workspace_ready()
+
+    db_path = tmp_path / "anti.sqlite3"
+
+    class _FakeRuntime:
+        def __init__(self):
+            self.workers_list: list[dict] = []
+        def list_workers(self, db_key=None):
+            return list(self.workers_list)
+        def session_pending_approvals(self, db_key, sid):
+            return []
+        def session_subagent_summary(self, db_key, sid):
+            time.sleep(0.06)
+            return {"subagent_state": "working", "subagent_count": 1, "active_subagents": []}
+
+    rt = _FakeRuntime()
+    eng = AntiSessions(db=db_path, runtime=rt)
+    sess = eng.create("proj", title="Batch2 Test")
+    sid = sess["id"]
+
+    # 1. #8: Early cancel releases _watch_state='waking' via abort_watch_waking()
+    aborted = []
+
+    class _WakingWorker:
+        def abort_watch_waking(self):
+            aborted.append(True)
+        def cancel_watch_mode(self):
+            pass
+
+    rid_cancel = "run-b2-early-cancel"
+    now = "2026-12-11T08:00:00+00:00"
+    with eng.connect() as db, db:
+        db.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,mode,model,effort,status,started_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (rid_cancel, sid, "op-cancel", "[subagent wakeup]", "accept-edits", "gemini-4-neon", "high", "running", now),
+        )
+    eng._cancel_requested.add((eng._db_key, rid_cancel))
+    eng._run_background(
+        sid=sid,
+        rid=rid_cancel,
+        prompt_text="[subagent wakeup]",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        profile_id="default",
+        conversation="conv-1",
+        workspace=tmp_path,
+        staged=[],
+        staging_dirs=[],
+        attachments=[],
+        continuation_worker=_WakingWorker(),
+    )
+    assert aborted == [True]
+
+    # 2. #11: Pre-turn auto-compact skips when list_workers reports background_watching
+    monkeypatch.setattr(agy_profile, "resolve_auto_compact_trigger_tokens", lambda: 400_000)
+    with eng.connect() as db, db:
+        db.execute("UPDATE sessions SET context_used=500000, context_size=1000000, conversation='conv-1' WHERE id=?", (sid,))
+        srow = dict(db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        rt.workers_list = [{"session_id": sid, "background_watching": True, "subagent_state": "working"}]
+        plan_blocked = eng._resolve_auto_pre_compact(
+            db,
+            srow,
+            sid=sid,
+            operation="op-pre-1",
+            prompt="hello",
+            model="gemini-4-neon",
+            effort="high",
+            orchestrator_planner=None,
+            orchestrator_executor=None,
+            profile_id="default",
+            consume_queued_id=None,
+        )
+        assert plan_blocked is None
+        rt.workers_list = []
+        plan_allowed = eng._resolve_auto_pre_compact(
+            db,
+            srow,
+            sid=sid,
+            operation="op-pre-2",
+            prompt="hello",
+            model="gemini-4-neon",
+            effort="high",
+            orchestrator_planner=None,
+            orchestrator_executor=None,
+            profile_id="default",
+            consume_queued_id=None,
+        )
+        assert plan_allowed is not None and plan_allowed[0] == "threshold"
+
+    # 3. #13: R1 idle transition is published BEFORE arm_watch_wakeup fires R2 running
+    published: list[tuple[str, str | None, str | None]] = []
+    monkeypatch.setattr(
+        eng,
+        "_publish_anti_runtime",
+        lambda payload: published.append((str(payload.get("status")), payload.get("run_id"), payload.get("completed_run_id"))),
+    )
+
+    class _HandoffWorker:
+        acp_session_id = "conv-h1"
+        def run_turn(self, **kw):
+            return {
+                "status": "success",
+                "conversation_id": "conv-h1",
+                "answer": "已派发子代理",
+                "progress_messages": [],
+                "effective_model": "gemini-4-neon",
+                "usage": {},
+                "handoff_to_background": True,
+                "subagent_state": "working",
+            }
+        def arm_watch_wakeup(self):
+            published.append(("running", "run-r2-wakeup", None))
+            return True
+        def cancel_watch_mode(self):
+            pass
+
+    rt.get_worker = lambda *a, **kw: _HandoffWorker()
+    rt.register_turn = lambda *a, **kw: None
+    rt.unregister_turn = lambda *a, **kw: None
+    rid_h1 = "run-b2-h1"
+    with eng.connect() as db, db:
+        db.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,mode,model,effort,status,started_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (rid_h1, sid, "op-h1", "spawn child", "accept-edits", "gemini-4-neon", "high", "running", now),
+        )
+    eng._run_background(
+        sid=sid,
+        rid=rid_h1,
+        prompt_text="spawn child",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        profile_id="default",
+        conversation="conv-h1",
+        workspace=tmp_path,
+        staged=[],
+        staging_dirs=[],
+        attachments=[],
+    )
+    idle_idx = next(i for i, item in enumerate(published) if item[0] == "idle" and item[2] == rid_h1)
+    r2_idx = next(i for i, item in enumerate(published) if item[0] == "running" and item[1] == "run-r2-wakeup")
+    assert idle_idx < r2_idx
+
+
+def test_audit_batch3_plan_roundtrip_allow_always_batch_non_handoff_subagents_and_sse_reconnect(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from server.services import anti_engine
+    from server.services.anti_engine import AntiSessions
+
+    monkeypatch.setattr(anti_engine, "project", lambda _name: (tmp_path, tmp_path))
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    agy_profile.ensure_workspace_ready()
+
+    # 1. #15(c)(d): Hot-upgraded full-access survives plan round-trip; skip_permissions in watching keeps protection
+    w_hot = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b3-hot",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+        skip_permissions=False,
+    )
+    w_hot.apply_live_policy(mode="accept-edits", permission_mode="full-access")
+    assert w_hot._policy_permission_mode == "full-access"
+    w_hot._handle_session_update({"update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"}})
+    assert w_hot._policy_mode == "plan"
+    w_hot._handle_session_update({"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}})
+    assert w_hot._policy_permission_mode == "full-access"
+
+    w_skip = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b3-skip",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+        skip_permissions=True,
+    )
+    w_skip._watch_state = "watching"
+    w_skip._handle_session_update({"update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"}})
+    assert w_skip._dirty is False
+    assert w_skip.protection_reason(refresh_disk=False) == "background_watching"
+
+    # 2. #15(e): allow_always unblocks queued matching approval
+    w_batch = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-b3-batch",
+        workspace=tmp_path,
+        executable="C:/fake/agy.exe",
+        version="1.5.20",
+    )
+    w_batch._policy_mode = "accept-edits"
+    w_batch._policy_permission_mode = "approval-required"
+    replies: list[tuple[int, dict]] = []
+    monkeypatch.setattr(w_batch, "_reply", lambda rid, result=None, error=None: replies.append((rid, result)))
+    edit_params = {
+        "toolCall": {"kind": "edit", "title": "edit_file", "rawInput": {"file_path": str(tmp_path / "x.py")}},
+        "options": [
+            {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "allow_always", "name": "Always", "kind": "allow_always"},
+            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    t1 = threading.Thread(target=w_batch._handle_incoming_request, args=(11, "session/request_permission", edit_params), daemon=True)
+    t2 = threading.Thread(target=w_batch._handle_incoming_request, args=(12, "session/request_permission", edit_params), daemon=True)
+    t1.start()
+    t2.start()
+    deadline = time.time() + 2.0
+    while len(w_batch.approvals.list_views()) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+    first_id = w_batch.approvals.list_views()[0]["id"]
+    assert w_batch.approvals.decide(first_id, "allow_always") is True
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(replies) == 2
+
+    # 3. #21 & #19 backend: non-handoff turn preserves blocked subagents in SSE & skip_initial_ephemeral skips old approvals
+    db_path = tmp_path / "anti-b3.sqlite3"
+    published: list[dict] = []
+
+    class _FakeRt:
+        def session_pending_approvals(self, db_key, sid):
+            return []
+        def session_subagent_summary(self, db_key, sid):
+            return {"subagent_state": "blocked", "subagent_count": 1, "active_subagents": [{"conversation_id": "sub-1", "state": "blocked"}]}
+        def get_worker(self, *a, **kw):
+            class _W:
+                acp_session_id = "conv-b3"
+                def run_turn(self, **kw):
+                    return {"status": "success", "conversation_id": "conv-b3", "answer": "done", "progress_messages": [], "effective_model": "gemini-4-neon", "usage": {}, "handoff_to_background": False}
+                def cancel_watch_mode(self):
+                    pass
+            return _W()
+        def register_turn(self, *a, **kw):
+            pass
+        def unregister_turn(self, *a, **kw):
+            pass
+
+    eng = AntiSessions(db=db_path, runtime=_FakeRt())
+    monkeypatch.setattr(eng, "_publish_anti_runtime", published.append)
+    sess = eng.create("proj", title="B3")
+    sid = sess["id"]
+    now = "2026-12-11T08:00:00+00:00"
+    with eng.connect() as db, db:
+        db.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,mode,model,effort,status,started_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            ("r-b3-sub", sid, "op-b3", "hi", "accept-edits", "gemini-4-neon", "high", "running", now),
+        )
+    eng._run_background(
+        sid=sid,
+        rid="r-b3-sub",
+        prompt_text="hi",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        profile_id="default",
+        conversation="conv-b3",
+        workspace=tmp_path,
+        staged=[],
+        staging_dirs=[],
+        attachments=[],
+    )
+    idle_evt = next(p for p in published if p.get("completed_run_id") == "r-b3-sub")
+    assert idle_evt["subagent_state"] == "blocked"
+    assert idle_evt["subagent_count"] == 1
+
+    # #19 backend: skip_initial_ephemeral advances eph_cursor without replaying stale approval.requested
+    key = (eng._db_key, "r-b3-sub")
+    anti_engine._EVENT_BUS.notify(key, ephemeral={"type": "approval.requested", "approval": {"id": "old-a1"}})
+    _, eph_cur, chunks, _ = eng.poll_stream_step(sid, "r-b3-sub", 0, 0, skip_initial_ephemeral=True)
+    assert eph_cur > 0
+    assert not any("approval.requested" in c for c in chunks)
+
+    # #28(b): agy_profile has sys imported
+    assert hasattr(agy_profile, "sys")
+
+
+
+
+
 
 
 

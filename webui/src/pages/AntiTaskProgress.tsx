@@ -562,17 +562,24 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onContextChangeRef.current = onContextChange
   onProcessMetaChangeRef.current = onProcessMetaChange
 
+  const streamEventsRef = useRef<AntiEvent[]>(streamEvents)
+  streamEventsRef.current = streamEvents
+
   useEffect(() => {
     setStreamConnected(false)
     if (!active || !streamUrl || typeof EventSource === 'undefined') return
     let disposed = false
+    let serverDone = false
     let source: EventSource | null = null
     let reconnectTimer: number | null = null
     let reconnectAttempts = 0
     const pending: AntiEvent[] = []
     let flushTimer: number | null = null
     let lastFlushAt = 0
-    let maxStreamSeq = 0
+    let maxStreamSeq = streamEventsRef.current.reduce(
+      (max, item) => Math.max(max, Number(item.seq ?? 0)),
+      0,
+    )
     let streamChars = 0
 
     const flush = () => {
@@ -593,13 +600,26 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         }
       }
       if (fresh.length === 0) return
-      setStreamEvents((old) => (old.length === 0 ? fresh : [...old, ...fresh]))
+      setStreamEvents((old) => {
+        if (old.length === 0) return fresh
+        let oldMaxSeq = 0
+        for (const item of old) {
+          const s = Number(item.seq ?? 0)
+          if (s > oldMaxSeq) oldMaxSeq = s
+        }
+        const deduped = fresh.filter((item) => {
+          const s = Number(item.seq ?? 0)
+          return s === 0 || s > oldMaxSeq
+        })
+        return deduped.length === 0 ? old : [...old, ...deduped]
+      })
     }
 
     const onPayload = (raw: string) => {
       try {
         const parsed = JSON.parse(raw) as AntiEvent | { type?: string }
         if (parsed && (parsed.type === 'message.delta' || parsed.type === 'step.update' || parsed.type === 'steps.update' || parsed.type === 'context.update')) {
+          reconnectAttempts = 0
           pending.push(parsed as AntiEvent)
           const elapsed = performance.now() - lastFlushAt
           const flushWindowMs = streamChars > 2400 ? 150 : 80
@@ -615,8 +635,21 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     }
     const handleEvent = (event: MessageEvent<string>) => onPayload(event.data)
     const handleApprovalEvent = () => {
+      reconnectAttempts = 0
       flush()
       onApprovalRequestedRef.current?.()
+    }
+    const handleDoneEvent = () => {
+      serverDone = true
+      flush()
+      setStreamConnected(false)
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      source?.close()
+      source = null
+      onStreamEndedRef.current?.()
     }
 
     const buildConnectUrl = () => {
@@ -626,12 +659,11 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     }
 
     const connect = () => {
-      if (disposed) return
+      if (disposed || serverDone) return
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       const next = new EventSource(buildConnectUrl())
       source = next
       next.onopen = () => {
-        reconnectAttempts = 0
         setStreamConnected(true)
       }
       next.onmessage = handleEvent
@@ -641,12 +673,13 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       next.addEventListener('context.update', handleEvent as EventListener)
       next.addEventListener('approval.requested', handleApprovalEvent as EventListener)
       next.addEventListener('approval.queue_updated', handleApprovalEvent as EventListener)
+      next.addEventListener('done', handleDoneEvent as EventListener)
       next.onerror = () => {
         flush()
         setStreamConnected(false)
         next.close()
         if (source === next) source = null
-        if (disposed) return
+        if (disposed || serverDone) return
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
         // Notify parent immediately on first disconnect so terminal runs settle promptly,
         // while scheduling bounded reconnects in case of transient network hiccups while active.
@@ -706,6 +739,16 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     placeholderData: keepPreviousData,
     retry: false,
   })
+  // When SSE falls back to HTTP polling (which only reads persisted run_events),
+  // keep polling approval/live state so pending approval prompts never go blind.
+  useEffect(() => {
+    if (!active || streamConnected) return
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      onApprovalRequestedRef.current?.()
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [active, streamConnected])
   if (data && data.length > 0) {
     lastEventsRef.current = data
   }

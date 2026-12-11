@@ -3789,13 +3789,168 @@ def test_normalizer_active_compaction_state_and_post_settle_reply_open():
     assert norm.has_active_compaction() is False
     assert norm.reply_open is True
 
-    # Once compaction is no longer active, a subsequent post-settle usage_update closes reply_open normally.
+    # First post-compaction usage_update (context reset) consumes grace without closing reply_open.
     norm.normalize({
         "sessionUpdate": "usage_update",
         "used": 35000,
         "size": 1048576,
     })
+    assert norm.reply_open is True
+
+    # Subsequent usage_update (after resumed reply or second update) closes reply_open normally.
+    norm.normalize({
+        "sessionUpdate": "usage_update",
+        "used": 38000,
+        "size": 1048576,
+    })
     assert norm.reply_open is False
+
+    # Missing terminal compaction frame auto-closes on agent_message_chunk, and uppercase DONE is recognized.
+    norm2 = proto.SessionUpdateNormalizer()
+    norm2.normalize({"sessionUpdate": "compaction_update", "status": "in_progress"})
+    assert norm2.has_active_compaction() is True
+    norm2.normalize({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "继续回复"}})
+    assert norm2.has_active_compaction() is False
+    norm2.normalize({"sessionUpdate": "compaction_update", "status": "in_progress"})
+    norm2.normalize({"sessionUpdate": "compaction_update", "status": "DONE"})
+    assert norm2.has_active_compaction() is False
+
+
+def test_audit_batch1_permission_reject_never_falls_back_to_allow_and_plan_beats_grants(tmp_path):
+    # 1. reject_always mapped and default_option never picks an allow option
+    params_reject_always = {
+        "toolCall": {"kind": "execute", "title": "rm -rf /", "rawInput": {"CommandLine": "rm -rf /"}},
+        "options": [
+            {"optionId": "opt-reject-always", "name": "Reject Always", "kind": "reject_always"},
+            {"optionId": "opt-allow-always", "name": "Allow Always", "kind": "allow_always"},
+        ],
+    }
+    p1 = proto.extract_permission_prompt(params_reject_always)
+    assert p1["option_map"]["reject_always"] == "opt-reject-always"
+    assert p1["default_option"] == "opt-reject-always"
+
+    params_allow_only = {
+        "toolCall": {"kind": "execute", "title": "rm -rf /", "rawInput": {"CommandLine": "rm -rf /"}},
+        "options": [
+            {"optionId": "opt-allow-once", "name": "Allow Once", "kind": "allow_once"},
+            {"optionId": "opt-allow-always", "name": "Allow Always", "kind": "allow_always"},
+        ],
+    }
+    p2 = proto.extract_permission_prompt(params_allow_only)
+    assert p2["default_option"] is None
+
+    # 2. Catastrophic delete hard-deny checks rawInput paths even without locations
+    grants = proto.RuntimeGrants()
+    grants.record("delete")
+    catastrophic_raw_delete = {
+        "toolCall": {
+            "kind": "delete",
+            "title": "delete_file",
+            "rawInput": {"TargetFile": "C:\\Windows"},
+        }
+    }
+    assert proto.evaluate_permission("accept-edits", "auto-accept-edits", catastrophic_raw_delete, grants, tmp_path) == "deny"
+
+    # 3. Plan mode takes precedence over historical session grants
+    edit_grants = proto.RuntimeGrants()
+    edit_grants.record("edit")
+    edit_params = {
+        "toolCall": {
+            "kind": "edit",
+            "title": "edit_file",
+            "rawInput": {"file_path": str(tmp_path / "a.py")},
+        }
+    }
+    assert proto.evaluate_permission("plan", "auto-accept-edits", edit_params, edit_grants, tmp_path) == "ask"
+
+
+def test_audit_batch3_subagent_tracker_wal_idle_without_report_and_grandchild_wakeup(tmp_path):
+    import json
+    import sqlite3
+    from server.services import agy_subagent_tracker as tracker_mod
+
+    app_dir = tmp_path / "app"
+    root = "11111111-1111-1111-1111-111111111111"
+    child = "22222222-2222-2222-2222-222222222222"
+    grand = "33333333-3333-3333-3333-333333333333"
+    convs = app_dir / "conversations"
+    convs.mkdir(parents=True)
+
+    root_sub = app_dir / "brain" / root / ".system_generated" / "subagents"
+    root_sub.mkdir(parents=True)
+    (root_sub / f"{child}.json").write_text(
+        json.dumps({"conversationId": child, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "Lead"}}),
+        encoding="utf-8",
+    )
+
+    # 1. WAL write flips child status to WAITING_FOR_USER (6) -> tracker detects WAL change without invalidate()
+    db_file = convs / f"{child}.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+    conn.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 1, 2, X'')")
+    conn.commit()
+    conn.close()
+
+    tracker = tracker_mod.SubagentSessionTracker(cache_ttl=0.0)
+    s1 = tracker.snapshot(app_dir, root, force=True)
+    assert s1.state == "working"
+
+    # Keep a read txn open so WAL stays uncheckpointed while writing status=6
+    reader = sqlite3.connect(db_file)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM steps").fetchall()
+    writer = sqlite3.connect(db_file)
+    writer.execute("UPDATE steps SET status=6 WHERE idx=1")
+    writer.commit()
+    writer.close()
+    try:
+        assert (convs / f"{child}.db-wal").is_file()
+        s2 = tracker.snapshot(app_dir, root, force=True)
+        assert s2.state == "blocked"
+    finally:
+        reader.close()
+
+    # Reset status to normal done and test "went idle without reporting" in parent inbox -> standby
+    w2 = sqlite3.connect(db_file)
+    w2.execute("UPDATE steps SET status=3 WHERE idx=1")
+    w2.commit()
+    w2.close()
+    p_msg = app_dir / "brain" / root / ".system_generated" / "messages"
+    p_msg.mkdir(parents=True, exist_ok=True)
+    (p_msg / "idle_notice.json").write_text(
+        json.dumps({"sender": "system", "content": f"Subagent {child} went idle without reporting."}),
+        encoding="utf-8",
+    )
+    s3 = tracker.snapshot(app_dir, root, force=True)
+    assert s3.state == "standby"
+
+    # 2. Grandchild re-awakened via send_message in child transcript -> reported as working
+    c_sub = app_dir / "brain" / child / ".system_generated" / "subagents"
+    c_sub.mkdir(parents=True)
+    (c_sub / f"{grand}.json").write_text(
+        json.dumps({"conversationId": grand, "state": "SUBAGENT_STATE_ALIVE", "spawnStepIndex": 1, "subagentDescriptor": {"role": "Leaf"}}),
+        encoding="utf-8",
+    )
+    c_msg = app_dir / "brain" / child / ".system_generated" / "messages"
+    c_msg.mkdir(parents=True)
+    (c_msg / "g_done.json").write_text(json.dumps({"sender": grand, "content": "phase 1 done"}), encoding="utf-8")
+    c_logs = app_dir / "brain" / child / ".system_generated" / "logs"
+    c_logs.mkdir(parents=True)
+    (c_logs / "transcript.jsonl").write_text(
+        json.dumps({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "send_message", "args": {"Recipient": grand, "Message": "do phase 2"}}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    s4 = tracker.snapshot(app_dir, root, force=True)
+    by_id = {it.conversation_id: it for it in s4.items}
+    assert by_id[grand].state == "working"
+
+
 
 
 

@@ -83,6 +83,7 @@ export function useSessionUnreadEffects() {
           runtimes[row.id] = antiSessionToRuntime(row)
         }
         syncRuntimeSnapshot('anti', runtimes, validIds)
+        void qc.invalidateQueries({ queryKey: ['anti-runs'] })
       } catch {
         // Retry on next reconnect or event; never clear unread when offline.
       }

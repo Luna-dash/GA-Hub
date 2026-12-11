@@ -906,4 +906,72 @@ describe('AntiTaskProgress SSE stability', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('stops reconnecting cleanly on server done event and deduplicates seq across SSE re-mounts', async () => {
+    vi.useFakeTimers()
+    try {
+      FakeEventSource.instances = []
+      const onStreamEnded = vi.fn()
+
+      const renderProgress = (activeFlag: boolean) => (
+        <QueryClientProvider client={client}>
+          <AntiTaskProgress
+            active={activeFlag}
+            runKey="sid-dedup/run-1"
+            streamUrl="/api/anti/sessions/sid-dedup/runs/run-1/events/stream"
+            loadEvents={() => Promise.resolve([])}
+            onEventsChanged={() => {}}
+            onStreamEnded={onStreamEnded}
+          >
+            {partial => <div data-testid="reply">{partial}</div>}
+          </AntiTaskProgress>
+        </QueryClientProvider>
+      )
+
+      await act(async () => {
+        root.render(renderProgress(true))
+        await Promise.resolve()
+      })
+
+      expect(FakeEventSource.instances.length).toBe(1)
+      const first = FakeEventSource.instances[0]
+      await act(async () => {
+        first.onopen?.()
+        first.emit('message.delta', { seq: 1, type: 'message.delta', text: 'Hello ', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } })
+        await vi.advanceTimersByTimeAsync(120)
+      })
+      expect(host.querySelector('[data-testid="reply"]')?.textContent).toBe('Hello ')
+
+      // Bounce active false -> true with same runKey (stale cache bounce) and replay seq 1 + new seq 2
+      await act(async () => {
+        root.render(renderProgress(false))
+        await Promise.resolve()
+      })
+      await act(async () => {
+        root.render(renderProgress(true))
+        await Promise.resolve()
+      })
+      expect(FakeEventSource.instances.length).toBe(2)
+      const second = FakeEventSource.instances[1]
+      expect(second.url).toContain('after=1')
+      await act(async () => {
+        second.onopen?.()
+        second.emit('message.delta', { seq: 1, type: 'message.delta', text: 'Hello ', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } })
+        second.emit('message.delta', { seq: 2, type: 'message.delta', text: 'World', step: { index: 1, kind: 'agent_response', state: 'ACTIVE' } })
+        await vi.advanceTimersByTimeAsync(120)
+      })
+      expect(host.querySelector('[data-testid="reply"]')?.textContent).toBe('Hello World')
+
+      // Server sends explicit `done` event -> closes cleanly, calls onStreamEnded, and NEVER schedules reconnect
+      await act(async () => {
+        second.emit('done', {})
+        second.onerror?.()
+        await vi.advanceTimersByTimeAsync(10_000)
+      })
+      expect(onStreamEnded).toHaveBeenCalledTimes(1)
+      expect(FakeEventSource.instances.length).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -1860,6 +1860,8 @@ class AntiSessions:
         last_snapshot_usage: dict[str, Any] | None = None
         try:
             if self._is_cancel_requested(key):
+                if continuation_worker is not None:
+                    continuation_worker.abort_watch_waking()
                 result = {
                     "status": "cancelled",
                     "conversation_id": conversation,
@@ -1991,12 +1993,12 @@ class AntiSessions:
                                     with self._local_lock:
                                         self._active_run_artifacts_ctx[key] = (target_art_conv, cur_pre_snap, live_touched)
                                 with self.connect() as db, db:
-                                    db.execute(
+                                    cur = db.execute(
                                         "UPDATE runs SET recovery_cursor_json=?, effective_model=COALESCE(?, effective_model) "
                                         "WHERE id=? AND status IN ('submitting','queued','running','unknown')",
                                         (cursor_json, prepared_model, rid),
                                     )
-                                    if prepared_conv:
+                                    if cur.rowcount > 0 and prepared_conv:
                                         db.execute("UPDATE sessions SET conversation=? WHERE id=?", (prepared_conv, sid))
                                         db.execute(
                                             "INSERT INTO profile_conversations (session_id,profile_id,conversation) VALUES (?,?,?) "
@@ -2230,16 +2232,6 @@ class AntiSessions:
                     live_context_to_persist = self._session_contexts.get((self._db_key, sid))
         try:
             with self.connect() as db, db:
-                if thread_broken:
-                    db.execute("UPDATE sessions SET conversation=NULL WHERE id=?", (sid,))
-                    db.execute("DELETE FROM profile_conversations WHERE session_id=?", (sid,))
-                elif isinstance(conv_id, str) and conv_id:
-                    db.execute("UPDATE sessions SET conversation=? WHERE id=?", (conv_id, sid))
-                    db.execute(
-                        "INSERT INTO profile_conversations (session_id,profile_id,conversation) VALUES (?,?,?) "
-                        "ON CONFLICT(session_id,profile_id) DO UPDATE SET conversation=excluded.conversation",
-                        (sid, profile_id, conv_id),
-                    )
                 cur = db.execute(
                     "UPDATE runs SET status=?, answer=?, error=?, error_detail=?, usage_json=COALESCE(?, usage_json), finished_at=?, progress_messages_json=?, effective_model=?, fallback_notice=?, artifacts_json=COALESCE(?, artifacts_json) WHERE id=? "
                     "AND status IN ('submitting','queued','running','unknown')",
@@ -2249,6 +2241,17 @@ class AntiSessions:
                     ),
                 )
                 updated = cur.rowcount > 0
+                if updated:
+                    if thread_broken:
+                        db.execute("UPDATE sessions SET conversation=NULL WHERE id=?", (sid,))
+                        db.execute("DELETE FROM profile_conversations WHERE session_id=?", (sid,))
+                    elif isinstance(conv_id, str) and conv_id:
+                        db.execute("UPDATE sessions SET conversation=? WHERE id=?", (conv_id, sid))
+                        db.execute(
+                            "INSERT INTO profile_conversations (session_id,profile_id,conversation) VALUES (?,?,?) "
+                            "ON CONFLICT(session_id,profile_id) DO UPDATE SET conversation=excluded.conversation",
+                            (sid, profile_id, conv_id),
+                        )
                 if not updated:
                     existing_row = db.execute(
                         "SELECT status, usage_json FROM runs WHERE id=?",
@@ -2329,12 +2332,23 @@ class AntiSessions:
                         )
                         with self._local_lock:
                             self._session_contexts[(self._db_key, sid)] = live_context_to_persist
-                self._persist_session_live_meta(
-                    db,
-                    sid,
-                    checklist=live_checklist_to_persist,
-                    context=live_context_to_persist,
-                )
+                should_persist_live_meta = updated
+                if not should_persist_live_meta:
+                    has_newer_run = db.execute(
+                        "SELECT 1 FROM runs r2 WHERE r2.session_id=? AND r2.id!=? "
+                        "AND (r2.status IN ('submitting','queued','running','unknown') "
+                        "     OR r2.rowid > COALESCE((SELECT rowid FROM runs WHERE id=?), 0)) "
+                        "LIMIT 1",
+                        (sid, rid, rid),
+                    ).fetchone() is not None
+                    should_persist_live_meta = not has_newer_run
+                if should_persist_live_meta:
+                    self._persist_session_live_meta(
+                        db,
+                        sid,
+                        checklist=live_checklist_to_persist,
+                        context=live_context_to_persist,
+                    )
                 if updated:
                     had_queued_at_finish = db.execute(
                         "SELECT 1 FROM queued_prompts WHERE session_id=? LIMIT 1",
@@ -2388,12 +2402,14 @@ class AntiSessions:
                 shutil.rmtree(directory, ignore_errors=True)
             _EVENT_BUS.notify(key, finished=True)
 
-        # Phase-2 two-phase handoff: arm watch wakeup ONLY after SQLite run status is committed.
+        # Phase-2 two-phase handoff: cancel watch immediately when not handing off, but publish
+        # the R1 idle transition BEFORE arming async wakeup so an immediate R2 wakeup cannot race ahead.
+        should_arm_watch = False
         if worker is not None:
             if updated and handoff_to_background and status == "success":
-                arm_fn = getattr(worker, "arm_watch_wakeup", None)
-                if callable(arm_fn):
-                    handoff_to_background = bool(arm_fn())
+                should_arm_watch = callable(getattr(worker, "arm_watch_wakeup", None))
+                if not should_arm_watch:
+                    handoff_to_background = False
             else:
                 cancel_watch = getattr(worker, "cancel_watch_mode", None)
                 if callable(cancel_watch):
@@ -2401,13 +2417,15 @@ class AntiSessions:
                 handoff_to_background = False
 
         sub_summary_fn = getattr(self.runtime, "session_subagent_summary", None)
-        if handoff_to_background and callable(sub_summary_fn):
+        if callable(sub_summary_fn):
             sub_info = sub_summary_fn(str(self._db_key), sid) or {}
-            final_subagent_state = sub_info.get("subagent_state") or result.get("subagent_state") or "working"
+            final_subagent_state = sub_info.get("subagent_state") or (
+                result.get("subagent_state") if handoff_to_background else "none"
+            ) or ("working" if handoff_to_background else "none")
             final_subagent_count = int(sub_info.get("subagent_count") or 0)
             final_active_subagents = list(sub_info.get("active_subagents") or [])
         else:
-            final_subagent_state = "none"
+            final_subagent_state = (result.get("subagent_state") or "working") if handoff_to_background else "none"
             final_subagent_count = 0
             final_active_subagents = []
         pending_approvals_fn = getattr(self.runtime, "session_pending_approvals", None)
@@ -2452,6 +2470,24 @@ class AntiSessions:
                     else {}
                 ),
             })
+        if should_arm_watch and worker is not None:
+            arm_fn = getattr(worker, "arm_watch_wakeup", None)
+            armed = bool(arm_fn()) if callable(arm_fn) else False
+            if not armed:
+                handoff_to_background = False
+                if updated:
+                    self._publish_anti_runtime({
+                        "session_id": sid,
+                        "event_kind": "watch_state",
+                        "title": session_title,
+                        "status": "idle",
+                        "run_id": None,
+                        "updated_at": _now(),
+                        "background_watching": False,
+                        "subagent_state": "none",
+                        "subagent_count": 0,
+                        "active_subagents": [],
+                    })
 
         if status == "rate_limited" and isinstance(reset_seconds, (int, float)) and reset_seconds > 0:
             cooldown = max(60, min(int(reset_seconds), 3600))
@@ -2565,10 +2601,14 @@ class AntiSessions:
                                     return
                             except Exception:
                                 pass
-                        workers_fn = getattr(self.runtime, "workers", None)
+                        workers_fn = getattr(self.runtime, "list_workers", None) or getattr(self.runtime, "workers", None)
                         if callable(workers_fn):
                             try:
-                                for w in workers_fn() or []:
+                                try:
+                                    worker_list = workers_fn(str(self._db_key)) or []
+                                except TypeError:
+                                    worker_list = workers_fn() or []
+                                for w in worker_list:
                                     if str(w.get("session_id") or "") == sid and (
                                         w.get("background_watching")
                                         or w.get("subagent_state") in ("working", "blocked")
@@ -2929,6 +2969,18 @@ class AntiSessions:
         sid = str(getattr(worker, "session_id", "") or "")
         if not sid:
             return
+        if getattr(worker, "active_turn", None) is not None:
+            return
+        try:
+            with self.connect() as db:
+                has_active_run = db.execute(
+                    "SELECT 1 FROM runs WHERE session_id=? AND status IN ('submitting','queued','running','unknown') LIMIT 1",
+                    (sid,),
+                ).fetchone() is not None
+            if has_active_run:
+                return
+        except Exception:
+            pass
         watching = bool(info.get("background_watching"))
         orphan_exited = bool(info.get("orphan_exited"))
         active_subs = list(info.get("active_subagents") or [])
@@ -3159,10 +3211,14 @@ class AntiSessions:
                     return None
             except Exception:
                 pass
-        workers_fn = getattr(self.runtime, "workers", None)
+        workers_fn = getattr(self.runtime, "list_workers", None) or getattr(self.runtime, "workers", None)
         if callable(workers_fn):
             try:
-                for w in workers_fn() or []:
+                try:
+                    worker_list = workers_fn(str(self._db_key)) or []
+                except TypeError:
+                    worker_list = workers_fn() or []
+                for w in worker_list:
                     if str(w.get("session_id") or "") == sid and (
                         w.get("background_watching")
                         or w.get("subagent_state") in ("working", "blocked")
@@ -4055,7 +4111,13 @@ class AntiSessions:
         return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
 
     def poll_stream_step(
-        self, sid: str, rid: str, cursor: int = 0, eph_cursor: int = 0,
+        self,
+        sid: str,
+        rid: str,
+        cursor: int = 0,
+        eph_cursor: int = 0,
+        *,
+        skip_initial_ephemeral: bool = False,
     ) -> tuple[int, int, list[str], bool]:
         key = (self._db_key, rid)
         batch = self.events(sid, rid, after=cursor)
@@ -4064,8 +4126,9 @@ class AntiSessions:
             cursor = max(cursor, int(evt["seq"]))
             chunks.append(self._sse(evt))
         eph_cursor, ephemerals = _EVENT_BUS.ephemeral_after(key, eph_cursor)
-        for eph in ephemerals:
-            chunks.append(self._sse(eph))
+        if not skip_initial_ephemeral:
+            for eph in ephemerals:
+                chunks.append(self._sse(eph))
         with self._local_lock:
             is_local_running = key in self._local_runs
         if is_local_running:

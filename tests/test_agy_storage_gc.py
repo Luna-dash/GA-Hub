@@ -381,3 +381,95 @@ def test_delete_session_cascades_native_subtree_only(tmp_path: Path, monkeypatch
     remaining = {r[0] for r in conn.execute("SELECT conversation_id FROM conversation_summaries")}
     conn.close()
     assert remaining == {"conv-keep-root", "conv-keep-child"}
+
+
+def test_audit_batch1_l0_gc_fails_closed_on_locked_hub_db_and_missing_summaries(tmp_path: Path, monkeypatch) -> None:
+    cli_dir = tmp_path / "cli"
+    monkeypatch.setattr(agy_storage_gc._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "workspace_app_data_dir", lambda: cli_dir)
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    old = now - timedelta(minutes=30)
+    db_path = tmp_path / "anti_sessions.sqlite3"
+    _seed_hub_db(db_path, sessions=[("sid-1", "conv-root-1", old.isoformat())])
+    _make_conv_files(cli_dir, "conv-root-1", db_bytes=4096, mtime=old)
+    _make_conv_files(cli_dir, "conv-sub-1", db_bytes=2048, mtime=old)
+    _make_conv_files(cli_dir, "conv-grand-1", db_bytes=1024, mtime=old)
+
+    # Register subagent + grandchild via manifests ONLY (no conversation_summaries.db)
+    sub_dir = cli_dir / "brain" / "conv-root-1" / ".system_generated" / "subagents"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    (sub_dir / "conv-sub-1.json").write_text('{"conversationId": "conv-sub-1"}', encoding="utf-8")
+    gsub_dir = cli_dir / "brain" / "conv-sub-1" / ".system_generated" / "subagents"
+    gsub_dir.mkdir(parents=True, exist_ok=True)
+    (gsub_dir / "conv-grand-1.json").write_text('{"conversationId": "conv-grand-1"}', encoding="utf-8")
+
+    # Case 1: Missing conversation_summaries.db must NOT delete live subagents/grandchildren in L0
+    res_missing = agy_storage_gc.run_cleanup(["l0"], cli_dir=cli_dir, db_path=db_path, now=now)
+    assert res_missing["removed_entries"] == 0
+    for cid in ("conv-root-1", "conv-sub-1", "conv-grand-1"):
+        assert (cli_dir / "conversations" / f"{cid}.db").exists()
+        assert (cli_dir / "brain" / cid).exists()
+
+    # Case 2: Unreadable / locked Hub SQLite must fail closed and preserve ALL idle root conversations
+    orig_connect = agy_storage_gc.sqlite3.connect
+
+    def _locked_connect(target, *args, **kwargs):
+        if str(db_path) in str(target):
+            raise sqlite3.OperationalError("database is locked")
+        return orig_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(agy_storage_gc.sqlite3, "connect", _locked_connect)
+    res_locked = agy_storage_gc.run_cleanup(["l0"], cli_dir=cli_dir, db_path=db_path, now=now)
+    assert res_locked["removed_entries"] == 0
+    assert (cli_dir / "conversations" / "conv-root-1.db").exists()
+    assert (cli_dir / "brain" / "conv-root-1").exists()
+
+
+def test_audit_batch3_gc_cid_suffix_grandchild_protection_and_l3_active_guard(tmp_path: Path, monkeypatch) -> None:
+    # 1. _cid_from_storage_path strips .pb / .pbtxt / .db-wal cleanly
+    assert agy_storage_gc._cid_from_storage_path(Path("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pb")) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert agy_storage_gc._cid_from_storage_path(Path("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pbtxt")) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert agy_storage_gc._cid_from_storage_path(Path("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.db-wal")) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+    # 2. _unreported_live_children recursively protects unreported grandchild
+    cli_dir = tmp_path / "cli"
+    root = "conv-root-gc"
+    child = "conv-child-gc"
+    grand = "conv-grand-gc"
+    (cli_dir / "brain" / root / ".system_generated" / "subagents").mkdir(parents=True)
+    (cli_dir / "brain" / root / ".system_generated" / "messages").mkdir(parents=True)
+    (cli_dir / "brain" / root / ".system_generated" / "subagents" / f"{child}.json").write_text('{"state": "SUBAGENT_STATE_ALIVE"}', encoding="utf-8")
+    (cli_dir / "brain" / root / ".system_generated" / "messages" / "m1.json").write_text(f'{{"sender": "{child}"}}', encoding="utf-8")
+    (cli_dir / "brain" / child / ".system_generated" / "subagents").mkdir(parents=True)
+    (cli_dir / "brain" / child / ".system_generated" / "subagents" / f"{grand}.json").write_text('{"state": "SUBAGENT_STATE_ALIVE"}', encoding="utf-8")
+    unreported = agy_storage_gc._unreported_live_children(cli_dir, root)
+    assert grand in unreported
+
+    # 3. _compact_hub_db does NOT clear conversation of a session with an active run
+    db_path = tmp_path / "hub.sqlite3"
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    _seed_hub_db(db_path, sessions=[("sid-active", "conv-active", now.isoformat()), ("sid-cold", "conv-cold", now.isoformat())])
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO runs (id, session_id, operation, prompt, mode, model, effort, status, started_at, finished_at) "
+        "VALUES ('r-live', 'sid-active', 'op-live', 'hi', 'accept-edits', 'gemini-4-neon', 'high', 'running', ?, '')",
+        (now.isoformat(),),
+    )
+    conn.commit()
+    conn.close()
+
+    agy_storage_gc._compact_hub_db(
+        db_path,
+        cold_root_sids={"sid-active", "sid-cold"},
+        run_events_cutoff_iso="2020-01-01T00:00:00+00:00",
+        allow_vacuum=False,
+    )
+    conn = sqlite3.connect(db_path)
+    rows = dict(conn.execute("SELECT id, conversation FROM sessions").fetchall())
+    conn.close()
+    assert rows["sid-active"] == "conv-active"
+    assert rows["sid-cold"] is None
+
+

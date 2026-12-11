@@ -1292,6 +1292,46 @@ def _is_destructive_tool_call(tool_call: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_tool_paths(tool_call: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in seen:
+                seen.add(s)
+                paths.append(s)
+
+    for loc in tool_call.get("locations") or ():
+        if isinstance(loc, dict):
+            _add(loc.get("path"))
+    raw = tool_call.get("rawInput")
+    if isinstance(raw, dict):
+        for key in (
+            "path",
+            "TargetFile",
+            "target_file",
+            "file_path",
+            "AbsolutePath",
+            "FilePath",
+            "directory",
+            "Directory",
+            "DirPath",
+            "dir_path",
+            "target",
+            "TargetPath",
+            "target_path",
+        ):
+            _add(raw.get(key))
+        for list_key in ("paths", "files", "targets"):
+            seq = raw.get(list_key)
+            if isinstance(seq, list):
+                for item in seq:
+                    _add(item)
+    return paths
+
+
 def evaluate_permission(
     mode: str,
     permission_mode: str,
@@ -1317,28 +1357,23 @@ def evaluate_permission(
         if cmd and is_catastrophic_command(cmd):
             return "deny"
     elif kind == "delete":
-        for loc in tool_call.get("locations") or ():
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                if _is_catastrophic_delete_target(loc["path"]):
-                    return "deny"
-    if grants.allows(kind):
-        return "allow"
+        for target_path in _extract_tool_paths(tool_call):
+            if _is_catastrophic_delete_target(target_path):
+                return "deny"
     if mode == "plan":
         if kind == "execute":
             cmd = _extract_tool_command(tool_call)
             if is_safe_readonly_command(cmd):
                 return "allow"
         return "ask"
+    if grants.allows(kind):
+        return "allow"
     if effective_perm == "auto-accept-edits":
         # Auto guardrail policy: allow normal edits, moves, commands, and tools automatically;
         # allow deleting workspace scratch/cache directories (`temp/`, `.pytest_cache/`, `__pycache__/`, etc.);
         # intercept all other destructive operations.
         if kind == "delete":
-            locs = [
-                loc["path"]
-                for loc in (tool_call.get("locations") or ())
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip()
-            ]
+            locs = _extract_tool_paths(tool_call)
             if locs and all(_is_safe_cache_delete_target(p, workspace) for p in locs):
                 return "allow"
             return "ask"

@@ -22,6 +22,7 @@ from .agy_protocol import (
     _NATIVE_ID_RE,
     _TRANSCRIPT_BYTE_CAP,
     _apply_subagent_transcript_step,
+    _extract_idle_without_report_subagents,
     _extract_subagent_descriptor,
     _inspect_child_waiting_for_user,
     _iter_live_subagent_records,
@@ -169,6 +170,10 @@ def summarize_descendant_subagents_on_disk(
         sender = msg.get("sender")
         if isinstance(sender, str) and sender:
             reported_senders.add(sender)
+        m_content = msg.get("content")
+        if isinstance(m_content, str) and m_content:
+            for idle_cid in _extract_idle_without_report_subagents(m_content, root_session_id):
+                reported_senders.add(idle_cid)
 
     t_res = _resolve_managed_path(
         app_data_dir,
@@ -208,6 +213,11 @@ def summarize_descendant_subagents_on_disk(
             if isinstance(sender, str) and sender in awakened_cids:
                 awakened_cids.discard(sender)
                 reported_senders.add(sender)
+            m_content = m_data.get("content")
+            if isinstance(m_content, str) and m_content:
+                for idle_cid in _extract_idle_without_report_subagents(m_content, root_session_id):
+                    awakened_cids.discard(idle_cid)
+                    reported_senders.add(idle_cid)
 
     if extra_reported_senders:
         reported_senders.update(extra_reported_senders)
@@ -234,8 +244,9 @@ def summarize_descendant_subagents_on_disk(
         seen_cids.add(child_id)
         queue.append((root_session_id, child_id, record, 1))
 
-    # Per-parent reported senders cache for grandchildren (depth >= 2).
+    # Per-parent reported/awakened caches for descendants (depth >= 1).
     parent_reported_cache: dict[str, set[str]] = {root_session_id: reported_senders}
+    parent_awakened_cache: dict[str, set[str]] = {root_session_id: awakened_cids}
 
     while queue and len(items) < _MAX_TRACKED_DESCENDANTS:
         parent_id, cid, record, depth = queue.popleft()
@@ -243,10 +254,18 @@ def summarize_descendant_subagents_on_disk(
         p_reported = parent_reported_cache.get(parent_id)
         if p_reported is None:
             p_inbox = _read_inbox_messages(app_data_dir, parent_id) or []
-            p_reported = {str(m.get("sender")) for m in p_inbox if isinstance(m.get("sender"), str)}
+            p_reported = set()
+            for m in p_inbox:
+                s_val = m.get("sender")
+                if isinstance(s_val, str) and s_val:
+                    p_reported.add(s_val)
+                mc = m.get("content")
+                if isinstance(mc, str) and mc:
+                    p_reported.update(_extract_idle_without_report_subagents(mc, parent_id))
             parent_reported_cache[parent_id] = p_reported
+        p_awakened = parent_awakened_cache.get(parent_id) or set()
 
-        is_busy = (cid in awakened_cids) if depth == 1 else False
+        is_busy = cid in p_awakened
         if cid not in p_reported:
             is_busy = True
 
@@ -286,17 +305,55 @@ def summarize_descendant_subagents_on_disk(
         if depth < max_depth:
             grand_killed: set[str] = set(killed_cids)
             grand_revived: set[str] = set()
+            grand_reported: set[str] = set()
+            grand_awakened: set[str] = set()
             grand_stop_step: int | None = None
+            c_inbox = _read_inbox_messages(app_data_dir, cid) or []
+            for m in c_inbox:
+                s_val = m.get("sender")
+                if isinstance(s_val, str) and s_val:
+                    grand_reported.add(s_val)
+                mc = m.get("content")
+                if isinstance(mc, str) and mc:
+                    grand_reported.update(_extract_idle_without_report_subagents(mc, cid))
             pt_res = _resolve_managed_path(
                 app_data_dir,
                 ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
                 "file",
             )
+            pt_mtime_ns = 0
             if pt_res is not None and pt_res[1].st_size > 0:
                 pt_path, pt_st = pt_res
-                _, grand_stop_step, _, _, g_revived, g_killed = _scan_transcript_subagent_state(pt_path, pt_st, cid)
+                pt_mtime_ns, grand_stop_step, g_reported, g_awakened, g_revived, g_killed = _scan_transcript_subagent_state(pt_path, pt_st, cid)
+                grand_reported.update(g_reported)
+                grand_awakened.update(g_awakened)
                 grand_revived.update(g_revived)
                 grand_killed.update(g_killed)
+            if grand_awakened and pt_mtime_ns > 0:
+                c_msg_rows = _iter_managed_dir_files(
+                    app_data_dir,
+                    ("brain", cid, ".system_generated", "messages"),
+                    suffix=".json",
+                    exclude_names={"read.json"},
+                    limit=_MAX_MESSAGE_FILES,
+                )
+                for _, cm_path, cm_st in c_msg_rows or ():
+                    if _stat_sig(cm_st)[1] <= pt_mtime_ns:
+                        continue
+                    ok, cm_data = _read_cached_managed_json(cm_path, cm_st)
+                    if not ok or not isinstance(cm_data, dict):
+                        continue
+                    cm_sender = cm_data.get("sender")
+                    if isinstance(cm_sender, str) and cm_sender in grand_awakened:
+                        grand_awakened.discard(cm_sender)
+                        grand_reported.add(cm_sender)
+                    cm_content = cm_data.get("content")
+                    if isinstance(cm_content, str) and cm_content:
+                        for idle_gcid in _extract_idle_without_report_subagents(cm_content, cid):
+                            grand_awakened.discard(idle_gcid)
+                            grand_reported.add(idle_gcid)
+            parent_reported_cache[cid] = grand_reported
+            parent_awakened_cache[cid] = grand_awakened
             for grand_id, grand_rec in _iter_live_subagent_records(app_data_dir, cid, grand_killed):
                 if grand_id in seen_cids or grand_id in grand_killed:
                     continue
@@ -378,6 +435,7 @@ def _compute_subagent_disk_fingerprint(
                 cid,
                 _safe_lstat_sig(app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"),
                 _safe_lstat_sig(app_data_dir / "conversations" / f"{cid}.db"),
+                _safe_lstat_sig(app_data_dir / "conversations" / f"{cid}.db-wal"),
                 _dir_files_sig(app_data_dir, ("brain", cid, ".system_generated", "subagents")),
                 _dir_files_sig(
                     app_data_dir,

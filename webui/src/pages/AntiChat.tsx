@@ -2606,6 +2606,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         )
         if (patch.mode !== undefined || patch.permission_mode !== undefined) {
           void cache.invalidateQueries({ queryKey: ['anti-live', sid] })
+          void cache.invalidateQueries({ queryKey: ['anti-runs', sid] })
           const nextPendingCount = (updated.pending_approvals ?? []).length
           if (prevPendingCount > 0 && nextPendingCount < prevPendingCount) {
             toast.success('已切换执行策略并自动放行待审批项')
@@ -2690,6 +2691,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     refetchIntervalInBackground: false,
   })
   const current = history.data?.find(active)
+  useEffect(() => {
+    const activeRunId = session.active_run_id
+    if (!activeRunId || current?.id === activeRunId) return
+    void cache.invalidateQueries({ queryKey: ['anti-runs', sid] })
+  }, [cache, current?.id, session.active_run_id, sid])
   const queueQuery = useQuery({
     queryKey: queueKey,
     queryFn: ({ signal }) => antiApi.queue(sid, signal),
@@ -3041,6 +3047,8 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       } else {
         cache.setQueryData<Session[]>(sessionsKey, old =>
           old?.map(row => row.id === sid ? { ...row, pending_approvals: res.remaining } : row))
+        void cache.invalidateQueries({ queryKey: ['anti-live', sid] })
+        void cache.invalidateQueries({ queryKey: ['anti-runs', sid] })
       }
       if (vars.persist) {
         void cache.invalidateQueries({ queryKey: ['anti-permission-allowlist'] })
@@ -3980,6 +3988,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [pendingOperation, pinScrollToBottom])
   const handleTurnApprovalRequested = useCallback((rid: string) => {
     void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
+    void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
   }, [cache, sid])
   const handleTurnStreamEnded = useCallback((rid: string) => {
     void cache.invalidateQueries({ queryKey: ['anti-live', sid, rid] })
