@@ -667,6 +667,70 @@ async def session_events(ws: WebSocket, session_id: str):
     )
 
     compact = ws.query_params.get("view") == "compact"
+    use_delta = not compact and ws.query_params.get("delta") == "1"
+    delta_baselines: dict[str, str] = {}
+    delta_turn_segs: dict[str, list[str]] = {}
+
+    def _seed_delta_baselines(snapshot: dict[str, Any]) -> None:
+        if not use_delta:
+            return
+        delta_baselines.clear()
+        delta_turn_segs.clear()
+        for item in snapshot.get("streams") or ():
+            if not isinstance(item, dict):
+                continue
+            stream_id = item.get("stream_id")
+            content = item.get("content")
+            if isinstance(stream_id, str) and isinstance(content, str) and not item.get("done"):
+                delta_baselines[stream_id] = content
+                turn_segs = item.get("turn_segs")
+                if isinstance(turn_segs, list):
+                    delta_turn_segs[stream_id] = list(turn_segs)
+        active = snapshot.get("active_message")
+        if isinstance(active, dict):
+            stream_id = active.get("stream_id")
+            content = active.get("content")
+            if isinstance(stream_id, str) and isinstance(content, str) and not active.get("done"):
+                delta_baselines[stream_id] = content
+                turn_segs = active.get("turn_segs")
+                if isinstance(turn_segs, list):
+                    delta_turn_segs[stream_id] = list(turn_segs)
+
+    def _encode_delta_frame(frame: dict[str, Any]) -> dict[str, Any]:
+        if not use_delta:
+            return frame
+        ftype = frame.get("type")
+        if ftype == "next":
+            stream_id = frame.get("stream_id")
+            content = frame.get("content")
+            if isinstance(stream_id, str) and isinstance(content, str):
+                prev = delta_baselines.get(stream_id)
+                out = dict(frame)
+                if prev is not None and content.startswith(prev):
+                    out.pop("content", None)
+                    out["delta"] = content[len(prev):]
+                    out["base_len"] = len(prev)
+                    turn_segs = out.get("turn_segs")
+                    if isinstance(turn_segs, list):
+                        if delta_turn_segs.get(stream_id) == turn_segs:
+                            out.pop("turn_segs", None)
+                        else:
+                            delta_turn_segs[stream_id] = list(turn_segs)
+                else:
+                    turn_segs = out.get("turn_segs")
+                    if isinstance(turn_segs, list):
+                        delta_turn_segs[stream_id] = list(turn_segs)
+                delta_baselines[stream_id] = content
+                return out
+        elif ftype in ("done", "aborted"):
+            stream_id = frame.get("stream_id")
+            if isinstance(stream_id, str):
+                delta_baselines.pop(stream_id, None)
+                delta_turn_segs.pop(stream_id, None)
+        elif ftype in ("reset", "resync_required"):
+            delta_baselines.clear()
+            delta_turn_segs.clear()
+        return frame
 
     async def build_snapshot() -> dict[str, Any]:
         state, active_message = lifecycle.coordinator().session_snapshot(session_id)
@@ -685,7 +749,9 @@ async def session_events(ws: WebSocket, session_id: str):
         return snapshot
 
     async def send_snapshot() -> None:
-        await ws.send_json(await build_snapshot())
+        snapshot = await build_snapshot()
+        _seed_delta_baselines(snapshot)
+        await ws.send_json(snapshot)
 
     try:
         if subscription.resync_reason is not None:
@@ -772,7 +838,7 @@ async def session_events(ws: WebSocket, session_id: str):
                                     compact_flush_task = None
                                 await send_snapshot()
                         else:
-                            await ws.send_json(frame)
+                            await ws.send_json(_encode_delta_frame(frame))
             finally:
                 if compact_flush_task is not None:
                     compact_flush_task.cancel()

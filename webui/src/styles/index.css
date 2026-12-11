@@ -846,7 +846,10 @@ html[data-font-pack="enhanced"][data-bold-style="restrained"] .prose-chat :is(st
 .turn-fold[open] > summary { color: var(--c-text); }
 .turn-fold > div { padding: 0 0.75rem 0.75rem; }
 
-.cursor-blink::after {
+.cursor-blink:not(:has(.prose-chat > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote):last-child))::after,
+.cursor-blink .prose-chat > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+.cursor-blink .prose-chat > :is(ul, ol):last-child > li:last-child:not(:has(ul, ol))::after,
+.cursor-blink .prose-chat > blockquote:last-child > p:last-child::after {
   content: '▌';
   color: var(--c-accent);
   margin-left: 0.125rem;
@@ -1370,6 +1373,7 @@ option {
 html[data-page-hidden="true"] .ga-session-dot-running::after,
 html[data-page-hidden="true"] .ga-account-pill--ultra::after,
 html[data-page-hidden="true"] .cursor-blink::after,
+html[data-page-hidden="true"] .cursor-blink .prose-chat ::after,
 html[data-page-hidden="true"] .animate-pulse,
 html[data-page-hidden="true"] .animate-spin,
 html[data-page-hidden="true"] .motion-safe\:animate-spin,

@@ -445,6 +445,40 @@ export function hasAssistantExecutionTrace(text: string): boolean {
   return scanTranscript(text || '').some(node => node.kind === 'tool')
 }
 
+const SETTLED_TURN_CACHE_LIMIT = 180
+const settledTurnCache = new Map<string, AssistantTranscriptTurn>()
+
+function buildTurnItem(turnNum: number, rawContent: string, cacheable: boolean): AssistantTranscriptTurn {
+  if (!cacheable) {
+    return {
+      turn: turnNum,
+      summary: extractSummary(rawContent) || fallbackSummary(rawContent),
+      content: stripTraceMeta(rawContent),
+      ...(scanTranscript(rawContent).some(node => node.kind === 'thinking') ? { rawContent } : {}),
+    }
+  }
+  const key = `${turnNum}\u0000${rawContent}`
+  const cached = settledTurnCache.get(key)
+  if (cached) {
+    settledTurnCache.delete(key)
+    settledTurnCache.set(key, cached)
+    return cached
+  }
+  const built: AssistantTranscriptTurn = {
+    turn: turnNum,
+    summary: extractSummary(rawContent) || fallbackSummary(rawContent),
+    content: stripTraceMeta(rawContent),
+    ...(scanTranscript(rawContent).some(node => node.kind === 'thinking') ? { rawContent } : {}),
+  }
+  settledTurnCache.set(key, built)
+  while (settledTurnCache.size > SETTLED_TURN_CACHE_LIMIT) {
+    const oldest = settledTurnCache.keys().next().value as string | undefined
+    if (!oldest) break
+    settledTurnCache.delete(oldest)
+  }
+  return built
+}
+
 export function parseAssistantTranscript(text: string, streaming = false, turnSegments?: unknown): AssistantTranscript {
   let trusted = validTurnSegments(turnSegments, text)
   if (trusted) {
@@ -464,12 +498,7 @@ export function parseAssistantTranscript(text: string, streaming = false, turnSe
   if (trusted) return selectTranscriptTurns('', trusted.map((part, index) => {
     // Only an anchored producer header is metadata; embedded markers are literal text.
     const rawContent = stripFinalResponseMarker(part).trim().replace(/^\*?\*?LLM Running \(Turn \d+\) \.\.\.\*?\*?[^\S\r\n]*(?:\r?\n|$)/i, '').trim()
-    return {
-      turn: index + 1,
-      summary: extractSummary(rawContent) || fallbackSummary(rawContent),
-      content: stripTraceMeta(rawContent),
-      ...(scanTranscript(rawContent).some(node => node.kind === 'thinking') ? { rawContent } : {}),
-    }
+    return buildTurnItem(index + 1, rawContent, index < trusted!.length - 1)
   }))
   const source = stripFinalResponseMarker(text)
   const safe = scanTranscript(source)
@@ -498,12 +527,7 @@ export function parseAssistantTranscript(text: string, streaming = false, turnSe
     const start = match.end
     const end = index + 1 < matches.length ? matches[index + 1].start : safe.length
     const rawContent = restore(safe.slice(start, end)).trim()
-    return {
-      turn: match.turn!,
-      summary: extractSummary(rawContent) || fallbackSummary(rawContent),
-      content: stripTraceMeta(rawContent),
-      ...(scanTranscript(rawContent).some(node => node.kind === 'thinking') ? { rawContent } : {}),
-    }
+    return buildTurnItem(match.turn!, rawContent, index < matches.length - 1)
   })
 
   return selectTranscriptTurns(leading, turns)

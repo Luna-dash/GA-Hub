@@ -649,4 +649,16 @@ describe('MarkdownView responsive wrapping', () => {
     expect(tabEvent.defaultPrevented).toBe(false)
     expect(document.body.querySelector('[role="menu"]')).toBeNull()
   })
+
+  it('defers syntax highlighting on large unclosed streaming code fences until closed', () => {
+    const codeBody = Array.from({ length: 24 }, (_, idx) => `const value${idx} = ${idx};`).join('\n')
+    const streamingUnclosed = `\`\`\`ts\n${codeBody}`
+    act(() => root.render(<MarkdownView cache={false}>{streamingUnclosed}</MarkdownView>))
+    expect(host.querySelector('pre code')?.textContent).toContain('const value0 = 0;')
+    expect(host.querySelector('pre code .hljs-keyword')).toBeNull()
+
+    const closed = `${streamingUnclosed}\n\`\`\``
+    act(() => root.render(<MarkdownView cache>{closed}</MarkdownView>))
+    expect(host.querySelector('pre code .hljs-keyword')).not.toBeNull()
+  })
 })

@@ -1,12 +1,14 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { renderAskUserPayload, type AssistantTranscript } from '@/utils/assistantTranscript'
-import { formatToolHint, projectRunningTurn, runningTurnTitle } from '@/utils/runningTranscript'
+import { formatToolHint, projectRunningTurn, runningTurnTitle, type RunningTurnContent } from '@/utils/runningTranscript'
 import { MessageContent } from './MessageContent'
 import { TranscriptRecordContent } from './TranscriptRecordContent'
 import { AskUserCard } from './AskUserCard'
 import { CollapseToLatestButton } from './CollapseToLatestButton'
 import { useConversationCollapse } from './ConversationCollapse'
 import { ChevronDisclosureIcon, ChevronUp } from './ActionIcons'
+
+const TURN_CACHE_LIMIT = 120
 
 /** One chronological process. Only the running view uses this light projection. */
 export function RunningTranscript({ transcript, askUserDraftKey, askUserInteractive, recoveryStatus, recoveryBeforeTurn, recoveryTitle = '自动重连' }: {
@@ -17,9 +19,33 @@ export function RunningTranscript({ transcript, askUserDraftKey, askUserInteract
   askUserDraftKey?: string
   askUserInteractive: boolean
 }) {
-  const turns = useMemo(() => (transcript.turns.length ? transcript.turns : [
-    { turn: 1, summary: '', content: transcript.finalBody },
-  ]).map(turn => ({ ...turn, ...projectRunningTurn(turn.rawContent ?? turn.content) })), [transcript])
+  const turnCacheRef = useRef(new Map<string, { projected: RunningTurnContent; title: string }>())
+  const turns = useMemo(() => {
+    const rawTurns = transcript.turns.length ? transcript.turns : [
+      { turn: 1, summary: '', content: transcript.finalBody },
+    ]
+    const cache = turnCacheRef.current
+    return rawTurns.map((turn, index) => {
+      const body = turn.rawContent ?? turn.content
+      const isSettled = index < rawTurns.length - 1
+      const key = `${turn.turn}\u0000${turn.summary}\u0000${body}`
+      const hit = cache.get(key)
+      if (hit) {
+        return { ...turn, ...hit.projected, _cachedTitle: hit.title }
+      }
+      const projected = projectRunningTurn(body)
+      const title = runningTurnTitle(turn.summary, body)
+      if (isSettled) {
+        cache.set(key, { projected, title })
+        while (cache.size > TURN_CACHE_LIMIT) {
+          const oldest = cache.keys().next().value as string | undefined
+          if (!oldest) break
+          cache.delete(oldest)
+        }
+      }
+      return { ...turn, ...projected, _cachedTitle: title }
+    })
+  }, [transcript])
   const visibleTurns = turns.filter(turn => turn.summary.trim() || turn.parts.length || turn.askUser || turn.thinking)
   const current = visibleTurns.at(-1)
   const askUser = current?.askUser || transcript.finalAskUser
@@ -75,7 +101,12 @@ export function RunningTranscript({ transcript, askUserDraftKey, askUserInteract
       const title = body.querySelector<HTMLElement>(`[data-running-turn="${collapseAnchor.current}"] > button`)
       if (title) viewport.scrollTop += title.getBoundingClientRect().top - viewport.getBoundingClientRect().top - viewport.clientTop
       collapseAnchor.current = null
-    } else if (following.current) viewport.scrollTop = viewport.scrollHeight
+    } else if (following.current && viewport.scrollHeight > viewport.clientHeight + 1) {
+      const targetTop = viewport.scrollHeight - viewport.clientHeight
+      if (Math.abs(viewport.scrollTop - targetTop) > 1) {
+        viewport.scrollTop = viewport.scrollHeight
+      }
+    }
   }, [transcript, expanded, fullTurns, heightCap])
 
   const detach = () => {
@@ -130,7 +161,16 @@ export function RunningTranscript({ transcript, askUserDraftKey, askUserInteract
             const full = !!fullTurns[turn.turn]
             const visible = visibleTurns.includes(turn)
             // Live preview, full record and replay share the same content-derived title.
-            const title = runningTurnTitle(turn.summary, turn.rawContent ?? turn.content)
+            const title = turn._cachedTitle
+            let lastTextPartIndex = -1
+            if (active) {
+              for (let i = turn.parts.length - 1; i >= 0; i -= 1) {
+                if (turn.parts[i].kind === 'text') {
+                  lastTextPartIndex = i
+                  break
+                }
+              }
+            }
             return (
               <Fragment key={turn.turn}>
                 {recoveryStatus && recoveryBeforeTurn === index && recoveryRow}
@@ -150,7 +190,13 @@ export function RunningTranscript({ transcript, askUserDraftKey, askUserInteract
                       className="mt-3 inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-ink-muted hover:bg-bg-soft"
                       onClick={() => toggleFull(turn.turn)}><ChevronUp size={13} aria-hidden="true" /><span>收起完整记录</span></button>
                   </div> : <>{turn.parts.map((part, partIndex) => part.kind === 'text'
-                    ? <MessageContent key={partIndex} content={part.text} format="markdown" cache={!active} />
+                    ? <MessageContent
+                        key={partIndex}
+                        content={part.text}
+                        format="markdown"
+                        cache={!(active && partIndex === lastTextPartIndex)}
+                        className={active && partIndex === lastTextPartIndex ? 'cursor-blink' : undefined}
+                      />
                     : <p key={partIndex} data-tool-hint className="break-words text-[11px] leading-relaxed text-ink-faint">↳ {formatToolHint(part.labels)}</p>)}
                   {turn.thinking && <p data-thinking-hint className="text-xs text-ink-faint">思考内容已隐藏，可展开完整记录查看</p>}
                   {!active && turn.askUser && <MessageContent content={renderAskUserPayload(turn.askUser)} format="markdown" cache />}</>}

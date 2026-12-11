@@ -215,7 +215,19 @@ function findUnclosedThinkingStop(source: string, start: number, limit: number):
   return limit
 }
 
+const SCAN_CACHE_ENTRIES = 16
+const SCAN_CACHE_MAX_CHARS = 120_000
+const scanCache = new Map<string, TranscriptNode[]>()
+
 export function scanTranscript(source: string): TranscriptNode[] {
+  if (source.length <= SCAN_CACHE_MAX_CHARS) {
+    const cached = scanCache.get(source)
+    if (cached) {
+      scanCache.delete(source)
+      scanCache.set(source, cached)
+      return cached
+    }
+  }
   const nodes: TranscriptNode[] = []
   const len = source.length
   const noCloseBefore = new Map<number, number>()
@@ -344,6 +356,14 @@ export function scanTranscript(source: string): TranscriptNode[] {
     pos++
   }
   flush()
+  if (len <= SCAN_CACHE_MAX_CHARS) {
+    scanCache.set(source, nodes)
+    while (scanCache.size > SCAN_CACHE_ENTRIES) {
+      const oldest = scanCache.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      scanCache.delete(oldest)
+    }
+  }
   return nodes
 }
 

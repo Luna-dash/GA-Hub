@@ -1438,6 +1438,39 @@ describe('chatStore viewport resume handoff', () => {
       stopped: true,
     })
   })
+
+  it('reconstructs incremental delta frames seeded from snapshot and cumulative next', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockResolvedValue({
+      session_id: 'session-delta',
+      archive_bound: true,
+      revision: 'r1',
+      items: [],
+    })
+    useChatStore.getState().start('session-delta')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+
+    const sock = FakeWebSocket.instances.at(-1)!
+    expect(sock.url).toContain('delta=1')
+    sock.emit({
+      type: 'snapshot',
+      session_id: 'session-delta',
+      status: 'running',
+      run_id: 'run-d',
+      stream_id: 's-d',
+      streams: [{ stream_id: 's-d', run_id: 'run-d', source: 'webui', query: 'hi', content: 'Hel', turn_segs: ['Hel'], done: false, started_at: 1, finished_at: 0 }],
+      epoch: 'e1',
+    })
+    sock.emit({ type: 'next', stream_id: 's-d', run_id: 'run-d', delta: 'lo ', base_len: 3 })
+    sock.emit({ type: 'next', stream_id: 's-d', run_id: 'run-d', delta: 'world', base_len: 6, turn_segs: ['Hello ', 'world'] })
+    sock.emit({ type: 'done', stream_id: 's-d', run_id: 'run-d', content: 'Hello world!', turn_segs: ['Hello ', 'world!'] })
+
+    await vi.waitFor(() => {
+      const assistant = useChatStore.getState().msgs.find((m) => m.role === 'assistant')
+      expect(assistant?.content).toBe('Hello world!')
+      expect(assistant?.streaming).toBe(false)
+      expect(assistant?.turnSegments).toEqual(['Hello ', 'world!'])
+    })
+  })
 })
 
 

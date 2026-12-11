@@ -220,7 +220,7 @@ type ChatWSVariant = (
   | { type: 'reset'; reason?: string }
   | { type: 'started'; stream_id: string; source?: string; query?: string; ts?: number; logical_id?: string; retry_attempt?: number; retry_max?: number; retry_of?: string; retry_reason?: string }
   | { type: 'heartbeat'; stream_id: string }
-  | { type: 'next'; stream_id: string; content: string; source?: string; logical_id?: string; retry_attempt?: number; retry_max?: number; retry_of?: string; retry_reason?: string }
+  | { type: 'next'; stream_id: string; content: string; delta?: string; base_len?: number; source?: string; logical_id?: string; retry_attempt?: number; retry_max?: number; retry_of?: string; retry_reason?: string }
   | { type: 'done'; stream_id: string; content: string; source?: string; logical_id?: string; retry_attempt?: number; retry_max?: number; retry_of?: string; retry_reason?: string }
   | { type: 'retry_scheduled'; stream_id: string; source?: string; logical_id?: string; attempt: number; max_attempts: number; delay_seconds?: number; reason?: ChatRetryReason; retry_reason?: string }
   | { type: 'retry'; stream_id: string; source?: string; logical_id?: string; attempt: number; max_attempts: number; reason?: ChatRetryReason; retry_reason?: string }

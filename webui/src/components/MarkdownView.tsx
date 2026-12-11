@@ -344,6 +344,38 @@ function hasMathClass(node: any, target: string): boolean {
 // children + mode are primitives, so default shallow comparison is enough:
 // equal content/mode skips ReactMarkdown re-parse; streaming bubbles still
 // re-render as their content string changes.
+// Threshold above which an *unclosed* trailing fenced code block defers
+// syntax highlighting until closed or completed, keeping 60fps streaming smooth.
+const STREAMING_FENCE_HIGHLIGHT_DEFER_CHARS = 400
+
+function hasLargeUnclosedCodeFence(source: string): boolean {
+  if (source.length < STREAMING_FENCE_HIGHLIGHT_DEFER_CHARS) return false
+  const lines = source.split('\n')
+  let fenceChar: '`' | '~' | null = null
+  let fenceLen = 0
+  let fenceOffset = 0
+  let pos = 0
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim()
+    if (fenceChar) {
+      if (trimmed.startsWith(fenceChar.repeat(fenceLen)) && trimmed.replace(new RegExp(`^\\${fenceChar}+`), '').trim() === '') {
+        fenceChar = null
+        fenceLen = 0
+      }
+    } else {
+      const match = /^(`{3,}|~{3,})/.exec(trimmed)
+      if (match) {
+        fenceChar = match[1][0] as '`' | '~'
+        fenceLen = match[1].length
+        fenceOffset = pos
+      }
+    }
+    pos += lines[i].length + 1
+  }
+  return fenceChar !== null && source.length - fenceOffset > STREAMING_FENCE_HIGHLIGHT_DEFER_CHARS
+}
+
 export const MarkdownView = memo(function MarkdownView({
   children,
   mode = 'chat',
@@ -365,8 +397,9 @@ export const MarkdownView = memo(function MarkdownView({
         : 'chat'
 
   const raw = children || ''
+  const deferHighlight = !cache && resolved === 'chat' && hasLargeUnclosedCodeFence(raw)
   const remarkPlugins = resolved === 'chat' ? MD_REMARK_CHAT : MD_REMARK_PLAIN
-  const rehypePlugins = resolved === 'chat' ? MD_REHYPE_CHAT : MD_REHYPE_PLAIN
+  const rehypePlugins = resolved === 'chat' && !deferHighlight ? MD_REHYPE_CHAT : MD_REHYPE_PLAIN
   const components = resolved === 'chat' ? MD_COMPONENTS_CHAT : MD_COMPONENTS_PLAIN
   // Normalize TeX lazily inside the cache miss factory so cache hits skip
   // remark/rehype math-delimiter parsing completely.

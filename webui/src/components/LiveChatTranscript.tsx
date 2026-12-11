@@ -131,17 +131,45 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       pendingJumpOrdinalRef.current = null
     }, [sessionId])
 
+    // Decouple user-turn navigation/minimap metadata from assistant streaming text
+    // mutations so every live chunk keeps referential equality on nav arrays.
+    const userTurnAnchorsRef = useRef<{ index: number; key: string; content: string; ordinal?: number }[]>([])
+    const userTurnAnchors = useMemo(() => {
+      const next: { index: number; key: string; content: string; ordinal?: number }[] = []
+      for (let i = 0; i < msgs.length; i += 1) {
+        const message = msgs[i]
+        if (message.role !== 'user') continue
+        next.push({
+          index: i,
+          key: chatMessageKey(message),
+          content: message.content,
+          ordinal: message.ordinal,
+        })
+      }
+      const prev = userTurnAnchorsRef.current
+      if (
+        prev.length === next.length
+        && prev.every((item, idx) =>
+          item.index === next[idx].index
+          && item.key === next[idx].key
+          && item.content === next[idx].content
+          && item.ordinal === next[idx].ordinal)
+      ) {
+        return prev
+      }
+      userTurnAnchorsRef.current = next
+      return next
+    }, [msgs])
     const turnMessageIndexes = useMemo(
-      () => msgs.flatMap((message, index) => message.role === 'user' ? [index] : []),
-      [msgs],
+      () => userTurnAnchors.map((item) => item.index),
+      [userTurnAnchors],
     )
     const navEntries = useMemo(() => {
       const msgIdxByOrdinal = new Map<number, number>()
       const turnIdxByMsgIdx = new Map<number, number>()
-      turnMessageIndexes.forEach((msgIdx, tIdx) => {
-        turnIdxByMsgIdx.set(msgIdx, tIdx)
-        const ord = msgs[msgIdx]?.ordinal
-        if (typeof ord === 'number') msgIdxByOrdinal.set(ord, msgIdx)
+      userTurnAnchors.forEach((anchor, tIdx) => {
+        turnIdxByMsgIdx.set(anchor.index, tIdx)
+        if (typeof anchor.ordinal === 'number') msgIdxByOrdinal.set(anchor.ordinal, anchor.index)
       })
       const entries: {
         id: string
@@ -165,25 +193,24 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
           loadedTurnIndex,
         })
       }
-      turnMessageIndexes.forEach((msgIdx, tIdx) => {
-        const msg = msgs[msgIdx]
-        if (historyOutline.length > 0 && typeof msg?.ordinal === 'number' && msg.ordinal <= maxOutlineOrd) {
+      userTurnAnchors.forEach((anchor, tIdx) => {
+        if (historyOutline.length > 0 && typeof anchor.ordinal === 'number' && anchor.ordinal <= maxOutlineOrd) {
           return
         }
-        const raw = (msg?.content || '').replace(/\s+/g, ' ').trim()
+        const raw = (anchor.content || '').replace(/\s+/g, ' ').trim()
         const snippet = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw
         const idx = entries.length + 1
         entries.push({
-          id: msg ? chatMessageKey(msg) : `turn-${idx}`,
+          id: anchor.key || `turn-${idx}`,
           index: idx,
-          label: snippet || (msg?.attachments?.length ? '（图片或附件消息）' : `第 ${idx} 轮`),
-          ordinal: msg?.ordinal,
-          loadedMsgIndex: msgIdx,
+          label: snippet || (msgs[anchor.index]?.attachments?.length ? '（图片或附件消息）' : `第 ${idx} 轮`),
+          ordinal: anchor.ordinal,
+          loadedMsgIndex: anchor.index,
           loadedTurnIndex: tIdx,
         })
       })
       return entries
-    }, [historyOutline, msgs, turnMessageIndexes])
+    }, [historyOutline, userTurnAnchors]) // eslint-disable-line react-hooks/exhaustive-deps -- attachments only read when user text is empty
     const turnCount = navEntries.length
     const minimapTurns = useMemo(
       () => navEntries.map(({ id, index, label }) => ({ id, index, label })),

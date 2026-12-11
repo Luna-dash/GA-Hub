@@ -7,6 +7,7 @@
 import { memo, useMemo } from 'react'
 import clsx from 'clsx'
 import { MarkdownView, type MarkdownMode } from './MarkdownView'
+import { useSmoothStreamText } from '@/utils/useSmoothStreamText'
 
 export type MessageContentFormat = 'text' | 'markdown' | 'pre'
 
@@ -90,11 +91,13 @@ export const MessageContent = memo(function MessageContent({
   cache?: boolean
   className?: string
 }) {
+  const isStreamingMarkdown = format === 'markdown' && !cache
+  const visibleContent = useSmoothStreamText(content || '', isStreamingMarkdown)
   const streamingBlocks = useMemo(
-    () => (format === 'markdown' && !cache && content.length >= STREAM_SPLIT_MIN_CHARS
-      ? splitStreamingMarkdownBlocks(content)
+    () => (isStreamingMarkdown && visibleContent.length >= STREAM_SPLIT_MIN_CHARS
+      ? splitStreamingMarkdownBlocks(visibleContent)
       : null),
-    [cache, content, format],
+    [isStreamingMarkdown, visibleContent],
   )
 
   if (format === 'markdown') {
@@ -111,8 +114,8 @@ export const MessageContent = memo(function MessageContent({
       )
     }
     return (
-      <div className={className}>
-        <MarkdownView mode={markdownMode} cache={cache}>{content || ''}</MarkdownView>
+      <div className={clsx(isStreamingMarkdown && 'space-y-2', className)}>
+        <MarkdownView mode={markdownMode} cache={cache}>{visibleContent}</MarkdownView>
       </div>
     )
   }

@@ -186,11 +186,11 @@ function commitCursor(sessionId: string, event: ChatWSOut): void {
 function sessionSocketPath(sessionId: string): string {
   const base = `/ws/sessions/${encodeURIComponent(sessionId)}`
   const cursor = runtime.sessionCursors.get(sessionId)
-  if (!cursor) return base
-  const query = new URLSearchParams({
-    after_event_id: String(cursor.event_id),
-    epoch: cursor.epoch,
-  })
+  const query = new URLSearchParams({ delta: '1' })
+  if (cursor) {
+    query.set('after_event_id', String(cursor.event_id))
+    query.set('epoch', cursor.epoch)
+  }
   return `${base}?${query.toString()}`
 }
 
@@ -524,36 +524,44 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       return msgs
     }
 
-    // Coalesce chat:next bursts. Background:
-    //   When the agent streams a long markdown answer, the backend emits a
-    //   {type:'next', content: <cumulative-so-far>} every ~50 ms. Without
-    //   throttling, each one triggers set() → React re-render →
-    //   ReactMarkdown re-parses the entire (growing) bubble. Past ~50 KB
-    //   the WKWebView renderer falls behind its GPU watchdog, the WebKit
-    //   process is killed, the desktop shell reload-recovers the URL, the new tab
-    //   reconnects → snapshot replays the same in-flight stream → crashes
-    //   again. From the user's POV the connection-status badge cycles
-    //   "连接中…/断开" and 停止/LLM-切换 buttons are unclickable because
-    //   React never reaches an idle frame.
-    //
-    //   Strategy: leading-edge + trailing flush, 100 ms quiet window.
-    //   First next of a quiet period applies immediately so streaming
-    //   feels live. Subsequent ones in the next 100 ms are merged
-    //   keyed by stream_id — content is cumulative so we keep only
-    //   the newest. Non-next events (snapshot/started/done/aborted/reset)
-    //   flush pending nexts first then apply, ensuring 'done' always
-    //   lands AFTER the latest visible content.
+    // Coalesce chat:next bursts with an rAF-aligned adaptive window.
+    //   First next of a quiet period applies immediately so streaming starts
+    //   with zero lag. Subsequent chunks coalesce within an adaptive window
+    //   (16 ms rAF for normal tails; 48/96 ms backoff only when an unsplit
+    //   single stream grows very large, protecting WKWebView's GPU watchdog).
+    //   Non-next events (snapshot/started/done/aborted/reset) flush pending
+    //   nexts first then apply, ensuring 'done' always lands AFTER the latest
+    //   visible content.
     const pendingNext: Map<string, ChatWSOut & { type: 'next' }> = new Map()
+    const streamAccum = new Map<string, { content: string; turnSegs?: string[] }>()
     let nextTimer: number | null = null
+    let nextRafId: number | null = null
     let lastFlush = 0
     let active = true
-    const FLUSH_MS = 100
 
-    const flushNext = (force = false) => {
+    const clearPendingSchedule = () => {
       if (nextTimer != null) {
         window.clearTimeout(nextTimer)
         nextTimer = null
       }
+      if (nextRafId != null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(nextRafId)
+        nextRafId = null
+      }
+    }
+
+    const resolveFlushWindowMs = () => {
+      let maxLen = 0
+      for (const item of pendingNext.values()) {
+        if (item.content.length > maxLen) maxLen = item.content.length
+      }
+      if (maxLen <= 2400) return 16
+      if (maxLen <= 12000) return 48
+      return 96
+    }
+
+    const flushNext = (force = false) => {
+      clearPendingSchedule()
       if ((!active && !force) || pendingNext.size === 0) return
       const evts = Array.from(pendingNext.values())
       pendingNext.clear()
@@ -568,10 +576,23 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       for (const e of evts) commitCursor(sessionId, e)
     }
 
+    const scheduleFlush = (delayMs: number) => {
+      if (nextTimer != null || nextRafId != null) return
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      if (delayMs <= 16 && visible && typeof window.requestAnimationFrame === 'function') {
+        nextRafId = window.requestAnimationFrame(() => {
+          nextRafId = null
+          flushNext()
+        })
+      } else {
+        nextTimer = window.setTimeout(flushNext, delayMs)
+      }
+    }
+
     runtime.liveCleanup = () => {
       flushNext(true)
       active = false
-      if (nextTimer != null) { window.clearTimeout(nextTimer); nextTimer = null }
+      clearPendingSchedule()
       pendingNext.clear()
     }
 
@@ -588,7 +609,19 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         // Drop any in-flight next throttle — the snapshot is the
         // authoritative state.
         pendingNext.clear()
-        if (nextTimer != null) { window.clearTimeout(nextTimer); nextTimer = null }
+        clearPendingSchedule()
+        streamAccum.clear()
+        for (const s of m.streams ?? []) {
+          if (!s.done && typeof s.content === 'string') {
+            streamAccum.set(s.stream_id, { content: s.content, turnSegs: s.turn_segs })
+          }
+        }
+        if (m.active_message && !m.active_message.done && typeof m.active_message.content === 'string') {
+          streamAccum.set(m.active_message.stream_id, {
+            content: m.active_message.content,
+            turnSegs: m.active_message.turn_segs,
+          })
+        }
         const apply = () => {
           if (!active || get().sessionId !== sessionId) return
           set((st) => {
@@ -609,12 +642,34 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       }
 
       if (m.type === 'next') {
-        pendingNext.set(m.stream_id, m)
+        let normalized = m
+        if (typeof m.delta === 'string') {
+          const acc = streamAccum.get(m.stream_id)
+          if (acc && (m.base_len === undefined || m.base_len === acc.content.length)) {
+            const fullContent = acc.content + m.delta
+            const turnSegs = m.turn_segs ?? acc.turnSegs
+            streamAccum.set(m.stream_id, { content: fullContent, turnSegs })
+            normalized = {
+              ...m,
+              content: fullContent,
+              ...(turnSegs !== undefined ? { turn_segs: turnSegs } : {}),
+            }
+          } else if (typeof m.content === 'string') {
+            streamAccum.set(m.stream_id, { content: m.content, turnSegs: m.turn_segs ?? acc?.turnSegs })
+          } else {
+            return
+          }
+        } else if (typeof m.content === 'string') {
+          const prev = streamAccum.get(m.stream_id)
+          streamAccum.set(m.stream_id, { content: m.content, turnSegs: m.turn_segs ?? prev?.turnSegs })
+        }
+        pendingNext.set(normalized.stream_id, normalized)
+        const windowMs = resolveFlushWindowMs()
         const since = Date.now() - lastFlush
-        if (since >= FLUSH_MS) {
+        if (since >= windowMs) {
           flushNext()
-        } else if (nextTimer == null) {
-          nextTimer = window.setTimeout(flushNext, FLUSH_MS - since)
+        } else {
+          scheduleFlush(windowMs - since)
         }
         return
       }
@@ -622,7 +677,8 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       if (m.type === 'resync_required') {
         runtime.sessionCursors.delete(sessionId)
         pendingNext.clear()
-        if (nextTimer != null) { window.clearTimeout(nextTimer); nextTimer = null }
+        streamAccum.clear()
+        clearPendingSchedule()
         historyReady = false
         sock.close()
         set({ sock: null, historyStatus: 'loading_history' })
@@ -661,6 +717,11 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
 
       // Any other event (started / done / aborted / reset / error / pong):
       devTrace('live', m.type)
+      if (m.type === 'done' && m.stream_id) {
+        streamAccum.delete(m.stream_id)
+      } else if (m.type === 'aborted' || m.type === 'reset') {
+        streamAccum.clear()
+      }
       // flush queued next first so done's final content lands AFTER the
       // most recent streaming chunk, not before.
       if (pendingNext.size > 0) flushNext()

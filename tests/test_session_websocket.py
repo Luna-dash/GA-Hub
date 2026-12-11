@@ -466,3 +466,55 @@ def test_compact_websocket_coalesces_chat_next_during_in_flight_projection(
         finally:
             release_first_live.set()
             client.portal.call(presenter.close)
+
+
+def test_session_websocket_delta_mode_streams_incremental_next_frames(tmp_path, monkeypatch):
+    app, sid = _app(tmp_path, monkeypatch)
+    event_bus = app.state.test_bus
+
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/sessions/{sid}?delta=1") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+            assert ws.receive_json()["type"] == "replay_done"
+            deadline = time.monotonic() + 1
+            while not event_bus._subs and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            event_bus.publish("chat:next", {
+                "session_id": sid, "run_id": "run-a",
+                "stream_id": "stream-a", "content": "Hello", "turn_segs": ["Hello"],
+            })
+            first = ws.receive_json()
+            assert first["type"] == "next"
+            assert first["content"] == "Hello"
+            assert first["turn_segs"] == ["Hello"]
+            assert "delta" not in first
+
+            event_bus.publish("chat:next", {
+                "session_id": sid, "run_id": "run-a",
+                "stream_id": "stream-a", "content": "Hello world", "turn_segs": ["Hello"],
+            })
+            second = ws.receive_json()
+            assert second["type"] == "next"
+            assert second["delta"] == " world"
+            assert second["base_len"] == 5
+            assert "content" not in second
+            assert "turn_segs" not in second
+
+            event_bus.publish("chat:next", {
+                "session_id": sid, "run_id": "run-a",
+                "stream_id": "stream-a", "content": "Hello world!", "turn_segs": ["Hello", "!"],
+            })
+            third = ws.receive_json()
+            assert third["type"] == "next"
+            assert third["delta"] == "!"
+            assert third["base_len"] == 11
+            assert third["turn_segs"] == ["Hello", "!"]
+
+            event_bus.publish("chat:done", {
+                "session_id": sid, "run_id": "run-a",
+                "stream_id": "stream-a", "content": "Hello world!",
+            })
+            done = ws.receive_json()
+            assert done["type"] == "done"
+            assert done["content"] == "Hello world!"

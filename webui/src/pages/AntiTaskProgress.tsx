@@ -82,6 +82,16 @@ type ReplySegment = {
   index: number
   chunks: string[]
   followedByActivity: boolean
+  joinedText?: string
+  dirty?: boolean
+}
+
+function resolveSegmentText(seg: ReplySegment): string {
+  if (!seg.dirty && seg.joinedText !== undefined) return seg.joinedText
+  const joined = seg.chunks.join('')
+  seg.joinedText = joined
+  seg.dirty = false
+  return joined
 }
 
 type EventsAccumulator = {
@@ -136,6 +146,7 @@ function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
       acc.replySegments.push(seg)
     }
     seg.chunks.push(event.text)
+    seg.dirty = true
   }
   if (!event.step) return
   if (
@@ -169,14 +180,17 @@ function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
 }
 
 function snapshotAccumulator(acc: EventsAccumulator) {
-  const progressMessages = acc.replySegments
-    .filter(seg => seg.followedByActivity)
-    .map(seg => seg.chunks.join('').trim())
-    .filter(Boolean)
-  const partial = acc.replySegments
-    .filter(seg => !seg.followedByActivity)
-    .map(seg => seg.chunks.join(''))
-    .join('')
+  const progressMessages: string[] = []
+  let partial = ''
+  for (const seg of acc.replySegments) {
+    const text = resolveSegmentText(seg)
+    if (seg.followedByActivity) {
+      const trimmed = text.trim()
+      if (trimmed) progressMessages.push(trimmed)
+    } else {
+      partial += text
+    }
+  }
   return {
     steps: [...acc.steps.values()],
     partial,
@@ -575,18 +589,28 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     let reconnectAttempts = 0
     const pending: AntiEvent[] = []
     let flushTimer: number | null = null
+    let flushRafId: number | null = null
     let lastFlushAt = 0
     let maxStreamSeq = streamEventsRef.current.reduce(
       (max, item) => Math.max(max, Number(item.seq ?? 0)),
       0,
     )
-    let streamChars = 0
+    let activeSegIdx: number | null = null
+    let activeSegChars = 0
 
-    const flush = () => {
+    const clearPendingFlushSchedule = () => {
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer)
         flushTimer = null
       }
+      if (flushRafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(flushRafId)
+        flushRafId = null
+      }
+    }
+
+    const flush = () => {
+      clearPendingFlushSchedule()
       if (pending.length === 0) return
       const batch = pending.splice(0, pending.length)
       lastFlushAt = performance.now()
@@ -595,7 +619,21 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
         const seq = Number(item.seq ?? 0)
         if (seq === 0 || seq > maxStreamSeq) {
           if (seq > maxStreamSeq) maxStreamSeq = seq
-          if (item.type === 'message.delta') streamChars += item.text.length
+          if (item.type === 'message.delta') {
+            const segIdx = item.step?.index ?? -1
+            if (segIdx !== activeSegIdx) {
+              activeSegIdx = segIdx
+              activeSegChars = 0
+            }
+            activeSegChars += item.text.length
+          } else if (
+            item.type === 'step.update'
+            && item.step
+            && (item.step.kind === 'thought' || (item.step.kind === 'tool_call' && item.step.tool !== 'agy_wait') || item.step.kind === 'user_steer')
+          ) {
+            activeSegIdx = null
+            activeSegChars = 0
+          }
           fresh.push(item)
         }
       }
@@ -615,6 +653,25 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       })
     }
 
+    const resolveFlushWindowMs = () => {
+      if (activeSegChars <= 2400) return 16
+      if (activeSegChars <= 12000) return 48
+      return 96
+    }
+
+    const scheduleFlush = (delayMs: number) => {
+      if (flushTimer !== null || flushRafId !== null) return
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      if (delayMs <= 16 && visible && typeof window.requestAnimationFrame === 'function') {
+        flushRafId = window.requestAnimationFrame(() => {
+          flushRafId = null
+          flush()
+        })
+      } else {
+        flushTimer = window.setTimeout(flush, Math.max(16, delayMs))
+      }
+    }
+
     const onPayload = (raw: string) => {
       try {
         const parsed = JSON.parse(raw) as AntiEvent | { type?: string }
@@ -622,11 +679,11 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
           reconnectAttempts = 0
           pending.push(parsed as AntiEvent)
           const elapsed = performance.now() - lastFlushAt
-          const flushWindowMs = streamChars > 2400 ? 150 : 80
-          if (parsed.type === 'steps.update' || parsed.type === 'context.update' || (elapsed >= flushWindowMs && flushTimer === null)) {
+          const flushWindowMs = resolveFlushWindowMs()
+          if (parsed.type === 'steps.update' || parsed.type === 'context.update' || (elapsed >= flushWindowMs && flushTimer === null && flushRafId === null)) {
             flush()
-          } else if (flushTimer === null) {
-            flushTimer = window.setTimeout(flush, Math.max(16, flushWindowMs - elapsed))
+          } else {
+            scheduleFlush(flushWindowMs - elapsed)
           }
         }
       } catch {
@@ -723,7 +780,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
-      if (flushTimer !== null) window.clearTimeout(flushTimer)
+      clearPendingFlushSchedule()
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       setStreamConnected(false)
       source?.close()
