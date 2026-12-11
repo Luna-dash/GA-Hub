@@ -34,10 +34,18 @@ interface CachedFontAppearance {
   activeCjkPack: string
   activeLatinPack: string
   activeMonoPack: string
+  uiFontPack: string
+  uiFontMode: FontPackMode
   mode: FontPackMode
   boldStyle: BoldStyle
   bodyWeight: number
   boldWeight: number
+}
+
+const UI_FONT_FAMILY_BY_ROLE: Record<FontRole, string> = {
+  cjk: 'GA UI CJK Sans',
+  latin: 'GA UI Latin Sans',
+  mono: 'GA UI Mono',
 }
 
 const registeredFacesByRole: Record<FontRole, Set<FontFace>> = {
@@ -50,6 +58,8 @@ const loadedPackKeyByRole: Record<FontRole, string> = {
   latin: '',
   mono: '',
 }
+const registeredUiFaces = new Set<FontFace>()
+let loadedUiPackKey = ''
 const previewFacesByRole: Record<FontRole, Set<FontFace>> = {
   cjk: new Set<FontFace>(),
   latin: new Set<FontFace>(),
@@ -171,6 +181,8 @@ function readCache(): CachedFontAppearance {
       const parsed = JSON.parse(raw) as Partial<CachedFontAppearance>
       const mode: FontPackMode =
         parsed.mode === 'enhanced' || parsed.mode === 'latin-enhanced' ? parsed.mode : 'system'
+      const uiFontMode: FontPackMode =
+        parsed.uiFontMode === 'enhanced' || parsed.uiFontMode === 'latin-enhanced' ? parsed.uiFontMode : 'system'
       const boldStyle: BoldStyle = parsed.boldStyle === 'standard' ? 'standard' : 'restrained'
       const activePack = typeof parsed.activePack === 'string' && parsed.activePack ? parsed.activePack : 'system'
       return {
@@ -178,6 +190,8 @@ function readCache(): CachedFontAppearance {
         activeCjkPack: typeof parsed.activeCjkPack === 'string' && parsed.activeCjkPack ? parsed.activeCjkPack : (mode === 'enhanced' ? activePack : 'system'),
         activeLatinPack: typeof parsed.activeLatinPack === 'string' && parsed.activeLatinPack ? parsed.activeLatinPack : 'system',
         activeMonoPack: typeof parsed.activeMonoPack === 'string' && parsed.activeMonoPack ? parsed.activeMonoPack : 'system',
+        uiFontPack: typeof parsed.uiFontPack === 'string' && parsed.uiFontPack ? parsed.uiFontPack : 'system',
+        uiFontMode,
         mode,
         boldStyle,
         bodyWeight: clampBodyWeight(parsed.bodyWeight),
@@ -190,6 +204,8 @@ function readCache(): CachedFontAppearance {
     activeCjkPack: 'system',
     activeLatinPack: 'system',
     activeMonoPack: 'system',
+    uiFontPack: 'system',
+    uiFontMode: 'system',
     mode: 'system',
     boldStyle: 'restrained',
     bodyWeight: BODY_WEIGHT_DEFAULT,
@@ -203,24 +219,58 @@ function writeCache(next: CachedFontAppearance): void {
   } catch { /* ignore storage quota errors */ }
 }
 
-function applyRootAttributes(
-  mode: FontPackMode,
-  boldStyle: BoldStyle,
-  bodyWeight: number,
-  boldWeight: number,
-  stacks?: { sansFamily: string; monoFamily: string },
-): void {
+const CHAT_WEIGHT_VAR_MAP: ReadonlyArray<[string, string]> = [
+  ['--ga-body-weight', '--ga-chat-body-weight'],
+  ['--ga-medium-weight', '--ga-chat-medium-weight'],
+  ['--ga-bold-weight', '--ga-chat-bold-weight'],
+  ['--ga-static-body-stroke', '--ga-chat-static-body-stroke'],
+  ['--ga-static-medium-stroke', '--ga-chat-static-medium-stroke'],
+  ['--ga-static-bold-stroke', '--ga-chat-static-bold-stroke'],
+]
+
+function applyRootAttributes(opts: {
+  chatMode: FontPackMode
+  uiMode: FontPackMode
+  boldStyle: BoldStyle
+  bodyWeight: number
+  boldWeight: number
+  chatStacks?: { sansFamily: string; monoFamily: string }
+  uiStacks?: { sansFamily: string; monoFamily: string }
+}): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
-  root.dataset.fontPack = mode
-  root.dataset.boldStyle = boldStyle
-  const vars = computeFontWeightCssVars({ mode, boldStyle, bodyWeight, boldWeight })
-  for (const [prop, value] of Object.entries(vars)) {
-    root.style.setProperty(prop, value)
+  root.dataset.fontPack = opts.chatMode
+  root.dataset.uiFontPack = opts.uiMode
+  root.dataset.boldStyle = opts.boldStyle
+
+  // Chat-area weight & micro-stroke variables (scoped in CSS to chat containers).
+  const chatVars = computeFontWeightCssVars({
+    mode: opts.chatMode,
+    boldStyle: opts.boldStyle,
+    bodyWeight: opts.bodyWeight,
+    boldWeight: opts.boldWeight,
+  })
+  for (const [srcProp, chatProp] of CHAT_WEIGHT_VAR_MAP) {
+    root.style.setProperty(chatProp, chatVars[srcProp])
   }
-  if (stacks) {
-    root.style.setProperty('--ga-font-sans', stacks.sansFamily)
-    root.style.setProperty('--ga-font-mono', stacks.monoFamily)
+
+  // UI chrome stays at crisp standard weights without chat-slider distortion.
+  root.style.setProperty('--ga-body-weight', '400')
+  root.style.setProperty('--ga-medium-weight', '500')
+  root.style.setProperty('--ga-bold-weight', '600')
+  root.style.setProperty('--ga-static-body-stroke', '0px')
+  root.style.setProperty('--ga-static-medium-stroke', '0px')
+  root.style.setProperty('--ga-static-bold-stroke', '0px')
+
+  if (opts.chatStacks) {
+    root.style.setProperty('--ga-chat-font-sans', opts.chatStacks.sansFamily)
+    root.style.setProperty('--ga-chat-font-mono', opts.chatStacks.monoFamily)
+  }
+  if (opts.uiStacks) {
+    root.style.setProperty('--ga-ui-font-sans', opts.uiStacks.sansFamily)
+    root.style.setProperty('--ga-ui-font-mono', opts.uiStacks.monoFamily)
+    root.style.setProperty('--ga-font-sans', opts.uiStacks.sansFamily)
+    root.style.setProperty('--ga-font-mono', opts.uiStacks.monoFamily)
   }
 }
 
@@ -240,10 +290,16 @@ function clearRegisteredRole(role: FontRole): void {
   loadedPackKeyByRole[role] = ''
 }
 
+function clearRegisteredUiFaces(): void {
+  deleteFaceSet(registeredUiFaces)
+  loadedUiPackKey = ''
+}
+
 function clearRegisteredFaces(): void {
   clearRegisteredRole('cjk')
   clearRegisteredRole('latin')
   clearRegisteredRole('mono')
+  clearRegisteredUiFaces()
 }
 
 export function clearPreviewFontFaces(role?: FontRole): void {
@@ -307,6 +363,18 @@ function registerRoleManifest(manifest: FontPackManifest, role: FontRole): void 
   clearRegisteredRole(role)
   addManifestFaces(manifest, registeredFacesByRole[role], { pathSegment: 'files' })
   loadedPackKeyByRole[role] = manifest.pack_id
+}
+
+function registerUiManifest(manifest: FontPackManifest, role: FontRole): void {
+  if (typeof document === 'undefined' || typeof FontFace === 'undefined' || !document.fonts) return
+  const key = `${manifest.pack_id}:${role}`
+  if (loadedUiPackKey === key && registeredUiFaces.size > 0) return
+  clearRegisteredUiFaces()
+  addManifestFaces(manifest, registeredUiFaces, {
+    pathSegment: 'files',
+    familyOverride: UI_FONT_FAMILY_BY_ROLE[role],
+  })
+  loadedUiPackKey = key
 }
 
 export async function loadPreviewRolePack(
@@ -394,7 +462,13 @@ export async function loadPreviewFontPack(
 
 export function initFontAppearance(): void {
   const cached = readCache()
-  applyRootAttributes(cached.mode, cached.boldStyle, cached.bodyWeight, cached.boldWeight)
+  applyRootAttributes({
+    chatMode: cached.mode,
+    uiMode: cached.uiFontMode,
+    boldStyle: cached.boldStyle,
+    bodyWeight: cached.bodyWeight,
+    boldWeight: cached.boldWeight,
+  })
 }
 
 export function applyLiveWeightVars(opts: {
@@ -403,7 +477,23 @@ export function applyLiveWeightVars(opts: {
   boldWeight: number
 }): void {
   const cached = readCache()
-  applyRootAttributes(cached.mode, opts.boldStyle, opts.bodyWeight, opts.boldWeight)
+  applyRootAttributes({
+    chatMode: cached.mode,
+    uiMode: cached.uiFontMode,
+    boldStyle: opts.boldStyle,
+    bodyWeight: opts.bodyWeight,
+    boldWeight: opts.boldWeight,
+  })
+}
+
+function resolveManifestRole(manifest: FontPackManifest, packInfo?: { role?: string }): FontRole {
+  if (manifest.role === 'latin' || manifest.role === 'mono' || manifest.role === 'cjk') {
+    return manifest.role
+  }
+  if (packInfo?.role === 'latin' || packInfo?.role === 'mono' || packInfo?.role === 'cjk') {
+    return packInfo.role
+  }
+  return 'cjk'
 }
 
 export async function applyFontSettings(settings: FontSettings): Promise<void> {
@@ -412,23 +502,32 @@ export async function applyFontSettings(settings: FontSettings): Promise<void> {
   const boldWeight = clampBoldWeight(settings.bold_weight, boldStyle)
 
   const installedById = new Map(settings.packs.filter((p) => p.installed).map((p) => [p.id, p]))
-  const resolveSlot = (explicit: string | undefined, role: FontRole): string => {
+  const resolveSlot = (explicit: string | undefined): string => {
     const candidate = explicit || 'system'
     if (candidate === 'system') return 'system'
     return installedById.has(candidate) ? candidate : 'system'
   }
 
   let cjkPack = settings.active_cjk_pack !== undefined
-    ? resolveSlot(settings.active_cjk_pack, 'cjk')
+    ? resolveSlot(settings.active_cjk_pack)
     : (settings.active_pack && settings.active_pack !== 'system' && installedById.get(settings.active_pack)?.mode === 'enhanced'
       ? settings.active_pack
       : 'system')
   let latinPack = settings.active_latin_pack !== undefined
-    ? resolveSlot(settings.active_latin_pack, 'latin')
+    ? resolveSlot(settings.active_latin_pack)
     : 'system'
   let monoPack = settings.active_mono_pack !== undefined
-    ? resolveSlot(settings.active_mono_pack, 'mono')
+    ? resolveSlot(settings.active_mono_pack)
     : 'system'
+
+  const manifestCache = new Map<string, FontPackManifest>()
+  const fetchManifest = async (packId: string): Promise<FontPackManifest> => {
+    const hit = manifestCache.get(packId)
+    if (hit) return hit
+    const loaded = await fontApi.manifest(packId)
+    manifestCache.set(packId, loaded)
+    return loaded
+  }
 
   const roles: Array<[FontRole, string]> = [
     ['cjk', cjkPack],
@@ -442,7 +541,7 @@ export async function applyFontSettings(settings: FontSettings): Promise<void> {
       return
     }
     try {
-      const manifest = await fontApi.manifest(packId)
+      const manifest = await fetchManifest(packId)
       registerRoleManifest(manifest, role)
     } catch {
       clearRegisteredRole(role)
@@ -456,20 +555,58 @@ export async function applyFontSettings(settings: FontSettings): Promise<void> {
   const hasLatin = latinPack !== 'system' && registeredFacesByRole.latin.size > 0
   const hasMono = monoPack !== 'system' && registeredFacesByRole.mono.size > 0
 
-  const stacks = buildComposedFontStacks({
+  const chatStacks = buildComposedFontStacks({
     latinFamily: hasLatin ? "'GA Latin Sans'" : null,
     cjkFamily: hasCjk ? "'GA CJK Sans'" : null,
     monoFamily: hasMono ? "'GA Mono'" : null,
   })
   const activePack = cjkPack !== 'system' ? cjkPack : (latinPack !== 'system' ? latinPack : monoPack)
 
-  applyRootAttributes(stacks.mode, boldStyle, bodyWeight, boldWeight, stacks)
+  let uiFontPack = settings.ui_font_pack || 'system'
+  let uiStacks: PreviewFontSpec
+  if (uiFontPack === 'follow-chat') {
+    clearRegisteredUiFaces()
+    uiStacks = chatStacks
+  } else if (uiFontPack === 'system' || !installedById.has(uiFontPack)) {
+    uiFontPack = 'system'
+    clearRegisteredUiFaces()
+    uiStacks = buildComposedFontStacks({ latinFamily: null, cjkFamily: null, monoFamily: null })
+  } else {
+    try {
+      const manifest = await fetchManifest(uiFontPack)
+      const uiRole = resolveManifestRole(manifest, installedById.get(uiFontPack))
+      registerUiManifest(manifest, uiRole)
+      const familyToken = registeredUiFaces.size > 0 ? `'${UI_FONT_FAMILY_BY_ROLE[uiRole]}'` : null
+      uiStacks = buildComposedFontStacks({
+        latinFamily: uiRole === 'latin' ? familyToken : null,
+        cjkFamily: uiRole === 'cjk' ? familyToken : null,
+        monoFamily: uiRole === 'mono' ? familyToken : null,
+      })
+      if (!familyToken) uiFontPack = 'system'
+    } catch {
+      clearRegisteredUiFaces()
+      uiFontPack = 'system'
+      uiStacks = buildComposedFontStacks({ latinFamily: null, cjkFamily: null, monoFamily: null })
+    }
+  }
+
+  applyRootAttributes({
+    chatMode: chatStacks.mode,
+    uiMode: uiStacks.mode,
+    boldStyle,
+    bodyWeight,
+    boldWeight,
+    chatStacks,
+    uiStacks,
+  })
   writeCache({
     activePack,
     activeCjkPack: cjkPack,
     activeLatinPack: latinPack,
     activeMonoPack: monoPack,
-    mode: stacks.mode,
+    uiFontPack,
+    uiFontMode: uiStacks.mode,
+    mode: chatStacks.mode,
     boldStyle,
     bodyWeight,
     boldWeight,

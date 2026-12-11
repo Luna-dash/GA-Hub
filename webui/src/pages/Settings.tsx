@@ -46,7 +46,7 @@ import { queryKeys } from '@/queries/queryKeys'
 const SETTINGS_TABS = [
   { id: 'general', label: '目录与环境', description: 'GenericAgent 项目目录与 Python 执行环境', icon: Settings2 },
   { id: 'display', label: '外观与显示', description: '切换主题风格、纸面纹理及会话与栏目标题字号缩放', icon: ALargeSmall },
-  { id: 'fonts', label: '字体方案', description: '中英文与等宽字体组合、无级字重调节及本地导入', icon: Type },
+  { id: 'fonts', label: '字体方案', description: '会话区字体与字重组合，及 UI 界面字体', icon: Type },
   { id: 'navigation', label: '侧栏导航', description: '勾选要显示的页面入口并调整排序', icon: PanelLeft },
   { id: 'chat', label: '自动重试', description: '配置实时会话与定时任务的网络异常重试策略', icon: MessagesSquare },
   { id: 'remote', label: '远程连接', description: '关联 Nova 账号与查看本机设备码', icon: Globe },
@@ -963,6 +963,7 @@ function ChatAppearancePanel() {
       percent: chatFontPercent(scale),
       preview: '预览：GA 会话输出示例',
       previewClass: 'text-ink',
+      chatScoped: true,
       onChange: updateScale,
     },
     {
@@ -976,6 +977,7 @@ function ChatAppearancePanel() {
       percent: railTitlePercent(titleScale),
       preview: '预览：会话管理栏条目标题',
       previewClass: 'font-medium text-ink',
+      chatScoped: false,
       onChange: updateTitleScale,
     },
   ] as const
@@ -1023,7 +1025,10 @@ function ChatAppearancePanel() {
               />
               <span className="text-[10px] font-mono tabular-nums text-ink-faint">{item.max}%</span>
             </div>
-            <div className="flex h-9 items-center overflow-hidden rounded-md border border-line/60 bg-bg-card px-2.5">
+            <div
+              data-chat-area={item.chatScoped ? '' : undefined}
+              className="flex h-9 items-center overflow-hidden rounded-md border border-line/60 bg-bg-card px-2.5"
+            >
               <span className={`truncate ${item.previewClass}`} style={{ fontSize: `${item.percent}%` }}>
                 {item.preview}
               </span>

@@ -36,6 +36,7 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
     assert body["active_cjk_pack"] == "system"
     assert body["active_latin_pack"] == "system"
     assert body["active_mono_pack"] == "system"
+    assert body["ui_font_pack"] == "system"
     assert body["bold_style"] == "restrained"
     assert body["body_weight"] == 400
     assert body["bold_weight"] == 600
@@ -84,6 +85,13 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
     bad_weight = client.put("/api/appearance/fonts/preferences", json={"body_weight": 999})
     assert bad_weight.status_code == 422
 
+    follow = client.put("/api/appearance/fonts/preferences", json={"ui_font_pack": "follow-chat"})
+    assert follow.status_code == 200
+    assert follow.json()["ui_font_pack"] == "follow-chat"
+
+    uninstalled_ui = client.put("/api/appearance/fonts/preferences", json={"ui_font_pack": "harmonyos-sans-sc"})
+    assert uninstalled_ui.status_code == 400
+
 
 def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
     client = _make_client(tmp_path, monkeypatch)
@@ -131,9 +139,13 @@ def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
     assert sys_resp.json()["active_pack"] == "system"
 
     client.post("/api/appearance/fonts/activate", json={"pack_id": "custom"})
+    ui_custom = client.put("/api/appearance/fonts/preferences", json={"ui_font_pack": "custom"})
+    assert ui_custom.status_code == 200
+    assert ui_custom.json()["ui_font_pack"] == "custom"
     deleted = client.delete("/api/appearance/fonts/custom")
     assert deleted.status_code == 200
     assert deleted.json()["active_pack"] == "system"
+    assert deleted.json()["ui_font_pack"] == "system"
     assert all(p["id"] != "custom" for p in deleted.json()["packs"])
 
 

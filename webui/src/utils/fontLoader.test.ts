@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   applyFontSettings,
+  applyLiveWeightVars,
   buildCardSpecimenFontFamily,
   buildComposedFontStacks,
   clearCardSpecimenFaces,
@@ -11,6 +12,8 @@ import {
   loadCardSpecimenPack,
   loadPreviewFontPack,
   loadPreviewRolePack,
+  SYSTEM_MONO_STACK,
+  SYSTEM_SANS_STACK,
 } from './fontLoader'
 import { fontApi } from '@/api/client'
 
@@ -44,7 +47,9 @@ describe('fontLoader', () => {
     localStorage.clear()
     added.clear()
     delete document.documentElement.dataset.fontPack
+    delete document.documentElement.dataset.uiFontPack
     delete document.documentElement.dataset.boldStyle
+    document.documentElement.removeAttribute('style')
     vi.stubGlobal('FontFace', MockFontFace)
     Object.defineProperty(document, 'fonts', {
       configurable: true,
@@ -63,6 +68,7 @@ describe('fontLoader', () => {
   it('defaults to system + restrained bold and hydrates from cache cleanly', () => {
     initFontAppearance()
     expect(document.documentElement.dataset.fontPack).toBe('system')
+    expect(document.documentElement.dataset.uiFontPack).toBe('system')
     expect(document.documentElement.dataset.boldStyle).toBe('restrained')
   })
 
@@ -88,6 +94,7 @@ describe('fontLoader', () => {
       active_cjk_pack: 'noto-serif-sc',
       active_latin_pack: 'geist',
       active_mono_pack: 'fira-code',
+      ui_font_pack: 'system',
       bold_style: 'standard',
       body_weight: 400,
       bold_weight: 700,
@@ -145,9 +152,12 @@ describe('fontLoader', () => {
     })
 
     expect(document.documentElement.dataset.fontPack).toBe('enhanced')
+    expect(document.documentElement.dataset.uiFontPack).toBe('system')
     expect(document.documentElement.dataset.boldStyle).toBe('standard')
-    expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).toContain("'GA Latin Sans', 'GA CJK Sans'")
-    expect(document.documentElement.style.getPropertyValue('--ga-font-mono')).toContain("'GA Mono'")
+    expect(document.documentElement.style.getPropertyValue('--ga-chat-font-sans')).toContain("'GA Latin Sans', 'GA CJK Sans'")
+    expect(document.documentElement.style.getPropertyValue('--ga-chat-font-mono')).toContain("'GA Mono'")
+    expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).toBe(SYSTEM_SANS_STACK)
+    expect(document.documentElement.style.getPropertyValue('--ga-font-mono')).toBe(SYSTEM_MONO_STACK)
     expect(added.size).toBe(3)
 
     // System Latin + custom CJK preserves Segoe UI ahead of CJK font
@@ -163,6 +173,7 @@ describe('fontLoader', () => {
       active_cjk_pack: 'system',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
+      ui_font_pack: 'system',
       bold_style: 'restrained',
       body_weight: 400,
       bold_weight: 600,
@@ -171,8 +182,110 @@ describe('fontLoader', () => {
     })
 
     expect(document.documentElement.dataset.fontPack).toBe('system')
+    expect(document.documentElement.dataset.uiFontPack).toBe('system')
     expect(document.documentElement.dataset.boldStyle).toBe('restrained')
     expect(added.size).toBe(0)
+  })
+
+  it('supports independent UI system font pack or follow-chat mode without affecting chat fonts', async () => {
+    vi.mocked(fontApi.manifest).mockImplementation(async (packId: string) => ({
+      pack_id: packId,
+      name: packId,
+      role: packId === 'geist' ? 'latin' : 'cjk',
+      mode: packId === 'noto-serif-sc' ? 'enhanced' : 'latin-enhanced',
+      faces: [
+        {
+          family: packId === 'geist' ? 'GA Latin Sans' : 'GA CJK Sans',
+          file: `${packId}.woff2`,
+          weight: '100 900',
+          style: 'normal',
+          format: 'woff2',
+        },
+      ],
+    }))
+
+    const packs = [
+      {
+        id: 'noto-serif-sc',
+        role: 'cjk',
+        name: 'Noto Serif SC',
+        summary: '',
+        license: 'OFL-1.1',
+        mode: 'enhanced',
+        approx_bytes: 1000,
+        installed: true,
+        installed_bytes: 1000,
+        active: true,
+        removable: true,
+        variable: true,
+        weight_range: '100 900',
+        category: '衬线',
+      },
+      {
+        id: 'geist',
+        role: 'latin',
+        name: 'Geist',
+        summary: '',
+        license: 'OFL-1.1',
+        mode: 'latin-enhanced',
+        approx_bytes: 600,
+        installed: true,
+        installed_bytes: 600,
+        active: false,
+        removable: true,
+        variable: true,
+        weight_range: '100 900',
+        category: '西文',
+      },
+    ]
+
+    // 1. UI uses Geist independently while chat uses Noto Serif SC
+    await applyFontSettings({
+      active_pack: 'noto-serif-sc',
+      active_cjk_pack: 'noto-serif-sc',
+      active_latin_pack: 'system',
+      active_mono_pack: 'system',
+      ui_font_pack: 'geist',
+      bold_style: 'restrained',
+      body_weight: 430,
+      bold_weight: 620,
+      download: null,
+      packs,
+    })
+
+    expect(document.documentElement.dataset.fontPack).toBe('enhanced')
+    expect(document.documentElement.dataset.uiFontPack).toBe('latin-enhanced')
+    expect(document.documentElement.style.getPropertyValue('--ga-chat-font-sans')).toContain("'GA CJK Sans'")
+    expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).toContain("'GA UI Latin Sans'")
+    expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).not.toContain("'GA CJK Sans'")
+    expect(document.documentElement.style.getPropertyValue('--ga-chat-body-weight')).toBe('430')
+    expect(document.documentElement.style.getPropertyValue('--ga-body-weight')).toBe('400')
+    expect(added.size).toBe(2)
+
+    // Live weight tweaks update only chat weights, keeping UI chrome at 400
+    applyLiveWeightVars({ boldStyle: 'restrained', bodyWeight: 480, boldWeight: 650 })
+    expect(document.documentElement.style.getPropertyValue('--ga-chat-body-weight')).toBe('480')
+    expect(document.documentElement.style.getPropertyValue('--ga-body-weight')).toBe('400')
+
+    // 2. UI set to follow-chat mirrors chat font stack and clears separate UI faces
+    await applyFontSettings({
+      active_pack: 'noto-serif-sc',
+      active_cjk_pack: 'noto-serif-sc',
+      active_latin_pack: 'system',
+      active_mono_pack: 'system',
+      ui_font_pack: 'follow-chat',
+      bold_style: 'restrained',
+      body_weight: 430,
+      bold_weight: 620,
+      download: null,
+      packs,
+    })
+
+    expect(document.documentElement.dataset.uiFontPack).toBe('enhanced')
+    expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).toBe(
+      document.documentElement.style.getPropertyValue('--ga-chat-font-sans'),
+    )
+    expect(added.size).toBe(1)
   })
 
   it('loads isolated role preview fonts independently without mutating global font pack', async () => {

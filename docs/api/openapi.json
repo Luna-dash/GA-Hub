@@ -17236,6 +17236,20 @@
               }
             ],
             "title": "Bold Weight"
+          },
+          "ui_font_pack": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^(?:system|follow-chat|[a-z0-9-]+)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ui Font Pack"
           }
         },
         "type": "object",
@@ -17260,6 +17274,11 @@
           "active_mono_pack": {
             "type": "string",
             "title": "Active Mono Pack",
+            "default": "system"
+          },
+          "ui_font_pack": {
+            "type": "string",
+            "title": "Ui Font Pack",
             "default": "system"
           },
           "bold_style": {

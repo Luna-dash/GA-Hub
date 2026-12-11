@@ -694,6 +694,7 @@ export type FontPreferencePatch = {
   bold_style?: 'restrained' | 'standard'
   body_weight?: number
   bold_weight?: number
+  ui_font_pack?: string
 }
 
 export const fontApi = {

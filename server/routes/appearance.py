@@ -58,6 +58,7 @@ class FontSettingsResp(BaseModel):
     active_cjk_pack: str = "system"
     active_latin_pack: str = "system"
     active_mono_pack: str = "system"
+    ui_font_pack: str = "system"
     bold_style: str
     body_weight: int = BODY_WEIGHT_DEFAULT
     bold_weight: int = 600
@@ -91,6 +92,7 @@ class FontPreferencesReq(BaseModel):
     bold_style: str | None = Field(default=None, pattern=r"^(?:restrained|standard)$")
     body_weight: int | None = Field(default=None, ge=BODY_WEIGHT_MIN, le=BODY_WEIGHT_MAX)
     bold_weight: int | None = Field(default=None, ge=BOLD_WEIGHT_MIN, le=BOLD_WEIGHT_MAX)
+    ui_font_pack: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^(?:system|follow-chat|[a-z0-9-]+)$")
 
 
 def _manager():
@@ -143,6 +145,7 @@ def update_font_preferences(body: FontPreferencesReq):
             bold_style=body.bold_style,
             body_weight=body.body_weight,
             bold_weight=body.bold_weight,
+            ui_font_pack=body.ui_font_pack,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

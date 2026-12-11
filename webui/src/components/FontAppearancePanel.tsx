@@ -110,6 +110,7 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
   const activeCjk = data?.active_cjk_pack ?? data?.active_pack ?? 'system'
   const activeLatin = data?.active_latin_pack ?? 'system'
   const activeMono = data?.active_mono_pack ?? 'system'
+  const activeUiFont = data?.ui_font_pack ?? 'system'
   const activeByRole: Record<FontRole, string> = {
     cjk: activeCjk,
     latin: activeLatin,
@@ -117,6 +118,11 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
   }
   const hasAnyCustomPack =
     activeCjk !== 'system' || activeLatin !== 'system' || activeMono !== 'system'
+  const installedUiPacks = (data?.packs ?? []).filter((p) => p.installed && packRole(p) !== 'mono')
+  const selectUiFontValue =
+    activeUiFont === 'system' || activeUiFont === 'follow-chat' || installedUiPacks.some((p) => p.id === activeUiFont)
+      ? activeUiFont
+      : 'system'
 
   const boldStyle: BoldStyle = DEFAULT_BOLD_STYLE
 
@@ -402,6 +408,28 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
     scheduleWeightPersist(draftBodyWeight, next)
   }
 
+  const handleUiFontChange = async (nextUiPack: string) => {
+    if (busyRef.current || nextUiPack === activeUiFont) return
+    busyRef.current = true
+    setBusyId(`ui-font:${nextUiPack}`)
+    try {
+      const next = await fontApi.updatePreferences({ ui_font_pack: nextUiPack })
+      await applyAndCache(next)
+      toast.success(
+        nextUiPack === 'system'
+          ? 'UI 界面已恢复系统默认字体'
+          : nextUiPack === 'follow-chat'
+            ? 'UI 界面字体已设为跟随会话区'
+            : `UI 界面字体已切换为 ${shortNameById(nextUiPack)}`,
+      )
+    } catch (error) {
+      toast.error('切换 UI 界面字体失败：' + errorMessageFromError(error))
+    } finally {
+      busyRef.current = false
+      setBusyId(null)
+    }
+  }
+
   const handleImportChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     event.target.value = ''
@@ -562,6 +590,57 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
           </div>
         )}
 
+      {/* 0. UI 界面字体（简单独立入口） */}
+      <section
+        aria-label="UI 界面字体"
+        data-ui-font-settings
+        className="ga-paper-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+      >
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-ink">UI 界面字体</span>
+            <span className="rounded-md bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium text-ink-muted ring-1 ring-line/45">
+              侧边栏 · 会话管理栏 · 导航与设置
+            </span>
+          </div>
+          <p className="text-[11px] text-ink-faint">
+            默认保持系统字体，不随下方会话区方案变动；已下载的中/英字体也可在此直接选用。
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <select
+            aria-label="UI 界面字体"
+            value={selectUiFontValue}
+            disabled={busyOrLocked || anyDownloading}
+            onChange={(e) => { void handleUiFontChange(e.target.value) }}
+            className="ga-input w-auto min-w-[12.5rem] py-1 text-xs"
+          >
+            <option value="system">系统默认（雅黑 UI / 苹方）</option>
+            <option value="follow-chat">跟随会话区字体</option>
+            {installedUiPacks.length > 0 && (
+              <optgroup label="已安装字体">
+                {installedUiPacks.map((pack) => (
+                  <option key={pack.id} value={pack.id}>
+                    {pack.name}（{packRole(pack) === 'latin' ? '英文' : '中文'}）
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+          <button
+            type="button"
+            disabled={busyOrLocked || anyDownloading || activeUiFont === 'system'}
+            onClick={() => { void handleUiFontChange('system') }}
+            className="ga-btn-icon-ghost h-7 w-7 disabled:opacity-35"
+            title="恢复 UI 默认字体 (系统默认)"
+            aria-label="恢复 UI 默认字体"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </section>
+
       {/* 1. 效果展示区 */}
       <section
         aria-label="字体效果展示"
@@ -579,6 +658,9 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
           className="flex h-7 items-center justify-between gap-2 text-[11px]"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <span className="shrink-0 rounded-md bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-muted ring-1 ring-line/45">
+              会话区方案
+            </span>
             {!previewIsModified ? (
               <span className="shrink-0 rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-success">
                 当前生效中

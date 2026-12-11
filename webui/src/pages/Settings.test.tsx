@@ -119,6 +119,7 @@ beforeEach(() => {
     active_cjk_pack: 'system',
     active_latin_pack: 'system',
     active_mono_pack: 'system',
+    ui_font_pack: 'system',
     bold_style: 'restrained',
     body_weight: 400,
     bold_weight: 600,

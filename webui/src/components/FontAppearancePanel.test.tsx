@@ -54,6 +54,7 @@ const baseSettings: FontSettings = {
   active_cjk_pack: 'system',
   active_latin_pack: 'system',
   active_mono_pack: 'system',
+  ui_font_pack: 'system',
   bold_style: 'restrained',
   body_weight: 400,
   bold_weight: 600,
@@ -159,6 +160,7 @@ describe('FontAppearancePanel', () => {
       active_cjk_pack: 'lxgw',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
+      ui_font_pack: 'system',
       bold_style: 'restrained',
       body_weight: 400,
       bold_weight: 600,
@@ -616,5 +618,83 @@ describe('FontAppearancePanel', () => {
     } finally {
       headerTarget.remove()
     }
+  })
+
+  it('provides a simple UI system font selector independent from chat packs', async () => {
+    const withUiOptions: FontSettings = {
+      ...baseSettings,
+      ui_font_pack: 'system',
+      packs: [
+        ...baseSettings.packs,
+        {
+          id: 'inter',
+          role: 'latin',
+          name: 'Inter 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: 'UI 西文',
+          installed: true,
+          active: false,
+          removable: true,
+          installed_bytes: 100_000,
+          approx_bytes: 100_000,
+          variable: true,
+          weight_range: '100 900',
+          category: '西文',
+        },
+        {
+          id: 'fira-code',
+          role: 'mono',
+          name: 'Fira Code 可变体',
+          license: 'OFL-1.1',
+          mode: 'latin-enhanced',
+          summary: '等宽代码',
+          installed: true,
+          active: false,
+          removable: true,
+          installed_bytes: 36_000,
+          approx_bytes: 36_000,
+          variable: true,
+          weight_range: '300 700',
+          category: '等宽',
+        },
+      ],
+    }
+    fontApiMock.settings.mockResolvedValue(withUiOptions)
+    fontApiMock.updatePreferences
+      .mockResolvedValueOnce({ ...withUiOptions, ui_font_pack: 'lxgw' })
+      .mockResolvedValueOnce({ ...withUiOptions, ui_font_pack: 'system' })
+
+    await renderPanel()
+
+    const uiSelect = host.querySelector<HTMLSelectElement>('select[aria-label="UI 界面字体"]')!
+    const resetBtn = host.querySelector<HTMLButtonElement>('button[aria-label="恢复 UI 默认字体"]')!
+    expect(uiSelect.value).toBe('system')
+    expect(resetBtn.disabled).toBe(true)
+
+    const optionValues = Array.from(uiSelect.options).map((o) => o.value)
+    expect(optionValues).toEqual(['system', 'follow-chat', 'lxgw', 'inter'])
+    expect(optionValues).not.toContain('fira-code')
+
+    await act(async () => {
+      uiSelect.value = 'lxgw'
+      uiSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+
+    expect(fontApiMock.updatePreferences).toHaveBeenCalledWith({ ui_font_pack: 'lxgw' })
+    expect(fontLoaderMock.applyFontSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ui_font_pack: 'lxgw' }),
+    )
+    expect(uiSelect.value).toBe('lxgw')
+    expect(resetBtn.disabled).toBe(false)
+
+    await act(async () => {
+      resetBtn.click()
+      await Promise.resolve()
+    })
+    expect(fontApiMock.updatePreferences).toHaveBeenCalledWith({ ui_font_pack: 'system' })
+    expect(uiSelect.value).toBe('system')
+    expect(resetBtn.disabled).toBe(true)
   })
 })

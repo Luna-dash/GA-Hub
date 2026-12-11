@@ -6452,6 +6452,8 @@ export interface components {
             body_weight?: number | null;
             /** Bold Weight */
             bold_weight?: number | null;
+            /** Ui Font Pack */
+            ui_font_pack?: string | null;
         };
         /** FontSettingsResp */
         FontSettingsResp: {
@@ -6472,6 +6474,11 @@ export interface components {
              * @default system
              */
             active_mono_pack: string;
+            /**
+             * Ui Font Pack
+             * @default system
+             */
+            ui_font_pack: string;
             /** Bold Style */
             bold_style: string;
             /**

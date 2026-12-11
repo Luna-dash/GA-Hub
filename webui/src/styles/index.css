@@ -304,18 +304,38 @@ html[data-theme="dark-forest"] {
 
 html {
   font-synthesis-weight: none;
-  --ga-font-sans: 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
-  --ga-font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+  --ga-ui-font-sans: 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-ui-font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+  --ga-chat-font-sans: 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-chat-font-mono: 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+  --ga-font-sans: var(--ga-ui-font-sans);
+  --ga-font-mono: var(--ga-ui-font-mono);
+  --ga-body-weight: 400;
+  --ga-medium-weight: 500;
+  --ga-bold-weight: 600;
+  --ga-static-body-stroke: 0px;
+  --ga-static-medium-stroke: 0px;
+  --ga-static-bold-stroke: 0px;
+}
+
+html[data-ui-font-pack="latin-enhanced"] {
+  --ga-ui-font-sans: 'GA UI Latin Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-ui-font-mono: 'GA UI Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+}
+
+html[data-ui-font-pack="enhanced"] {
+  --ga-ui-font-sans: 'Segoe UI', -apple-system, BlinkMacSystemFont, 'GA UI CJK Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-ui-font-mono: 'GA UI Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
 }
 
 html[data-font-pack="latin-enhanced"] {
-  --ga-font-sans: 'GA Latin Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
-  --ga-font-mono: 'GA Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+  --ga-chat-font-sans: 'GA Latin Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-chat-font-mono: 'GA Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
 }
 
 html[data-font-pack="enhanced"] {
-  --ga-font-sans: 'GA Latin Sans', 'GA CJK Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
-  --ga-font-mono: 'GA Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+  --ga-chat-font-sans: 'GA Latin Sans', 'GA CJK Sans', 'PingFang SC', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+  --ga-chat-font-mono: 'GA Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
 }
 
 html, body, #root { height: 100%; }
@@ -338,21 +358,44 @@ code, pre, .font-mono {
   -webkit-text-stroke: 0px currentColor;
 }
 
-/* 科学字体字重策略：
+/* 会话区字体作用域：仅作用于会话转录、消息气泡、输入框与 Markdown 渲染区，
+   不影响侧边栏、会话管理栏与系统设置等 UI 界面框架。 */
+:is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) {
+  --ga-font-sans: var(--ga-chat-font-sans);
+  --ga-font-mono: var(--ga-chat-font-mono);
+  --ga-body-weight: var(--ga-chat-body-weight, 400);
+  --ga-medium-weight: var(--ga-chat-medium-weight, 500);
+  --ga-bold-weight: var(--ga-chat-bold-weight, 600);
+  --ga-static-body-stroke: var(--ga-chat-static-body-stroke, 0px);
+  --ga-static-medium-stroke: var(--ga-chat-static-medium-stroke, 0px);
+  --ga-static-bold-stroke: var(--ga-chat-static-bold-stroke, 0px);
+  font-family: var(--ga-font-sans);
+  font-weight: var(--ga-body-weight, 400);
+  -webkit-text-stroke: var(--ga-static-body-stroke, 0px) currentColor;
+}
+
+[data-chat-box-chrome] {
+  --ga-font-sans: var(--ga-ui-font-sans);
+  --ga-font-mono: var(--ga-ui-font-mono);
+  font-family: var(--ga-font-sans);
+  -webkit-text-stroke: 0px currentColor;
+}
+
+/* 科学字体字重策略（仅作用于会话区与设置页预览画布）：
    1) system / latin-enhanced 下中文字体仍依赖微软雅黑（仅 400/700 两档），
       克制模式下保持正文 400 字形尺寸不跳 msyhbd.ttc，用无级微描边实现不膨胀的层次；
-      同时豁免等宽/代码/侧栏/数学公式，避免小字数字、等宽列与代码出现糊边和字距偏移；
+      同时豁免等宽/代码/消息头饰/数学公式，避免小字数字、等宽列与代码出现糊边和字距偏移；
    2) enhanced 下已具备原生 500/600 或 100–900 连续字重，直接由 --ga-medium-weight / --ga-bold-weight 无级驱动。 */
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] body .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .ga-sidebar *, .prose-chat pre *, .katex, .katex *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-medium-stroke, 0.14px) currentColor;
 }
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] body :is(strong, b, .font-semibold, h3):not(.font-mono, code, pre, kbd, .ga-kbd, .ga-sidebar *, .prose-chat pre *, .katex, .katex *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(strong, b, .font-semibold, h3):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-bold-stroke, 0.22px) currentColor;
   letter-spacing: 0.01em;
 }
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] body :is(.font-bold, h1, h2):not(.font-mono, code, pre, kbd, .ga-kbd, .ga-sidebar *, .prose-chat pre *, .katex, .katex *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(.font-bold, h1, h2):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: calc(var(--ga-static-bold-stroke, 0.22px) + 0.06px) currentColor;
   letter-spacing: 0.01em;
@@ -360,10 +403,10 @@ html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] body :is(.fo
 html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] .prose-chat :is(strong, b):not(code, pre *, .font-mono) {
   color: var(--c-strong-ink);
 }
-html[data-font-pack="enhanced"] body .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *) {
+html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-medium-weight, 500);
 }
-html[data-font-pack="enhanced"] body :is(.font-semibold, .prose-chat strong, .prose-chat b):not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *) {
+html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(.font-semibold, .prose-chat strong, .prose-chat b, strong, b):not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-bold-weight, 600);
 }
 html[data-font-pack="enhanced"][data-bold-style="restrained"] .prose-chat :is(strong, b) {

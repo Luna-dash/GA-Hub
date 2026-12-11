@@ -849,11 +849,13 @@ class FontManager:
         bold_weight = _clamp_int(
             data.get("bold_weight"), BOLD_WEIGHT_MIN, BOLD_WEIGHT_MAX, default_bold_weight,
         )
+        ui_font_pack = str(data.get("ui_font_pack") or "system")
         return {
             "active_pack": cjk if cjk != "system" else (latin if latin != "system" else mono),
             "active_cjk_pack": cjk,
             "active_latin_pack": latin,
             "active_mono_pack": mono,
+            "ui_font_pack": ui_font_pack,
             "bold_style": bold,
             "body_weight": body_weight,
             "bold_weight": bold_weight,
@@ -909,6 +911,9 @@ class FontManager:
             active_latin = "system"
         if active_mono != "system" and self._installed_manifest(active_mono) is None:
             active_mono = "system"
+        ui_font_pack = prefs["ui_font_pack"]
+        if ui_font_pack not in ("system", "follow-chat") and self._installed_manifest(ui_font_pack) is None:
+            ui_font_pack = "system"
         active_by_role = {"cjk": active_cjk, "latin": active_latin, "mono": active_mono}
 
         packs: list[dict[str, Any]] = []
@@ -967,6 +972,7 @@ class FontManager:
             "active_cjk_pack": active_cjk,
             "active_latin_pack": active_latin,
             "active_mono_pack": active_mono,
+            "ui_font_pack": ui_font_pack,
             "bold_style": prefs["bold_style"],
             "body_weight": prefs["body_weight"],
             "bold_weight": prefs["bold_weight"],
@@ -1167,6 +1173,7 @@ class FontManager:
         bold_style: str | None = None,
         body_weight: int | None = None,
         bold_weight: int | None = None,
+        ui_font_pack: str | None = None,
     ) -> dict[str, Any]:
         prefs = self._prefs()
         if bold_style is not None:
@@ -1183,6 +1190,13 @@ class FontManager:
             if not (BOLD_WEIGHT_MIN <= bold_weight <= BOLD_WEIGHT_MAX):
                 raise ValueError(f"加粗字重必须在 {BOLD_WEIGHT_MIN}–{BOLD_WEIGHT_MAX} 之间")
             prefs["bold_weight"] = int(bold_weight)
+        if ui_font_pack is not None:
+            if ui_font_pack not in ("system", "follow-chat"):
+                if not PACK_ID_RE.match(ui_font_pack):
+                    raise ValueError("无效的 UI 字体标识")
+                if self._installed_manifest(ui_font_pack) is None:
+                    raise ValueError(f"UI 字体包尚未安装: {ui_font_pack}")
+            prefs["ui_font_pack"] = ui_font_pack
         self._save_prefs(prefs)
         return self.state()
 
@@ -1200,6 +1214,9 @@ class FontManager:
             if prefs[slot] == pack_id:
                 prefs[slot] = "system"
                 changed = True
+        if prefs.get("ui_font_pack") == pack_id:
+            prefs["ui_font_pack"] = "system"
+            changed = True
         if changed:
             self._save_prefs(prefs)
         return self.state()
