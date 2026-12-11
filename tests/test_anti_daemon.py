@@ -6290,6 +6290,33 @@ def test_approval_timeout_auto_cancels_with_explicit_runtime_notice(tmp_path, mo
         assert perm_replied.wait(2.0)
         perm_thread2.join(timeout=2.0)
 
+        # 3. Interactive question timeout -> still replies cancelled (never auto-selects an answer)
+        perm_replied.clear()
+        monkeypatch.setattr(agy_runtime, "APPROVAL_TIMEOUT", 0.08)
+        perm_thread3 = threading.Thread(
+            target=worker._handle_incoming_request,
+            args=(
+                93,
+                "session/request_permission",
+                {
+                    "toolCall": {
+                        "toolCallId": "tc-question",
+                        "kind": "other",
+                        "title": "ask_question",
+                        "rawInput": {"questions": [{"question": "Continue?", "options": ["Yes", "No"]}]},
+                    },
+                    "options": [
+                        {"optionId": "opt_yes", "kind": "allow_once", "name": "Yes"},
+                        {"optionId": "opt_no", "kind": "allow_once", "name": "No"},
+                    ],
+                },
+            ),
+            daemon=True,
+        )
+        perm_thread3.start()
+        assert perm_replied.wait(2.0)
+        perm_thread3.join(timeout=2.0)
+
         with worker._rpc_lock:
             for req_id, (ev, rpc_box, *_rest) in list(worker._pending_rpcs.items()):
                 rpc_box["result"] = {"stopReason": "end_turn"}
@@ -6302,19 +6329,23 @@ def test_approval_timeout_auto_cancels_with_explicit_runtime_notice(tmp_path, mo
         worker.close(force=True)
 
     reply_timeout = next(f for f in sent_frames if f.get("id") == 91)
-    assert reply_timeout["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert reply_timeout["result"] == {"outcome": {"outcome": "selected", "optionId": "reject_once"}}
     reply_cancel = next(f for f in sent_frames if f.get("id") == 92)
     assert reply_cancel["result"] == {"outcome": {"outcome": "cancelled"}}
+    reply_question_timeout = next(f for f in sent_frames if f.get("id") == 93)
+    assert reply_question_timeout["result"] == {"outcome": {"outcome": "cancelled"}}
 
     notices = [
         (e.get("step") or {}).get("detail", "")
         for e in events
         if e.get("type") == "step.update" and (e.get("step") or {}).get("tool") == "runtime_notice"
     ]
-    assert len(notices) == notice_count_after_timeout == 1
+    assert notice_count_after_timeout == 1
+    assert len(notices) == 2
     assert "审批等待超过" in notices[0]
     assert "已自动取消该操作" in notices[0]
     assert "git commit -m test" in notices[0]
+    assert "问题回答等待超过" in notices[1]
 
 
 def test_run_turn_does_not_leak_loaded_orchestrator_into_non_orchestrator_compact(tmp_path, monkeypatch):
@@ -7887,6 +7918,168 @@ def test_worker_probe_live_command_children_on_real_subprocess_tree(tmp_path, mo
             proc.kill()
         proc.wait(timeout=5)
         mgr.shutdown()
+
+
+def test_upstream_cancelled_stop_reason_skips_post_settle_hold_and_reports_cancelled(tmp_path, monkeypatch):
+    import json
+    import time
+
+    conv_id = "abababab-1111-2222-3333-cdcdcdcdcdcd"
+    worker, _transcript, _transcript_full = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-upstream-cancel")
+    app_dir = agy_profile.workspace_app_data_dir()
+    msg_dir = app_dir / "brain" / conv_id / ".system_generated" / "messages"
+    msg_dir.mkdir(parents=True, exist_ok=True)
+    # Unread high-priority message in inbox would previously trap Loop 2 for POST_SETTLE_REPLY_QUIET_LIMIT (120s).
+    (msg_dir / "bg-done.json").write_text(
+        json.dumps({
+            "id": "bg-done",
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "sender": f"{conv_id}/task-428",
+            "content": "Background evaluation finished with code 0.",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 10.0)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 5.0)
+
+    def fake_send(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "cancelled"}
+                entry[0].set()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send)
+
+    t0 = time.monotonic()
+    res = worker.run_turn(
+        run_id="run-upstream-cancel",
+        prompt_text="实施修复",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"Should not sit in Loop 2 post-settle hold on upstream cancelled (took {elapsed:.2f}s)"
+    assert res["status"] == "cancelled"
+    assert res["answer"] is None
+    assert "cancelled" in (res.get("fallback_notice") or "").lower() or "中止" in (res.get("fallback_notice") or "")
+
+
+def test_mid_turn_compaction_keeps_post_settle_alive_and_allows_disk_backfill_and_steer_reset(tmp_path, monkeypatch):
+    import json
+    import threading
+    import time
+
+    conv_id = "fefefefe-1111-2222-3333-121212121212"
+    worker, transcript, _transcript_full = _make_stub_worker(tmp_path, monkeypatch, conv_id, "s-mid-compact")
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_DEBOUNCE", 0.08)
+    monkeypatch.setattr(agy_runtime, "POST_SETTLE_REPLY_QUIET_LIMIT", 2.0)
+
+    # Scenario 1: Normal prompt triggers mid-turn compaction while settled; Loop 2 must stay alive
+    # during compaction (> POST_SETTLE_DEBOUNCE) and still allow disk backfill afterwards.
+    def fake_send_mid(frame):
+        rid = frame.get("id")
+        if frame.get("method") == "session/prompt":
+            turn = worker.active_turn
+            assert turn is not None
+            worker._deliver_update_to_turn(turn, {
+                "sessionUpdate": "compaction_update",
+                "status": "in_progress",
+                "detail": "正在压缩上下文",
+            })
+            assert turn.inactivity_paused() is True
+            assert turn.has_post_settle_work() is True
+
+            def _finish_compaction_later():
+                time.sleep(0.18)  # > POST_SETTLE_DEBOUNCE (0.08s)
+                worker._deliver_update_to_turn(turn, {
+                    "sessionUpdate": "compaction_update",
+                    "status": "completed",
+                })
+                transcript.write_text(
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "step_index": 20,
+                        "status": "DONE",
+                        "content": "中轮自动压缩后补全的最终实施汇总。",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn"}
+                entry[0].set()
+            threading.Thread(target=_finish_compaction_later, daemon=True).start()
+        elif rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", fake_send_mid)
+
+    res = worker.run_turn(
+        run_id="run-mid-compact",
+        prompt_text="审查并汇总 Stage 29",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        resume_conversation=conv_id,
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    assert res["status"] == "success"
+    assert "中轮自动压缩后补全的最终实施汇总" in (res["answer"] or "")
+
+    # Scenario 2: Steering a running /compact turn with a normal prompt resets turn.is_compact_prompt.
+    worker.init_result = {"agentInfo": {"version": "1.5.20"}}
+    turn = agy_runtime._ActiveTurn(
+        run_id="run-steer-compact",
+        mode="accept-edits",
+        permission_mode="auto-accept-edits",
+        workspace=tmp_path,
+        allowed_roots=[tmp_path],
+        on_event=lambda e: None,
+    )
+    turn.is_compact_prompt = True
+    turn.prompt_queued.set()
+    worker.active_turn = turn
+    worker.acp_session_id = conv_id
+    monkeypatch.setattr(worker, "_send_frame", lambda _f: None)
+    try:
+        worker.steer_turn(
+            prompt_text="继续完成剩余步骤",
+            staged_paths=[],
+            attachments=[],
+            allowed_roots=[tmp_path],
+        )
+        assert turn.is_compact_prompt is False
+    finally:
+        worker.active_turn = None
+
 
 
 

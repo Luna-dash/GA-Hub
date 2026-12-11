@@ -629,6 +629,8 @@ class _ActiveTurn:
         self.cancelled = False
         self.force_cancelled = False
         self.had_denied_approval = False
+        self.had_timed_out_approval = False
+        self.is_compact_prompt = False
         self.cancel_event = threading.Event()
         self.wake_event = threading.Event()
         self.prompt_dispatching = threading.Event()
@@ -677,12 +679,22 @@ class _ActiveTurn:
     def inactivity_paused(self) -> bool:
         with self._perm_lock:
             has_open_req = self._open_incoming_requests > 0
-        return self.approvals.has_pending() or has_open_req or self.normalizer.has_active_tools()
+        return (
+            self.approvals.has_pending()
+            or has_open_req
+            or self.normalizer.has_active_tools()
+            or self.normalizer.has_active_compaction()
+        )
 
     def has_post_settle_work(self) -> bool:
         with self._perm_lock:
             has_open_req = self._open_incoming_requests > 0
-        return self.approvals.has_pending() or has_open_req or self.normalizer.has_outliving_background_work()
+        return (
+            self.approvals.has_pending()
+            or has_open_req
+            or self.normalizer.has_outliving_background_work()
+            or self.normalizer.has_active_compaction()
+        )
 
     def current_prompt_state(self) -> tuple[int | None, threading.Event | None, dict[str, Any], int]:
         with self.prompt_lock:
@@ -1555,21 +1567,41 @@ class AgySessionWorker:
                 if timed_out and pending.decision is None and not pending.option_id:
                     if active_turn is not None:
                         active_turn.had_denied_approval = True
+                        active_turn.had_timed_out_approval = True
                     is_question = prompt_info.get("prompt_type") == "question"
                     title = str(prompt_info.get("title") or "").strip()
                     wait_label = _format_elapsed_cn(int(round(APPROVAL_TIMEOUT)))
                     subject = "问题回答" if is_question else "审批"
                     suffix = f"（{title}）" if title else ""
                     notice_msg = f"{subject}等待超过 {wait_label} 未响应，已自动取消该操作{suffix}"
+                    reject_oid: str | None = None
+                    if not is_question:
+                        allow_oids = {
+                            oid
+                            for oid in (option_map.get("allow"), option_map.get("allow_always"))
+                            if oid
+                        }
+                        default_oid = prompt_info.get("default_option")
+                        reject_oid = (
+                            option_map.get("reject")
+                            or option_map.get("reject_always")
+                            or (default_oid if default_oid and default_oid not in allow_oids else None)
+                        )
                     _append_log(
-                        f"approval timeout ({APPROVAL_TIMEOUT:.0f}s) auto-cancelled for session {self.session_id}: {title or pending.id}"
+                        f"approval timeout ({APPROVAL_TIMEOUT:.0f}s) auto-{'rejected' if reject_oid else 'cancelled'} "
+                        f"for session {self.session_id}: {title or pending.id}"
                     )
                     if active_turn is not None and not active_turn.cancelled:
                         with active_turn.event_lock:
                             evt = active_turn.normalizer.emit_notice("runtime_notice", notice_msg)
                             active_turn.on_event(evt)
                     if not self._closed:
-                        self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
+                        if reject_oid:
+                            # Reject only this timed-out tool call instead of sending ACP outcome="cancelled",
+                            # which aborts the entire prompt turn and drops any completed background work.
+                            self._reply(req_id, result={"outcome": {"outcome": "selected", "optionId": reject_oid}})
+                        else:
+                            self._reply(req_id, result={"outcome": {"outcome": "cancelled"}})
                     return
 
                 chosen_oid: str | None = None
@@ -1925,6 +1957,9 @@ class AgySessionWorker:
             for evt in turn.normalizer.emit_steer(prompt_text):
                 turn.on_event(evt)
 
+        if not (prompt_text or "").strip().lower().startswith("/compact"):
+            turn.is_compact_prompt = False
+
         self._dispatch_prompt(turn, self.acp_session_id, blocks)
         return {"steered": True, "prompt_seq": turn.prompt_seq}
 
@@ -2163,7 +2198,7 @@ class AgySessionWorker:
         is_compact: bool = False,
     ) -> bool:
         """Backfill the final terminal PLANNER_RESPONSE from disk when ACP stopped streaming updates (e.g. post-subagent wake)."""
-        if is_compact or turn.normalizer.has_compaction:
+        if is_compact:
             return False
         try:
             disk_tracker.poll()
@@ -2404,7 +2439,7 @@ class AgySessionWorker:
             last_wire_event_seq = 0
             outcome_resumed = False
             blank_reply_recovered = False
-            is_compact_prompt = prompt_text.strip().lower().startswith("/compact")
+            turn.is_compact_prompt = prompt_text.strip().lower().startswith("/compact")
             hidden_outcome: dict[str, Any] | None = None
 
             def _sync_wire_to_disk() -> bool:
@@ -2567,6 +2602,7 @@ class AgySessionWorker:
             timed_out = False
             timeout_diag = ""
             disk_settled_in_loop1 = False
+            upstream_cancelled = False
             handoff_to_background = False
             disk_child_working = False
             subagent_summary: SubagentDiskSummary | None = None
@@ -2705,6 +2741,7 @@ class AgySessionWorker:
                                 not has_open_req
                                 and has_reply_text
                                 and not turn.normalizer.has_active_tools()
+                                and not turn.normalizer.has_active_compaction()
                                 and not turn.normalizer.has_active_scheduled_wait(now_mono)
                             ):
                                 last_post_settle_probe = now_mono
@@ -2782,6 +2819,19 @@ class AgySessionWorker:
                         continue
                     break
 
+                prompt_result = box.get("result")
+                if (
+                    isinstance(prompt_result, dict)
+                    and str(prompt_result.get("stopReason") or "").strip().lower() == "cancelled"
+                ):
+                    upstream_cancelled = True
+                    _append_log(
+                        f"prompt settled with upstream stopReason=cancelled session={self.session_id} "
+                        f"acp_sid={acp_sid} run_id={run_id} had_denied={turn.had_denied_approval} "
+                        f"had_timeout={turn.had_timed_out_approval}"
+                    )
+                    break
+
                 disk_child_working, disk_pending_reply, disk_state, subagent_summary = _disk_post_settle_state()
                 has_disk_bg = disk_child_working or disk_state.has_running_tasks
                 handoff_to_background = False
@@ -2857,6 +2907,7 @@ class AgySessionWorker:
                             has_open_req = turn.approvals.has_pending() or turn._open_incoming_requests > 0
                         in_bg_hold = (
                             turn.normalizer.has_outliving_background_work(now_mono)
+                            or turn.normalizer.has_active_compaction()
                             or disk_child_working
                             or disk_state.has_running_tasks
                         )
@@ -2926,6 +2977,7 @@ class AgySessionWorker:
                                 and not self.approvals.has_pending()
                                 and (subagent_summary is None or subagent_summary.state != "blocked")
                                 and not turn.normalizer.has_active_tools()
+                                and not turn.normalizer.has_active_compaction()
                                 and not disk_pending_reply
                                 and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
                             )
@@ -3020,11 +3072,10 @@ class AgySessionWorker:
                         turn,
                         disk_tracker,
                         acp_sid,
-                        is_compact=is_compact_prompt,
+                        is_compact=turn.is_compact_prompt,
                     )
                     needs_blank_recovery = (
-                        not is_compact_prompt
-                        and not turn.normalizer.has_compaction
+                        not turn.is_compact_prompt
                         and not turn.normalizer.has_permission_denied
                         and not turn.had_denied_approval
                         and turn.normalizer.has_blank_reply_signal
@@ -3136,7 +3187,7 @@ class AgySessionWorker:
                     turn,
                     disk_tracker,
                     acp_sid,
-                    is_compact=is_compact_prompt,
+                    is_compact=turn.is_compact_prompt,
                 )
 
             with turn.event_lock:
@@ -3165,7 +3216,14 @@ class AgySessionWorker:
             progress_messages = list(turn.normalizer.progress_messages)
             usage = _finalize_usage(has_prompt_result_usage=has_prompt_result_usage)
             notice_text = "；".join(notices) if notices else None
-            if turn.cancelled:
+            if turn.cancelled or upstream_cancelled:
+                if upstream_cancelled and not turn.cancelled and not notices:
+                    cancel_notice = (
+                        "审批等待超时未响应，Agy 已中止本轮执行"
+                        if turn.had_timed_out_approval
+                        else "Agy 上游返回 cancelled，本轮执行已中止"
+                    )
+                    notice_text = cancel_notice
                 return {
                     "status": "cancelled",
                     "conversation_id": acp_sid,
@@ -3686,6 +3744,7 @@ class AgySessionWorker:
                 in_bg_hold = (
                     turn.normalizer.has_outliving_background_work(now_mono)
                     or turn.normalizer.has_active_tools()
+                    or turn.normalizer.has_active_compaction()
                     or disk_child_working
                     or disk_state.has_running_tasks
                 )
@@ -3751,6 +3810,7 @@ class AgySessionWorker:
                         and not self.approvals.has_pending()
                         and (subagent_summary is None or subagent_summary.state != "blocked")
                         and not turn.normalizer.has_active_tools()
+                        and not turn.normalizer.has_active_compaction()
                         and not disk_pending_reply
                         and (now_mono - turn.last_acp_activity) >= POST_SETTLE_DEBOUNCE
                     )
@@ -3848,8 +3908,7 @@ class AgySessionWorker:
             ):
                 self._maybe_backfill_disk_answer(turn, disk_tracker, acp_sid, is_compact=False)
                 if (
-                    not turn.normalizer.has_compaction
-                    and not turn.normalizer.has_permission_denied
+                    not turn.normalizer.has_permission_denied
                     and not turn.had_denied_approval
                     and turn.normalizer.has_blank_reply_signal
                 ):

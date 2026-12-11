@@ -3746,5 +3746,58 @@ def test_normalizer_has_active_command_tools_filters_daemons_mcp_and_non_command
     assert norm.has_active_command_tools() is False
 
 
+def test_normalizer_active_compaction_state_and_post_settle_reply_open():
+    norm = proto.SessionUpdateNormalizer()
+    assert norm.has_active_compaction() is False
+    assert norm.has_compaction is False
+
+    norm.prompt_settled = True
+    norm.reply_open = False
+
+    # Compaction starts mid-turn after prompt_settled -> marks active compaction & opens reply_open.
+    norm.normalize({
+        "sessionUpdate": "compaction_update",
+        "status": "in_progress",
+        "detail": "正在压缩上下文",
+    })
+    assert norm.has_compaction is True
+    assert norm.has_active_compaction() is True
+    assert norm.reply_open is True
+
+    # usage_update arriving while compaction is still active must NOT close reply_open prematurely.
+    norm.normalize({
+        "sessionUpdate": "usage_update",
+        "used": 420000,
+        "size": 1048576,
+    })
+    assert norm.has_active_compaction() is True
+    assert norm.reply_open is True
+
+    # Streaming summary chunk keeps compaction active and reply_open True.
+    norm.normalize({
+        "sessionUpdate": "compaction_summary_chunk",
+        "content": {"type": "text", "text": "Summary part 1"},
+    })
+    assert norm.has_active_compaction() is True
+    assert norm.reply_open is True
+
+    # Compaction finishes -> active compaction clears, reply_open stays True for the resumed reply.
+    norm.normalize({
+        "sessionUpdate": "compaction_update",
+        "status": "completed",
+    })
+    assert norm.has_active_compaction() is False
+    assert norm.reply_open is True
+
+    # Once compaction is no longer active, a subsequent post-settle usage_update closes reply_open normally.
+    norm.normalize({
+        "sessionUpdate": "usage_update",
+        "used": 35000,
+        "size": 1048576,
+    })
+    assert norm.reply_open is False
+
+
+
 
 

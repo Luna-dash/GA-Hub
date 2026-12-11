@@ -912,7 +912,7 @@ def test_auto_threshold_95pct_post_turn_compact(tmp_path, monkeypatch):
             return {
                 "status": "success" if prompt_text == "/compact" else cfg.get("status", "success"),
                 "conversation_id": f"conv-{self.session_id}",
-                "answer": "compacted" if prompt_text == "/compact" else "done",
+                "answer": "compacted" if prompt_text == "/compact" else cfg.get("answer", "done"),
                 "handoff_to_background": False if prompt_text == "/compact" else bool(cfg.get("handoff", False)),
                 "usage": {},
             }
@@ -1016,5 +1016,20 @@ def test_auto_threshold_95pct_post_turn_compact(tmp_path, monkeypatch):
         svc.submit("s-post-manual-compact", "compact_manual_1", "/compact", "gemini-4-neon-high", "high")
         runs_manual = _wait_idle("s-post-manual-compact", min_runs=1)
         assert len(runs_manual) == 1
+
+        # 6. Blank-answer success turn above 95% -> no post-turn compact (do not swallow interrupted turn)
+        _seed_empty("s-post-blank")
+        scenario["s-post-blank"] = {"used": 420_000, "answer": ""}
+        svc.submit("s-post-blank", "op-post-6", "空回复任务", "gemini-4-neon-high", "high")
+        runs_blank = _wait_idle("s-post-blank", min_runs=1)
+        assert len(runs_blank) == 1
+
+        # 7. Unread high-priority reply pending on disk above 95% -> no post-turn compact
+        _seed_empty("s-post-pending-disk")
+        scenario["s-post-pending-disk"] = {"used": 420_000, "answer": "partial"}
+        monkeypatch.setattr(anti_engine.agy_protocol, "has_pending_reply_on_disk", lambda _app, cid: cid == "conv-s-post-pending-disk")
+        svc.submit("s-post-pending-disk", "op-post-7", "有未读后台消息", "gemini-4-neon-high", "high")
+        runs_pending = _wait_idle("s-post-pending-disk", min_runs=1)
+        assert len(runs_pending) == 1
     finally:
         agy_profile._paths.reset_config_cache()

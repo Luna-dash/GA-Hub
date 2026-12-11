@@ -1735,6 +1735,9 @@ class SessionUpdateNormalizer:
                 return True
         return False
 
+    def has_active_compaction(self) -> bool:
+        return self._compaction_idx is not None
+
     def has_active_command_tools(self) -> bool:
         """Return True when a non-MCP, non-daemon command execution tool or terminal is currently active."""
         for snap in list(self._tool_snapshots.values()):
@@ -2121,6 +2124,8 @@ class SessionUpdateNormalizer:
         if kind in ("compaction_update", "compaction_summary_chunk"):
             self._saw_compaction = True
             self._trailing_blank_reply_signal = False
+            if self.prompt_settled:
+                self.reply_open = True
             self._close_wait_heartbeat(events)
             self._close_thought(events)
             self._flush_reply_as_progress(events)
@@ -2506,7 +2511,7 @@ class SessionUpdateNormalizer:
                 if ctx_sig != self._last_context_sig:
                     self._last_context_sig = ctx_sig
                     events.append(self._emit("context.update", used=raw_used, size=raw_size))
-            if self.prompt_settled:
+            if self.prompt_settled and not self.has_active_compaction():
                 self.reply_open = False
             return events
 

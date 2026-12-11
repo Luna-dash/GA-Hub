@@ -2481,6 +2481,7 @@ class AntiSessions:
             updated
             and not had_queued_at_finish
             and status == "success"
+            and bool(isinstance(answer, str) and answer.strip())
             and not thread_broken
             and not handoff_to_background
             and not final_pending_approvals
@@ -2531,13 +2532,30 @@ class AntiSessions:
                         if context_used < threshold_trigger:
                             return
                         has_conv = bool(session_row["conversation"])
+                        conv_for_disk = str(session_row["conversation"] or "").strip()
                         if not has_conv:
-                            has_conv = db.execute(
-                                "SELECT 1 FROM profile_conversations WHERE session_id=? LIMIT 1",
+                            pc_row = db.execute(
+                                "SELECT conversation FROM profile_conversations WHERE session_id=? LIMIT 1",
                                 (sid,),
-                            ).fetchone() is not None
+                            ).fetchone()
+                            has_conv = pc_row is not None
+                            if pc_row is not None and not conv_for_disk:
+                                conv_for_disk = str(pc_row[0] or "").strip()
                         if not has_conv:
                             return
+                        if conv_for_disk:
+                            try:
+                                if agy_protocol.has_pending_reply_on_disk(
+                                    agy_profile.workspace_app_data_dir(),
+                                    conv_for_disk,
+                                ):
+                                    log.debug(
+                                        "Skipped post-turn auto-compact for session %s: unread pending reply on disk",
+                                        sid,
+                                    )
+                                    return
+                            except Exception:
+                                pass
                         if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
                             return
                         pending_fn = getattr(self.runtime, "session_pending_approvals", None)
