@@ -2893,3 +2893,45 @@ def test_anti_events_hydrates_legacy_thoughts_from_persistent_cache(tmp_path, mo
     hydrated_evts = svc2.events(sess["id"], run["id"])
     summaries = [e["step"]["thought_summary"] for e in hydrated_evts if isinstance(e.get("step"), dict) and e["step"].get("thought_summary")]
     assert summaries == ["检查历史归档与持久化注入。"]
+
+
+def test_run_history_exposes_persisted_references_and_attachments(tmp_path, monkeypatch):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    doc = workspace / "audit-report.md"
+    doc.write_text("# Audit\n", encoding="utf-8")
+    monkeypatch.setattr(transfer._paths, "ADMIN_DATA", tmp_path / "data")
+    monkeypatch.setattr(engine, "project", lambda name: (workspace.resolve(), (tmp_path / "artifacts").resolve()))
+
+    transfer.FileTransfer().add(str(doc.resolve()), "chat", "s", None)
+    expected_ref = {"id": 1, "path": str(doc.resolve())}
+    db = tmp_path / "anti_refs.sqlite"
+    runtime = FakeRuntime()
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sess = client.post("/api/anti/sessions", json={"project": "project"}).json()
+        sid = sess["id"]
+        submitted = client.post(
+            f"/api/anti/sessions/{sid}/runs",
+            json={
+                "operation": "op-ref-1",
+                "prompt": "请审查附件",
+                "references": [expected_ref],
+            },
+        )
+        assert submitted.status_code == 200
+        run_data = submitted.json()
+        assert run_data["references"] == [expected_ref]
+
+        completed = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{run_data['id']}")
+        assert completed["references"] == [expected_ref]
+
+        listed = client.get(f"/api/anti/sessions/{sid}/runs").json()
+        assert listed[0]["references"] == [expected_ref]
+
+        windowed = client.get(f"/api/anti/sessions/{sid}/runs/window").json()
+        assert windowed["runs"][0]["references"] == [expected_ref]

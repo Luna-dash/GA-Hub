@@ -347,10 +347,50 @@ def _public_session(row, *, compact_override=None):
     return out
 
 
+def _public_attachments(row):
+    """Return privacy-safe attachment summaries (`name` + optional `size`) for a run or queued item."""
+    if not isinstance(row, dict):
+        return []
+    out = []
+    seen = set()
+    for att in row.get('attachments') or ():
+        if not isinstance(att, dict):
+            continue
+        raw_name = str(att.get('name') or '').strip()
+        if not raw_name and isinstance(att.get('path'), str):
+            raw_name = Path(att['path'].replace('\\', '/')).name
+        if not raw_name:
+            continue
+        entry = {'name': raw_name[:240]}
+        size = att.get('size')
+        if isinstance(size, int) and size >= 0:
+            entry['size'] = size
+        key = (entry['name'], entry.get('size'))
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+    for ref in row.get('references') or ():
+        if not isinstance(ref, dict):
+            continue
+        raw_path = str(ref.get('path') or '').strip()
+        raw_name = Path(raw_path.replace('\\', '/')).name if raw_path else ''
+        if not raw_name:
+            continue
+        entry = {'name': raw_name[:240]}
+        key = (entry['name'], None)
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+    return out
+
+
 def _public_run(row, *, include_approval=False):
     if not isinstance(row, dict):
         return {}
     out = {k: row[k] for k in _RUN_KEYS if k in row}
+    atts = _public_attachments(row)
+    if atts:
+        out['attachments'] = atts
     if isinstance(row.get('progress_messages'), list):
         msgs = [m for m in row['progress_messages'] if isinstance(m, str) and m.strip()]
         if msgs:
@@ -371,8 +411,17 @@ def _public_queue(row):
     if not isinstance(row, dict):
         return {'items': [], 'paused': False, 'pause_reason': None}
     reason = row.get('pause_reason')
+    items = []
+    for raw_item in row.get('items') or ():
+        if not isinstance(raw_item, dict):
+            continue
+        pub = {k: raw_item[k] for k in _QUEUED_KEYS if k in raw_item}
+        atts = _public_attachments(raw_item)
+        if atts:
+            pub['attachments'] = atts
+        items.append(pub)
     return {
-        'items': _public_list(row.get('items'), _QUEUED_KEYS),
+        'items': items,
         'paused': bool(row.get('paused')),
         'pause_reason': reason if isinstance(reason, str) else None,
     }

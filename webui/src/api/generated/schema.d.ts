@@ -4798,6 +4798,8 @@ export interface components {
             permission_mode: "approval-required" | "auto-accept-edits" | "full-access";
             approval?: components["schemas"]["AntiApprovalPrompt"] | null;
             usage?: components["schemas"]["AntiRunUsage"] | null;
+            /** References */
+            references?: components["schemas"]["AntiFileReference"][];
             /** Attachments */
             attachments?: components["schemas"]["AttachmentRef"][];
             /** Started At */

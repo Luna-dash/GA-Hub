@@ -7700,3 +7700,78 @@ it('shows Gemini reset countdown in 429 banner and ranks failover by Gemini pool
     vi.unstubAllGlobals()
   }
 })
+
+it('renders both persisted references (transfer docs) and uploaded attachments on sent Agy turns', async () => {
+  const session = {
+    id: 's-att-vis',
+    title: '附件可见性测试',
+    project: 'demo',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-14T06:03:01Z',
+    model: 'gemini-4-hydrogen-high',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    engine: 'anti',
+  }
+  const reply = (data: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => JSON.parse(JSON.stringify(data)),
+  })
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path.startsWith('/api/anti/models')) return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path.startsWith('/api/anti/commands')) return reply({ items: [] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return reply([
+        {
+          id: 'r-with-ref',
+          operation: 'op-ref',
+          prompt: '请审查这份文档',
+          status: 'success',
+          answer: '已审查完毕',
+          mode: 'accept-edits',
+          permission_mode: 'full-access',
+          references: [
+            { id: 19, path: 'C:\\Users\\lunagent\\.genericagent-admin\\transfer_documents\\NOVA-第一阶段审计-1214-1358.md' },
+          ],
+          attachments: [
+            { path: 'C:\\Users\\lunagent\\.genericagent-admin\\uploads\\abc.txt', name: 'notes.txt', source: 'managed_upload', size: 128 },
+          ],
+        },
+      ])
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.endsWith('/events')) return reply([])
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const turn = host.querySelector('[data-anti-turn="0"]')
+      expect(turn).not.toBeNull()
+      expect(turn?.textContent).toContain('NOVA-第一阶段审计-1214-1358.md')
+      expect(turn?.textContent).toContain('notes.txt')
+      expect(turn?.textContent).toContain('请审查这份文档')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

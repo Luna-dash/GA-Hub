@@ -391,6 +391,11 @@ class AntiRunUsage(BaseModel):
     actual_models: list[AntiRunActualModelUsage] | None = None
 
 
+class AntiFileReference(BaseModel):
+    id: Annotated[int, Field(gt=0, le=9007199254740991)]
+    path: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
+
+
 class AntiRunResp(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -409,6 +414,7 @@ class AntiRunResp(BaseModel):
     permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "full-access"
     approval: AntiApprovalPrompt | None = None
     usage: AntiRunUsage | None = None
+    references: list[AntiFileReference] = Field(default_factory=list)
     attachments: list[AttachmentRef] = Field(default_factory=list)
     started_at: str | None = None
     finished_at: str | None = None
@@ -458,11 +464,6 @@ class AntiSessionPreferencesUpdate(BaseModel):
         if self.model is None and self.effort is None and self.mode is None and self.permission_mode is None:
             raise ValueError("至少需要更新一项会话偏好")
         return self
-
-
-class AntiFileReference(BaseModel):
-    id: Annotated[int, Field(gt=0, le=9007199254740991)]
-    path: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 
 
 class AntiRunCreate(BaseModel):

@@ -1402,12 +1402,35 @@ class AntiSessions:
             raise AntiError(404, "Anti session not found")
         return dict(row)
 
+    @staticmethod
+    def _parse_references_json(raw_refs: Any) -> list[dict[str, Any]]:
+        decoded_refs: list[dict[str, Any]] = []
+        if raw_refs:
+            try:
+                parsed_refs = json.loads(raw_refs)
+                if isinstance(parsed_refs, list):
+                    for entry in parsed_refs:
+                        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                            try:
+                                decoded_refs.append({"id": int(entry[0]), "path": str(entry[1])})
+                            except (TypeError, ValueError):
+                                continue
+                        elif isinstance(entry, dict) and "id" in entry and "path" in entry:
+                            try:
+                                decoded_refs.append({"id": int(entry["id"]), "path": str(entry["path"])})
+                            except (TypeError, ValueError):
+                                continue
+            except ValueError:
+                pass
+        return decoded_refs
+
     @classmethod
     def _decode_run(cls, row: sqlite3.Row) -> dict:
         item = dict(row)
         raw_cursor = item.pop("recovery_cursor_json", None)
         raw_artifacts = item.pop("artifacts_json", None)
-        item.pop("references_json", None)
+        raw_references = item.pop("references_json", None)
+        item["references"] = cls._parse_references_json(raw_references)
         raw_attachments = item.pop("attachments_json", None)
         if raw_attachments:
             try:
@@ -3482,7 +3505,12 @@ class AntiSessions:
                     existing_steps and all(s.get("status") in ("done", "skipped") for s in existing_steps)
                 )
                 if not session["title"]:
-                    title_source = prompt or (attachments[0].get("name") if attachments else "") or "附件消息"
+                    title_source = (
+                        prompt
+                        or (attachments[0].get("name") if attachments else "")
+                        or (Path(references[0][1]).name if references else "")
+                        or "附件消息"
+                    )
                     effective_title = _prompt_title(title_source)
                     if clear_finished_checklist:
                         db.execute(
@@ -4408,29 +4436,10 @@ class AntiSessions:
                 return self.refresh(sid, rid)
             _EVENT_BUS.wait(key, timeout=min(0.25, remaining), after_version=ver)
 
-    @staticmethod
-    def _decode_queued_prompt(row: sqlite3.Row) -> dict:
+    @classmethod
+    def _decode_queued_prompt(cls, row: sqlite3.Row) -> dict:
         item = dict(row)
-        raw_refs = item.get("references_json")
-        decoded_refs: list[dict[str, Any]] = []
-        if raw_refs:
-            try:
-                parsed_refs = json.loads(raw_refs)
-                if isinstance(parsed_refs, list):
-                    for entry in parsed_refs:
-                        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                            try:
-                                decoded_refs.append({"id": int(entry[0]), "path": str(entry[1])})
-                            except (TypeError, ValueError):
-                                continue
-                        elif isinstance(entry, dict) and "id" in entry and "path" in entry:
-                            try:
-                                decoded_refs.append({"id": int(entry["id"]), "path": str(entry["path"])})
-                            except (TypeError, ValueError):
-                                continue
-            except ValueError:
-                pass
-        item["references"] = decoded_refs
+        item["references"] = cls._parse_references_json(item.get("references_json"))
 
         raw_atts = item.get("attachments_json")
         decoded_atts: list[dict[str, Any]] = []

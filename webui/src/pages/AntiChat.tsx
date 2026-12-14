@@ -111,6 +111,7 @@ interface AutoCompactDraftHint {
   runId: string
   prompt: string
   attachments?: AntiAttachmentRef[]
+  references?: { id: number; path: string }[]
 }
 
 const isPostAutoCompactRun = (run: Run) =>
@@ -651,17 +652,40 @@ function Errors({ items }: { items: (Error | null)[] }) {
     <p role="alert" className="rounded-lg border border-status-danger-line bg-status-danger-soft px-3 py-2 text-sm text-status-danger [overflow-wrap:anywhere]" key={index}>{extractErrorMessage(error, '请求失败')}</p>)}</>
 }
 
-function toUserAttachments(runId: string, list?: AntiAttachmentRef[]): PasteAttachment[] {
-  if (!list?.length) return []
-  return list.map((item, index) => ({
-    file_id: `${runId}-att-${index}`,
-    name: item.name || item.path.split(/[/\\]/).pop() || 'attachment',
-    path: item.path,
-    url: item.source === 'managed_upload' ? api.fileUrlByPath(item.path) : '',
-    mime: '',
-    size: item.size ?? 0,
-    source: item.source,
-  }))
+function toUserAttachments(
+  runId: string,
+  list?: AntiAttachmentRef[],
+  references?: { id: number; path: string }[],
+): PasteAttachment[] {
+  const attList: PasteAttachment[] = (list ?? []).map((item, index) => {
+    const name = item.name || item.path.split(/[/\\]/).pop() || 'attachment'
+    const ext = name.split('.').pop()?.toLowerCase() ?? ''
+    const isImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)
+    const mime = isImg ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : ''
+    const url = item.source === 'managed_upload' ? api.fileUrlByPath(item.path) : ''
+    return {
+      file_id: `${runId}-att-${index}`,
+      name,
+      path: item.path,
+      url,
+      mime,
+      size: item.size ?? 0,
+      source: item.source,
+    }
+  })
+  const refList: PasteAttachment[] = (references ?? []).map((ref) => {
+    const name = ref.path.split(/[/\\]/).pop() || ref.path
+    return {
+      file_id: `${TRANSFER_PREFIX}${ref.id}`,
+      name,
+      path: ref.path,
+      url: '',
+      mime: guessTransferMime(name),
+      size: 0,
+      source: 'local_ref',
+    }
+  })
+  return [...attList, ...refList]
 }
 
 function queuedItemToAttachments(item: AntiQueuedPromptItem): PasteAttachment[] {
@@ -1136,13 +1160,18 @@ const AntiTurnCard = memo(function AntiTurnCard({
     ? (hostedQueuedPrompt?.attachments ?? hintForThisPreCompact?.attachments)
     : isPostCompactOnly
       ? undefined
-      : run.attachments
+      : (displayRun.attachments?.length ? displayRun.attachments : run.attachments)
+  const rawReferenceList = isPreCompactOnly
+    ? (hostedQueuedPrompt?.references ?? hintForThisPreCompact?.references)
+    : isPostCompactOnly
+      ? undefined
+      : (displayRun.references?.length ? displayRun.references : run.references)
   const rawAttachmentSourceId = isPreCompactOnly
     ? (hostedQueuedPrompt?.id ?? run.id)
     : run.id
   const userAttachments = useMemo(
-    () => toUserAttachments(rawAttachmentSourceId, rawAttachmentList),
-    [rawAttachmentList, rawAttachmentSourceId],
+    () => toUserAttachments(rawAttachmentSourceId, rawAttachmentList, rawReferenceList),
+    [rawAttachmentList, rawReferenceList, rawAttachmentSourceId],
   )
   const approval: AntiApprovalPrompt | null | undefined = liveRun?.approval ?? run.approval
   const startedMs = parseIsoMs(displayRun.started_at)
@@ -1479,7 +1508,7 @@ const AntiTurnCard = memo(function AntiTurnCard({
                 )}
                 {!isRunActive && !isPreCompactOnly && (displayRun.answer?.trim() || (displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn)) && (
                   <div className="ml-auto pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                    {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0) && (
+                    {displayRun.status !== 'success' && displayRun.status !== 'rate_limited' && canRetryTurn && !isSubagentWakeup && (displayRun.prompt?.trim() || (displayRun.attachments?.length ?? 0) > 0 || (displayRun.references?.length ?? 0) > 0) && (
                       <button
                         type="button"
                         data-anti-retry-turn
@@ -2792,6 +2821,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
           runId: run.id,
           prompt: body.prompt,
           attachments: body.attachments,
+          references: body.references,
         })
         void cache.invalidateQueries({ queryKey: queueKey })
       }
@@ -3132,6 +3162,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         started_at: item.started_at ?? null,
         mode: 'accept-edits',
         permission_mode: 'full-access',
+        references: [],
         attachments: [],
         progress_messages: [],
         artifacts: [],
@@ -3327,7 +3358,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
             ? '超阈值自动压缩'
             : isPreCompactOnly
               ? (isThresholdPreAutoCompactRun(entry.run) ? '超阈值自动压缩' : '冷启动预压缩')
-              : (entry.run.attachments?.length ? '（附件消息）' : `第 ${idx + 1} 轮`)
+              : ((entry.run.attachments?.length || entry.run.references?.length) ? '（附件消息）' : `第 ${idx + 1} 轮`)
         ),
       }
     }),
@@ -3403,12 +3434,10 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       const fromPendingDraft = Boolean(lastRateLimitedInput)
       const lastRateRun = !lastRateLimitedInput ? [...runs].reverse().find(r => r.status === 'rate_limited') : undefined
       const baseBody = lastRateLimitedInput ?? (lastRateRun
-        ? {
-            ...createSubmission(lastRateRun.prompt, toUserAttachments(lastRateRun.id, lastRateRun.attachments)),
-            ...(Array.isArray(lastRateRun.references) && lastRateRun.references.length > 0
-              ? { references: lastRateRun.references }
-              : {}),
-          }
+        ? createSubmission(
+            lastRateRun.prompt,
+            toUserAttachments(lastRateRun.id, lastRateRun.attachments, lastRateRun.references),
+          )
         : null)
       if (!baseBody) return { run: null as Run | null, fromPendingDraft, switched: true }
       const retryBody: Submission = {
@@ -3994,17 +4023,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }
   const handleRetryTurn = useCallback((displayRun: Run) => {
     const deps = retryDepsRef.current
-    const retryAttachments = toUserAttachments(displayRun.id, displayRun.attachments)
-    const base = deps.createSubmission(
+    const retryAttachments = toUserAttachments(displayRun.id, displayRun.attachments, displayRun.references)
+    const body = deps.createSubmission(
       displayRun.prompt,
       retryAttachments,
     )
-    const body: Submission = {
-      ...base,
-      ...(Array.isArray(displayRun.references) && displayRun.references.length > 0
-        ? { references: displayRun.references }
-        : {}),
-    }
     pendingCancelRequestedRef.current = false
     setPendingCancelling(false)
     setRateLimitDismissed(false)

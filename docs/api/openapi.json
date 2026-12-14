@@ -12652,6 +12652,13 @@
               }
             ]
           },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/AntiFileReference"
+            },
+            "type": "array",
+            "title": "References"
+          },
           "attachments": {
             "items": {
               "$ref": "#/components/schemas/AttachmentRef"

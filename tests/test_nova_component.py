@@ -579,6 +579,28 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         ev_q = connector._public_agy_event({'seq': 0, 'type': 'approval.queue_updated', 'approvals': []})
         self.assertEqual(ev_q['approvals'], [])
 
+        # _public_run and _public_queue expose sanitized attachment & reference names without leaking host paths
+        pub_run = connector._public_run({
+            'id': 'r-att',
+            'status': 'success',
+            'prompt': '看下附件',
+            'attachments': [{'path': r'C:\Users\secret\uploads\a.png', 'name': 'screen.png', 'size': 2048, 'source': 'managed_upload'}],
+            'references': [{'id': 19, 'path': r'C:\Users\secret\transfer_documents\NOVA-审计.md'}],
+        })
+        self.assertEqual(
+            pub_run['attachments'],
+            [{'name': 'screen.png', 'size': 2048}, {'name': 'NOVA-审计.md'}],
+        )
+        self.assertNotIn('references', pub_run)
+        pub_q = connector._public_queue({
+            'items': [{
+                'id': 'q1', 'session_id': 's1', 'position': 0, 'prompt': '',
+                'references': [{'id': 7, 'path': r'D:\private\spec.md'}],
+            }],
+            'paused': False,
+        })
+        self.assertEqual(pub_q['items'][0]['attachments'], [{'name': 'spec.md'}])
+
     async def test_agy_session_create_does_not_poison_chat_submit_on_same_connector(self):
         from aiohttp import streams, web
         from aiohttp.test_utils import make_mocked_request
