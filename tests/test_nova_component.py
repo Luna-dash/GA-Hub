@@ -1010,3 +1010,24 @@ class ConnectorHardeningTests(unittest.IsolatedAsyncioTestCase):
                     await connector.run('http://127.0.0.1:9', state_dir=state)
         self.assertEqual(calls['n'], 3)
         self.assertTrue(all(0.2 <= s <= 0.8 for s in sleeps), sleeps)
+
+    def test_public_run_forwards_compact_context_delta_tokens(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets' / 'nova'))
+        import connector
+
+        out = connector._public_run({
+            'id': 'run-c1',
+            'status': 'success',
+            'operation': 'compact_abc123',
+            'prompt': '/compact',
+            'usage': {
+                'input_tokens': 464000,
+                'output_tokens': 5500,
+                'context_before_tokens': 470000,
+                'context_after_tokens': 18000,
+                'secret_internal': 'drop-me',
+            },
+        })
+        self.assertEqual(out['usage']['context_before_tokens'], 470000)
+        self.assertEqual(out['usage']['context_after_tokens'], 18000)
+        self.assertNotIn('secret_internal', out['usage'])

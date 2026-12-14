@@ -184,6 +184,7 @@ _RUN_KEYS = (
 _USAGE_KEYS = (
     'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
     'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'tokens_per_sec', 'estimated_cost_usd',
+    'context_before_tokens', 'context_after_tokens',
 )
 _SESSION_KEYS = (
     'id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id',

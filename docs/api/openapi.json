@@ -12883,6 +12883,28 @@
               }
             ],
             "title": "Actual Models"
+          },
+          "context_before_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Before Tokens"
+          },
+          "context_after_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context After Tokens"
           }
         },
         "type": "object",

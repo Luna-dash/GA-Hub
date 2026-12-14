@@ -1004,7 +1004,7 @@ export const antiApi = {
       mode?: AntiMode
       permission_mode?: AntiPermissionMode
     },
-  ) => antiHttp<AntiRun>('POST', `/api/anti/sessions/${id}/compact`, body ?? {}),
+  ) => antiHttp<AntiRun>('POST', `/api/anti/sessions/${id}/compact`, body ?? {}, { timeoutMs: 60_000 }),
   resetSession: (id: string, force = false) =>
     antiHttp<AntiSession>('POST', force ? `/api/anti/sessions/${id}/reset?force=true` : `/api/anti/sessions/${id}/reset`, {}),
   deleteSession: (id: string) =>

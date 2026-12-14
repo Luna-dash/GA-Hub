@@ -7775,3 +7775,166 @@ it('renders both persisted references (transfer docs) and uploaded attachments o
     vi.unstubAllGlobals()
   }
 })
+
+it('renders dedicated manual and auto compaction cards without slow-start/90s stuck false alarms and disables steer', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  const session = {
+    id: 's-compact-ux',
+    title: 'Compaction UX',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    model: 'gemini-4-neon',
+    context_used: 470_000,
+    context_size: 512_000,
+  }
+  const activeManualCompact = {
+    id: 'run-manual-active',
+    status: 'running',
+    operation: 'op-manual-cmd',
+    prompt: '/compact 保留接口清单',
+    model: 'gemini-4-neon',
+    effective_model: 'gemini-4-neon',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    started_at: new Date(Date.now() - 130_000).toISOString(),
+  }
+  const completedManualCompact = {
+    id: 'run-manual-done',
+    status: 'success',
+    operation: 'compact_btn123',
+    prompt: '/compact',
+    answer: '已保留核心架构与待办清单。',
+    model: 'gemini-4-neon',
+    effective_model: 'gemini-4-neon',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    started_at: '2026-12-14T06:00:00.000Z',
+    finished_at: '2026-12-14T06:00:45.000Z',
+    usage: {
+      input_tokens: 464_000,
+      output_tokens: 5_500,
+      cache_read_tokens: 460_000,
+      cache_write_tokens: 0,
+      thinking_tokens: 0,
+      model_calls: 1,
+      estimated_cost_usd: 0.16,
+      context_before_tokens: 470_000,
+      context_after_tokens: 18_000,
+    },
+  }
+  const failedManualCompact = {
+    id: 'run-manual-err',
+    status: 'cli_error',
+    operation: 'compact_btn456',
+    prompt: '/compact',
+    error: '上游网络波动',
+    model: 'gemini-4-neon',
+    effective_model: 'gemini-4-neon',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    started_at: '2026-12-14T06:05:00.000Z',
+    finished_at: '2026-12-14T06:05:20.000Z',
+  }
+  const activeEvents = [
+    {
+      seq: 1,
+      type: 'step.update',
+      step: {
+        index: -1,
+        kind: 'tool_call',
+        state: 'ACTIVE',
+        tool: 'compact_phase',
+        wait_kind: 'resuming',
+        detail: '正在连接并恢复会话上下文…',
+      },
+    },
+  ]
+  const cancelledIds: string[] = []
+  let runsState: Record<string, unknown>[] = [completedManualCompact, activeManualCompact]
+
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url, 'http://localhost').pathname
+    const method = init?.method ?? 'GET'
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated', supports_steering: true })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: runsState.length, start: 0, end: runsState.length, has_more_before: false, has_more_after: false, runs: runsState, outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply(runsState)
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeManualCompact.id}`) return reply(activeManualCompact)
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeManualCompact.id}/events`) return reply(activeEvents)
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeManualCompact.id}/cancel` && method === 'POST') {
+      cancelledIds.push(activeManualCompact.id)
+      return reply({ ...activeManualCompact, status: 'cancelled', finished_at: new Date().toISOString() })
+    }
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], pause_reason: null })
+    if (path.startsWith('/api/anti/models')) return reply({ items: [{ id: 'gemini-4-neon', display_name: 'Gemini 4 Neon', is_default: true }] })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-compact-card="manual"]')).toHaveLength(2)
+      expect(host.querySelector('[data-anti-compact-live-phase="resuming"]')).not.toBeNull()
+    })
+
+    // 1. Completed manual compact card shows before->after delta and collapses summary by default
+    const cards = host.querySelectorAll('[data-anti-compact-card="manual"]')
+    expect(cards[0].textContent).toContain('上下文已压缩')
+    expect(cards[0].textContent).toContain('手动按钮')
+    expect(cards[0].querySelector('[data-anti-compact-delta]')?.textContent).toContain('470K → 18K（节省 96%）')
+    expect(cards[0].textContent).not.toContain('已保留核心架构与待办清单。')
+    const sumToggle = cards[0].querySelector<HTMLButtonElement>('[data-anti-compact-summary-toggle]')!
+    await act(async () => { sumToggle.click() })
+    expect(cards[0].textContent).toContain('已保留核心架构与待办清单。')
+
+    // 2. Active manual compact shows live phase, focus instruction, calm >120s subtext, and NO slow-start / 90s stuck / process chrome
+    expect(cards[1].textContent).toContain('正在压缩上下文')
+    expect(cards[1].textContent).toContain('聚焦要求：保留接口清单')
+    expect(cards[1].textContent).toContain('正在连接并恢复会话上下文…')
+    expect(cards[1].textContent).toContain('上下文体量较大，仍在后台整理中')
+    expect(cards[1].textContent).not.toContain('查看执行记录')
+    expect(host.querySelector('[data-anti-live-wait-banner]')).toBeNull()
+    expect(host.querySelector('[data-anti-force-stop-bar]')).toBeNull()
+
+    // 3. Context ring reflects active compacting state and composer disables steer copy while allowing queue
+    expect(host.querySelector('[data-anti-context-compacting="true"]')).not.toBeNull()
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
+    expect(textarea.placeholder).toContain('上下文压缩中')
+    expect(textarea.placeholder).not.toContain('Ctrl+Enter')
+
+    // 4. Inline stop button cancels active compaction
+    const stopBtn = cards[1].querySelector<HTMLButtonElement>('[data-anti-compact-stop]')!
+    await act(async () => { stopBtn.click() })
+    expect(cancelledIds).toEqual([activeManualCompact.id])
+
+    // 5. Failed manual compact exposes inline retry button when idle
+    runsState = [failedManualCompact]
+    await act(async () => { await cache.invalidateQueries() })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelector('[data-anti-compact-retry]')).not.toBeNull()
+    })
+    expect(host.querySelector('[data-anti-compact-card="manual"]')?.textContent).toContain('上游网络波动')
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

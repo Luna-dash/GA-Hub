@@ -2353,6 +2353,25 @@ class AntiSessions:
                             usage=usage,
                             answer=answer,
                         )
+                        before_tokens = (
+                            prev_used
+                            if prev_used > 0
+                            else (
+                                latest_context[0]
+                                if latest_context and latest_context[0] > 0
+                                else int(usage.get("input_tokens") or 0)
+                            )
+                        )
+                        after_tokens = int(live_context_to_persist[0])
+                        if before_tokens > 0 and after_tokens > 0:
+                            usage = dict(usage)
+                            usage["context_before_tokens"] = before_tokens
+                            usage["context_after_tokens"] = after_tokens
+                            usage_json = json.dumps(usage, ensure_ascii=False)
+                            db.execute(
+                                "UPDATE runs SET usage_json=? WHERE id=?",
+                                (usage_json, rid),
+                            )
                         with self._local_lock:
                             self._session_contexts[(self._db_key, sid)] = live_context_to_persist
                 should_persist_live_meta = updated

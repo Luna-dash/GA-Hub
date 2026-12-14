@@ -14,6 +14,11 @@ type Step = components['schemas']['AntiStep']
 export type AntiTaskStep = components['schemas']['AntiTaskStep']
 export type AntiTaskChecklistState = { steps: AntiTaskStep[]; focus: string | null }
 export type AntiContextWindowState = { used: number; size: number }
+export interface AntiCompactPhaseState {
+  phase: string
+  detail: string
+  state: string
+}
 export interface AntiTaskProgressMeta {
   stepCount: number
   loaded: boolean
@@ -54,6 +59,7 @@ const toolLabels = new Map([
   ['start_subagent', '子智能体'],
   ['send_message', '子智能体通信'],
   ['command_status', '命令状态'],
+  ['compact', '上下文压缩'],
 ])
 
 function stepLabel(step: TimelineStep) {
@@ -151,7 +157,7 @@ function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
   if (!event.step) return
   if (
     event.step.kind === 'thought'
-    || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait')
+    || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait' && event.step.tool !== 'compact_phase')
     || event.step.kind === 'user_steer'
   ) {
     for (const seg of acc.replySegments) {
@@ -305,13 +311,26 @@ export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | 
   // keep scanning across parallel active tools (do not bail out on concurrent read/search calls).
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const step = steps[i]
-    if (step.tool === 'agy_wait') continue
+    if (step.tool === 'agy_wait' || step.tool === 'compact_phase') continue
     if (step.state === 'ACTIVE' && (step.kind === 'thought' || step.kind === 'agent_response')) {
       return null
     }
     if (step.state === 'ACTIVE') {
       const classified = classifyWaitTool(step)
       if (classified) return classified
+    }
+  }
+  return null
+}
+
+export function deriveCompactPhaseState(steps: TimelineStep[]): AntiCompactPhaseState | null {
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool !== 'compact_phase' && step.tool !== 'compact') continue
+    return {
+      phase: step.wait_kind || (step.tool === 'compact' ? 'compacting' : 'preparing'),
+      detail: step.detail?.trim() || '',
+      state: step.state || 'ACTIVE',
     }
   }
   return null
@@ -417,6 +436,12 @@ function sameContextWindow(a: AntiContextWindowState | null, b: AntiContextWindo
   return a.used === b.used && a.size === b.size
 }
 
+function sameCompactPhase(a: AntiCompactPhaseState | null, b: AntiCompactPhaseState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.phase === b.phase && a.detail === b.detail && a.state === b.state
+}
+
 function sameLiveWait(a: AntiLiveWaitState | null, b: AntiLiveWaitState | null): boolean {
   if (a === b) return true
   if (!a || !b) return false
@@ -453,7 +478,7 @@ function sameProcessMeta(a: AntiTaskProgressMeta | null, b: AntiTaskProgressMeta
   )
 }
 
-export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, inlineLiveThought = false, renderBeforeProcess, children }: {
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, hideProcessChrome = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, onCompactPhaseChange, inlineLiveThought = false, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -462,6 +487,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   processOpen?: boolean
   onProcessOpenChange?: (open: boolean) => void
   hideProcessSummary?: boolean
+  hideProcessChrome?: boolean
   checklistExpanded?: boolean
   onChecklistExpandedChange?: (open: boolean) => void
   onBeforeExpand?: () => void
@@ -472,6 +498,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onWaitStateChange?: (wait: AntiLiveWaitState | null) => void
   onChecklistChange?: (checklist: AntiTaskChecklistState | null) => void
   onContextChange?: (ctx: AntiContextWindowState | null) => void
+  onCompactPhaseChange?: (phase: AntiCompactPhaseState | null) => void
   inlineLiveThought?: boolean
   renderBeforeProcess?: (
     partial: string,
@@ -480,7 +507,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     awaitingFirstActivity: boolean,
     hasVisibleSteps: boolean,
   ) => ReactNode
-  children: (
+  children?: (
     partial: string,
     progressMessages: string[],
     liveWait: AntiLiveWaitState | null,
@@ -528,6 +555,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const lastEmittedChecklistRef = useRef<AntiTaskChecklistState | null>(null)
   const lastEmittedContextRef = useRef<AntiContextWindowState | null>(null)
   const lastEmittedWaitRef = useRef<AntiLiveWaitState | null>(null)
+  const lastEmittedCompactPhaseRef = useRef<AntiCompactPhaseState | null>(null)
   const lastEmittedMetaRef = useRef<AntiTaskProgressMeta | null>(null)
   useEffect(() => {
     setExpandedCodeSteps({})
@@ -538,6 +566,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       lastEmittedChecklistRef.current = null
       lastEmittedContextRef.current = null
       lastEmittedWaitRef.current = null
+      lastEmittedCompactPhaseRef.current = null
       lastEmittedMetaRef.current = null
       setStreamEvents([])
       setStreamConnected(false)
@@ -565,6 +594,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const onChecklistExpandedChangeRef = useRef(onChecklistExpandedChange)
   const onBeforeExpandRef = useRef(onBeforeExpand)
   const onContextChangeRef = useRef(onContextChange)
+  const onCompactPhaseChangeRef = useRef(onCompactPhaseChange)
   const onProcessMetaChangeRef = useRef(onProcessMetaChange)
   onEventsChangedRef.current = onEventsChanged
   onApprovalRequestedRef.current = onApprovalRequested
@@ -574,6 +604,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onChecklistExpandedChangeRef.current = onChecklistExpandedChange
   onBeforeExpandRef.current = onBeforeExpand
   onContextChangeRef.current = onContextChange
+  onCompactPhaseChangeRef.current = onCompactPhaseChange
   onProcessMetaChangeRef.current = onProcessMetaChange
 
   const streamEventsRef = useRef<AntiEvent[]>(streamEvents)
@@ -833,7 +864,10 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     () => collectEventsIncremental(eventsAccRef.current!, events),
     [events],
   )
-  const visibleSteps = useMemo(() => steps.filter(step => step.tool !== 'agy_wait'), [steps])
+  const visibleSteps = useMemo(
+    () => steps.filter(step => step.tool !== 'agy_wait' && step.tool !== 'compact_phase'),
+    [steps],
+  )
   const hasVisibleSteps = visibleSteps.length > 0
   const latest = visibleSteps.at(-1)
   const effectiveChecklist = checklist ?? ((!isPending && data !== undefined) ? null : (fallbackChecklist ?? null))
@@ -865,6 +899,13 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
       onWaitStateChangeRef.current?.(rawLiveWait)
     }
   }, [rawLiveWait])
+  const compactPhase = useMemo(() => (active ? deriveCompactPhaseState(steps) : null), [active, steps])
+  useEffect(() => {
+    if (!sameCompactPhase(lastEmittedCompactPhaseRef.current, compactPhase)) {
+      lastEmittedCompactPhaseRef.current = compactPhase
+      onCompactPhaseChangeRef.current?.(compactPhase)
+    }
+  }, [compactPhase])
   const promotedLiveWait = usePromotedWaitState(rawLiveWait)
   const foregroundLiveWait = useMemo(
     () => (promotedLiveWait ? { ...promotedLiveWait, promoteAfterMs: 0 } : null),
@@ -1035,6 +1076,12 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     </div>
   ) : null
 
+  if (hideProcessChrome) {
+    return children
+      ? <>{children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection, null)}</>
+      : null
+  }
+
   return <>
     {renderBeforeProcess?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps)}
     {hideProcessSummary ? (
@@ -1082,7 +1129,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
     {!conversationManaged && open && <CollapseToLatestButton onClick={collapseProcess} />}
     <div ref={latestRef} data-transcript-latest />
     {!active && checklistNode}
-    {children(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection, liveThoughtTicker)}
+    {children?.(partial, progressMessages, foregroundLiveWait, awaitingFirstActivity, hasVisibleSteps, showChecklistSection, liveThoughtTicker)}
     {!inlineLiveThought && liveThoughtTicker}
     {active && checklistNode}
   </>

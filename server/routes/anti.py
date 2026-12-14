@@ -389,6 +389,8 @@ class AntiRunUsage(BaseModel):
     actual_model: str | None = None
     actual_model_enum: str | None = None
     actual_models: list[AntiRunActualModelUsage] | None = None
+    context_before_tokens: int | None = None
+    context_after_tokens: int | None = None
 
 
 class AntiFileReference(BaseModel):

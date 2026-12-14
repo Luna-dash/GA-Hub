@@ -4872,6 +4872,10 @@ export interface components {
             actual_model_enum?: string | null;
             /** Actual Models */
             actual_models?: components["schemas"]["AntiRunActualModelUsage"][] | null;
+            /** Context Before Tokens */
+            context_before_tokens?: number | null;
+            /** Context After Tokens */
+            context_after_tokens?: number | null;
         };
         /** AntiRunsWindowResp */
         AntiRunsWindowResp: {

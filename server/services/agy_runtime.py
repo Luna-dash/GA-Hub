@@ -105,6 +105,7 @@ USAGE_SNAPSHOT_INTERVAL = 30.0
 USAGE_SNAPSHOT_FALLBACK_INTERVAL = 45.0
 APPROVAL_TIMEOUT = 900.0
 INIT_TIMEOUT = 120.0
+RESUME_TIMEOUT = 120.0
 IDLE_SESSION_TTL = 600.0
 MAX_IDLE_WORKERS = 2
 STANDBY_SUBAGENT_IDLE_TTL = 900.0
@@ -1897,7 +1898,7 @@ class AgySessionWorker:
                         started = self._rpc(
                             "session/resume",
                             {**base_session, "sessionId": resume_conversation},
-                            timeout=60.0,
+                            timeout=RESUME_TIMEOUT,
                         )
                         if not isinstance(started.get("sessionId"), str) or not started["sessionId"]:
                             started = {"sessionId": resume_conversation, **started}
@@ -1910,7 +1911,7 @@ class AgySessionWorker:
                                 started = self._rpc(
                                     "session/load",
                                     {**base_session, "sessionId": resume_conversation},
-                                    timeout=60.0,
+                                    timeout=RESUME_TIMEOUT,
                                 )
                                 if not isinstance(started.get("sessionId"), str) or not started["sessionId"]:
                                     started = {"sessionId": resume_conversation, **started}
@@ -2372,6 +2373,46 @@ class AgySessionWorker:
                 "fallback_notice": None,
                 "usage": {},
             }
+        is_compact_turn = (prompt_text or "").strip().lower().startswith("/compact")
+        compact_phase_seq = 0
+        active_turn_ref: list[_ActiveTurn] = []
+
+        def _emit_compact_phase(phase: str, detail: str, state: str = "ACTIVE") -> None:
+            nonlocal compact_phase_seq
+            if not is_compact_turn:
+                return
+            compact_phase_seq += 1
+            evt = {
+                "seq": compact_phase_seq,
+                "type": "step.update",
+                "step": {
+                    "index": -1,
+                    "kind": "tool_call",
+                    "state": state,
+                    "tool": "compact_phase",
+                    "wait_kind": phase,
+                    "detail": detail,
+                },
+            }
+            try:
+                if active_turn_ref:
+                    with active_turn_ref[0].event_lock:
+                        on_event(evt)
+                else:
+                    on_event(evt)
+            except Exception:
+                log.debug("Failed emitting compact phase event", exc_info=True)
+
+        needs_cold_start = (
+            not self.is_alive()
+            or not self.acp_session_id
+            or bool(resume_conversation and self.acp_session_id != resume_conversation)
+        )
+        if needs_cold_start:
+            _emit_compact_phase("resuming", "正在连接并恢复会话上下文…")
+        else:
+            _emit_compact_phase("preparing", "正在准备上下文压缩…")
+
         pre_tok_fp = agy_usage.workspace_token_fingerprint()
         try:
             acp_sid = self.ensure_started(resume_conversation=resume_conversation, add_dirs=add_dirs)
@@ -2407,6 +2448,10 @@ class AgySessionWorker:
             on_event=on_event,
             approvals=self.approvals,
         )
+        turn.is_compact_prompt = is_compact_turn
+        active_turn_ref.append(turn)
+        if needs_cold_start:
+            _emit_compact_phase("preparing", "会话已恢复，正在准备压缩环境…")
         preempted_watch_frames: list[dict[str, Any]] = []
         with self._watch_lock:
             if self._watch_buffer:
@@ -2636,6 +2681,7 @@ class AgySessionWorker:
                 return child_working, pending_reply, d_state, summary
 
             self._dispatch_prompt(turn, acp_sid, blocks)
+            _emit_compact_phase("compacting", "已发送压缩请求，正在整理上下文摘要…")
 
             last_usage_snapshot_at = time.monotonic()
             last_usage_probe_at = last_usage_snapshot_at
@@ -3277,7 +3323,11 @@ class AgySessionWorker:
                     "conversation_id": acp_sid,
                     "answer": turn.normalizer.final_answer or None,
                     "progress_messages": list(turn.normalizer.progress_messages),
-                    "error": "Agy 任务响应超时，已重置后台进程，可继续发送消息续接上下文",
+                    "error": (
+                        "上下文压缩等待超时，已重置后台进程，可重新发起压缩或继续对话"
+                        if turn.is_compact_prompt
+                        else "Agy 任务响应超时，已重置后台进程，可继续发送消息续接上下文"
+                    ),
                     "effective_model": effective_model,
                     "fallback_notice": "；".join(notices) if notices else None,
                     "usage": timeout_usage,
@@ -3469,6 +3519,7 @@ class AgySessionWorker:
                 if subagent_summary is not None
                 else ("working" if pending_watch_ctx is not None else None)
             )
+            _emit_compact_phase("done", "上下文压缩完成", state="DONE")
             return {
                 "status": "success",
                 "conversation_id": acp_sid,

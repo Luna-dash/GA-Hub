@@ -2935,3 +2935,137 @@ def test_run_history_exposes_persisted_references_and_attachments(tmp_path, monk
 
         windowed = client.get(f"/api/anti/sessions/{sid}/runs/window").json()
         assert windowed["runs"][0]["references"] == [expected_ref]
+
+
+def test_compact_run_persists_before_after_context_and_emits_phase_events(tmp_path, monkeypatch):
+    from server.services import agy_runtime
+
+    assert agy_runtime.RESUME_TIMEOUT >= 120.0
+
+    # 1. AgySessionWorker.run_turn emits compact_phase lifecycle events for /compact without sticking post-settle
+    worker = agy_runtime.AgySessionWorker(
+        profile_id="default",
+        session_id="s-compact-phase",
+        workspace=tmp_path,
+        executable="agy",
+        version="1.5.20",
+    )
+    worker.acp_session_id = "acp-compact-1"
+    worker.init_result = {"agentInfo": {"version": "1.5.20"}, "agentCapabilities": {}}
+    worker.setup_result = {"sessionId": "acp-compact-1", "models": {"availableModels": []}}
+    monkeypatch.setattr(worker, "ensure_started", lambda **kw: "acp-compact-1")
+    monkeypatch.setattr(worker, "_apply_model_and_effort", lambda *a, **kw: ("gemini-4-neon", None))
+    monkeypatch.setattr(worker, "_rpc", lambda *a, **kw: {})
+
+    def _fake_send(frame):
+        rid = frame.get("id")
+        if rid is not None:
+            with worker._rpc_lock:
+                entry = worker._pending_rpcs.pop(rid, None)
+            if entry is not None:
+                entry[1]["result"] = {"stopReason": "end_turn"}
+                entry[0].set()
+
+    monkeypatch.setattr(worker, "_send_frame", _fake_send)
+    phase_events: list[dict] = []
+    res = worker.run_turn(
+        run_id="run-compact-phase-1",
+        prompt_text="/compact",
+        model="gemini-4-neon",
+        effort="high",
+        mode="accept-edits",
+        permission_mode="full-access",
+        resume_conversation="acp-compact-1",
+        add_dirs=(),
+        staged_paths=[],
+        attachments=[],
+        allowed_roots=[tmp_path],
+        on_event=phase_events.append,
+    )
+    assert res["status"] == "success"
+    phase_kinds = [
+        e["step"].get("wait_kind")
+        for e in phase_events
+        if e.get("type") == "step.update" and isinstance(e.get("step"), dict) and e["step"].get("tool") == "compact_phase"
+    ]
+    assert "resuming" in phase_kinds
+    assert "preparing" in phase_kinds
+    assert "compacting" in phase_kinds
+    assert "done" in phase_kinds
+
+    # 2. Successful /compact run records context_before_tokens and context_after_tokens in usage
+    workspace = tmp_path / "project_compact"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace.resolve(), (tmp_path / "artifacts").resolve()))
+    monkeypatch.setattr(engine.agy_profile, "resolve_auto_compact_trigger_tokens", lambda: None)
+
+    class CompactUsageRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, ws, **kwargs):
+            base_worker = super().get_worker(db_key, profile_id, sid, ws, **kwargs)
+            orig_run_turn = base_worker.run_turn
+
+            def _run_turn(**turn_kwargs):
+                prompt = str(turn_kwargs.get("prompt_text") or "")
+                on_event = turn_kwargs.get("on_event")
+                if prompt.strip().lower().startswith("/compact"):
+                    if callable(on_event):
+                        on_event({
+                            "seq": 1,
+                            "type": "step.update",
+                            "step": {
+                                "index": -1,
+                                "kind": "tool_call",
+                                "state": "ACTIVE",
+                                "tool": "compact_phase",
+                                "wait_kind": "compacting",
+                                "detail": "已发送压缩请求，正在整理上下文摘要…",
+                            },
+                        })
+                        on_event({"seq": 2, "type": "context.update", "used": 320_000, "size": 1_048_576})
+                    return {
+                        "status": "success",
+                        "conversation_id": "conv-compact-delta",
+                        "answer": "",
+                        "progress_messages": [],
+                        "effective_model": "gemini-4-neon",
+                        "fallback_notice": None,
+                        "usage": {
+                            "input_tokens": 314_000,
+                            "output_tokens": 5_500,
+                            "cache_read_tokens": 310_000,
+                            "cache_write_tokens": 0,
+                            "thinking_tokens": 0,
+                            "model_calls": 1,
+                        },
+                    }
+                if callable(on_event):
+                    on_event({"seq": 1, "type": "context.update", "used": 320_000, "size": 1_048_576})
+                return orig_run_turn(**turn_kwargs)
+
+            base_worker.run_turn = _run_turn  # type: ignore[method-assign]
+            return base_worker
+
+    db = tmp_path / "anti_compact_delta.sqlite"
+    runtime = CompactUsageRuntime()
+    monkeypatch.setattr(anti, "AntiSessions", lambda: engine.AntiSessions(db, runtime))
+    monkeypatch.setattr(anti.daemon, "submission", lambda: __import__("contextlib").nullcontext("default"))
+
+    app = FastAPI()
+    app.include_router(anti.router)
+    with TestClient(app) as client:
+        sess = client.post("/api/anti/sessions", json={"project": "project_compact"}).json()
+        sid = sess["id"]
+        first = client.post(
+            f"/api/anti/sessions/{sid}/runs",
+            json={"operation": "op-first", "prompt": "第一轮大上下文"},
+        ).json()
+        _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{first['id']}")
+
+        comp = client.post(f"/api/anti/sessions/{sid}/compact", json={})
+        assert comp.status_code == 200
+        comp_done = _wait_terminal(client, f"/api/anti/sessions/{sid}/runs/{comp.json()['id']}")
+        assert comp_done["status"] == "success"
+        usage = comp_done["usage"]
+        assert usage["context_before_tokens"] == 320_000
+        assert usage["context_after_tokens"] == 18_000
+        assert usage["context_after_tokens"] < usage["context_before_tokens"]
