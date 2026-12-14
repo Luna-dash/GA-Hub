@@ -1031,3 +1031,43 @@ class ConnectorHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out['usage']['context_before_tokens'], 470000)
         self.assertEqual(out['usage']['context_after_tokens'], 18000)
         self.assertNotIn('secret_internal', out['usage'])
+
+    def test_public_session_forwards_subagent_hierarchy_and_recency(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets' / 'nova'))
+        import connector
+
+        out = connector._public_session({
+            'id': 's-sub-1',
+            'project': 'demo',
+            'title': 'Subagent Session',
+            'updated_at': '2026-12-14T07:00:00Z',
+            'subagent_state': 'working',
+            'subagent_count': 2,
+            'active_subagents': [
+                {
+                    'conversation_id': 'c-parent',
+                    'role': 'Lead',
+                    'type_name': 'self',
+                    'state': 'working',
+                    'depth': 1,
+                    'parent_conversation_id': None,
+                    'latest_activity': '派发子代理',
+                    'last_activity_at': 1765700010.5,
+                    'internal_secret': 'drop-me',
+                },
+                {
+                    'conversation_id': 'c-child',
+                    'role': 'Leaf',
+                    'type_name': 'research',
+                    'state': 'working',
+                    'depth': 2,
+                    'parent_conversation_id': 'c-parent',
+                    'latest_activity': '检索与阅读代码',
+                    'last_activity_at': 1765700025.0,
+                },
+            ],
+        })
+        self.assertEqual(out['active_subagents'][0]['last_activity_at'], 1765700010.5)
+        self.assertNotIn('internal_secret', out['active_subagents'][0])
+        self.assertEqual(out['active_subagents'][1]['parent_conversation_id'], 'c-parent')
+        self.assertEqual(out['active_subagents'][1]['last_activity_at'], 1765700025.0)

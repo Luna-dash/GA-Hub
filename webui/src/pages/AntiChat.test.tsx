@@ -7938,3 +7938,123 @@ it('renders dedicated manual and auto compaction cards without slow-start/90s st
     vi.unstubAllGlobals()
   }
 })
+
+it('renders working subagent capsule cleanly without 已静默 and suppresses 90s false stuck banner while subagent activity advances', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let nowMs = 1_765_700_000_000
+  vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+  const originalHidden = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  let visState: DocumentVisibilityState = 'visible'
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visState })
+
+  const session: Record<string, unknown> = {
+    id: 's-sub-active-calm',
+    project: 'demo',
+    title: '活跃子代理防误报测试',
+    workspace: 'D:/demo',
+    updated_at: '2026-12-14T07:00:00Z',
+    model: 'gemini-4-neon',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    acp_connected: true,
+    background_watching: false,
+    subagent_state: 'working',
+    subagent_count: 1,
+    active_subagents: [
+      {
+        conversation_id: 'sub-active-1',
+        role: 'Physics Auditor',
+        type_name: 'self',
+        state: 'working',
+        latest_activity: '执行测试',
+        last_activity_at: nowMs / 1000 - 12,
+      },
+    ],
+    engine: 'anti',
+  }
+  const activeRun = {
+    id: 'run-sub-calm-1',
+    session_id: 's-sub-active-calm',
+    operation: 'op-sub-calm',
+    prompt: '并行检查所有回归用例',
+    status: 'running',
+    model: 'gemini-4-neon',
+    effort: 'high',
+    mode: 'accept-edits',
+    permission_mode: 'full-access',
+    started_at: new Date(nowMs - 5000).toISOString(),
+  }
+  const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认', has_credentials: true, auth_state: 'authenticated' }] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/commands') return reply({ items: [] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-neon', display_name: 'Gemini 4 Neon', efforts: ['high'], default_effort: 'high' }] })
+    if (path === '/api/anti/models/config') return reply({ orchestrator_presets: [], hidden_models: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs/window`) {
+      return reply({ total: 1, start: 0, end: 1, has_more_before: false, has_more_after: false, runs: [activeRun], outline: [] })
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([activeRun])
+    if (path === `/api/anti/sessions/${session.id}/runs/${activeRun.id}`) return reply(activeRun)
+    if (path.startsWith(`/api/anti/sessions/${session.id}/runs/${activeRun.id}/events`)) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const pill = host.querySelector<HTMLButtonElement>('[data-anti-subagent-pill]')
+      expect(pill).not.toBeNull()
+      expect(pill?.textContent).toContain('子代理 1')
+      expect(pill?.textContent).toContain('执行测试')
+      expect(pill?.textContent).not.toContain('已静默')
+      expect(host.querySelector('[data-anti-force-stop-bar]')).toBeNull()
+    })
+
+    // Advance 105s (past normal 90s SILENT_STUCK_SECONDS) while subagent last_activity_at stays fresh;
+    // neither 90s recovery alarm nor "已静默" capsule appears.
+    nowMs += 105_000
+    session.active_subagents = [
+      {
+        conversation_id: 'sub-active-1',
+        role: 'Physics Auditor',
+        type_name: 'self',
+        state: 'working',
+        latest_activity: '执行测试',
+        last_activity_at: nowMs / 1000 - 10,
+      },
+    ]
+    await act(async () => { await cache.invalidateQueries({ queryKey: ['anti', 'sessions'] }) })
+    await act(async () => {
+      visState = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      visState = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await flush()
+    expect(host.querySelector('[data-anti-force-stop-bar]')).toBeNull()
+    expect(host.querySelector('[data-anti-subagent-pill]')?.textContent).not.toContain('已静默')
+  } finally {
+    if (originalHidden) Object.defineProperty(document, 'visibilityState', originalHidden)
+    else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
+    vi.restoreAllMocks()
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

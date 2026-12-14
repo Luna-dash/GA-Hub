@@ -50,6 +50,7 @@ class AntiSubagentItem(BaseModel):
     depth: int = 1
     parent_conversation_id: str | None = None
     latest_activity: str | None = None
+    last_activity_at: float | None = None
 
 
 class AntiWorkerItem(BaseModel):

@@ -5059,6 +5059,46 @@ def _read_tail_transcript_step(app_data_dir: Path, session_id: str) -> tuple[dic
     return None, mtime
 
 
+def _max_activity_mtime(current: float | None, candidate: float | None) -> float | None:
+    if candidate is None:
+        return current
+    return candidate if current is None or candidate > current else current
+
+
+def _collect_child_activity_mtime(
+    app_data_dir: Path,
+    child_id: str,
+    last_activity_at: float | None,
+    *,
+    db_stat: os.stat_result | None = None,
+) -> float | None:
+    if db_stat is not None:
+        last_activity_at = _max_activity_mtime(last_activity_at, float(db_stat.st_mtime))
+    else:
+        db_res = _resolve_managed_path(app_data_dir, ("conversations", f"{child_id}.db"), "file")
+        if db_res is not None:
+            last_activity_at = _max_activity_mtime(last_activity_at, float(db_res[1].st_mtime))
+    wal_res = _resolve_managed_path(app_data_dir, ("conversations", f"{child_id}.db-wal"), "file")
+    if wal_res is not None:
+        last_activity_at = _max_activity_mtime(last_activity_at, float(wal_res[1].st_mtime))
+    for segs, suffix, excl in (
+        (("brain", child_id, ".system_generated", "tasks"), ".log", frozenset()),
+        (("brain", child_id, ".system_generated", "messages"), ".json", frozenset({"read.json"})),
+    ):
+        rows = _iter_managed_dir_files(
+            app_data_dir,
+            segs,
+            suffix=suffix,
+            exclude_names=excl,
+            sort=True,
+            sort_by="mtime_desc",
+            limit=_MAX_MESSAGE_FILES,
+        )
+        if rows:
+            last_activity_at = _max_activity_mtime(last_activity_at, float(rows[0][2].st_mtime))
+    return last_activity_at
+
+
 def _inspect_child_waiting_for_user(
     app_data_dir: Path,
     child_id: str,
@@ -5072,20 +5112,24 @@ def _inspect_child_waiting_for_user(
     else:
         last_step, last_activity_at = _read_tail_transcript_step(app_data_dir, child_id)
     if not check_blocked:
-        return None, last_activity_at
+        return None, _collect_child_activity_mtime(app_data_dir, child_id, last_activity_at)
 
     if isinstance(last_step, dict):
         raw_status = str(last_step.get("status") or "").strip().upper()
         if raw_status in _WAITING_USER_STEP_STATUSES:
             step_type = str(last_step.get("type") or "").strip()
             detail = f"等待用户审批或输入（{step_type}）" if step_type else "等待用户审批或输入"
-            return detail, last_activity_at
+            return detail, _collect_child_activity_mtime(app_data_dir, child_id, last_activity_at)
 
     db_res = _resolve_managed_path(app_data_dir, ("conversations", f"{child_id}.db"), "file")
+    last_activity_at = _collect_child_activity_mtime(
+        app_data_dir,
+        child_id,
+        last_activity_at,
+        db_stat=db_res[1] if db_res is not None else None,
+    )
     if db_res is not None:
-        db_path, db_st = db_res
-        if last_activity_at is None or float(db_st.st_mtime) > last_activity_at:
-            last_activity_at = float(db_st.st_mtime)
+        db_path, _ = db_res
 
         def _query_latest_status(conn: sqlite3.Connection) -> Any:
             cols = {
@@ -6197,11 +6241,31 @@ class DiskTaskActivityTracker:
             )
             if c_t is not None:
                 _, st = c_t
-                cur_sigs[f"child/{cid}/transcript.jsonl"] = (
-                    int(st.st_size),
-                    int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
-                )
+                cur_sigs[f"child/{cid}/transcript.jsonl"] = _stat_sig(st)
+            c_db = _resolve_managed_path(
+                self.app_data_dir,
+                ("conversations", f"{cid}.db"),
+                "file",
+            )
+            if c_db is not None:
+                _, st = c_db
+                cur_sigs[f"child/{cid}/db"] = _stat_sig(st)
+            c_wal = _resolve_managed_path(
+                self.app_data_dir,
+                ("conversations", f"{cid}.db-wal"),
+                "file",
+            )
+            if c_wal is not None:
+                _, st = c_wal
+                cur_sigs[f"child/{cid}/db-wal"] = _stat_sig(st)
             self._collect_dir_sigs(("brain", cid, ".system_generated", "tasks"), ".log", cur_sigs)
+            self._collect_dir_sigs(
+                ("brain", cid, ".system_generated", "messages"),
+                ".json",
+                cur_sigs,
+                exclude_names={"read.json"},
+            )
+            self._collect_dir_sigs(("brain", cid, ".system_generated", "subagents"), ".json", cur_sigs)
 
         if self._baseline_ready:
             msg_prefix = f"brain/{self.session_id}/.system_generated/messages/"

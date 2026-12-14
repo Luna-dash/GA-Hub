@@ -202,7 +202,10 @@ _QUOTA_KEYS = (
     'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct', 'estimated_cost_7d_usd',
 )
 _TASK_STEP_KEYS = ('title', 'status')
-_SUBAGENT_KEYS = ('conversation_id', 'role', 'type_name', 'state', 'blocked_reason', 'depth', 'latest_activity')
+_SUBAGENT_KEYS = (
+    'conversation_id', 'role', 'type_name', 'state', 'blocked_reason',
+    'depth', 'parent_conversation_id', 'latest_activity', 'last_activity_at',
+)
 _ARTIFACT_KEYS = ('name', 'size', 'updated_at')
 _QUEUED_KEYS = ('id', 'session_id', 'position', 'prompt', 'model', 'effort', 'mode', 'permission_mode', 'created_at')
 _MODEL_KEYS = ('id', 'display_name', 'efforts', 'default_effort', 'is_default', 'is_orchestrator')

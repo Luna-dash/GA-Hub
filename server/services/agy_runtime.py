@@ -101,6 +101,7 @@ WAIT_HEARTBEAT_INITIAL_DELAY = 60.0
 WAIT_HEARTBEAT_LONG_SCHEDULE_THRESHOLD = 60.0
 WAIT_HEARTBEAT_SCHEDULE_EARLY_DELAY = 3.0
 WAIT_HEARTBEAT_INTERVAL = 30.0
+SUBAGENT_QUIET_NOTICE_SECONDS = 180.0
 USAGE_SNAPSHOT_INTERVAL = 30.0
 USAGE_SNAPSHOT_FALLBACK_INTERVAL = 45.0
 APPROVAL_TIMEOUT = 900.0
@@ -191,6 +192,11 @@ def _serialize_subagent_summary(summary: SubagentDiskSummary | None) -> dict[str
                 "depth": int(getattr(it, "depth", 1) or 1),
                 "parent_conversation_id": getattr(it, "parent_conversation_id", None),
                 "latest_activity": getattr(it, "latest_activity", None),
+                "last_activity_at": (
+                    round(float(it.last_activity_at), 1)
+                    if isinstance(getattr(it, "last_activity_at", None), (int, float))
+                    else None
+                ),
             }
             for it in summary.items[:_MAX_SERIALIZED_SUBAGENTS]
         ],
@@ -215,10 +221,13 @@ def _format_wait_heartbeat(
     subagent_summary: SubagentDiskSummary | None = None,
     live_command_alive: bool = False,
 ) -> str:
-    elapsed_label = _format_elapsed_cn(int(round(now_mono - turn.last_progress_at)))
+    silent_sec = max(0, int(round(now_mono - turn.last_progress_at)))
+    elapsed_label = _format_elapsed_cn(silent_sec)
     if subagent_summary is not None and subagent_summary.state == "blocked":
         names = _format_subagent_labels(subagent_summary, ("blocked",)) or "子智能体"
-        return f"子智能体（{names}）疑似等待审批或输入（已静默 {elapsed_label}），请检查或中止重试"
+        if silent_sec >= 15:
+            return f"子智能体（{names}）疑似等待审批或输入（已静默 {elapsed_label}），请检查或中止重试"
+        return f"子智能体（{names}）疑似等待审批或输入，请检查或中止重试"
     summary = turn.normalizer.scheduled_wait_summary(now_mono)
     if summary:
         return summary
@@ -230,9 +239,13 @@ def _format_wait_heartbeat(
     if subagent_summary is not None and subagent_summary.state == "working":
         working_count = subagent_summary.working_count
         names = _format_subagent_labels(subagent_summary, ("working",))
+        if silent_sec >= SUBAGENT_QUIET_NOTICE_SECONDS:
+            if names:
+                return f"子智能体运行中（{working_count} 个：{names}，已 {elapsed_label} 无新进展）"
+            return f"子智能体运行中（{working_count} 个，已 {elapsed_label} 无新进展）"
         if names:
-            return f"子智能体运行中（{working_count} 个：{names}，已静默 {elapsed_label}）"
-        return f"子智能体运行中（{working_count} 个，已静默 {elapsed_label}）"
+            return f"子智能体运行中（{working_count} 个：{names}）"
+        return f"子智能体运行中（{working_count} 个）"
     if disk_state.has_running_tasks:
         if live_command_alive and disk_state.has_running_command_tasks:
             return f"后台任务运行中（{disk_state.running_task_count} 项，子进程活跃，已静默 {elapsed_label}）"
@@ -301,6 +314,13 @@ def _emit_wait_heartbeat_if_due(
         wait_kind, wait_until = _wait_heartbeat_meta(
             turn, disk_state, now_mono, subagent_summary=subagent_summary
         )
+        if has_active_hb and prev_kind == "subagent_blocked" and wait_kind != "subagent_blocked":
+            for close_evt in turn.normalizer.close_wait_heartbeat():
+                try:
+                    turn.on_event(close_evt)
+                except Exception:
+                    log.debug("Failed to close Agy wait heartbeat", exc_info=True)
+            has_active_hb = False
         urgent_blocked = wait_kind == "subagent_blocked" and prev_kind != "subagent_blocked"
         initial_delay, is_long_schedule = _wait_heartbeat_initial_delay(turn, disk_state, now_mono)
         last_ref = getattr(turn, "last_acp_activity", turn.last_progress_at) if is_long_schedule else turn.last_progress_at
@@ -343,16 +363,31 @@ def _wait_heartbeat_wake_step(
         return max(0.02, initial_delay - idle_for)
 
 
-def _close_wait_heartbeat_if_active(turn: "_ActiveTurn") -> None:
+def _close_wait_heartbeat_if_active(
+    turn: "_ActiveTurn",
+    *,
+    preserve_kinds: tuple[str, ...] = (),
+    log_label: str = "Failed to close Agy wait heartbeat",
+) -> None:
     with turn.event_lock:
         if turn.normalizer._wait_heartbeat_idx is None:
+            return
+        if preserve_kinds and getattr(turn.normalizer, "_wait_heartbeat_kind", None) in preserve_kinds:
             return
         events = turn.normalizer.close_wait_heartbeat()
         for evt in events:
             try:
                 turn.on_event(evt)
             except Exception:
-                log.debug("Failed to close Agy wait heartbeat", exc_info=True)
+                log.debug(log_label, exc_info=True)
+
+
+def _close_non_sticky_wait_heartbeat_on_progress(turn: "_ActiveTurn") -> None:
+    _close_wait_heartbeat_if_active(
+        turn,
+        preserve_kinds=("subagent_blocked", "schedule", "timer"),
+        log_label="Failed to close Agy wait heartbeat on progress",
+    )
 
 
 def _merge_prompt_usage(acc: dict[str, int], payload: Any) -> None:
@@ -2674,6 +2709,7 @@ class AgySessionWorker:
                     if d_state.progressed:
                         turn.touch_progress()
                         turn.last_activity = prog_now
+                        _close_non_sticky_wait_heartbeat_on_progress(turn)
                         usage_dirty = True
                 summary = _current_subagent_summary(d_state)
                 child_working = _has_working_detached_children(d_state, summary)
@@ -2815,6 +2851,7 @@ class AgySessionWorker:
                         if disk_state.progressed:
                             turn.touch_progress()
                             turn.last_activity = now_mono
+                            _close_non_sticky_wait_heartbeat_on_progress(turn)
                             usage_dirty = True
                         subagent_summary = _current_subagent_summary(disk_state)
                         disk_child_working = _has_working_detached_children(disk_state, subagent_summary)
@@ -3080,6 +3117,7 @@ class AgySessionWorker:
                                 or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed)
                             ):
                                 turn.touch_progress()
+                                _close_non_sticky_wait_heartbeat_on_progress(turn)
                             usage_dirty = True
 
                         if has_open_req:
@@ -3974,6 +4012,7 @@ class AgySessionWorker:
                 if disk_progressed:
                     if in_bg_hold or disk_pending_reply or (disk_state.root_transcript_progressed and not disk_state.terminal_reply_observed):
                         turn.touch_progress()
+                        _close_non_sticky_wait_heartbeat_on_progress(turn)
                     usage_dirty = True
 
                 if has_open_req:

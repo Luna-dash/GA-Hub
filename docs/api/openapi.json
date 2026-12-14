@@ -13866,6 +13866,17 @@
               }
             ],
             "title": "Latest Activity"
+          },
+          "last_activity_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Activity At"
           }
         },
         "type": "object",

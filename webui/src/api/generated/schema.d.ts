@@ -5123,6 +5123,8 @@ export interface components {
             parent_conversation_id?: string | null;
             /** Latest Activity */
             latest_activity?: string | null;
+            /** Last Activity At */
+            last_activity_at?: number | null;
         };
         /** AntiTaskStep */
         AntiTaskStep: {

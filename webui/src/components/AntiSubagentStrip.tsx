@@ -21,10 +21,47 @@ export interface AntiSubagentStripProps {
   stopPending?: boolean
 }
 
+const SUBAGENT_QUIET_THRESHOLD_SEC = 180
+
 function extractSilentLabel(detail?: string | null): string | null {
   if (!detail) return null
   const match = detail.match(/已静默\s*([^），,。]+)/)
   return match?.[1]?.trim() ? `已静默 ${match[1].trim()}` : null
+}
+
+function extractQuietNoticeLabel(detail?: string | null): string | null {
+  if (!detail) return null
+  const match = detail.match(/已\s*([^），,。]+?)\s*无新进展/)
+  return match?.[1]?.trim() ? `无新进展 ${match[1].trim()}` : null
+}
+
+function formatCompactElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return m ? `${h}h ${m}m` : `${h}h`
+}
+
+function formatSubagentRecency(
+  lastActivityAt: number | null | undefined,
+  state: string,
+  nowMs: number,
+): string | null {
+  if (typeof lastActivityAt !== 'number' || !Number.isFinite(lastActivityAt) || state === 'standby') {
+    return null
+  }
+  const delta = Math.max(0, Math.floor((nowMs - lastActivityAt * 1000) / 1000))
+  if (delta < 15) return '刚刚活跃'
+  if (delta < 60) return `${delta}s 前活跃`
+  if (delta < 3600) {
+    const mins = Math.floor(delta / 60)
+    return state === 'working' && delta >= SUBAGENT_QUIET_THRESHOLD_SEC
+      ? `${mins} 分钟无新写入`
+      : `${mins} 分钟前活跃`
+  }
+  return `${Math.floor(delta / 3600)} 小时前`
 }
 
 const STATE_LABELS: Record<string, string> = {
@@ -88,6 +125,10 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
     || (hasActiveRun && items.length > 0)
 
   const isBlocked = effectiveState === 'blocked'
+  const hasTimestampedItems = items.some(
+    it => typeof it.last_activity_at === 'number' && Number.isFinite(it.last_activity_at),
+  )
+  const [nowMs, setNowMs] = useState(Date.now)
   const [open, setOpen] = useState(false)
   const [confirmStopOpen, setConfirmStopOpen] = useState(false)
   const [dropUp, setDropUp] = useState(false)
@@ -96,6 +137,32 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
   const popoverId = useId()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
+
+  useEffect(() => {
+    if (!shouldShow || !hasTimestampedItems) return
+    let timer: number | null = null
+    const start = () => {
+      if (timer !== null) return
+      setNowMs(Date.now())
+      timer = window.setInterval(() => setNowMs(Date.now()), 10_000)
+    }
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop()
+      else start()
+    }
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') start()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      stop()
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [shouldShow, hasTimestampedItems])
 
   useEffect(() => {
     if (!shouldShow) {
@@ -175,8 +242,35 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
       : '停止本轮将同时中止运行中的子代理'
 
   const orderedItems = orderSubagentTree(items)
-  const silentLabel = extractSilentLabel(liveWait?.detail)
-  const pillTitle = liveWait?.detail || headline
+  const silentLabel = isBlocked ? extractSilentLabel(liveWait?.detail) : null
+  const workingItems = orderedItems.filter(it => it.state === 'working')
+  const allWorkingQuietSec =
+    workingItems.length > 0
+    && workingItems.every(it => typeof it.last_activity_at === 'number' && Number.isFinite(it.last_activity_at))
+      ? Math.max(0, Math.floor((nowMs - Math.max(...workingItems.map(it => it.last_activity_at!)) * 1000) / 1000))
+      : null
+  const liveQuietLabel = liveWait?.kind === 'subagent' ? extractQuietNoticeLabel(liveWait.detail) : null
+  let workingStatusLabel = '运行中'
+  let isWorkingQuiet = false
+  if (!isBlocked) {
+    if (allWorkingQuietSec !== null && allWorkingQuietSec >= SUBAGENT_QUIET_THRESHOLD_SEC) {
+      workingStatusLabel = `无新进展 ${formatCompactElapsed(allWorkingQuietSec)}`
+      isWorkingQuiet = true
+    } else if (liveQuietLabel) {
+      workingStatusLabel = liveQuietLabel
+      isWorkingQuiet = true
+    } else if (workingItems.length === 1) {
+      const act = (workingItems[0].latest_activity ?? '').trim()
+      if (act && act !== '执行中' && act !== '已汇报待命' && act.length <= 12) {
+        workingStatusLabel = act
+      }
+    }
+  }
+  const pillTitle = isBlocked
+    ? (liveWait?.detail || headline)
+    : orderedItems.length > 0
+      ? `${headline} · ${workingStatusLabel}`
+      : (liveWait?.detail || headline)
 
   return (
     <div
@@ -219,15 +313,23 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
           子代理{displayCount > 0 ? ` ${displayCount}` : ''}
           {isBlocked ? ' · 阻塞' : ''}
         </span>
-        {silentLabel && (
+        {isBlocked && silentLabel && (
           <span
             data-anti-subagent-silent-badge
-            className={clsx(
-              'shrink-0 whitespace-nowrap text-[10px] font-normal tabular-nums',
-              isBlocked ? 'text-status-warning/90' : 'text-ink-muted',
-            )}
+            className="shrink-0 whitespace-nowrap text-[10px] font-normal tabular-nums text-status-warning/90"
           >
             · {silentLabel}
+          </span>
+        )}
+        {!isBlocked && workingStatusLabel && (
+          <span
+            data-anti-subagent-status-badge={isWorkingQuiet ? 'quiet' : 'active'}
+            className={clsx(
+              'shrink-0 whitespace-nowrap text-[10px] font-normal tabular-nums',
+              isWorkingQuiet ? 'text-ink-muted' : 'text-accent/90',
+            )}
+          >
+            · {workingStatusLabel}
           </span>
         )}
         {grandchildCount > 0 && (
@@ -324,7 +426,7 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
             </div>
           )}
 
-          {liveWait?.detail && (
+          {liveWait?.detail && (liveWait.kind === 'subagent_blocked' || orderedItems.length === 0) && (
             <div
               data-anti-subagent-live-notice={liveWait.kind}
               role={liveWait.kind === 'subagent_blocked' ? 'alert' : 'status'}
@@ -354,6 +456,7 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
                 const depth = item.depth ?? 1
                 const isGrandchild = depth > 1
                 const statusText = item.blocked_reason || item.latest_activity || null
+                const recency = formatSubagentRecency(item.last_activity_at, item.state, nowMs)
                 return (
                   <div
                     key={item.conversation_id}
@@ -390,18 +493,30 @@ export const AntiSubagentStrip = memo(function AntiSubagentStrip({
                           <span className="shrink-0 text-[10px] text-ink-muted">({item.type_name})</span>
                         )}
                       </div>
-                      {itemBlocked && onGuideBlocked && (
-                        <button
-                          type="button"
-                          className="ga-btn-sm inline-flex shrink-0 items-center gap-1"
-                          onClick={() => {
-                            setOpen(false)
-                            onGuideBlocked(item)
-                          }}
-                        >
-                          <MessageSquarePlus size={11} aria-hidden="true" />
-                          <span>引导处理</span>
-                        </button>
+                      {(recency || (itemBlocked && onGuideBlocked)) && (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {recency && (
+                            <span
+                              data-anti-subagent-recency
+                              className="shrink-0 whitespace-nowrap text-[10px] tabular-nums text-ink-faint"
+                            >
+                              {recency}
+                            </span>
+                          )}
+                          {itemBlocked && onGuideBlocked && (
+                            <button
+                              type="button"
+                              className="ga-btn-sm inline-flex shrink-0 items-center gap-1"
+                              onClick={() => {
+                                setOpen(false)
+                                onGuideBlocked(item)
+                              }}
+                            >
+                              <MessageSquarePlus size={11} aria-hidden="true" />
+                              <span>引导处理</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                     {statusText && (

@@ -436,6 +436,7 @@ def _compute_subagent_disk_fingerprint(
                 _safe_lstat_sig(app_data_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"),
                 _safe_lstat_sig(app_data_dir / "conversations" / f"{cid}.db"),
                 _safe_lstat_sig(app_data_dir / "conversations" / f"{cid}.db-wal"),
+                _dir_files_sig(app_data_dir, ("brain", cid, ".system_generated", "tasks"), suffix=".log"),
                 _dir_files_sig(app_data_dir, ("brain", cid, ".system_generated", "subagents")),
                 _dir_files_sig(
                     app_data_dir,

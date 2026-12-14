@@ -168,4 +168,103 @@ describe('AntiSubagentStrip bubble-header capsule dropdown', () => {
     expect(notice).not.toBeNull()
     expect(notice?.textContent).toContain(detail)
   })
+
+  it('never displays 已静默 on working capsule, prefers positive activity status, hides duplicate live notice, and shows per-item recency', () => {
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    act(() => {
+      root!.render(
+        <AntiSubagentStrip
+          backgroundWatching={false}
+          hasActiveRun
+          subagentState="working"
+          subagentCount={2}
+          items={[
+            {
+              conversation_id: 'sub-a',
+              role: 'Code Auditor',
+              type_name: 'research',
+              state: 'working',
+              depth: 1,
+              latest_activity: '执行命令',
+              last_activity_at: nowSec - 8,
+            },
+            {
+              conversation_id: 'sub-b',
+              role: 'Index Helper',
+              type_name: 'research',
+              state: 'standby',
+              depth: 1,
+              latest_activity: '已汇报待命',
+              last_activity_at: nowSec - 120,
+            },
+          ]}
+          liveWait={{
+            kind: 'subagent',
+            title: '子智能体运行中',
+            detail: '子智能体运行中（1 个：Code Auditor，已静默 31s）',
+          }}
+        />,
+      )
+    })
+
+    const strip = host.querySelector('[data-anti-subagent-strip="working"]')
+    expect(strip).not.toBeNull()
+    const pill = host.querySelector<HTMLButtonElement>('[data-anti-subagent-pill]')!
+    expect(pill.textContent).not.toContain('已静默')
+    expect(pill.querySelector('[data-anti-subagent-silent-badge]')).toBeNull()
+    expect(pill.querySelector('[data-anti-subagent-status-badge="active"]')?.textContent).toContain('执行命令')
+
+    act(() => { pill.click() })
+    // Popover hides contradictory liveWait notice when concrete items are populated and shows per-item recency instead.
+    expect(host.querySelector('[data-anti-subagent-live-notice]')).toBeNull()
+    const recencies = [...host.querySelectorAll('[data-anti-subagent-recency]')].map(n => n.textContent)
+    expect(recencies).toEqual(['刚刚活跃'])
+  })
+
+  it('surfaces calm 无新进展 status on working capsule only after all working items stay quiet past 180s', () => {
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    act(() => {
+      root!.render(
+        <AntiSubagentStrip
+          backgroundWatching={false}
+          hasActiveRun
+          subagentState="working"
+          subagentCount={1}
+          items={[
+            {
+              conversation_id: 'sub-quiet',
+              role: 'DeepChallenger',
+              type_name: 'self',
+              state: 'working',
+              depth: 1,
+              latest_activity: '思考与整理中',
+              last_activity_at: nowSec - 245,
+            },
+          ]}
+          liveWait={{
+            kind: 'subagent',
+            title: '子智能体运行中',
+            detail: '子智能体运行中（1 个：DeepChallenger，已 4 分钟无新进展）',
+          }}
+        />,
+      )
+    })
+
+    const strip = host.querySelector('[data-anti-subagent-strip="working"]')
+    expect(strip).not.toBeNull()
+    const pill = host.querySelector<HTMLButtonElement>('[data-anti-subagent-pill]')!
+    expect(pill.textContent).not.toContain('已静默')
+    expect(pill.querySelector('[data-anti-subagent-status-badge="quiet"]')?.textContent).toContain('无新进展 4m')
+
+    act(() => { pill.click() })
+    expect(host.querySelector('[data-anti-subagent-recency]')?.textContent).toContain('4 分钟无新写入')
+  })
 })

@@ -2507,6 +2507,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   current,
   activeApprovalId,
   healthyWaitState,
+  hasWorkingSubagents = false,
   lastActivityAtRef,
   activityNotifyRef,
   canForceStop,
@@ -2541,6 +2542,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   current: Run | undefined
   activeApprovalId: string | null
   healthyWaitState: AntiLiveWaitState | null
+  hasWorkingSubagents?: boolean
   lastActivityAtRef: MutableRefObject<number>
   activityNotifyRef: MutableRefObject<(() => void) | null>
   canForceStop: boolean
@@ -2602,7 +2604,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   const silentSeconds = current && !activeApprovalId ? Math.max(0, Math.floor((silentNow - lastActivityAtRef.current) / 1000)) : 0
   const silentStuckThreshold = isCompactCurrent
     ? COMPACT_SILENT_STUCK_SECONDS
-    : healthyWaitState || current?.status === 'queued' || current?.status === 'submitting'
+    : healthyWaitState || hasWorkingSubagents || current?.status === 'queued' || current?.status === 'submitting'
       ? 240
       : SILENT_STUCK_SECONDS
   const isSilentStuck = silentSeconds >= silentStuckThreshold
@@ -3501,6 +3503,29 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     || session.subagent_state === 'blocked'
     || activeSubagents.some(it => it.state === 'working' || it.state === 'blocked'),
   )
+  const hasWorkingSubagents = Boolean(
+    session.subagent_state === 'working'
+    || activeSubagents.some(it => it.state === 'working'),
+  )
+  const latestSubagentActivityMs = useMemo(() => {
+    let best: number | null = null
+    for (const item of activeSubagents) {
+      if (item.state !== 'working' && item.state !== 'blocked') continue
+      if (typeof item.last_activity_at === 'number' && Number.isFinite(item.last_activity_at)) {
+        const ms = Math.round(item.last_activity_at * 1000)
+        if (best === null || ms > best) best = ms
+      }
+    }
+    return best
+  }, [activeSubagents])
+  useEffect(() => {
+    if (!activeRunId || latestSubagentActivityMs === null) return
+    const clamped = Math.min(latestSubagentActivityMs, Date.now())
+    if (clamped > lastActivityAtRef.current) {
+      lastActivityAtRef.current = clamped
+      activityNotifyRef.current?.()
+    }
+  }, [activeRunId, latestSubagentActivityMs])
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
   const [idleNowMs, setIdleNowMs] = useState(() => Date.now())
@@ -5834,6 +5859,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
           current={current}
           activeApprovalId={activeApprovalId}
           healthyWaitState={healthyWaitState}
+          hasWorkingSubagents={hasWorkingSubagents}
           lastActivityAtRef={lastActivityAtRef}
           activityNotifyRef={activityNotifyRef}
           canForceStop={canForceStop}

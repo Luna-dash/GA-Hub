@@ -8599,6 +8599,181 @@ def test_audit_batch3_plan_roundtrip_allow_always_batch_non_handoff_subagents_an
     assert hasattr(agy_profile, "sys")
 
 
+def test_disk_activity_tracker_observes_child_db_wal_messages_and_subagents(tmp_path):
+    import json
+    from server.services import agy_protocol
+
+    app_dir = tmp_path / "agy-app"
+    root_sid = "aaaa1111-1111-1111-1111-111111111111"
+    child_sid = "bbbb2222-2222-2222-2222-222222222222"
+    grand_sid = "cccc3333-3333-3333-3333-333333333333"
+
+    root_sub_dir = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    root_sub_dir.mkdir(parents=True)
+    (root_sub_dir / f"{child_sid}.json").write_text(
+        json.dumps({"subagentDescriptor": {"role": "Auditor", "typeName": "research"}}),
+        encoding="utf-8",
+    )
+
+    child_logs = app_dir / "brain" / child_sid / ".system_generated" / "logs"
+    child_logs.mkdir(parents=True)
+    (child_logs / "transcript.jsonl").write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+    (app_dir / "conversations").mkdir(parents=True)
+    child_db = app_dir / "conversations" / f"{child_sid}.db"
+    child_db.write_bytes(b"db-v1")
+
+    tracker = agy_protocol.DiskTaskActivityTracker(app_dir, root_sid)
+    baseline = tracker.poll()
+    assert baseline.progressed is False
+    assert tracker.poll().progressed is False
+
+    # 1. Updating child .db alone counts as disk progress even when transcript.jsonl stays unchanged.
+    child_db.write_bytes(b"db-v2-updated")
+    assert tracker.poll().progressed is True
+    assert tracker.poll().progressed is False
+
+    # 2. Updating child .db-wal counts as disk progress.
+    child_wal = app_dir / "conversations" / f"{child_sid}.db-wal"
+    child_wal.write_bytes(b"wal-frame-1")
+    assert tracker.poll().progressed is True
+
+    # 3. Receiving an inbox message under child messages/ counts (while read.json is ignored).
+    child_msg_dir = app_dir / "brain" / child_sid / ".system_generated" / "messages"
+    child_msg_dir.mkdir(parents=True)
+    (child_msg_dir / "read.json").write_text("{}", encoding="utf-8")
+    assert tracker.poll().progressed is False
+    (child_msg_dir / "msg-1.json").write_text(json.dumps({"sender": grand_sid}), encoding="utf-8")
+    assert tracker.poll().progressed is True
+
+    # 4. Child spawning a grandchild under child subagents/ counts as disk progress.
+    child_sub_dir = app_dir / "brain" / child_sid / ".system_generated" / "subagents"
+    child_sub_dir.mkdir(parents=True)
+    (child_sub_dir / f"{grand_sid}.json").write_text(
+        json.dumps({"subagentDescriptor": {"role": "Leaf", "typeName": "self"}}),
+        encoding="utf-8",
+    )
+    assert tracker.poll().progressed is True
+
+
+def test_subagent_activity_mtime_aggregates_wal_and_task_logs_and_serializes(tmp_path):
+    import json
+    import os
+
+    app_dir = tmp_path / "agy-app"
+    root_sid = "11111111-1111-1111-1111-111111111111"
+    child_sid = "22222222-2222-2222-2222-222222222222"
+
+    sub_dir = app_dir / "brain" / root_sid / ".system_generated" / "subagents"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / f"{child_sid}.json").write_text(
+        json.dumps({"subagentDescriptor": {"role": "Deep Auditor", "typeName": "research"}}),
+        encoding="utf-8",
+    )
+    t_dir = app_dir / "brain" / child_sid / ".system_generated" / "logs"
+    t_dir.mkdir(parents=True)
+    t_file = t_dir / "transcript.jsonl"
+    t_file.write_text('{"type":"PLANNER_RESPONSE","status":"RUNNING"}\n', encoding="utf-8")
+    t0 = 1_765_700_000.0
+    os.utime(t_file, (t0, t0))
+
+    (app_dir / "conversations").mkdir(parents=True)
+    wal_file = app_dir / "conversations" / f"{child_sid}.db-wal"
+    wal_file.write_bytes(b"wal-1")
+    os.utime(wal_file, (t0 + 200.0, t0 + 200.0))
+
+    tracker = agy_runtime.SubagentSessionTracker(cache_ttl=0.0)
+    summary1 = tracker.snapshot(app_dir, root_sid)
+    assert summary1.items[0].last_activity_at == pytest.approx(t0 + 200.0)
+    serialized = agy_runtime._serialize_subagent_summary(summary1)
+    assert serialized["active_subagents"][0]["last_activity_at"] == pytest.approx(t0 + 200.0)
+
+    # New task log write invalidates tracker cache and bumps last_activity_at cleanly.
+    tasks_dir = app_dir / "brain" / child_sid / ".system_generated" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    task_log = tasks_dir / "task-7.log"
+    task_log.write_text("running pytest\n", encoding="utf-8")
+    os.utime(task_log, (t0 + 350.0, t0 + 350.0))
+
+    summary2 = tracker.snapshot(app_dir, root_sid)
+    assert summary2.items[0].last_activity_at == pytest.approx(t0 + 350.0)
+
+
+def test_subagent_wait_heartbeat_calm_wording_non_sticky_progress_and_unblock_close(tmp_path):
+    from server.services import agy_protocol
+
+    events: list[dict] = []
+    turn = agy_runtime._ActiveTurn("r-sub-calm", "accept-edits", "full-access", tmp_path, [tmp_path], events.append)
+    clock = [1000.0]
+    turn.normalizer = agy_protocol.SessionUpdateNormalizer(clock=lambda: clock[0])
+    turn.last_progress_at = 1000.0
+    turn.last_acp_activity = 1000.0
+    empty_disk = agy_protocol.DiskActivitySnapshot(progressed=False, has_running_tasks=False)
+    working_summary = agy_protocol.SubagentDiskSummary(
+        state="working",
+        items=(agy_protocol.SubagentDiskItem(conversation_id="sub-1", role="Code Auditor", state="working"),),
+    )
+
+    # 1. Working subagent at 60s emits calm heartbeat WITHOUT "已静默" or "无新进展".
+    clock[0] = 1060.0
+    last_hb = agy_runtime._emit_wait_heartbeat_if_due(
+        turn, empty_disk, 1060.0, 1000.0, subagent_summary=working_summary
+    )
+    assert last_hb == 1060.0
+    assert len(events) == 1
+    assert events[0]["step"]["wait_kind"] == "subagent"
+    assert "Code Auditor" in events[0]["step"]["detail"]
+    assert "已静默" not in events[0]["step"]["detail"]
+    assert "无新进展" not in events[0]["step"]["detail"]
+
+    # 2. Past SUBAGENT_QUIET_NOTICE_SECONDS (180s), wording upgrades calmly to "无新进展", never "已静默".
+    events.clear()
+    clock[0] = 1185.0
+    last_hb = agy_runtime._emit_wait_heartbeat_if_due(
+        turn, empty_disk, 1185.0, 1060.0, subagent_summary=working_summary
+    )
+    assert last_hb == 1185.0
+    assert len(events) == 1
+    assert "无新进展" in events[0]["step"]["detail"]
+    assert "已静默" not in events[0]["step"]["detail"]
+
+    # 3. Disk progress closes the active working heartbeat so subsequent quiet window resets to full 60s.
+    events.clear()
+    clock[0] = 1200.0
+    turn.last_progress_at = 1200.0
+    agy_runtime._close_non_sticky_wait_heartbeat_on_progress(turn)
+    assert len(events) == 1
+    assert events[0]["step"]["tool"] == "agy_wait"
+    assert events[0]["step"]["state"] == "DONE"
+    events.clear()
+    assert agy_runtime._emit_wait_heartbeat_if_due(
+        turn, empty_disk, 1235.0, 1185.0, subagent_summary=working_summary
+    ) == 1185.0
+    assert events == []
+
+    # 4. Blocked state emits immediately; transitioning blocked -> working closes the blocked heartbeat immediately.
+    blocked_summary = agy_protocol.SubagentDiskSummary(
+        state="blocked",
+        items=(agy_protocol.SubagentDiskItem(conversation_id="sub-1", role="Code Auditor", state="blocked"),),
+    )
+    turn.last_progress_at = 1235.0
+    agy_runtime._emit_wait_heartbeat_if_due(
+        turn, empty_disk, 1255.0, 1235.0, subagent_summary=blocked_summary
+    )
+    assert events[-1]["step"]["wait_kind"] == "subagent_blocked"
+    assert "已静默" in events[-1]["step"]["detail"]
+
+    events.clear()
+    turn.last_progress_at = 1256.0
+    ret = agy_runtime._emit_wait_heartbeat_if_due(
+        turn, empty_disk, 1260.0, 1255.0, subagent_summary=working_summary
+    )
+    assert ret == 1255.0
+    assert len(events) == 1
+    assert events[0]["step"]["tool"] == "agy_wait"
+    assert events[0]["step"]["state"] == "DONE"
+
+
+
 
 
 
