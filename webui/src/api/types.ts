@@ -214,7 +214,7 @@ type ChatWSVariant = (
       stream_id?: string | null
       completed_run_id?: string | null
       runtime?: { status: string; run_id: string | null; stream_id: string | null; error: string | null; completed_run_id?: string | null; outcome?: 'completed' | 'cancelled' | 'failed' | null }
-      active_message?: { turn_segs?: string[]; stream_id: string; content: string; done: boolean; query?: string; ts?: number; source?: string; run_id?: string; logical_id?: string; retry_of?: string; retry_attempt?: number; retry_max?: number; retry_reason?: string } | null
+      active_message?: { turn_segs?: string[]; stream_id: string; content: string; done: boolean; aborted?: boolean; query?: string; ts?: number; source?: string; run_id?: string; logical_id?: string; retry_of?: string; retry_attempt?: number; retry_max?: number; retry_reason?: string } | null
     }
   | { type: 'session_runtime'; session_id: string; status: string; run_id: string | null; stream_id: string | null; completed_run_id?: string | null; outcome?: 'completed' | 'cancelled' | 'failed' | null; error?: string | null }
   | { type: 'reset'; reason?: string }

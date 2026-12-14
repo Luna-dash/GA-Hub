@@ -44,6 +44,12 @@ else:
 from .chat_retry import SCHEDULED_RETRY_SOURCES, ChatRetryConfig, classify_recoverable_error, compute_backoff_delay, load_chat_retry_config  # noqa: E402
 from .chat_stream_projection import ChatSnapshot, ChatStreamProjection  # noqa: E402
 from .event_bus import bus  # noqa: E402
+from .ga_abort_patch import (  # noqa: E402
+    close_inflight_socket,
+    install_abort_transport_patch,
+    register_thread,
+    unregister_thread,
+)
 from .native_turn_projection import NativeTurnProjection  # noqa: E402
 from .llm_preference_store import LlmPreferenceStore  # noqa: E402
 from .llm_registry import LlmRegistry, LlmUnavailableError  # noqa: E402
@@ -387,15 +393,42 @@ class AgentService:
     def start_run_thread(self) -> None:
         if self._run_thread and self._run_thread.is_alive():
             return
+        install_abort_transport_patch()
+
+        def _run_agent() -> None:
+            tid = threading.get_ident()
+            register_thread(tid, self._is_run_abort_requested)
+            try:
+                self.agent.run()
+            finally:
+                unregister_thread(tid)
+
         # GA's official cost tracker keys usage by the agent thread name.
         # Use the same stable per-session convention as desktop_bridge.
         self._run_thread = threading.Thread(
-            target=self.agent.run,
+            target=_run_agent,
             daemon=True,
             name=f"GA-{self.session_id}",
         )
         self._run_thread.start()
         log.info("agent run thread started for session %s", self.session_id)
+
+    def _is_run_abort_requested(self) -> bool:
+        if self._fanout_stop_event.is_set() or bool(getattr(self.agent, "stop_sig", False)):
+            return True
+        with self._lock:
+            for sid, h in self._streams.items():
+                if getattr(h, "finished", False):
+                    continue
+                snap = self._snapshots.get(sid)
+                if snap is not None and snap.aborted:
+                    return True
+        return False
+
+    def _close_run_thread_socket(self) -> None:
+        thread = self._run_thread
+        if thread is not None and thread.is_alive() and thread.ident is not None:
+            close_inflight_socket(thread.ident)
 
     def shutdown(self, timeout: float = 5.0) -> bool:
         """Stop the GA run loop and fanout workers before releasing singleton."""
@@ -418,6 +451,7 @@ class AgentService:
         if thread is not None and thread.is_alive():
             if getattr(self.agent, "is_running", False):
                 self.agent.abort()
+            self._close_run_thread_socket()
             self.agent.task_queue.put("__shutdown__")
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
@@ -599,6 +633,7 @@ class AgentService:
                 if snap.stream_id and snap.session_id and snap.run_id:
                     active_targets.setdefault(snap.stream_id, (snap.session_id, snap.run_id))
         self.agent.abort()
+        self._close_run_thread_socket()
         now = time.time()
         bus.publish(AGENT_ABORT, {"ts": now})
         # Immediately publish chat:aborted to unblock the UI.
@@ -614,6 +649,13 @@ class AgentService:
                 })
         else:
             bus.publish(CHAT_ABORTED, {"ts": now})
+
+    def nudge_abort(self) -> None:
+        """Silently re-signal GA's runtime and close any new blocked socket."""
+        self._cancel_pending_error_retry_snapshots()
+        if getattr(self.agent, "is_running", False):
+            self.agent.abort()
+        self._close_run_thread_socket()
 
     def _cancel_pending_error_retry_snapshots(self) -> list[ChatSnapshot]:
         with self._lock:

@@ -1127,3 +1127,128 @@ def test_stop_and_completion_agree_across_runtime_archive_and_report(
         if runtime.handle is not None:
             runtime.handle.finished = True
         coordinator.shutdown()
+
+
+def test_repeat_abort_nudges_supporting_runtime_until_finalizing() -> None:
+    from server.services.session_coordinator import SessionCoordinator
+
+    class NudgingRuntime(FakeRuntime):
+        def __init__(self, session_id: str) -> None:
+            super().__init__(session_id)
+            self.nudge_calls = 0
+
+        def nudge_abort(self) -> None:
+            self.nudge_calls += 1
+
+    runtime = NudgingRuntime("A")
+    coordinator = SessionCoordinator(
+        lambda _sid: runtime,
+        poll_interval=0.002,
+        abort_timeout=0.03,
+        abort_nudge_interval=10.0,
+    )
+    try:
+        run = coordinator.submit("alpha", session_id="A")
+        first = coordinator.abort_if_current(session_id="A")
+        assert first.status == "aborting"
+        assert runtime.abort_calls == 1
+        assert runtime.nudge_calls == 0
+
+        second = coordinator.abort_if_current(session_id="A")
+        assert second.status == "aborting"
+        assert runtime.abort_calls == 1
+        assert runtime.nudge_calls == 1
+
+        _wait_until(lambda: coordinator.runtime_state("A").status == "error")
+        third = coordinator.abort(session_id="A", run_id=run.run_id)
+        assert third.error == "abort_timeout"
+        assert runtime.abort_calls == 1
+        assert runtime.nudge_calls == 2
+
+        coordinator._finalizing_runs.add(run.run_id)
+        try:
+            coordinator.abort_if_current(session_id="A")
+            coordinator.abort(session_id="A", run_id=run.run_id)
+            assert runtime.nudge_calls == 2
+        finally:
+            coordinator._finalizing_runs.discard(run.run_id)
+    finally:
+        if runtime.handle is not None:
+            runtime.handle.finished = True
+        coordinator.shutdown()
+
+
+def test_periodic_watcher_nudge_unblocks_before_abort_timeout() -> None:
+    from server.services.session_coordinator import SessionCoordinator
+
+    class UnblockingRuntime(FakeRuntime):
+        def __init__(self, session_id: str) -> None:
+            super().__init__(session_id)
+            self.nudge_calls = 0
+
+        def nudge_abort(self) -> None:
+            self.nudge_calls += 1
+            if self.nudge_calls >= 2 and self.handle is not None:
+                self.handle.finished = True
+
+    runtime = UnblockingRuntime("A")
+    coordinator = SessionCoordinator(
+        lambda _sid: runtime,
+        poll_interval=0.002,
+        abort_timeout=1.0,
+        abort_nudge_interval=0.015,
+    )
+    try:
+        run = coordinator.submit("alpha", session_id="A")
+        state = coordinator.abort_if_current(session_id="A")
+        assert state.status == "aborting"
+
+        _wait_until(lambda: coordinator.runtime_state("A").status == "idle")
+        final = coordinator.runtime_state("A")
+        assert final.completed_run_id == run.run_id
+        assert final.outcome == "cancelled"
+        assert runtime.abort_calls == 1
+        assert runtime.nudge_calls >= 2
+    finally:
+        if runtime.handle is not None:
+            runtime.handle.finished = True
+        coordinator.shutdown()
+
+
+def test_periodic_watcher_nudge_continues_after_abort_timeout() -> None:
+    from server.services.session_coordinator import SessionCoordinator
+
+    class DelayedUnblockRuntime(FakeRuntime):
+        def __init__(self, session_id: str) -> None:
+            super().__init__(session_id)
+            self.nudge_calls = 0
+            self.allow_unblock = False
+
+        def nudge_abort(self) -> None:
+            self.nudge_calls += 1
+            if self.allow_unblock and self.handle is not None:
+                self.handle.finished = True
+
+    runtime = DelayedUnblockRuntime("A")
+    coordinator = SessionCoordinator(
+        lambda _sid: runtime,
+        poll_interval=0.002,
+        abort_timeout=0.025,
+        abort_nudge_interval=0.015,
+    )
+    try:
+        run = coordinator.submit("alpha", session_id="A")
+        coordinator.abort_if_current(session_id="A")
+        _wait_until(lambda: coordinator.runtime_state("A").error == "abort_timeout")
+        nudges_at_timeout = runtime.nudge_calls
+
+        runtime.allow_unblock = True
+        _wait_until(lambda: coordinator.runtime_state("A").status == "idle")
+        final = coordinator.runtime_state("A")
+        assert final.status == "idle"
+        assert final.completed_run_id == run.run_id
+        assert runtime.nudge_calls > nudges_at_timeout
+    finally:
+        if runtime.handle is not None:
+            runtime.handle.finished = True
+        coordinator.shutdown()

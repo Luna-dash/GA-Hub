@@ -408,3 +408,50 @@ def test_abort_emits_scoped_chat_aborted_for_active_and_retry_streams() -> None:
     for frame in aborted_frames:
         assert frame["session_id"] == "session-stop"
         assert frame["run_id"] in {"run-stop", "run-retry"}
+
+
+def test_nudge_abort_silently_resignals_agent_and_closes_run_socket() -> None:
+    from server.services.chat_stream_projection import ChatSnapshot
+
+    class RunningFakeAgent(FakeAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_running = True
+            self.abort_calls = 0
+
+        def abort(self) -> None:
+            self.abort_calls += 1
+
+    agent = RunningFakeAgent()
+    service = svc_mod.AgentService(
+        agent=agent,
+        session_id="session-nudge",
+        manage_global_preference=False,
+    )
+    fake_thread = mock.Mock()
+    fake_thread.is_alive.return_value = True
+    fake_thread.ident = 424242
+    service._run_thread = fake_thread
+
+    pending_snap = ChatSnapshot(
+        stream_id="stream-retry",
+        source="chat_error_retry",
+        query="retry",
+        started_at=time.time(),
+        session_id="session-nudge",
+        run_id="run-nudge",
+    )
+    with service._lock:
+        service._pending_error_retry[pending_snap.stream_id] = pending_snap
+
+    with mock.patch.object(svc_mod.bus, "publish") as publish, mock.patch.object(
+        svc_mod, "close_inflight_socket"
+    ) as close_sock:
+        service.nudge_abort()
+
+    assert pending_snap.aborted is True
+    assert agent.abort_calls == 1
+    close_sock.assert_called_once_with(424242)
+    emitted_topics = [args[0] for args, _ in publish.call_args_list]
+    assert svc_mod.AGENT_ABORT not in emitted_topics
+    assert svc_mod.CHAT_ABORTED not in emitted_topics

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, HttpError } from '@/api/client'
 import type { ConversationMessage, SessionMessagesResponse } from '@/api/types'
-import { noticeKeys, useChatStore, applyEvent, historyToMessages, pruneActiveMessagesWindow } from './chatStore'
+import { noticeKeys, useChatStore, applyEvent, historyToMessages, mergeSessionSnapshot, pruneActiveMessagesWindow } from './chatStore'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -1615,6 +1615,78 @@ describe('chatStore viewport resume handoff', () => {
     // Intentional wrong base_len (simulating drift) must trigger reconnect rather than silent freeze.
     firstSock.emit({ type: 'next', stream_id: 's-drift', run_id: 'run-drift', delta: 'def', base_len: 999 })
     expect(FakeWebSocket.instances.length).toBe(beforeCount + 1)
+  })
+
+  it('keeps aborted snapshots non-streaming across streams, active_message, and repeated merges', () => {
+    const streamSnap = mergeSessionSnapshot([], {
+      type: 'snapshot',
+      session_id: 's-abort',
+      status: 'error',
+      run_id: 'run-abort',
+      stream_id: 's-main',
+      streams: [{
+        stream_id: 's-main',
+        run_id: 'run-abort',
+        source: 'webui',
+        query: 'stop now',
+        content: 'partial reply',
+        done: false,
+        aborted: true,
+        started_at: 100,
+        finished_at: 0,
+      }],
+    })
+    const streamReply = streamSnap.find((m) => m.role === 'assistant')
+    expect(streamReply).toMatchObject({
+      content: 'partial reply',
+      streaming: false,
+      stopped: true,
+    })
+
+    const activeSnap = mergeSessionSnapshot([], {
+      type: 'snapshot',
+      session_id: 's-abort',
+      status: 'aborting',
+      run_id: 'run-abort-2',
+      stream_id: 's-active',
+      active_message: {
+        stream_id: 's-active',
+        run_id: 'run-abort-2',
+        source: 'webui',
+        content: 'still unwinding',
+        done: false,
+        aborted: true,
+      },
+    })
+    const activeReply = activeSnap.find((m) => m.role === 'assistant')
+    expect(activeReply).toMatchObject({
+      content: 'still unwinding',
+      streaming: false,
+      stopped: true,
+    })
+
+    // A later un-annotated snapshot chunk for the already stopped turn must not flip it back to streaming.
+    const reMerged = mergeSessionSnapshot(streamSnap, {
+      type: 'snapshot',
+      session_id: 's-abort',
+      status: 'error',
+      run_id: 'run-abort',
+      stream_id: 's-main',
+      streams: [{
+        stream_id: 's-main',
+        run_id: 'run-abort',
+        source: 'webui',
+        query: 'stop now',
+        content: 'partial reply',
+        done: false,
+        started_at: 100,
+        finished_at: 0,
+      }],
+    })
+    expect(reMerged.find((m) => m.role === 'assistant')).toMatchObject({
+      streaming: false,
+      stopped: true,
+    })
   })
 })
 

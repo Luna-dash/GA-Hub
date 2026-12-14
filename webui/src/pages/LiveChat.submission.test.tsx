@@ -31,16 +31,20 @@ vi.mock('@/components/SessionRail', () => ({ SessionRail: ({ onCreate }: { onCre
 vi.mock('@/components/ModelSelect', () => ({ MainModelSelect: () => null }))
 vi.mock('@/components/LiveChatTranscript', () => ({ LiveChatTranscript: forwardRef(() => null) }))
 vi.mock('@/components/LiveChatComposer', () => ({
-  LiveChatComposer: ({ draftKey, onSubmit, onStop, stopActive, stopDisabled, onSlashCommand }: {
+  LiveChatComposer: ({ draftKey, onSubmit, onStop, stopActive, stopDisabled, stopState, stopTitle, submitDisabled, onSlashCommand }: {
     draftKey: string
     onSubmit: (draft: { draftKey: string; text: string; attachments: any[] }) => void
     onStop?: () => void
     stopActive?: boolean
     stopDisabled?: boolean
+    stopState?: 'idle' | 'stopping' | 'force'
+    stopTitle?: string
+    submitDisabled?: boolean
     onSlashCommand: (command: '/new', draft: { draftKey: string; text: string; attachments: [] }) => void
   }) => <>
     <button
       data-submit
+      data-submit-disabled={String(Boolean(submitDisabled))}
       onClick={() => {
         const state = useDraftStore.getState()
         onSubmit({
@@ -50,7 +54,14 @@ vi.mock('@/components/LiveChatComposer', () => ({
         })
       }}
     >Send</button>
-    <button data-stop data-active={String(Boolean(stopActive))} disabled={Boolean(stopDisabled)} onClick={onStop}>Stop</button>
+    <button
+      data-stop
+      data-active={String(Boolean(stopActive))}
+      data-stop-state={stopState}
+      title={stopTitle}
+      disabled={Boolean(stopDisabled)}
+      onClick={onStop}
+    >Stop</button>
     <button data-slash onClick={() => onSlashCommand('/new', { draftKey, text: '/new', attachments: [] })}>New</button>
   </>,
   readLiveChatDraftSnapshot: vi.fn(),
@@ -247,6 +258,35 @@ describe('LiveChat draft submissions', () => {
     expect(useDraftStore.getState().texts['liveChat:old']).toBe('看看附件')
     expect(useDraftStore.getState().attachments['liveChat:old']).toHaveLength(1)
     expect(host.querySelector('[data-stop]')?.getAttribute('data-active')).toBe('false')
+  })
+
+  it('keeps stop active in force state and clickable when runtime is in abort_timeout', async () => {
+    const timedOut = {
+      session_id: 'old',
+      status: 'error',
+      run_id: 'run-1',
+      stream_id: 's1',
+      error: 'abort_timeout',
+    }
+    vi.mocked(api.sessionRuntimes).mockResolvedValue({ old: timedOut } as Awaited<ReturnType<typeof api.sessionRuntimes>>)
+    vi.mocked(api.sessionRuntime).mockResolvedValue(timedOut as Awaited<ReturnType<typeof api.sessionRuntime>>)
+
+    await mount()
+
+    await vi.waitFor(() => {
+      const stopBtn = host.querySelector<HTMLButtonElement>('[data-stop]')!
+      expect(stopBtn.getAttribute('data-active')).toBe('true')
+    })
+
+    const stopBtn = host.querySelector<HTMLButtonElement>('[data-stop]')!
+    const submitBtn = host.querySelector<HTMLButtonElement>('[data-submit]')!
+    expect(stopBtn.getAttribute('data-active')).toBe('true')
+    expect(stopBtn.getAttribute('data-stop-state')).toBe('force')
+    expect(stopBtn.disabled).toBe(false)
+    expect(submitBtn.getAttribute('data-submit-disabled')).toBe('true')
+
+    await click('[data-stop]')
+    expect(api.abortSession).toHaveBeenCalledWith('old')
   })
 
 })

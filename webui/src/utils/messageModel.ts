@@ -112,7 +112,8 @@ export function applySnapshot(streams: ChatStreamSnapshot[]): ChatMsg[] {
     if (isHiddenSource(s.source)) continue
     if (s.source === 'chat_error_retry' || s.source === 'auto_continue') {
       const attempt = s.retry_attempt || 0
-      const done = !!s.done
+      const aborted = Boolean(s.aborted)
+      const done = Boolean(s.done || aborted)
       const retryKey = s.logical_id || s.retry_of || s.stream_id || ''
       const noticeKey = `${s.run_id || "legacy"}:${retryKey}`
       const meta = retryNoticeEntries.get(noticeKey)
@@ -122,9 +123,9 @@ export function applySnapshot(streams: ChatStreamSnapshot[]): ChatMsg[] {
           epochMilliseconds(s.started_at) ?? undefined, s.stream_id, s.run_id)
         out.splice(0, out.length, ...withNotice)
       }
-      if (s.content || !s.done) {
+      if (s.content || !done) {
         const merged = updateLogicalReply(out, {
-          type: s.done ? 'done' : 'next',
+          type: done ? 'done' : 'next',
           stream_id: s.stream_id,
           logical_id: s.logical_id,
           run_id: s.run_id,
@@ -134,6 +135,27 @@ export function applySnapshot(streams: ChatStreamSnapshot[]): ChatMsg[] {
           turn_segs: s.turn_segs,
         }, epochMilliseconds(s.done ? s.finished_at : s.started_at) ?? Date.now())
         out.splice(0, out.length, ...merged)
+      }
+      if (aborted) {
+        for (let i = out.length - 1; i >= 0; i -= 1) {
+          const message = out[i]
+          if (message.role !== 'assistant') continue
+          const matches = (s.run_id ? belongsToRun(message, s.run_id) : (
+            message.logicalId === retryKey
+            || message.streamId === s.stream_id
+            || message.segments?.some((part) => part.streamId === s.stream_id)
+          ))
+          if (!matches) continue
+          out[i] = {
+            ...message,
+            streaming: false,
+            stopped: true,
+            recoveryNotice: undefined,
+            recoveryOffset: undefined,
+            recoveryStreamId: undefined,
+          }
+          break
+        }
       }
       continue
     }
@@ -147,17 +169,19 @@ export function applySnapshot(streams: ChatStreamSnapshot[]): ChatMsg[] {
         timestamp: epochMilliseconds(s.started_at),
       })
     }
+    const aborted = Boolean(s.aborted)
     if (s.content || !s.done) {
       out.push({
         role: 'assistant',
         content: s.content,
         logicalId: s.logical_id, runId: s.run_id, outcome: s.outcome,
         turnSegments: validTurnSegments(s.turn_segs, s.content),
-        segments: [{ streamId: s.stream_id, content: s.content, done: s.done,
+        segments: [{ streamId: s.stream_id, content: s.content, done: Boolean(s.done || aborted),
           turnSegments: validTurnSegments(s.turn_segs, s.content) }],
         streamId: s.stream_id,
         source: s.source,
-        streaming: !s.done,
+        streaming: !s.done && !aborted,
+        ...(aborted ? { stopped: true } : {}),
         startedAt: epochMilliseconds(s.started_at),
         timestamp: epochMilliseconds(s.done ? s.finished_at : s.started_at),
       })
@@ -366,6 +390,7 @@ export function mergeRunReply(old: ChatMsg, incoming: ChatMsg): ChatMsg {
       }
     }
   }
+  const stopped = Boolean(old.stopped || incoming.stopped)
   return {
     ...old,
     ...incoming,
@@ -373,6 +398,8 @@ export function mergeRunReply(old: ChatMsg, incoming: ChatMsg): ChatMsg {
     segments,
     content: replySegmentsContent(segments),
     turnSegments: replySegmentsTurns(segments),
+    streaming: stopped ? false : incoming.streaming,
+    ...(stopped ? { stopped: true } : {}),
   }
 }
 
@@ -528,17 +555,33 @@ export function mergeSessionSnapshot(base: ChatMsg[], event: Extract<ChatWSOut, 
       content: active.content,
       turn_segs: active.turn_segs ?? (active.content === existing?.content ? existing.turn_segs : undefined),
       done: active.done,
+      aborted: active.aborted ?? existing?.aborted,
     }]
     return orderConversationTurns(settleSnapshot(mergeLive(base, applySnapshot(streams)), event))
   }
   let msgs = event.streams ? mergeLive(base, applySnapshot(event.streams)) : base
   // Query-less adapters can still carry explicit run identity; never infer it.
-  if (active) msgs = applyEvent(msgs, {
-    type: active.done ? 'done' : 'next', stream_id: active.stream_id, content: active.content,
-    turn_segs: active.turn_segs,
-    run_id: active.run_id, logical_id: active.logical_id, source: active.source,
-    retry_of: active.retry_of,
-  })
+  if (active) {
+    msgs = applyEvent(msgs, {
+      type: (active.done || active.aborted) ? 'done' : 'next', stream_id: active.stream_id, content: active.content,
+      turn_segs: active.turn_segs,
+      run_id: active.run_id, logical_id: active.logical_id, source: active.source,
+      retry_of: active.retry_of,
+    })
+    if (active.aborted) {
+      const targetKey = active.logical_id || active.retry_of || active.stream_id
+      msgs = msgs.map((message) => (
+        message.role === 'assistant'
+        && (active.run_id ? belongsToRun(message, active.run_id) : (
+          message.streamId === active.stream_id
+          || message.logicalId === targetKey
+          || message.segments?.some((part) => part.streamId === active.stream_id)
+        ))
+          ? { ...message, streaming: false, stopped: true }
+          : message
+      ))
+    }
+  }
   return orderConversationTurns(settleSnapshot(msgs, event))
 }
 

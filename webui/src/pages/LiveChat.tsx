@@ -243,9 +243,15 @@ export default function LiveChat() {
     void refreshRuntime(session.id).catch(() => undefined)
   }, [session?.id, refreshRuntime])
   const sessionAborting = runtime?.status === 'aborting'
+  const sessionAbortTimedOut = runtime?.status === 'error' && runtime?.error === 'abort_timeout'
   const sessionRunning = runtime?.status === 'starting' || runtime?.status === 'running' || submittingSid === session?.id
   const abortPending = Boolean(session?.id && abortPendingSid === session.id)
-  const canStop = sessionRunning || sessionAborting || retryPending || streaming
+  const canStop = sessionRunning || sessionAborting || sessionAbortTimedOut || retryPending || streaming
+  const stopState: 'idle' | 'stopping' | 'force' = sessionAbortTimedOut
+    ? 'force'
+    : (sessionAborting || abortPending)
+      ? 'stopping'
+      : 'idle'
   const activeProjectPath = session?.project_path
     ?? (session?.project_name ? projects.find((project) => project.name === session.project_name)?.path : undefined)
     ?? ''
@@ -762,7 +768,7 @@ export default function LiveChat() {
   // Keep the callback stable while streaming chunks update `msgs`; otherwise
   // every completed assistant bubble receives a new prop and rebuilds Markdown.
   const handleRewind = useCallback(async (sid: string) => {
-    if (streaming || sessionRunning) {
+    if (streaming || sessionRunning || sessionAborting || sessionAbortTimedOut) {
       pushSystem('_当前回复还在进行中。请先停止后再回退。_', noticeKeys.rollbackBlocked)
       return
     }
@@ -803,7 +809,7 @@ export default function LiveChat() {
         await dialog.alert('回退失败', errorMessageFromError(e, '会话回退失败，请稍后重试。'))
       }
     }
-  }, [pushSystem, sessionRunning, streaming])
+  }, [pushSystem, sessionAbortTimedOut, sessionAborting, sessionRunning, streaming])
 
   const handleSlashCommand = (
     command: Exclude<SlashCommand['name'], '/btw'>,
@@ -975,12 +981,17 @@ export default function LiveChat() {
                   })
               }}
               stopActive={canStop}
+              stopState={stopState}
               stopDisabled={abortPending || (sessionAborting && !streaming && !retryPending)}
-              stopTitle={sessionAborting ? '正在停止当前任务…' : '停止当前会话任务'}
+              stopTitle={sessionAbortTimedOut
+                ? '停止超时，点击再次尝试中断底层请求'
+                : sessionAborting
+                  ? '正在停止当前任务…'
+                  : '停止当前会话任务'}
               onSlashCommand={handleSlashCommand}
               placeholder="输入消息，或输入 / 查看命令"
               disabled={creatingSession}
-              submitDisabled={streaming || sessionRunning || llmSaving || llmRepairBlocking}
+              submitDisabled={streaming || sessionRunning || sessionAborting || sessionAbortTimedOut || llmSaving || llmRepairBlocking}
               scheduleDisabled={llmSaving || llmRepairBlocking}
             />
           </div>

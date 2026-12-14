@@ -23,6 +23,7 @@ interface LiveChatComposerProps {
   stopActive?: boolean
   stopDisabled?: boolean
   stopTitle?: string
+  stopState?: 'idle' | 'stopping' | 'force'
   onSlashCommand?: (
     command: Exclude<SlashCommand['name'], '/btw'>,
     draft: LiveChatDraftSnapshot,
@@ -57,6 +58,7 @@ export function LiveChatComposer({
   stopActive,
   stopDisabled,
   stopTitle,
+  stopState,
   onSlashCommand,
   placeholder,
   disabled,
@@ -93,6 +95,7 @@ export function LiveChatComposer({
         stopActive={stopActive}
         stopDisabled={stopDisabled}
         stopTitle={stopTitle}
+        stopState={stopState}
         onSlashCommand={onSlashCommand
           ? (command) => onSlashCommand(command, readLiveChatDraftSnapshot(draftKey))
           : undefined}

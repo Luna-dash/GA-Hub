@@ -144,6 +144,7 @@ class SessionCoordinator:
         capacity: int = 1,
         poll_interval: float = 0.05,
         abort_timeout: float = 10.0,
+        abort_nudge_interval: float = 0.5,
         max_idle_runtimes: int = MAX_IDLE_RUNTIMES,
         idle_runtime_ttl: float = IDLE_RUNTIME_TTL,
         on_state_change: Callable[[RuntimeState], None] | None = None,
@@ -155,6 +156,7 @@ class SessionCoordinator:
         self._capacity = capacity
         self._poll_interval = poll_interval
         self._abort_timeout = abort_timeout
+        self._abort_nudge_interval = max(0.0, float(abort_nudge_interval))
         self._max_idle_runtimes = max(0, int(max_idle_runtimes))
         self._idle_runtime_ttl = max(0.0, float(idle_runtime_ttl))
         self._on_state_change = on_state_change
@@ -1077,6 +1079,23 @@ class SessionCoordinator:
             reason=reason,
         )
 
+    def _run_abort_nudge(
+        self,
+        nudge: Callable[[], None],
+        *,
+        session_id: str,
+        run_id: str | None,
+    ) -> None:
+        try:
+            nudge()
+        except Exception:
+            log.debug(
+                "session_abort_nudge_failed session_id=%s run_id=%s",
+                session_id,
+                run_id,
+                exc_info=True,
+            )
+
     def abort_if_current(self, *, session_id: str) -> RuntimeState:
         """Atomically identify and abort this session's current run.
 
@@ -1084,6 +1103,7 @@ class SessionCoordinator:
         is idempotent. A watcher cannot finish an old run and let this call
         accidentally abort a newer identity between separate operations.
         """
+        nudge: Callable[[], None] | None = None
         with self._lock:
             active = self._active_by_session.get(session_id)
             if active is None:
@@ -1096,7 +1116,10 @@ class SessionCoordinator:
                 if runtime is not None:
                     runtime.abort()
                 return replace(self._states.get(session_id, RuntimeState(session_id)))
-            return self._abort_locked(active)
+            state, nudge = self._abort_locked_with_nudge(active)
+        if nudge is not None:
+            self._run_abort_nudge(nudge, session_id=session_id, run_id=state.run_id)
+        return state
 
     def abort(self, *, session_id: str, run_id: str) -> RuntimeState:
         with self._lock:
@@ -1105,17 +1128,29 @@ class SessionCoordinator:
                 raise SessionNotActiveError(session_id)
             if active.run_id != run_id:
                 raise RunMismatchError(run_id)
-            return self._abort_locked(active)
+            state, nudge = self._abort_locked_with_nudge(active)
+        if nudge is not None:
+            self._run_abort_nudge(nudge, session_id=session_id, run_id=run_id)
+        return state
 
     def _abort_locked(self, active: RuntimeState) -> RuntimeState:
-        if active.run_id in self._finalizing_runs or active.status in {STATUS_ABORTING, STATUS_ERROR}:
-            return replace(active)
+        state, _ = self._abort_locked_with_nudge(active)
+        return state
+
+    def _abort_locked_with_nudge(
+        self, active: RuntimeState
+    ) -> tuple[RuntimeState, Callable[[], None] | None]:
+        if active.run_id in self._finalizing_runs:
+            return replace(active), None
+        runtime = self._runtimes.get(active.session_id)
+        if active.status in {STATUS_ABORTING, STATUS_ERROR}:
+            nudge = getattr(runtime, "nudge_abort", None)
+            return replace(active), (nudge if callable(nudge) else None)
         # The runtime may not exist yet: admission reserves the run before its
         # runtime is created (creation happens outside the lock), so a stop
         # legitimately arrives while the restore is still running. Marking the
         # reservation ABORTING is enough — the admitting thread sees it, never
         # submits, and settles the run (``_finish_aborted_start``).
-        runtime = self._runtimes.get(active.session_id)
         if runtime is not None:
             runtime.abort()
         aborting = replace(active, status=STATUS_ABORTING)
@@ -1123,7 +1158,7 @@ class SessionCoordinator:
         self._abort_started[active.run_id] = time.monotonic()
         self._active_by_session[active.session_id] = aborting
         self._states[active.session_id] = aborting
-        return replace(aborting)
+        return replace(aborting), None
 
     def _emit_state_change(self, state: RuntimeState) -> None:
         callback = self._on_state_change
@@ -1142,28 +1177,55 @@ class SessionCoordinator:
             # Recovery-capable handles expose completion of the whole run;
             # legacy runtimes have only a single physical stream.
             done_evt = getattr(handle, "_fanout_done", None)
+            nudge_fn = getattr(runtime, "nudge_abort", None)
+            has_nudge = callable(nudge_fn) and self._abort_nudge_interval > 0
+            last_nudge_at: float | None = None
+            min_wait = min(0.05, self._poll_interval)
             while not getattr(handle, "run_finished", handle.finished):
                 notification: RuntimeState | None = None
-                wait_timeout = 5.0
+                should_nudge = False
+                wait_timeout = min(5.0, self._abort_nudge_interval) if has_nudge else 5.0
                 with self._lock:
+                    now = time.monotonic()
                     active = self._active_by_session.get(session_id)
                     abort_started = self._abort_started.get(run_id)
-                    if (
-                        active is not None
-                        and active.run_id == run_id
-                        and active.status == STATUS_ABORTING
-                        and abort_started is not None
-                    ):
-                        elapsed = time.monotonic() - abort_started
-                        if elapsed >= self._abort_timeout:
-                            failed = replace(active, status=STATUS_ERROR, error="abort_timeout")
-                            self._active_by_session[session_id] = failed
-                            self._states[session_id] = failed
-                            notification = replace(failed)
-                        else:
-                            wait_timeout = max(0.05, min(wait_timeout, self._abort_timeout - elapsed))
+                    if active is not None and active.run_id == run_id:
+                        if active.status == STATUS_ABORTING and abort_started is not None:
+                            elapsed = now - abort_started
+                            if elapsed >= self._abort_timeout:
+                                failed = replace(active, status=STATUS_ERROR, error="abort_timeout")
+                                self._active_by_session[session_id] = failed
+                                self._states[session_id] = failed
+                                notification = replace(failed)
+                                if has_nudge:
+                                    error_interval = self._abort_nudge_interval * 4.0
+                                    wait_timeout = max(min_wait, min(wait_timeout, error_interval))
+                            else:
+                                wait_timeout = max(min_wait, min(wait_timeout, self._abort_timeout - elapsed))
+                                if has_nudge:
+                                    baseline = abort_started if last_nudge_at is None else last_nudge_at
+                                    if now - baseline >= self._abort_nudge_interval:
+                                        should_nudge = True
+                                        last_nudge_at = now
+                                        wait_timeout = max(min_wait, min(wait_timeout, self._abort_nudge_interval))
+                                    else:
+                                        wait_timeout = max(min_wait, min(wait_timeout, self._abort_nudge_interval - (now - baseline)))
+                        elif active.status == STATUS_ERROR and active.error == "abort_timeout" and has_nudge:
+                            error_interval = self._abort_nudge_interval * 4.0
+                            baseline = (abort_started if abort_started is not None else now) if last_nudge_at is None else last_nudge_at
+                            if now - baseline >= error_interval:
+                                should_nudge = True
+                                last_nudge_at = now
+                                wait_timeout = max(min_wait, min(wait_timeout, error_interval))
+                            else:
+                                wait_timeout = max(min_wait, min(wait_timeout, error_interval - (now - baseline)))
                 if notification is not None:
                     self._emit_state_change(notification)
+                if should_nudge:
+                    assert callable(nudge_fn)
+                    self._run_abort_nudge(nudge_fn, session_id=session_id, run_id=run_id)
+                    if getattr(handle, "run_finished", handle.finished):
+                        break
                 if isinstance(done_evt, threading.Event):
                     # Event-driven wait: wakes immediately on fanout completion instead of 20 Hz busy-polling.
                     done_evt.wait(timeout=wait_timeout)
