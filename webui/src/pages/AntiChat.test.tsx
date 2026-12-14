@@ -275,9 +275,9 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
     expect(transcript.parentElement?.contains(control('中转箱'))).toBe(true)
     expect(transcript.contains(control('中转箱'))).toBe(false)
     const policyTrigger = control('发送').previousElementSibling?.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')
-    expect(policyTrigger?.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
-    expect(policyTrigger?.title).toContain('Auto')
-    expect(policyTrigger?.textContent).toContain('Auto')
+    expect(policyTrigger?.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
+    expect(policyTrigger?.title).toContain('Turbo')
+    expect(policyTrigger?.textContent).toContain('Turbo')
     expect(policyTrigger?.className).toContain('h-10')
     expect(control('发送').previousElementSibling?.className).toContain('mb-0.5')
     expect(control('发送').className).toContain('mb-0.5')
@@ -338,14 +338,14 @@ it.each(['success', 'auth error'] as const)('creates a project session, sends wi
         model: 'gemini-4-hydrogen-high',
         effort: 'high',
         mode: 'accept-edits',
-        permission_mode: 'auto-accept-edits',
+        permission_mode: 'full-access',
       },
       {
         prompt: 'Read the project',
         model: outcome === 'success' ? 'gemini-4-neon-xhigh' : 'alternate-medium',
         effort: outcome === 'success' ? 'xhigh' : 'medium',
         mode: 'accept-edits',
-        permission_mode: 'auto-accept-edits',
+        permission_mode: 'full-access',
         operation: expect.any(String),
       },
     ])
@@ -957,16 +957,16 @@ it('supports Edit mode switching, permission policy selection, and interactive A
     await flush()
 
     const policyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="执行与审批模式"]')!
-    expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:auto-accept-edits')
-    expect(policyBtn.title).toContain('Auto')
+    expect(policyBtn.getAttribute('data-anti-policy')).toBe('accept-edits:full-access')
+    expect(policyBtn.title).toContain('Turbo')
     await act(async () => { policyBtn.click() })
     await flush()
 
     const policyOptions = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="执行与审批模式选项"] [role="option"]')]
     expect(policyOptions).toHaveLength(2)
     expect(policyOptions.map(b => b.textContent)).toEqual([
-      expect.stringContaining('Auto'),
       expect.stringContaining('Turbo'),
+      expect.stringContaining('Auto'),
     ])
     const autoAcceptOpt = policyOptions.find(b => b.textContent?.includes('Auto'))!
     await act(async () => { autoAcceptOpt.click() })

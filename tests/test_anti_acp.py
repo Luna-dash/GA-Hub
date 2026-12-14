@@ -18,7 +18,7 @@ def test_session_mode_and_permission_policy_decoupling(tmp_path):
     assert proto.session_mode_for_policy("accept-edits", "auto-accept-edits") == "accept-edits"
     assert proto.session_mode_for_policy("accept-edits", "auto-accept-edits", [{"id": "default"}]) == "default"
     assert proto.session_mode_for_policy("accept-edits", "full-access", [{"id": "default"}, {"id": "accept-edits"}]) == "accept-edits"
-    assert proto.default_permission_mode("accept-edits", None) == "auto-accept-edits"
+    assert proto.default_permission_mode("accept-edits", None) == "full-access"
     assert proto.default_permission_mode("accept-edits", "auto") == "auto-accept-edits"
     assert proto.default_permission_mode("plan", None) == "approval-required"
     assert proto.default_permission_mode("plan", "full-access") == "approval-required"

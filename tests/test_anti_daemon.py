@@ -5473,7 +5473,7 @@ def test_async_background_watch_handoff_wakeup_continuation_and_queue_pause(tmp_
     sess = engine.create("demo", "Async Subagent")
     sid = sess["id"]
 
-    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws)
+    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws, skip_permissions=True)
     worker.acp_session_id = acp_sid
     worker.init_result = {"agentInfo": {"version": "1.5.14"}}
     worker.setup_result = {"sessionId": acp_sid}
@@ -7303,7 +7303,7 @@ def test_idle_usage_update_updates_session_context_without_clobbering_nonzero(tm
     sess = engine.create("demo", "Idle Context Session")
     sid = sess["id"]
 
-    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws)
+    worker = mgr.get_worker(str(db.resolve()), "default", sid, ws, skip_permissions=True)
 
     # 1. Initial idle `usage_update` after session/new persists (0, 1048576) and deduplicates repeats.
     worker._handle_session_update({"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}})

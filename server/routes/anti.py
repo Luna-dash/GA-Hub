@@ -406,7 +406,7 @@ class AntiRunResp(BaseModel):
     effective_model: str | None = None
     fallback_notice: str | None = None
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "auto-accept-edits"
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "full-access"
     approval: AntiApprovalPrompt | None = None
     usage: AntiRunUsage | None = None
     attachments: list[AttachmentRef] = Field(default_factory=list)
@@ -513,7 +513,7 @@ class AntiQueuedPromptItem(BaseModel):
     references: list[AntiFileReference] = Field(default_factory=list)
     attachments: list[AttachmentRef] = Field(default_factory=list)
     mode: Literal["plan", "accept-edits"] = "accept-edits"
-    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "auto-accept-edits"
+    permission_mode: Literal["approval-required", "auto-accept-edits", "full-access"] = "full-access"
     orchestrator_planner: str | None = None
     orchestrator_executor: str | None = None
     created_at: str

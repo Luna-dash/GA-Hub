@@ -98,14 +98,17 @@ _THREE_TOKEN_SECOND = frozenset({"run", "-m"})
 def default_permission_mode(mode: str, permission_mode: str | None) -> str:
     """Resolve canonical permission mode (`approval-required` | `auto-accept-edits` | `full-access`).
 
-    Legacy `"auto"` values from older sessions/requests normalize cleanly to
-    `"approval-required"` in plan mode and `"auto-accept-edits"` in edit mode.
+    Defaults to `"approval-required"` in plan mode and `"full-access"` (Turbo)
+    in edit mode. Legacy `"auto"` values from older sessions/requests normalize
+    cleanly to `"auto-accept-edits"` in edit mode.
     """
     if mode == "plan":
         return "approval-required"
     if permission_mode in PERMISSION_MODES:
         return permission_mode
-    return "auto-accept-edits"
+    if permission_mode == "auto":
+        return "auto-accept-edits"
+    return "full-access"
 
 
 def should_skip_permissions(mode: str, permission_mode: str) -> bool:

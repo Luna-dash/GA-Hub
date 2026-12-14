@@ -194,7 +194,7 @@ def test_unified_acp_round_trip_mode_switch_and_resume(tmp_path, monkeypatch):
         assert completed["answer"] == "完整结果"
         assert completed["progress_messages"] == []
         assert runtime.calls[0]["mode"] == "accept-edits"
-        assert runtime.calls[0]["permission_mode"] == "auto-accept-edits"
+        assert runtime.calls[0]["permission_mode"] == "full-access"
         assert runtime.calls[0]["conversation"] is None
 
         ev = client.get(path + "/events").json()
@@ -1525,7 +1525,7 @@ def test_session_preferences_persistence_inheritance_and_legacy_backfill(tmp_pat
         assert s2.status_code == 200
         s2_data = s2.json()
         assert s2_data["mode"] == "accept-edits"
-        assert s2_data["permission_mode"] == "auto-accept-edits"
+        assert s2_data["permission_mode"] == "full-access"
 
         # Patch s2 to an orchestrator preset + approval-required without affecting s1.
         patched = client.patch(

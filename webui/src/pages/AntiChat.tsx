@@ -221,9 +221,9 @@ function deriveInitialSessionPreferences(session: Session): {
     ? session.mode
     : 'accept-edits'
   const rawPerm = (session.permission_mode || '').trim() as AntiPermissionMode
-  const initialPerm: AntiPermissionMode = rawPerm === 'full-access'
-    ? 'full-access'
-    : 'auto-accept-edits'
+  const initialPerm: AntiPermissionMode = rawPerm === 'auto-accept-edits'
+    ? 'auto-accept-edits'
+    : 'full-access'
   return {
     familyKey: initialFamily,
     effort: initialEffort,
@@ -297,18 +297,10 @@ const PLAN_POLICY_OPTION: ExecutionPolicyOption = {
   permissionMode: 'approval-required',
   label: 'Plan · 规划模式',
   shortLabel: 'Plan',
-  description: '当前由 /plan 进入只读规划模式，选择 Auto 或 Turbo 可切回执行',
+  description: '当前由 /plan 进入只读规划模式，选择 Turbo 或 Auto 可切回执行',
 }
 
 const EXECUTION_POLICIES: readonly ExecutionPolicyOption[] = [
-  {
-    id: 'accept-edits:auto-accept-edits',
-    mode: 'accept-edits',
-    permissionMode: 'auto-accept-edits',
-    label: 'Auto',
-    shortLabel: 'Auto',
-    description: '读写、改代码与常规命令自动放行，仅在删除、清空或不可逆破坏前确认',
-  },
   {
     id: 'accept-edits:full-access',
     mode: 'accept-edits',
@@ -316,6 +308,14 @@ const EXECUTION_POLICIES: readonly ExecutionPolicyOption[] = [
     label: 'Turbo',
     shortLabel: 'Turbo',
     description: '全放行直通所有文件、命令与子代理工具，不做破坏性拦截',
+  },
+  {
+    id: 'accept-edits:auto-accept-edits',
+    mode: 'accept-edits',
+    permissionMode: 'auto-accept-edits',
+    label: 'Auto',
+    shortLabel: 'Auto',
+    description: '读写、改代码与常规命令自动放行，仅在删除、清空或不可逆破坏前确认',
   },
 ]
 
@@ -2434,7 +2434,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
     }
     if (serverPerm && (switchedSession || prev.permissionMode !== serverPerm)) {
       if (serverMode !== 'plan' || switchedSession) {
-        setPermissionMode(serverPerm === 'full-access' ? 'full-access' : 'auto-accept-edits')
+        setPermissionMode(serverPerm === 'auto-accept-edits' ? 'auto-accept-edits' : 'full-access')
       }
     }
     if (serverModel && (switchedSession || prev.model !== serverModel)) {
@@ -3131,7 +3131,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
         status: item.status,
         started_at: item.started_at ?? null,
         mode: 'accept-edits',
-        permission_mode: 'auto-accept-edits',
+        permission_mode: 'full-access',
         attachments: [],
         progress_messages: [],
         artifacts: [],
@@ -3545,7 +3545,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
       model: payload.model ?? null,
       effort: payload.effort ?? null,
       mode: payload.mode ?? 'accept-edits',
-      permission_mode: payload.permission_mode ?? 'auto-accept-edits',
+      permission_mode: payload.permission_mode ?? 'full-access',
       references: payload.references ?? [],
       attachments: payload.attachments ?? [],
       created_at: new Date().toISOString(),

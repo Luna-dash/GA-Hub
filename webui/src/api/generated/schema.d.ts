@@ -4565,7 +4565,7 @@ export interface components {
             mode: "plan" | "accept-edits";
             /**
              * Permission Mode
-             * @default auto-accept-edits
+             * @default full-access
              * @enum {string}
              */
             permission_mode: "approval-required" | "auto-accept-edits" | "full-access";
@@ -4792,7 +4792,7 @@ export interface components {
             mode: "plan" | "accept-edits";
             /**
              * Permission Mode
-             * @default auto-accept-edits
+             * @default full-access
              * @enum {string}
              */
             permission_mode: "approval-required" | "auto-accept-edits" | "full-access";

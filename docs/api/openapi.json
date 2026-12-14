@@ -12041,7 +12041,7 @@
               "full-access"
             ],
             "title": "Permission Mode",
-            "default": "auto-accept-edits"
+            "default": "full-access"
           },
           "orchestrator_planner": {
             "anyOf": [
@@ -12630,7 +12630,7 @@
               "full-access"
             ],
             "title": "Permission Mode",
-            "default": "auto-accept-edits"
+            "default": "full-access"
           },
           "approval": {
             "anyOf": [
