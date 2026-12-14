@@ -74,6 +74,8 @@ interface Props {
   askUserInteractive?: boolean
   /** Summary-first projection fields (view=summary): render conclusion directly and load turns lazily. */
   summaryMode?: boolean
+  /** Dangling-tool-tail heuristic from view=summary (independent of manual abort `stopped`). */
+  summaryDangling?: boolean
   finalAskUser?: { question: string; candidates?: string[] } | null
   processTurns?: readonly { turn: number; summary: string; content?: string | null; rawContent?: string | null }[]
   processTurnCount?: number
@@ -256,6 +258,7 @@ export const MessageBubble = memo(function MessageBubble({
   askUserDraftKey,
   askUserInteractive = true,
   summaryMode,
+  summaryDangling,
   finalAskUser,
   processTurns,
   processTurnCount,
@@ -297,9 +300,9 @@ export const MessageBubble = memo(function MessageBubble({
         ? { question: finalAskUser.question, candidates: finalAskUser.candidates ?? [] }
         : null,
       finalTurnIndex: null,
-      stopped: Boolean(stopped),
+      stopped: Boolean(stopped || summaryDangling),
     }
-  }, [summaryMode, role, compact, streaming, recoveryNotice, processTurns, content, finalAskUser, stopped])
+  }, [summaryMode, summaryDangling, role, compact, streaming, recoveryNotice, processTurns, content, finalAskUser, stopped])
   const shouldProjectTranscript = Boolean(
     role === 'assistant'
     && !compact

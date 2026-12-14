@@ -84,14 +84,17 @@ interface ChatState {
   allHistoryLoadedItems: number
   allHistoryNotice: string | null
   readingOlderHistory: boolean
+  /** Monotonic counter bumped on rewind so view caches (e.g. process turns) invalidate. */
+  rewindVersion: number
   setReadingOlderHistory: (sessionId: string, reading: boolean) => void
   sock: ChatSocket | null
   sessionId: string | null
   /** Per-session in-memory projections make switching instant; WS replay catches them up. */
   sessionViews: Record<string, SessionView>
 
-  start: (sessionId: string, options?: { forceHistory?: boolean }) => void
+  start: (sessionId: string, options?: { forceHistory?: boolean; replaceLiveOnHistory?: boolean }) => void
   retryHistory: () => void
+  reloadAfterRewind: () => void
   loadOlderHistory: (beforePrepend?: () => void) => Promise<void>
   loadNewerHistory: () => Promise<void>
   loadLatestHistory: () => Promise<void>
@@ -173,6 +176,8 @@ const runtime = {
   abortedStreams: new Map<string, number>(),
   /** 每会话 WS 游标：跨 teardown 保留，重连只补增量事件 */
   sessionCursors: new Map<string, ChatEventCursor>(),
+  /** True while an authoritative post-rewind history reload is in flight. */
+  reloadingAfterRewind: false,
 }
 
 function commitCursor(sessionId: string, event: ChatWSOut): void {
@@ -412,6 +417,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
   allHistoryLoadedItems: 0,
   allHistoryNotice: null,
   readingOlderHistory: false,
+  rewindVersion: 0,
   sock: null,
   setReadingOlderHistory: (sessionId, reading) => set((st) => (
     st.sessionId === sessionId && st.readingOlderHistory !== reading ? { readingOlderHistory: reading } : st
@@ -421,6 +427,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
 
   start: (sessionId, options) => {
     const forceHistory = options?.forceHistory === true
+    const replaceLiveOnHistory = options?.replaceLiveOnHistory === true
     let current = get()
     if (!forceHistory && current.sock && current.sessionId === sessionId && current.historyStatus !== 'history_error') return
 
@@ -500,6 +507,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     })
 
     const generation = ++runtime.historyGeneration
+    runtime.reloadingAfterRewind = replaceLiveOnHistory
     runtime.historyAbort?.abort()
     const abort = new AbortController()
     runtime.historyAbort = abort
@@ -534,6 +542,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     //   visible content.
     const pendingNext: Map<string, ChatWSOut & { type: 'next' }> = new Map()
     const streamAccum = new Map<string, { content: string; turnSegs?: string[] }>()
+    let deltaResyncPending = false
     let nextTimer: number | null = null
     let nextRafId: number | null = null
     let lastFlush = 0
@@ -608,6 +617,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
         devTrace('snapshot', m.type)
         // Drop any in-flight next throttle — the snapshot is the
         // authoritative state.
+        deltaResyncPending = false
         pendingNext.clear()
         clearPendingSchedule()
         streamAccum.clear()
@@ -616,7 +626,12 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
             streamAccum.set(s.stream_id, { content: s.content, turnSegs: s.turn_segs })
           }
         }
-        if (m.active_message && !m.active_message.done && typeof m.active_message.content === 'string') {
+        if (
+          m.active_message
+          && !m.active_message.done
+          && typeof m.active_message.content === 'string'
+          && !streamAccum.has(m.active_message.stream_id)
+        ) {
           streamAccum.set(m.active_message.stream_id, {
             content: m.active_message.content,
             turnSegs: m.active_message.turn_segs,
@@ -657,6 +672,17 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
           } else if (typeof m.content === 'string') {
             streamAccum.set(m.stream_id, { content: m.content, turnSegs: m.turn_segs ?? acc?.turnSegs })
           } else {
+            // Self-heal if a delta baseline ever drifts: reconnect so the
+            // server sends a fresh authoritative snapshot and reseeds baselines
+            // instead of silently freezing the live transcript until `done`.
+            if (!deltaResyncPending && active && get().sessionId === sessionId) {
+              deltaResyncPending = true
+              streamAccum.clear()
+              pendingNext.clear()
+              clearPendingSchedule()
+              sock.close()
+              sock.open()
+            }
             return
           }
         } else if (typeof m.content === 'string') {
@@ -700,17 +726,17 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
 
       if (m.type === 'rewound') {
         // The event's stream ids can immediately remove live snapshots, but
-        // archive-hydrated bubbles use independent `history:*` identities.
-        // Commit this cursor first, then force a fresh archive projection so
-        // every tab converges on the rewritten GA native log.
+        // archive-hydrated bubbles use independent `history:*` identities and
+        // the rewritten archive invalidates prior run identities. Drop stale
+        // live turns on reload so every tab converges cleanly on the archive.
         if (pendingNext.size > 0) flushNext()
         set((st) => {
           const msgs = applyEvent(st.msgs, m)
-          return { msgs, streaming: anyStreaming(msgs) }
+          return { msgs, streaming: anyStreaming(msgs), rewindVersion: st.rewindVersion + 1 }
         })
         commitCursor(sessionId, m)
         queueMicrotask(() => {
-          if (active && get().sessionId === sessionId) get().retryHistory()
+          if (active && get().sessionId === sessionId) get().reloadAfterRewind()
         })
         return
       }
@@ -756,10 +782,17 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       signal: abort.signal,
     }).then((history) => {
       if (generation !== runtime.historyGeneration || get().sessionId !== sessionId) return
+      runtime.reloadingAfterRewind = false
       historyReady = true
       const queued = bufferedEvents.splice(0)
       set((st) => {
-        const msgs = mergeLive(historyToMessages(history.items), st.msgs.filter((m) => m.source !== 'history'))
+        // After a rewind (only valid while idle), the rewritten archive is
+        // authoritative: never re-merge pre-rewind live turns whose identities
+        // or timestamps no longer match the rewritten archive.
+        const retainedLive = replaceLiveOnHistory
+          ? st.msgs.filter((m) => m.source === 'system')
+          : st.msgs.filter((m) => m.source !== 'history')
+        const msgs = mergeLive(historyToMessages(history.items), retainedLive)
         const windowed = pruneActiveMessagesWindow(msgs, history.has_more ?? false, history.next_before ?? null)
         return {
           ...windowed,
@@ -779,6 +812,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
       for (const event of queued) handleReadyMessage(event, false)
     }).catch((error: unknown) => {
       if (abort.signal.aborted || generation !== runtime.historyGeneration || get().sessionId !== sessionId) return
+      runtime.reloadingAfterRewind = false
       historyReady = true
       const queued = bufferedEvents.splice(0)
       set((st) => ({
@@ -803,6 +837,14 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     if (current.sessionId && current.historyStatus !== 'loading_history') {
       current.start(current.sessionId, { forceHistory: true })
     }
+  },
+
+  reloadAfterRewind: () => {
+    const current = get()
+    if (!current.sessionId) return
+    if (current.historyStatus === 'loading_history' && runtime.reloadingAfterRewind) return
+    set((st) => (st.sessionId === current.sessionId ? { rewindVersion: st.rewindVersion + 1 } : st))
+    current.start(current.sessionId, { forceHistory: true, replaceLiveOnHistory: true })
   },
 
   loadOlderHistory: async (beforePrepend) => {
@@ -1162,6 +1204,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
     }
 
     runtime.historyGeneration++
+    runtime.reloadingAfterRewind = false
     runtime.historyAbort?.abort()
     runtime.olderHistoryAbort?.abort()
     runtime.olderHistoryAbort = null
@@ -1239,6 +1282,7 @@ export const useChatStore = create<ChatState>()(subscribeWithSelector((set, get)
    */
   teardown: () => {
     runtime.historyGeneration++
+    runtime.reloadingAfterRewind = false
     runtime.historyAbort?.abort()
     runtime.olderHistoryAbort?.abort()
     runtime.olderHistoryAbort = null

@@ -518,3 +518,37 @@ def test_session_websocket_delta_mode_streams_incremental_next_frames(tmp_path, 
             done = ws.receive_json()
             assert done["type"] == "done"
             assert done["content"] == "Hello world!"
+
+
+def test_session_websocket_delta_base_len_uses_utf16_code_units_for_astral_emoji(tmp_path, monkeypatch):
+    app, sid = _app(tmp_path, monkeypatch)
+    event_bus = app.state.test_bus
+
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/sessions/{sid}?delta=1") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+            assert ws.receive_json()["type"] == "replay_done"
+            deadline = time.monotonic() + 1
+            while not event_bus._subs and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            prefix = "🛠️ Tool: `code_run`\n"
+            # U+1F6E0 is a UTF-16 surrogate pair: JS string.length is len(prefix) + 1.
+            expected_utf16_len = len(prefix.encode("utf-16-le")) // 2
+            assert expected_utf16_len == len(prefix) + 1
+
+            event_bus.publish("chat:next", {
+                "session_id": sid, "run_id": "run-emoji",
+                "stream_id": "stream-emoji", "content": prefix,
+            })
+            first = ws.receive_json()
+            assert first["content"] == prefix
+
+            event_bus.publish("chat:next", {
+                "session_id": sid, "run_id": "run-emoji",
+                "stream_id": "stream-emoji", "content": prefix + "🟢 done",
+            })
+            second = ws.receive_json()
+            assert second["delta"] == "🟢 done"
+            assert second["base_len"] == expected_utf16_len
+            assert "content" not in second

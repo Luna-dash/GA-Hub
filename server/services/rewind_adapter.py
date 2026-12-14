@@ -142,11 +142,42 @@ class RewindAdapter:
     # Upper-bound validation stays per-strategy: durable counts come from the
     # worldline after archive reconciliation, legacy counts from snapshots.
 
-    @staticmethod
+    _CONTINUATION_SOURCES = frozenset({"chat_error_retry", "auto_continue"})
+
+    @classmethod
+    def _logical_turn_key(cls, stream_id: str, snap: Any) -> str:
+        run_id = getattr(snap, "run_id", None)
+        if run_id:
+            return f"run:{run_id}"
+        logical_id = getattr(snap, "logical_id", None)
+        if logical_id:
+            return f"logical:{logical_id}"
+        return f"sid:{stream_id}"
+
+    @classmethod
     def _completed_items(
+        cls,
         all_items: list[tuple[str, Any]],
     ) -> list[tuple[str, Any]]:
-        return [(s, snap) for s, snap in all_items if snap.done]
+        """Collapse physical retry/continuation streams into one entry per logical turn."""
+        done: list[tuple[str, Any]] = []
+        seen_keys: set[str] = set()
+        for stream_id, snap in all_items:
+            if not getattr(snap, "done", False):
+                continue
+            key = cls._logical_turn_key(stream_id, snap)
+            if key in seen_keys:
+                continue
+            source = getattr(snap, "source", None)
+            if source in cls._CONTINUATION_SOURCES:
+                # Standalone continuation without an earlier parent in the
+                # retained window belongs to an already-counted or archived turn.
+                retry_of = getattr(snap, "retry_of", None)
+                if retry_of and any(s == retry_of for s, _ in all_items):
+                    continue
+            seen_keys.add(key)
+            done.append((stream_id, snap))
+        return done
 
     @staticmethod
     def _resolve_turn_count(
@@ -193,6 +224,14 @@ class RewindAdapter:
             for idx, (stream_id, _snap) in enumerate(done_items):
                 if stream_id == sid:
                     return len(done_items) - idx, sid
+            # Clicking a continuation stream resolves to its owning logical turn
+            # so retry chains never over-count or leave orphan parent bubbles.
+            clicked_snap = next((snap for s, snap in items if s == sid), None)
+            if clicked_snap is not None:
+                clicked_key = self._logical_turn_key(sid, clicked_snap)
+                for idx, (stream_id, done_snap) in enumerate(done_items):
+                    if self._logical_turn_key(stream_id, done_snap) == clicked_key:
+                        return len(done_items) - idx, stream_id
             done_ids = {stream_id for stream_id, _snap in done_items}
             for idx, (stream_id, _snap) in enumerate(items):
                 if stream_id == sid:

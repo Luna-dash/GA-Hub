@@ -769,8 +769,12 @@ export function ImagePasteInput({
           )
         })()}
         <button
+          key={stopActive ? 'stop' : 'send'}
           type="button"
-          onClick={stopActive ? onStop : submit}
+          onClick={stopActive ? onStop : () => {
+            submit()
+            taRef.current?.focus()
+          }}
           disabled={disabled || (stopActive ? stopDisabled : submitDisabled || attachmentsBlocked || (!text.trim() && attachments.length === 0))}
           data-stop-state={stopActive ? stopState : undefined}
           className={clsx(

@@ -1133,8 +1133,17 @@ def _upsert_retry_notice(
     return nxt
 
 
+_SUMMARY_FIELDS_TO_CLEAR = ("summaryMode", "summaryDangling", "finalAskUser", "processTurns", "processTurnCount")
+
+
+def _strip_summary_fields(message: dict[str, Any]) -> dict[str, Any]:
+    for key_to_clear in _SUMMARY_FIELDS_TO_CLEAR:
+        message.pop(key_to_clear, None)
+    return message
+
+
 def _merge_run_reply(old: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    segments = list(old.get("segments") or [])
+    segments = [] if old.get("summaryMode") else list(old.get("segments") or [])
     archive_cursor = 0
     for part in incoming.get("segments") or []:
         index = next((i for i, p in enumerate(segments) if p.get("streamId") == part.get("streamId")), -1)
@@ -1172,7 +1181,7 @@ def _merge_run_reply(old: dict[str, Any], incoming: dict[str, Any]) -> dict[str,
         "content": _reply_segments_content(segments),
         "turnSegments": _reply_segments_turns(segments),
     }
-    return merged
+    return _strip_summary_fields(merged)
 
 
 def _update_logical_reply(prev: list[dict[str, Any]], evt: dict[str, Any], now: float) -> list[dict[str, Any]]:
@@ -1203,7 +1212,7 @@ def _update_logical_reply(prev: list[dict[str, Any]], evt: dict[str, Any], now: 
         return prev
     if old and old.get("segments") is not None:
         initial = old["segments"]
-    elif old and old.get("streamId"):
+    elif old and old.get("streamId") and not old.get("summaryMode"):
         initial = [{
             "streamId": old["streamId"],
             "content": old.get("content", ""),
@@ -1237,6 +1246,7 @@ def _update_logical_reply(prev: list[dict[str, Any]], evt: dict[str, Any], now: 
         "startedAt": old["startedAt"] if (old and old.get("startedAt") is not None) else now,
         "finishedAt": None if streaming else (old["finishedAt"] if (old and old.get("finishedAt") is not None) else now),
     }
+    _strip_summary_fields(message)
     if not streaming:
         message["recoveryNotice"] = None
         message["recoveryOffset"] = None
@@ -1498,7 +1508,7 @@ def _merge_live(base: list[dict[str, Any]], live: list[dict[str, Any]]) -> list[
             ):
                 continue
             out[j] = {**aq, **query}
-            out[j + 1] = {**aa, **answer}
+            out[j + 1] = _strip_summary_fields({**aa, **answer})
             adopted.add(id(query))
             adopted.add(id(answer))
             break
@@ -1519,12 +1529,14 @@ def _merge_live(base: list[dict[str, Any]], live: list[dict[str, Any]]) -> list[
                 continue
             old_c = old.get("content", "")
             msg_c = msg.get("content", "")
-            if old_c.startswith(msg_c) and len(old_c) > len(msg_c):
+            if not old.get("summaryMode") and old_c.startswith(msg_c) and len(old_c) > len(msg_c):
                 continue
             if old.get("role") == "assistant" and old.get("runId") and old.get("runId") == msg.get("runId"):
                 out[idx] = _merge_run_reply(old, msg)
             else:
                 merged = {**old, **msg}
+                if old.get("summaryMode"):
+                    _strip_summary_fields(merged)
                 if old.get("role") == "user" and old.get("runId") and old.get("runId") == msg.get("runId"):
                     ts_candidates = [t for t in (old.get("timestamp"), msg.get("timestamp")) if t is not None]
                     merged["timestamp"] = min(ts_candidates) if ts_candidates else None

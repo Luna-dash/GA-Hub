@@ -145,6 +145,8 @@ describe('ImagePasteInput slash command ownership', () => {
     let action = container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')
     expect(action).toBeTruthy()
     expect(action?.disabled).toBe(false)
+    const sendButton = action
+    action?.focus()
     act(() => action?.click())
     expect(onSubmit).toHaveBeenCalledOnce()
 
@@ -163,6 +165,8 @@ describe('ImagePasteInput slash command ownership', () => {
     })
     action = container.querySelector<HTMLButtonElement>('button[aria-label="停止"]')
     expect(action).toBeTruthy()
+    expect(action).not.toBe(sendButton)
+    expect(document.activeElement).not.toBe(action)
     expect(action?.disabled).toBe(false)
     expect(action?.className).toContain('h-10')
     expect(action?.className).toContain('w-10')

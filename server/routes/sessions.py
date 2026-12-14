@@ -604,6 +604,13 @@ async def abort_run(lifecycle: SessionDomain, session_id: str) -> SessionRuntime
     await asyncio.to_thread(_session, lifecycle, session_id)
     coordinator = lifecycle.coordinator()
     current = coordinator.abort_if_current(session_id=session_id)
+    log.info(
+        "session_abort_requested session_id=%s status=%s run_id=%s stream_id=%s",
+        session_id,
+        current.status,
+        current.run_id,
+        current.stream_id,
+    )
     return SessionRuntimePayload.from_state(current, ok=True)
 
 
@@ -671,6 +678,11 @@ async def session_events(ws: WebSocket, session_id: str):
     delta_baselines: dict[str, str] = {}
     delta_turn_segs: dict[str, list[str]] = {}
 
+    def _utf16_len(text: str) -> int:
+        # Match JavaScript string.length (UTF-16 code units) so astral characters
+        # such as tool-call markers ("🛠️") or emoji never cause base_len drift.
+        return len(text.encode("utf-16-le")) // 2
+
     def _seed_delta_baselines(snapshot: dict[str, Any]) -> None:
         if not use_delta:
             return
@@ -690,7 +702,12 @@ async def session_events(ws: WebSocket, session_id: str):
         if isinstance(active, dict):
             stream_id = active.get("stream_id")
             content = active.get("content")
-            if isinstance(stream_id, str) and isinstance(content, str) and not active.get("done"):
+            if (
+                isinstance(stream_id, str)
+                and isinstance(content, str)
+                and not active.get("done")
+                and stream_id not in delta_baselines
+            ):
                 delta_baselines[stream_id] = content
                 turn_segs = active.get("turn_segs")
                 if isinstance(turn_segs, list):
@@ -709,7 +726,7 @@ async def session_events(ws: WebSocket, session_id: str):
                 if prev is not None and content.startswith(prev):
                     out.pop("content", None)
                     out["delta"] = content[len(prev):]
-                    out["base_len"] = len(prev)
+                    out["base_len"] = _utf16_len(prev)
                     turn_segs = out.get("turn_segs")
                     if isinstance(turn_segs, list):
                         if delta_turn_segs.get(stream_id) == turn_segs:

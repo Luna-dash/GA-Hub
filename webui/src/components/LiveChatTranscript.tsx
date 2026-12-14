@@ -33,6 +33,17 @@ const PROJECTION_FAILURE_GRACE_MS = 4000
 const PROCESS_CACHE_LIMIT = 200
 const sessionProcessCache = new Map<string, Promise<AssistantTranscriptTurn[]>>()
 
+export function clearSessionProcessCache(sessionId?: string | null): void {
+  if (!sessionId) {
+    sessionProcessCache.clear()
+    return
+  }
+  const prefix = `${sessionId}:`
+  for (const key of Array.from(sessionProcessCache.keys())) {
+    if (key.startsWith(prefix)) sessionProcessCache.delete(key)
+  }
+}
+
 function loadSessionProcess(sessionId: string, ordinal: number): Promise<AssistantTranscriptTurn[]> {
   const key = `${sessionId}:${ordinal}`
   const existing = sessionProcessCache.get(key)
@@ -88,6 +99,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
     const msgs = useChatStore((state) => state.msgs)
     const streaming = useChatStore((state) => state.streaming)
     const resumePolicy = useChatStore((state) => state.resumePolicy)
+    const rewindVersion = useChatStore((state) => state.rewindVersion)
     const projectionReady = useChatStore((state) => state.projectionReady)
     const historyStatus = useChatStore((state) => state.historyStatus)
     const historyError = useChatStore((state) => state.historyError)
@@ -415,6 +427,12 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       loadNewerHistory,
     ])
 
+    useEffect(() => {
+      if (sessionId && rewindVersion > 0) {
+        clearSessionProcessCache(sessionId)
+      }
+    }, [sessionId, rewindVersion])
+
     const handleLoadProcess = useCallback(
       (ordinal?: number) => (sessionId && typeof ordinal === 'number'
         ? loadSessionProcess(sessionId, ordinal)
@@ -458,6 +476,7 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
             askUserDraftKey={sessionId ? `liveChat:${sessionId}` : undefined}
             askUserInteractive={meta.isLast}
             summaryMode={message.summaryMode}
+            summaryDangling={message.summaryDangling}
             finalAskUser={message.finalAskUser}
             processTurns={message.processTurns}
             processTurnCount={message.processTurnCount}

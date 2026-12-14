@@ -1471,6 +1471,151 @@ describe('chatStore viewport resume handoff', () => {
       expect(assistant?.turnSegments).toEqual(['Hello ', 'world!'])
     })
   })
+
+  it('does not lock a running session into stopped summary mode when view=summary reports a dangling tool turn', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockResolvedValue({
+      session_id: 'session-summary-live',
+      archive_bound: true,
+      revision: 'r1',
+      items: [
+        { id: 'u1', role: 'user', content: '检查更新', ordinal: 0, run_id: 'run-live', timestamp: '2026-12-14T11:17:20' },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: '正在读取源码',
+          ordinal: 1,
+          run_id: 'run-live',
+          outcome: null,
+          summary_mode: true,
+          stopped: true,
+          process_turns: [{ turn: 1, summary: '正在读取源码' }],
+          process_turn_count: 1,
+          timestamp: '2026-12-14T11:17:25',
+        },
+      ],
+    } as never)
+
+    useChatStore.getState().start('session-summary-live')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+
+    // Even before live chunks arrive, dangling archive heuristic must not claim manual stop.
+    let assistant = useChatStore.getState().msgs.find((m) => m.role === 'assistant')
+    expect(assistant?.stopped).toBe(false)
+    expect(assistant?.summaryDangling).toBe(true)
+
+    const sock = FakeWebSocket.instances.at(-1)!
+    const turn1 = '**LLM Running (Turn 1) ...**\n<summary>正在读取源码</summary>\n🛠️ Tool: `file_read`\n'
+    const turn2 = '**LLM Running (Turn 2) ...**\n<summary>输出结论</summary>\n完整分析内容。'
+    sock.emit({
+      type: 'snapshot',
+      session_id: 'session-summary-live',
+      status: 'running',
+      run_id: 'run-live',
+      stream_id: 's-live',
+      runtime: { session_id: 'session-summary-live', status: 'running', run_id: 'run-live', stream_id: 's-live' },
+      streams: [{ stream_id: 's-live', run_id: 'run-live', source: 'webui', query: '检查更新', content: turn1, turn_segs: [turn1], done: false, started_at: 1, finished_at: 0 }],
+      epoch: 'e1',
+    })
+    sock.emit({
+      type: 'next',
+      stream_id: 's-live',
+      run_id: 'run-live',
+      delta: turn2,
+      base_len: turn1.length,
+      turn_segs: [turn1, turn2],
+    })
+
+    await vi.waitFor(() => {
+      assistant = useChatStore.getState().msgs.find((m) => m.role === 'assistant')
+      expect(assistant?.streaming).toBe(true)
+      expect(assistant?.stopped).toBe(false)
+      expect(assistant?.summaryMode).toBeUndefined()
+      expect(assistant?.summaryDangling).toBeUndefined()
+      expect(assistant?.content).toBe(turn1 + turn2)
+      expect(assistant?.content).not.toMatch(/^正在读取源码/)
+    })
+  })
+
+  it('drops stale non-history turns on rewound reload so rewritten archive history never duplicates or scrambles', async () => {
+    const getMessages = vi.spyOn(api, 'getSessionMessages')
+      .mockResolvedValueOnce({
+        session_id: 'session-rw',
+        archive_bound: true,
+        revision: 'rev-1',
+        items: [
+          { id: 'u0', role: 'user', content: 'old question', ordinal: 0, timestamp: '2026-12-10T10:00:00' },
+          { id: 'a0', role: 'assistant', content: 'old answer', ordinal: 1, timestamp: '2026-12-10T10:00:05' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        session_id: 'session-rw',
+        archive_bound: true,
+        revision: 'rev-2',
+        // Rewritten archive stamps all remaining turns with rewind time and drops invalidated run_id.
+        items: [
+          { id: 'u0', role: 'user', content: 'old question', ordinal: 0, timestamp: '2026-12-14T10:29:17' },
+          { id: 'a0', role: 'assistant', content: 'old answer', ordinal: 1, timestamp: '2026-12-14T10:29:17' },
+          { id: 'u1', role: 'user', content: 'kept session turn', ordinal: 2, timestamp: '2026-12-14T10:29:17' },
+          { id: 'a1', role: 'assistant', content: 'kept session reply', ordinal: 3, timestamp: '2026-12-14T10:29:17' },
+        ],
+      })
+
+    useChatStore.getState().start('session-rw')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+
+    const sock = FakeWebSocket.instances.at(-1)!
+    // Two live turns completed in this session; rewind drops only the second (`s2`).
+    sock.emit({ type: 'started', stream_id: 's1', run_id: 'run-1', source: 'webui', query: 'kept session turn', ts: 1700000000 })
+    sock.emit({ type: 'done', stream_id: 's1', run_id: 'run-1', source: 'webui', content: 'kept session reply' })
+    sock.emit({ type: 'started', stream_id: 's2', run_id: 'run-2', source: 'webui', query: 'dropped turn', ts: 1700000100 })
+    sock.emit({ type: 'done', stream_id: 's2', run_id: 'run-2', source: 'webui', content: 'dropped reply' })
+
+    const beforeRewindVersion = useChatStore.getState().rewindVersion
+    sock.emit({ type: 'rewound', session_id: 'session-rw', removed_sids: ['s2'], kept: 2, history_lines: 4, event_id: 50, epoch: 'e1' })
+    useChatStore.getState().pushSystem('_已回退 1 轮（保留 2 轮）。_', noticeKeys.rollback)
+
+    await vi.waitFor(() => {
+      expect(getMessages).toHaveBeenCalledTimes(2)
+      expect(useChatStore.getState().historyStatus).toBe('ready')
+      expect(useChatStore.getState().historyRevision).toBe('rev-2')
+    })
+
+    const state = useChatStore.getState()
+    expect(state.rewindVersion).toBeGreaterThan(beforeRewindVersion)
+    expect(state.msgs.map((m) => m.content)).toEqual([
+      'old question',
+      'old answer',
+      'kept session turn',
+      'kept session reply',
+      '_已回退 1 轮（保留 2 轮）。_',
+    ])
+  })
+
+  it('reconnects to self-heal if a delta frame base_len drifts instead of freezing', async () => {
+    vi.spyOn(api, 'getSessionMessages').mockResolvedValue({
+      session_id: 'session-drift',
+      archive_bound: true,
+      revision: 'r1',
+      items: [],
+    })
+    useChatStore.getState().start('session-drift')
+    await vi.waitFor(() => expect(useChatStore.getState().historyStatus).toBe('ready'))
+
+    const firstSock = FakeWebSocket.instances.at(-1)!
+    firstSock.emit({
+      type: 'snapshot',
+      session_id: 'session-drift',
+      status: 'running',
+      run_id: 'run-drift',
+      stream_id: 's-drift',
+      streams: [{ stream_id: 's-drift', run_id: 'run-drift', source: 'webui', query: 'hi', content: '🛠️ abc', done: false, started_at: 1, finished_at: 0 }],
+      epoch: 'e1',
+    })
+    const beforeCount = FakeWebSocket.instances.length
+    // Intentional wrong base_len (simulating drift) must trigger reconnect rather than silent freeze.
+    firstSock.emit({ type: 'next', stream_id: 's-drift', run_id: 'run-drift', delta: 'def', base_len: 999 })
+    expect(FakeWebSocket.instances.length).toBe(beforeCount + 1)
+  })
 })
 
 

@@ -648,6 +648,37 @@ class MaybeRetryBackoffTests(unittest.TestCase):
         self.assertFalse(rv)
         submit.assert_not_called()
 
+    def test_fanout_outcome_only_checks_auto_continue_markers_in_tail(self):
+        import queue
+        svc = _make_svc(self.mod)
+        svc.agent = SimpleNamespace(last_reply_time=0)
+        svc._sync_rewind_store = lambda: None
+        svc._maybe_retry_recoverable_error = lambda *a, **k: False
+        svc._maybe_auto_continue = lambda *a, **k: None
+
+        # Quoted stream-abort literal inside earlier tool output must not mark a
+        # cleanly concluded run as failed.
+        quoted = f"tool output: {self.mod._AUTO_CONTINUE_MARKERS[0]}\n" + ("最终结论正常完成。" * 50)
+        src_q: queue.Queue = queue.Queue()
+        src_q.put({"done": quoted, "source": "webui"})
+        out_q: queue.Queue = queue.Queue(maxsize=4)
+        h = self.mod.StreamHandle(stream_id="s-ok", display_queue=out_q, logical_id="s-ok", session_id="sess", run_id="run-ok")
+        snap = self.mod.ChatSnapshot(stream_id="s-ok", source="webui", query="q", started_at=1.0, logical_id="s-ok", session_id="sess", run_id="run-ok")
+        with mock.patch.object(self.mod, "bus"):
+            svc._fanout(src_q, out_q, h, snap)
+        self.assertEqual(h.outcome, "completed")
+
+        # Real truncation marker at the tail still marks the stream failed.
+        truncated = "前半段内容\n" + self.mod._AUTO_CONTINUE_MARKERS[0]
+        src_q2: queue.Queue = queue.Queue()
+        src_q2.put({"done": truncated, "source": "webui"})
+        out_q2: queue.Queue = queue.Queue(maxsize=4)
+        h2 = self.mod.StreamHandle(stream_id="s-trunc", display_queue=out_q2, logical_id="s-trunc", session_id="sess", run_id="run-trunc")
+        snap2 = self.mod.ChatSnapshot(stream_id="s-trunc", source="webui", query="q", started_at=1.0, logical_id="s-trunc", session_id="sess", run_id="run-trunc")
+        with mock.patch.object(self.mod, "bus"):
+            svc._fanout(src_q2, out_q2, h2, snap2)
+        self.assertEqual(h2.outcome, "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

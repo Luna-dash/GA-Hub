@@ -1034,4 +1034,36 @@ describe('MessageBubble render isolation', () => {
     expect(onLoadProcess).toHaveBeenCalledWith(7)
     expect(host.textContent).toContain('步骤一')
   })
+
+  it('does not show 任务中止 for summaryMode dangling heuristic without authoritative manual stop', () => {
+    const turns = [{ turn: 1, summary: '正在执行命令' }]
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="正在执行命令"
+        streaming={false}
+        stopped={false}
+        summaryMode
+        summaryDangling
+        processTurns={turns}
+        processTurnCount={1}
+      />,
+    ))
+    expect(host.textContent).not.toContain('任务中止')
+    expect(host.textContent).toContain('正在执行命令')
+
+    act(() => root.render(
+      <MessageBubble
+        role="assistant"
+        content="正在执行命令"
+        streaming={false}
+        stopped
+        summaryMode
+        summaryDangling
+        processTurns={turns}
+        processTurnCount={1}
+      />,
+    ))
+    expect(host.textContent).toContain('任务中止')
+  })
 })

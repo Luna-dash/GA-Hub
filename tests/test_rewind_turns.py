@@ -804,6 +804,32 @@ class GhostAnchorRewindTests(unittest.TestCase):
         self.assertEqual(archive_state["history"], history[:2])
         self.assertEqual(list(svc._snapshots.keys()), [])
 
+    def test_retry_continuation_streams_count_as_one_logical_turn(self):
+        svc = self.svc_mod.AgentService.for_tests()
+        svc._snapshots = OrderedDict([
+            ("s1", types.SimpleNamespace(done=True, source="webui", run_id="run-1", logical_id="s1", retry_of="")),
+            ("s2", types.SimpleNamespace(done=True, source="chat_error_retry", run_id="run-1", logical_id="s1", retry_of="s1")),
+            ("s3", types.SimpleNamespace(done=True, source="webui", run_id="run-2", logical_id="s3", retry_of="")),
+        ])
+        svc.agent = types.SimpleNamespace(is_running=False)
+        adapter = svc._rewind()
+        all_items = list(svc._snapshots.items())
+        done_items = adapter._completed_items(all_items)
+
+        self.assertEqual([sid for sid, _ in done_items], ["s1", "s3"])
+        self.assertEqual(
+            adapter._resolve_rewind_cut(all_items=all_items, done_items=done_items, sid="s1"),
+            (2, "s1"),
+        )
+        self.assertEqual(
+            adapter._resolve_rewind_cut(all_items=all_items, done_items=done_items, sid="s2"),
+            (2, "s1"),
+        )
+        self.assertEqual(
+            adapter._removed_sids_after(all_items, done_items, 2, anchor_sid="s1"),
+            ["s1", "s2", "s3"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,12 @@ export interface RewindCandidate {
   streamId?: string
   streaming?: boolean
   source?: string
+  ordinal?: number
+}
+
+export interface RewindCountOptions {
+  historyHasMoreAfter?: boolean
+  outline?: readonly { ordinal: number }[]
 }
 
 export function findLatestRewindStreamId(messages: readonly RewindCandidate[]): string | null {
@@ -68,6 +74,7 @@ export function findLatestRewindStreamId(messages: readonly RewindCandidate[]): 
 export function rewindTurnCountFromAssistant(
   messages: readonly RewindCandidate[],
   streamId: string,
+  options?: RewindCountOptions,
 ): number | null {
   const assistantIndex = messages.findIndex((message) => (
     message.role === 'assistant'
@@ -85,6 +92,24 @@ export function rewindTurnCountFromAssistant(
     }
   }
   if (owningUserIndex < 0) return null
+
+  if (options?.historyHasMoreAfter) {
+    const owningUser = messages[owningUserIndex]
+    const outline = options.outline
+    if (typeof owningUser.ordinal !== 'number' || !outline || outline.length === 0) {
+      return null
+    }
+    const outlineAfter = outline.filter((entry) => entry.ordinal >= owningUser.ordinal!).length
+    if (outlineAfter <= 0) return null
+    const maxOutlineOrdinal = outline[outline.length - 1].ordinal
+    const liveUsersBeyondOutline = messages
+      .slice(owningUserIndex)
+      .filter((message) => (
+        message.role === 'user'
+        && (typeof message.ordinal !== 'number' || message.ordinal > maxOutlineOrdinal)
+      )).length
+    return outlineAfter + liveUsersBeyondOutline
+  }
 
   const turnCount = messages
     .slice(owningUserIndex)

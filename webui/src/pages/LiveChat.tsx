@@ -770,10 +770,18 @@ export default function LiveChat() {
     // Capture the message projection at event time.  Subscribing this page to
     // the whole message array would rebuild the composer and page chrome for
     // every streaming chunk.
-    const currentMessages = useChatStore.getState().msgs
-    const turnCount = rewindTurnCountFromAssistant(currentMessages, sid)
+    const chatState = useChatStore.getState()
+    const turnCount = rewindTurnCountFromAssistant(chatState.msgs, sid, {
+      historyHasMoreAfter: chatState.historyHasMoreAfter,
+      outline: chatState.historyOutline,
+    })
     if (!targetSessionId || turnCount == null) {
-      pushSystem('_无法确定该回复对应的会话轮次，请刷新历史后重试。_', noticeKeys.rollbackBlocked)
+      pushSystem(
+        chatState.historyHasMoreAfter
+          ? '_当前位于较早历史窗口，无法确认后续轮次，请先跳回最新消息后再回退。_'
+          : '_无法确定该回复对应的会话轮次，请刷新历史后重试。_',
+        noticeKeys.rollbackBlocked,
+      )
       return
     }
     const ok = await dialog.confirm(
@@ -788,7 +796,7 @@ export default function LiveChat() {
       // when the click sits on an aborted, never-completed turn.)
       const r = await api.rewindSession(targetSessionId, { n: turnCount, sid })
       if (sessionIdRef.current !== targetSessionId) return
-      useChatStore.getState().retryHistory()
+      useChatStore.getState().reloadAfterRewind()
       pushSystem(`_已回退 ${turnCount} 轮（保留 ${r.kept} 轮）。_`, noticeKeys.rollback)
     } catch (e: any) {
       if (sessionIdRef.current === targetSessionId) {

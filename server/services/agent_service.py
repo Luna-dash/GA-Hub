@@ -884,9 +884,10 @@ class AgentService:
                     terminal_committed = True
                     bus.publish(CHAT_DONE, _chat_done_payload(h, snap, content))
                     bus.publish(AGENT_DONE, {"stream_id": h.stream_id, "len": len(content)})
+                    tail = (content or "")[-300:]
                     h.outcome = "cancelled" if snap.aborted else (
                         "failed" if classify_recoverable_error(content) is not None
-                        or any(marker in content for marker in _AUTO_CONTINUE_MARKERS)
+                        or any(marker in tail for marker in _AUTO_CONTINUE_MARKERS)
                         else "completed"
                     )
                     try:

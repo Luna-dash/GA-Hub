@@ -20,6 +20,8 @@ export interface ChatMsg {
   ordinal?: number
   /** Lightweight summary projection returned by view=summary (execution turns deferred to on-demand endpoint). */
   summaryMode?: boolean
+  /** Layer-1 summary heuristic: archive tail ended in a dangling tool call (NOT authoritative cancellation). */
+  summaryDangling?: boolean
   finalAskUser?: { question: string; candidates?: string[] } | null
   processTurns?: ChatProcessTurn[]
   processTurnCount?: number
@@ -188,7 +190,12 @@ export function historyToMessages(items: SessionMessageProjection[]): ChatMsg[] 
       streamId: `history:${item.id}`,
       source: 'history',
       logicalId: item.logical_id ?? undefined, runId: item.run_id ?? undefined,
-      outcome: item.outcome, stopped: item.outcome === 'cancelled' || item.stopped === true,
+      // Only an authoritative run outcome marks a history turn stopped.
+      // `item.stopped` on view=summary is the dangling-tool-tail heuristic (true
+      // for any in-progress run already flushing tool turns to the archive).
+      outcome: item.outcome,
+      stopped: item.outcome === 'cancelled',
+      summaryDangling: item.summary_mode === true && item.stopped === true ? true : undefined,
       segments: item.run_id && item.role === 'assistant' && !item.summary_mode
         ? [{ streamId: item.stream_id || `history:${item.id}`, content: item.content, done: true, archived: true, turnSegments: validTurnSegments(item.turn_segs, item.content) }] : undefined,
       timestamp: parseArchiveTime(item.timestamp),
@@ -221,12 +228,23 @@ export function coalesceArchiveRuns(projected: ChatMsg[]): ChatMsg[] {
             ...previous,
             ordinal,
             content: msg.content || previous.content,
+            outcome: msg.outcome ?? previous.outcome,
+            stopped: Boolean(previous.stopped || msg.stopped),
+            summaryDangling: msg.summaryDangling,
             finalAskUser: msg.finalAskUser ?? previous.finalAskUser,
             processTurns: [...(previous.processTurns ?? []), ...(msg.processTurns ?? [])],
             processTurnCount: (previous.processTurnCount ?? 0) + (msg.processTurnCount ?? 0),
           }
         } else {
-          out[index] = { ...previous, ordinal, segments, content: replySegmentsContent(segments), turnSegments: replySegmentsTurns(segments) }
+          out[index] = {
+            ...previous,
+            ordinal,
+            outcome: msg.outcome ?? previous.outcome,
+            stopped: Boolean(previous.stopped || msg.stopped),
+            segments,
+            content: replySegmentsContent(segments),
+            turnSegments: replySegmentsTurns(segments),
+          }
         }
       }
       // Continuation prompts belong to the same run, not a new user question.
@@ -308,11 +326,20 @@ export function livePositionKey(msg: ChatMsg): string | null {
   return `${identity}\u0000${msg.role}`
 }
 
+const CLEARED_SUMMARY_FIELDS = {
+  summaryMode: undefined,
+  summaryDangling: undefined,
+  finalAskUser: undefined,
+  processTurns: undefined,
+  processTurnCount: undefined,
+} as const
+
 /** Merge a recovery projection, never treating one physical stream as the
  * entire logical answer. Archive keys are provisional: match them only inside
  * this verified run, in order, with nonempty cumulative-content evidence. */
 export function mergeRunReply(old: ChatMsg, incoming: ChatMsg): ChatMsg {
-  const segments = [...(old.segments ?? [])]
+  const upgradeFromSummary = Boolean(old.summaryMode && !incoming.summaryMode)
+  const segments = upgradeFromSummary ? [] : [...(old.segments ?? [])]
   let archiveCursor = 0
   for (const part of incoming.segments ?? []) {
     let index = segments.findIndex((previous) => previous.streamId === part.streamId)
@@ -339,7 +366,14 @@ export function mergeRunReply(old: ChatMsg, incoming: ChatMsg): ChatMsg {
       }
     }
   }
-  return { ...old, ...incoming, segments, content: replySegmentsContent(segments), turnSegments: replySegmentsTurns(segments) }
+  return {
+    ...old,
+    ...incoming,
+    ...(upgradeFromSummary ? CLEARED_SUMMARY_FIELDS : {}),
+    segments,
+    content: replySegmentsContent(segments),
+    turnSegments: replySegmentsTurns(segments),
+  }
 }
 
 export function mergeLive(base: ChatMsg[], live: ChatMsg[]): ChatMsg[] {
@@ -363,7 +397,12 @@ export function mergeLive(base: ChatMsg[], live: ChatMsg[]): ChatMsg[] {
         || archivedQuery.content !== query.content || archivedQuery.timestamp == null
         || !timestampsOverlap(archivedQuery, query)) continue
       out[j] = { ...archivedQuery, ...query }
-      out[j + 1] = { ...archivedAnswer, ...answer }
+      out[j + 1] = {
+        ...archivedAnswer,
+        ...answer,
+        ...(!answer.summaryMode ? CLEARED_SUMMARY_FIELDS : {}),
+        stopped: answer.stopped ?? (archivedAnswer.outcome === 'cancelled'),
+      }
       adopted.add(query)
       adopted.add(answer)
       break
@@ -382,10 +421,13 @@ export function mergeLive(base: ChatMsg[], live: ChatMsg[]): ChatMsg[] {
       // Never let an old partial replace a completed archive message.
       const old = out[index]
       if (old.outcome) continue
-      // A stale partial may not shrink a newer cumulative projection.
-      if (old.content.startsWith(msg.content) && old.content.length > msg.content.length) continue
+      // A stale partial may not shrink a newer cumulative projection — except
+      // when a full live stream upgrades a Layer-1 summary stub.
+      const upgradingSummary = Boolean(old.summaryMode && !msg.summaryMode)
+      if (!upgradingSummary && old.content.startsWith(msg.content) && old.content.length > msg.content.length) continue
       out[index] = old.role === 'assistant' && old.runId && old.runId === msg.runId
         ? mergeRunReply(old, msg) : { ...old, ...msg,
+          ...(upgradingSummary ? CLEARED_SUMMARY_FIELDS : {}),
           // Snapshot retries may carry a later query timestamp for the same run.
           timestamp: old.role === 'user' && old.runId && old.runId === msg.runId
             ? Math.min(old.timestamp ?? Infinity, msg.timestamp ?? Infinity) === Infinity
@@ -536,7 +578,9 @@ export function updateLogicalReply(prev: ChatMsg[], evt: ReplyEvent, now: number
   ))
   const old = idx < 0 ? undefined : prev[idx]
   if (old?.outcome) return prev // queued frames cannot resurrect a terminal run
-  const initial = old?.segments ?? (old?.streamId ? [{
+  // Never seed a synthetic transcript segment from a Layer-1 summary stub:
+  // `old.content` is only a one-line summary, not raw turn content.
+  const initial = old?.segments ?? (old?.streamId && !old.summaryMode ? [{
     streamId: old.streamId, content: old.content, done: !old.streaming && !old.stopped,
   }] : [])
   if (evt.type === 'started' && initial.some((part) => part.streamId === sid)) return prev
@@ -550,6 +594,7 @@ export function updateLogicalReply(prev: ChatMsg[], evt: ReplyEvent, now: number
   const streaming = !old?.stopped && !latest.done
   const message: ChatMsg = {
     ...old,
+    ...CLEARED_SUMMARY_FIELDS,
     role: 'assistant',
     logicalId: old?.logicalId || key,
     runId: evt.run_id || old?.runId,
@@ -774,5 +819,5 @@ export function ensureRetryStartNotice(prev: ChatMsg[], evt: ChatWSOut): ChatMsg
 }
 
 export function anyStreaming(msgs: ChatMsg[]): boolean {
-  return msgs.some((m) => m.streaming)
+  return msgs.some((m) => Boolean(m.streaming || m.pendingWebui))
 }

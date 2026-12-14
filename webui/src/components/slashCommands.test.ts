@@ -92,4 +92,28 @@ describe('rewindTurnCountFromAssistant', () => {
     expect(rewindTurnCountFromAssistant(messages, 'running')).toBeNull()
     expect(rewindTurnCountFromAssistant(messages, 'notice')).toBeNull()
   })
+
+  it('counts unloaded newer turns via outline when historyHasMoreAfter is true and refuses safely without outline', () => {
+    const windowed = [
+      { role: 'user', streamId: 'history:u1', ordinal: 2 },
+      { role: 'assistant', streamId: 'history:a1', ordinal: 3, streaming: false },
+      { role: 'user', streamId: 'history:u2', ordinal: 4 },
+      { role: 'assistant', streamId: 'history:a2', ordinal: 5, streaming: false },
+    ]
+    const outline = [
+      { ordinal: 0 },
+      { ordinal: 2 },
+      { ordinal: 4 },
+      { ordinal: 6 },
+      { ordinal: 8 },
+    ]
+    expect(rewindTurnCountFromAssistant(windowed, 'history:a1', {
+      historyHasMoreAfter: true,
+      outline,
+    })).toBe(4)
+    expect(rewindTurnCountFromAssistant(windowed, 'history:a1', {
+      historyHasMoreAfter: true,
+      outline: [],
+    })).toBeNull()
+  })
 })
