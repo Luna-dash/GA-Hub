@@ -1,5 +1,14 @@
+import { useEffect, useState } from 'react'
 import clsx from 'clsx'
-import { filterDisplayQuotaRows, formatQuotaModelName, formatQuotaPct, quotaLimitDisplayLabel, quotaWindowShortLabel } from '@/utils/antiUsage'
+import {
+  describeQuotaReset,
+  filterDisplayQuotaRows,
+  formatQuotaModelName,
+  formatQuotaPct,
+  parseQuotaResetMs,
+  quotaLimitDisplayLabel,
+  quotaWindowShortLabel,
+} from '@/utils/antiUsage'
 
 export interface QuotaProgressRowData {
   model: string
@@ -16,12 +25,11 @@ const quotaResetFormat = new Intl.DateTimeFormat('zh-CN', {
   hourCycle: 'h23',
 })
 
-const MIN_VALID_RESET_MS = Date.UTC(1971, 0, 1)
+const COUNTDOWN_TICK_MS = 30_000
 
 export function formatQuotaTime(raw?: string | null): string | null {
-  if (!raw) return null
-  const ms = Date.parse(raw)
-  if (!Number.isFinite(ms) || ms < MIN_VALID_RESET_MS) return null
+  const ms = parseQuotaResetMs(raw)
+  if (ms === null) return null
   return quotaResetFormat.format(ms)
 }
 
@@ -47,6 +55,19 @@ export function AntiQuotaProgressList({
   className?: string
 }) {
   const visibleRows = filterDisplayQuotaRows(rows)
+  const [nowMs, setNowMs] = useState(Date.now)
+  const hasFutureReset = visibleRows.some(row => {
+    const info = describeQuotaReset(row.resets_at, nowMs)
+    return Boolean(info && !info.expired)
+  })
+  useEffect(() => {
+    setNowMs(Date.now())
+  }, [rows])
+  useEffect(() => {
+    if (!hasFutureReset) return
+    const timer = window.setInterval(() => setNowMs(Date.now()), COUNTDOWN_TICK_MS)
+    return () => window.clearInterval(timer)
+  }, [hasFutureReset])
   if (!visibleRows.length) return null
   return (
     <ul className={clsx('space-y-2.5', className)} data-anti-quota-bars>
@@ -55,6 +76,7 @@ export function AntiQuotaProgressList({
         const displayModel = formatQuotaModelName(row.model)
         const winTag = quotaWindowShortLabel(row.limit) ?? quotaLimitDisplayLabel(row.limit)
         const resetLabel = formatQuotaTime(row.resets_at)
+        const resetInfo = describeQuotaReset(row.resets_at, nowMs)
         const ariaLabel = ariaPrefix
           ? `${ariaPrefix} ${displayModel} ${winTag} 额度`
           : `${displayModel} ${winTag} 额度`
@@ -70,10 +92,24 @@ export function AntiQuotaProgressList({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-2 tabular-nums">
-                {resetLabel ? (
-                  <time dateTime={row.resets_at ?? undefined} className="whitespace-nowrap text-[10px] text-ink-faint">
-                    {resetLabel} 重置
-                  </time>
+                {resetLabel && resetInfo ? (
+                  resetInfo.expired ? (
+                    <time
+                      dateTime={row.resets_at ?? undefined}
+                      title={`${resetLabel} 已到重置时间，请刷新检测`}
+                      className="whitespace-nowrap text-[10px] text-status-warning"
+                    >
+                      已过重置 · 待刷新
+                    </time>
+                  ) : (
+                    <time
+                      dateTime={row.resets_at ?? undefined}
+                      title={`${resetLabel} 重置`}
+                      className="whitespace-nowrap text-[10px] text-ink-faint"
+                    >
+                      {resetInfo.countdownText}后重置 · {resetLabel}
+                    </time>
+                  )
                 ) : (
                   <span className="whitespace-nowrap text-[10px] text-ink-faint">满额未消耗</span>
                 )}

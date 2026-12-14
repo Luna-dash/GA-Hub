@@ -47,6 +47,7 @@ describe('AntiAccountUsageButton', () => {
   })
 
   afterEach(async () => {
+    vi.useRealTimers()
     await act(async () => root.unmount())
     for (const item of useToastStore.getState().items) {
       useToastStore.getState().dismiss(item.id)
@@ -139,5 +140,55 @@ describe('AntiAccountUsageButton', () => {
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('冷却中暂不可解锁')
     })
+  })
+
+  it('surfaces Gemini 5h countdown in trigger title and flags cached expired resets in popover header', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-14T10:00:00Z'))
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiAccountUsageButton
+            running
+            profileId="main"
+            profileName="主账号"
+            cachedUsage={{
+              checked_at: '2026-12-14T08:30:00Z',
+              min_remaining_pct: 20,
+              rows: [
+                {
+                  model: 'Gemini',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 60,
+                  resets_at: '2026-12-14T12:15:00Z',
+                },
+                {
+                  model: 'Claude & GPT (shared)',
+                  limit: 'Weekly Limit Remaining',
+                  remaining_pct: 20,
+                  resets_at: '2026-12-14T09:00:00Z',
+                },
+              ],
+            }}
+            onChecked={() => {}}
+          />
+        </QueryClientProvider>,
+      )
+    })
+
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="检测反重力额度"]')!
+    expect(trigger.getAttribute('title')).toContain('Gemini 5h 60%（2h15m后重置）')
+    expect(trigger.getAttribute('title')).toContain('缓存已过重置时间')
+
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(antiApiMock.accountUsage).not.toHaveBeenCalled()
+    const status = document.body.querySelector('[data-anti-usage-status]')!
+    expect(status.textContent).toContain('缓存 ')
+    expect(status.textContent).toContain('含已过重置时段')
+    expect(status.className).toContain('text-status-warning')
   })
 })

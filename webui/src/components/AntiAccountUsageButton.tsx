@@ -17,9 +17,14 @@ import {
   type AntiAccountUsage,
 } from '@/api/client'
 import {
+  describeQuotaReset,
   filterDisplayQuotaRows,
+  fiveHourGeminiReading,
   formatCompactTokens,
   formatEstimatedUsd,
+  formatQuotaPct,
+  hasExpiredQuotaReset,
+  isUsageStaleForHour,
   minVisibleRemainingPct,
   sortQuotaRows,
 } from '@/utils/antiUsage'
@@ -234,13 +239,40 @@ export function AntiAccountUsageButton({
   const rows = useMemo(() => (rawRows?.length ? filterDisplayQuotaRows(rawRows) : rawRows), [rawRows])
   const displayCheckedAt = useLiveSnapshot ? liveSnapshot!.checkedAt : cachedUsage?.checked_at
   const checkedTimeText = formatQuotaTime(displayCheckedAt)
+  const hasExpiredReset = hasExpiredQuotaReset(rawRows)
+  const staleForHour = isUsageStaleForHour(displayCheckedAt)
+  const primaryGemini5h = fiveHourGeminiReading({ rows: rawRows })
+  const triggerResetInfo = describeQuotaReset(primaryGemini5h?.resets_at)
   const statusLine = !checkedTimeText
     ? null
-    : !running
-      ? `缓存 ${checkedTimeText}`
-      : useLiveSnapshot
-        ? `更新于 ${checkedTimeText}`
-        : `缓存 ${checkedTimeText}`
+    : useLiveSnapshot
+      ? `更新于 ${checkedTimeText}`
+      : hasExpiredReset
+        ? `缓存 ${checkedTimeText} · 含已过重置时段`
+        : staleForHour
+          ? `缓存 ${checkedTimeText} · 建议刷新`
+          : `缓存 ${checkedTimeText}`
+  const triggerTitle = (() => {
+    if (!running) return 'Agy 运行时未启用'
+    const parts = ['检测反重力额度']
+    if (primaryGemini5h) {
+      const pctText = `Gemini 5h ${formatQuotaPct(primaryGemini5h.remaining_pct)}`
+      if (triggerResetInfo?.expired) {
+        parts.push(`${pctText}（已过重置时间，待刷新）`)
+      } else if (triggerResetInfo?.countdownText) {
+        parts.push(`${pctText}（${triggerResetInfo.countdownText}后重置）`)
+      } else {
+        parts.push(pctText)
+      }
+    }
+    if (!useLiveSnapshot && hasExpiredReset) {
+      parts.push('缓存已过重置时间')
+    } else if (!useLiveSnapshot && checkedTimeText && staleForHour) {
+      parts.push('缓存较旧')
+    }
+    parts.push('点击刷新')
+    return parts.join(' · ')
+  })()
   const coolingPools = (pools.data ?? []).filter(
     p => p.status === 'cooling_down' || (p.cooldown_remaining_seconds ?? 0) > 0,
   )
@@ -261,6 +293,7 @@ export function AntiAccountUsageButton({
         ref={button}
         type="button"
         aria-label="检测反重力额度"
+        title={triggerTitle}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
@@ -298,7 +331,14 @@ export function AntiAccountUsageButton({
               <div className="flex min-w-0 flex-1 items-baseline gap-2">
                 <span className="shrink-0 font-semibold text-ink">剩余额度</span>
                 {statusLine && (
-                  <span data-anti-usage-status className="min-w-0 truncate text-[11px] tabular-nums text-ink-muted" title={statusLine}>
+                  <span
+                    data-anti-usage-status
+                    className={clsx(
+                      'min-w-0 truncate text-[11px] tabular-nums',
+                      !useLiveSnapshot && hasExpiredReset ? 'text-status-warning' : 'text-ink-muted',
+                    )}
+                    title={statusLine}
+                  >
                     {statusLine}
                   </span>
                 )}

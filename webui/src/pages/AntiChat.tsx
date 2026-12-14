@@ -19,6 +19,7 @@ import { DEFAULT_ANTI_COMMANDS, filterAntiSlashCommands } from '@/components/ant
 import { AntiDaemonControl, useAntiDaemonStatus } from '@/components/AntiDaemonControl'
 import { AntiAgyProfiles, useAgyProfiles } from '@/components/AntiAgyProfiles'
 import { AntiAccountUsageButton } from '@/components/AntiAccountUsageButton'
+import { formatQuotaTime } from '@/components/AntiQuotaProgressList'
 import { AntiOrchestratorModal } from '@/components/AntiOrchestratorModal'
 import { AntiArtifactBar } from '@/components/AntiArtifactBar'
 import { AntiDockTray } from '@/components/AntiDockTray'
@@ -57,7 +58,14 @@ import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { deletePageStateByPrefix, usePageState } from '@/utils/pageState'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
-import { formatRunUsage, mergeAntiRunUsage, minVisibleRemainingPct } from '@/utils/antiUsage'
+import {
+  describeQuotaReset,
+  fiveHourGeminiReading,
+  formatRunUsage,
+  geminiPreferredRemainingPct,
+  mergeAntiRunUsage,
+  weeklyGeminiReading,
+} from '@/utils/antiUsage'
 import { extractErrorMessage, markErrorHandled } from '@/utils/errors'
 import { antiSessionToRuntime, sessionActivity } from '@/utils/sessionUi'
 import { markSessionRead } from '@/stores/sessionUnreadStore'
@@ -598,6 +606,26 @@ const grantLabels: Record<string, string> = {
   '*': '全部权限',
 }
 
+function formatRateLimitResetHint(profile?: AgyProfiles['profiles'][number]): string | null {
+  if (!profile) return null
+  const nowMs = Date.now()
+  const candidates = [
+    { label: '5h', reading: fiveHourGeminiReading(profile.usage) },
+    { label: '周', reading: weeklyGeminiReading(profile.usage) },
+  ]
+  for (const { label, reading } of candidates) {
+    if (!reading?.resets_at) continue
+    const reset = describeQuotaReset(reading.resets_at, nowMs)
+    if (reset && !reset.expired && reset.countdownText) {
+      const abs = formatQuotaTime(reading.resets_at)
+      return `Gemini ${label} 约 ${reset.countdownText} 后重置${abs ? `（${abs}）` : ''}`
+    }
+  }
+  const cooldownSec = profile.cooldown_seconds ?? 0
+  if (cooldownSec > 0) return `风控冷却约 ${cooldownSec}s`
+  return null
+}
+
 function pickBestFallbackProfile(profilesData: AgyProfiles | undefined, currentProfileId: string) {
   if (!profilesData?.profiles?.length) return null
   const candidates = profilesData.profiles
@@ -605,8 +633,8 @@ function pickBestFallbackProfile(profilesData: AgyProfiles | undefined, currentP
     .filter(p => p.auth_state === 'authenticated' || p.has_credentials === true || p.id === 'default')
   if (!candidates.length) return null
   candidates.sort((a, b) => {
-    const pa = minVisibleRemainingPct(a.usage)
-    const pb = minVisibleRemainingPct(b.usage)
+    const pa = geminiPreferredRemainingPct(a.usage)
+    const pb = geminiPreferredRemainingPct(b.usage)
     if (typeof pa === 'number' && typeof pb === 'number' && pb !== pa) return pb - pa
     if (typeof pa === 'number' && typeof pb !== 'number') return -1
     if (typeof pa !== 'number' && typeof pb === 'number') return 1
@@ -615,7 +643,7 @@ function pickBestFallbackProfile(profilesData: AgyProfiles | undefined, currentP
     return 0
   })
   const chosen = candidates[0]
-  return { profile: chosen, pct: minVisibleRemainingPct(chosen.usage) ?? undefined }
+  return { profile: chosen, pct: geminiPreferredRemainingPct(chosen.usage) ?? undefined }
 }
 
 function Errors({ items }: { items: (Error | null)[] }) {
@@ -1853,6 +1881,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   resetAcpPending,
   switchAndRetryPending,
   fallbackProfile,
+  rateLimitResetHint,
   onConfirmStopSubagents,
   onCancelStopSubagents,
   onRetryUncertain,
@@ -1886,6 +1915,7 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
   resetAcpPending: boolean
   switchAndRetryPending: boolean
   fallbackProfile: ReturnType<typeof pickBestFallbackProfile>
+  rateLimitResetHint: string | null
   onConfirmStopSubagents: () => void
   onCancelStopSubagents: () => void
   onRetryUncertain: () => void
@@ -2058,7 +2088,9 @@ const AntiComposerBanners = memo(function AntiComposerBanners({
         >
           <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-status-warning">
             <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-            <span className="min-w-0">当前账号额度受限，可切换账号继续当前上下文</span>
+            <span className="min-w-0">
+              当前账号额度受限{rateLimitResetHint ? `（${rateLimitResetHint}）` : ''}，可切换账号继续当前上下文
+            </span>
           </span>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             {fallbackProfile && (
@@ -3461,7 +3493,11 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
   }, [lastRunId, lastRun?.status])
   const isRateLimited = (send.error instanceof HttpError && send.error.status === 429)
     || (!current && lastRun?.status === 'rate_limited')
+  const currentRateLimitProfile = isRateLimited
+    ? profilesData?.profiles?.find(p => p.id === effectiveProfileId)
+    : undefined
   const fallbackProfile = isRateLimited ? pickBestFallbackProfile(profilesData, effectiveProfileId) : null
+  const rateLimitResetHint = isRateLimited ? formatRateLimitResetHint(currentRateLimitProfile) : null
   const grants = session.grants ?? []
   const submit = () => {
     const isRetryingPending = Boolean(pending && send.isError)
@@ -5031,6 +5067,7 @@ const Conversation = memo(function Conversation({ session, headerActions, profil
           resetAcpPending={resetAcp.isPending}
           switchAndRetryPending={switchAndRetry.isPending}
           fallbackProfile={fallbackProfile}
+          rateLimitResetHint={rateLimitResetHint}
           onConfirmStopSubagents={() => {
             if (!current) return
             setCancelSubagentConfirmOpen(false)

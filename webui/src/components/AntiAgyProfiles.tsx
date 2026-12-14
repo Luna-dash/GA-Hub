@@ -14,12 +14,16 @@ import { extractErrorMessage } from '@/utils/errors'
 import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { resolveApiUrl } from '@/runtime/runtimeConfig'
 import {
+  describeQuotaReset,
   filterDisplayQuotaRows,
-  fiveHourRemainingPct,
+  fiveHourGeminiReading,
   formatQuotaPct,
+  hasExpiredQuotaReset,
+  isUsageStaleForHour,
   minVisibleRemainingPct,
   resolveAccountTier,
   sortQuotaRows,
+  weeklyGeminiReading,
   type AgyAccountTier,
 } from '@/utils/antiUsage'
 import { AntiQuotaProgressList, formatQuotaTime, quotaTone } from './AntiQuotaProgressList'
@@ -567,6 +571,7 @@ export function AntiAgyProfiles({
     const isExpanded = Boolean(expandedIds[profile.id])
     const detailRows = filterDisplayQuotaRows(sortQuotaRows(profile.usage?.rows ?? []))
     const checkedLabel = formatQuotaTime(profile.usage?.checked_at)
+    const detailExpiredReset = hasExpiredQuotaReset(detailRows)
     const showStatusTag = !badge.healthy || cooldownSec > 0
     const tierInfo = resolveAccountTier(profile.account_tier, profile.account_tier_name)
     const canQueryQuota = Boolean((!daemon || daemon.running) && (isActive || profile.has_credentials))
@@ -688,7 +693,11 @@ export function AntiAgyProfiles({
                 <div className="flex items-center justify-between text-[11px] text-ink-muted">
                   <span>剩余额度</span>
                   <div className="flex items-center gap-2">
-                    {checkedLabel && <span className="tabular-nums">更新于 {checkedLabel}</span>}
+                    {checkedLabel && (
+                      <span className={clsx('tabular-nums', detailExpiredReset && 'text-status-warning')}>
+                        更新于 {checkedLabel}{detailExpiredReset ? ' · 含已过重置时段' : ''}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="ga-btn-link-muted px-1 py-0 text-[11px]"
@@ -1011,7 +1020,12 @@ export function AntiAgyProfiles({
   const customActive = Boolean(selected && selected.id !== 'default')
   const activeCooldown = selected?.cooldown_seconds ?? 0
   const activeNeedLogin = Boolean(selected && (selected.auth_state === 'login_required' || selected.has_credentials === false))
-  const activeFiveHourPct = fiveHourRemainingPct(selected?.usage)
+  const activeGemini5h = fiveHourGeminiReading(selected?.usage)
+  const activeGeminiWeekly = weeklyGeminiReading(selected?.usage)
+  const activeFiveHourPct = activeGemini5h?.remaining_pct ?? null
+  const activeFiveHourReset = describeQuotaReset(activeGemini5h?.resets_at)
+  const activeWeeklyReset = describeQuotaReset(activeGeminiWeekly?.resets_at)
+  const activeUsageExpired = Boolean(activeFiveHourReset?.expired || activeWeeklyReset?.expired)
   const activeTierInfo = resolveAccountTier(selected?.account_tier, selected?.account_tier_name)
   const showTierEffect = Boolean(activeTierInfo && !activeNeedLogin && activeCooldown === 0)
   const triggerParts = [triggerLabel]
@@ -1020,8 +1034,23 @@ export function AntiAgyProfiles({
     triggerParts.push(`风控冷却 ${activeCooldown}s`)
   } else if (activeNeedLogin) {
     triggerParts.push('需要登录')
-  } else if (typeof activeFiveHourPct === 'number') {
-    triggerParts.push(`Gemini 5h 剩余 ${formatQuotaPct(activeFiveHourPct)}`)
+  } else {
+    for (const { label, reading, reset } of [
+      { label: 'Gemini 5h', reading: activeGemini5h, reset: activeFiveHourReset },
+      { label: 'Gemini 周', reading: activeGeminiWeekly, reset: activeWeeklyReset },
+    ]) {
+      if (!reading) continue
+      const resetAbs = formatQuotaTime(reading.resets_at)
+      const suffix = reset?.expired
+        ? '（已过重置时间，待刷新）'
+        : reset?.countdownText
+          ? `（${reset.countdownText}后重置${resetAbs ? ` · ${resetAbs}` : ''}）`
+          : ''
+      triggerParts.push(`${label} 剩余 ${formatQuotaPct(reading.remaining_pct)}${suffix}`)
+    }
+    if (selected?.usage?.checked_at && (activeUsageExpired || isUsageStaleForHour(selected.usage.checked_at))) {
+      triggerParts.push(activeUsageExpired ? '缓存已过重置时间，点击右侧仪表盘可刷新' : '缓存非本小时，可刷新额度')
+    }
   }
   const triggerTitle = triggerParts.join(' · ')
 
@@ -1075,7 +1104,12 @@ export function AntiAgyProfiles({
       ) : activeNeedLogin ? (
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-danger" aria-hidden="true" />
       ) : typeof activeFiveHourPct === 'number' ? (
-        <span className={clsx('shrink-0 text-[11px] font-semibold tabular-nums', quotaTone(activeFiveHourPct))}>
+        <span
+          className={clsx(
+            'shrink-0 text-[11px] font-semibold tabular-nums',
+            activeFiveHourReset?.expired ? 'text-ink-muted opacity-75' : quotaTone(activeFiveHourPct),
+          )}
+        >
           {formatQuotaPct(activeFiveHourPct)}
         </span>
       ) : null}

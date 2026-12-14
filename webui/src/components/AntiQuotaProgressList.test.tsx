@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AntiQuotaProgressList, formatQuotaTime, quotaBarTone, quotaTone } from './AntiQuotaProgressList'
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
@@ -116,6 +117,50 @@ describe('AntiQuotaProgressList', () => {
       expect(item?.querySelector('time')).toBeNull()
       expect(item?.textContent).toContain('满额未消耗')
       expect(item?.textContent).not.toContain('1月1日')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('displays relative countdown for future resets and stale warning once reset time passes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-14T10:00:00Z'))
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(
+          <AntiQuotaProgressList
+            rows={[
+              {
+                model: 'Gemini',
+                limit: 'Five Hour Limit Remaining',
+                remaining_pct: 72,
+                resets_at: '2026-12-14T12:15:00Z',
+              },
+              {
+                model: 'Gemini',
+                limit: 'Weekly Limit Remaining',
+                remaining_pct: 40,
+                resets_at: '2026-12-14T09:00:00Z',
+              },
+            ]}
+          />,
+        )
+      })
+
+      const items = [...host.querySelectorAll('[data-anti-quota-bars] > li')]
+      expect(items).toHaveLength(2)
+      expect(items[0].querySelector('time')?.textContent).toContain('2h15m后重置')
+      expect(items[1].querySelector('time')?.textContent).toBe('已过重置 · 待刷新')
+      expect(items[1].querySelector('time')?.className).toContain('text-status-warning')
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(items[0].querySelector('time')?.textContent).toContain('2h14m后重置')
     } finally {
       await act(async () => root.unmount())
     }

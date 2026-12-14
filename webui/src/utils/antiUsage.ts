@@ -124,40 +124,59 @@ function pickGeminiQuotaRow<
   })[0]
 }
 
+type UsageRowLike = {
+  model?: string | null
+  limit?: string | null
+  remaining_pct?: number | null
+  resets_at?: string | null
+}
+
+type ValidUsageRow = {
+  model?: string | null
+  limit?: string | null
+  remaining_pct: number
+  resets_at?: string | null
+}
+
+type UsageSnapshotRows = {
+  min_remaining_pct?: number | null
+  rows?: ReadonlyArray<UsageRowLike>
+} | null
+
+function validGeminiQuotaRows(usage?: UsageSnapshotRows): ValidUsageRow[] {
+  const rows = usage?.rows
+  if (!rows?.length) return []
+  return rows.filter(
+    (row): row is ValidUsageRow =>
+      /gemini/i.test(row.model ?? '')
+      && typeof row.remaining_pct === 'number'
+      && Number.isFinite(row.remaining_pct),
+  )
+}
+
+function pickFiveHourGeminiRow(usage?: UsageSnapshotRows): ValidUsageRow | null {
+  const geminiValid = validGeminiQuotaRows(usage)
+  if (!geminiValid.length) return null
+  const fiveHour = geminiValid.filter(row => quotaWindowShortLabel(row.limit) === '5h')
+  return pickGeminiQuotaRow(fiveHour)
+    ?? pickGeminiQuotaRow(geminiValid.filter(row => quotaWindowShortLabel(row.limit) !== '周'))
+}
+
 /**
  * Pick the Gemini 5-hour remaining percentage from a profile usage snapshot.
  * Uses the primary `Gemini` 5h bucket directly instead of taking a cross-model minimum;
  * falls back to another Gemini 5h row or Gemini non-weekly row (e.g. `Reported Quota`),
  * and returns `null` when only non-Gemini or weekly rows exist.
  */
-export function fiveHourRemainingPct(
-  usage?: { rows?: ReadonlyArray<{ model?: string | null; limit?: string | null; remaining_pct?: number | null }> } | null,
-): number | null {
-  const rows = usage?.rows
-  if (!rows?.length) return null
-  const geminiValid = rows.filter(
-    (row): row is { model?: string | null; limit?: string | null; remaining_pct: number } =>
-      /gemini/i.test(row.model ?? '')
-      && typeof row.remaining_pct === 'number'
-      && Number.isFinite(row.remaining_pct),
-  )
-  if (!geminiValid.length) return null
-  const fiveHour = geminiValid.filter(row => quotaWindowShortLabel(row.limit) === '5h')
-  const picked = pickGeminiQuotaRow(fiveHour)
-    ?? pickGeminiQuotaRow(geminiValid.filter(row => quotaWindowShortLabel(row.limit) !== '周'))
-  return picked ? picked.remaining_pct : null
+export function fiveHourRemainingPct(usage?: UsageSnapshotRows): number | null {
+  return pickFiveHourGeminiRow(usage)?.remaining_pct ?? null
 }
 
 /**
  * Pick the minimum remaining percentage across visible quota rows (excluding hidden Claude 5h rows),
  * falling back to `usage.min_remaining_pct` when row details are unavailable.
  */
-export function minVisibleRemainingPct(
-  usage?: {
-    min_remaining_pct?: number | null
-    rows?: ReadonlyArray<{ model?: string | null; limit?: string | null; remaining_pct?: number | null }>
-  } | null,
-): number | null {
+export function minVisibleRemainingPct(usage?: UsageSnapshotRows): number | null {
   const rows = usage?.rows
   if (rows?.length) {
     const visible = filterDisplayQuotaRows(rows)
@@ -170,6 +189,18 @@ export function minVisibleRemainingPct(
   return typeof usage?.min_remaining_pct === 'number' && Number.isFinite(usage.min_remaining_pct)
     ? usage.min_remaining_pct
     : null
+}
+
+/**
+ * Pick the minimum remaining percentage within Gemini quota rows (ignoring small Claude pools),
+ * falling back to `minVisibleRemainingPct` when no Gemini rows exist.
+ */
+export function geminiPreferredRemainingPct(usage?: UsageSnapshotRows): number | null {
+  const geminiValid = validGeminiQuotaRows(usage)
+  if (geminiValid.length) {
+    return Math.min(...geminiValid.map(row => row.remaining_pct))
+  }
+  return minVisibleRemainingPct(usage)
 }
 
 export interface QuotaWindowReading {
@@ -189,17 +220,34 @@ export function formatQuotaPct(pct: number): string {
   return `${Number.isInteger(clamped) ? String(clamped) : clamped.toFixed(1).replace(/\.0$/, '')}%`
 }
 
+function toQuotaReading(row: ValidUsageRow): QuotaWindowReading {
+  return {
+    remaining_pct: Math.max(0, Math.min(100, row.remaining_pct)),
+    resets_at: row.resets_at ?? null,
+    model: row.model ?? '',
+    limit: row.limit ?? '',
+  }
+}
+
+/** Pick the primary Gemini 5h quota reading (with `resets_at`) for header pills and banners. */
+export function fiveHourGeminiReading(usage?: UsageSnapshotRows): QuotaWindowReading | null {
+  const picked = pickFiveHourGeminiRow(usage)
+  return picked ? toQuotaReading(picked) : null
+}
+
+/** Pick the primary Gemini weekly quota reading (with `resets_at`) for tooltips and banners. */
+export function weeklyGeminiReading(usage?: UsageSnapshotRows): QuotaWindowReading | null {
+  const weekly = validGeminiQuotaRows(usage).filter(row => quotaWindowShortLabel(row.limit) === '周')
+  const picked = pickGeminiQuotaRow(weekly)
+  return picked ? toQuotaReading(picked) : null
+}
+
 function pickLowestQuotaRow<
-  T extends { model?: string | null; limit?: string | null; remaining_pct: number; resets_at?: string | null },
+  T extends ValidUsageRow,
 >(rows: ReadonlyArray<T>): QuotaWindowReading | null {
   if (!rows.length) return null
   const best = rows.reduce((min, row) => (row.remaining_pct < min.remaining_pct ? row : min), rows[0])
-  return {
-    remaining_pct: Math.max(0, Math.min(100, best.remaining_pct)),
-    resets_at: best.resets_at ?? null,
-    model: best.model ?? '',
-    limit: best.limit ?? '',
-  }
+  return toQuotaReading(best)
 }
 
 export function geminiQuotaSummary(
@@ -210,7 +258,7 @@ export function geminiQuotaSummary(
   const rows = usage?.rows
   if (!rows?.length) return { fiveHour: null, weekly: null }
   const valid = filterDisplayQuotaRows(rows).filter(
-    (row): row is { model?: string | null; limit?: string | null; remaining_pct: number; resets_at?: string | null } =>
+    (row): row is ValidUsageRow =>
       typeof row.remaining_pct === 'number' && Number.isFinite(row.remaining_pct),
   )
   if (!valid.length) return { fiveHour: null, weekly: null }
@@ -223,6 +271,65 @@ export function geminiQuotaSummary(
     fiveHour: pickLowestQuotaRow(fiveHourRows.length ? fiveHourRows : nonWeeklyRows),
     weekly: pickLowestQuotaRow(weeklyRows),
   }
+}
+
+const MIN_VALID_QUOTA_RESET_MS = Date.UTC(1971, 0, 1)
+
+export interface QuotaResetDescription {
+  ms: number
+  expired: boolean
+  countdownText: string | null
+}
+
+/** Parse a quota reset timestamp, filtering out missing or epoch-zero (`1970`/`0001`) sentinels. */
+export function parseQuotaResetMs(raw?: string | null): number | null {
+  if (!raw) return null
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms) || ms < MIN_VALID_QUOTA_RESET_MS) return null
+  return ms
+}
+
+/** Format a positive duration in milliseconds into a compact countdown (`<1m`, `25m`, `2h15m`, `3d4h`). */
+export function formatQuotaDuration(diffMs: number): string {
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '0m'
+  if (diffMs < 60_000) return '<1m'
+  const totalMinutes = Math.max(1, Math.round(diffMs / 60_000))
+  if (totalMinutes < 60) return `${totalMinutes}m`
+  if (totalMinutes < 24 * 60) {
+    const hours = Math.floor(totalMinutes / 60)
+    const mins = totalMinutes % 60
+    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`
+  }
+  const days = Math.floor(totalMinutes / (24 * 60))
+  const remHours = Math.round((totalMinutes % (24 * 60)) / 60)
+  return remHours >= 24 ? `${days + 1}d` : remHours > 0 ? `${days}d${remHours}h` : `${days}d`
+}
+
+/** Describe a quota `resets_at` timestamp relative to `nowMs`, returning `null` for untouched buckets. */
+export function describeQuotaReset(
+  raw?: string | null,
+  nowMs = Date.now(),
+): QuotaResetDescription | null {
+  const ms = parseQuotaResetMs(raw)
+  if (ms === null) return null
+  const diffMs = ms - nowMs
+  if (diffMs <= 0) {
+    return { ms, expired: true, countdownText: null }
+  }
+  return {
+    ms,
+    expired: false,
+    countdownText: formatQuotaDuration(diffMs),
+  }
+}
+
+/** Whether any visible quota row carries a valid `resets_at` timestamp already in the past. */
+export function hasExpiredQuotaReset(
+  rows?: ReadonlyArray<{ model?: string | null; limit?: string | null; resets_at?: string | null }> | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!rows?.length) return false
+  return filterDisplayQuotaRows(rows).some(row => describeQuotaReset(row.resets_at, nowMs)?.expired === true)
 }
 
 export function currentHourStartMs(nowMs = Date.now()): number {

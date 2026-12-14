@@ -45,6 +45,7 @@ describe('AntiAgyProfiles error surfacing & pinned feedback', () => {
   })
 
   afterEach(async () => {
+    vi.useRealTimers()
     await act(async () => root.unmount())
     client.clear()
     host.remove()
@@ -171,5 +172,152 @@ describe('AntiAgyProfiles error surfacing & pinned feedback', () => {
 
     expect(document.body.querySelector('ul[aria-label="账号列表"]')).not.toBeNull()
     expect(document.body.querySelector('[data-anti-profiles-pinned-feedback] [role="alert"]')).toBeNull()
+  })
+
+  it('shows Gemini 5h/weekly reset countdowns in pill tooltip and dims expired cached percentages cleanly', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-14T10:00:00Z'))
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        active: 'p1',
+        login_profile: null,
+        profiles: [
+          {
+            id: 'default',
+            name: '系统默认',
+            has_credentials: true,
+            auth_state: 'authenticated',
+          },
+          {
+            id: 'p1',
+            name: '主力',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            account_tier: 'pro',
+            usage: {
+              checked_at: '2026-12-14T08:00:00Z',
+              min_remaining_pct: 82,
+              rows: [
+                {
+                  model: 'Gemini',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 82,
+                  resets_at: '2026-12-14T11:30:00Z',
+                },
+                {
+                  model: 'Gemini',
+                  limit: 'Weekly Limit Remaining',
+                  remaining_pct: 64.5,
+                  resets_at: '2026-12-17T14:00:00Z',
+                },
+                {
+                  model: 'Claude & GPT (shared)',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 1,
+                  resets_at: '2026-12-14T11:00:00Z',
+                },
+              ],
+            },
+          },
+          {
+            id: 'p2',
+            name: '旧缓存',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            usage: {
+              checked_at: '2026-12-14T05:00:00Z',
+              min_remaining_pct: 15,
+              rows: [
+                {
+                  model: 'Gemini',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 15,
+                  resets_at: '2026-12-14T09:00:00Z',
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })))
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Harness />
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-anti-account-pill]')?.textContent).toContain('82%')
+    })
+
+    const pill = host.querySelector<HTMLButtonElement>('[data-anti-account-pill]')!
+    expect(pill.textContent).not.toContain('1%')
+    expect(pill.getAttribute('title')).toContain('Gemini 5h 剩余 82%（1h30m后重置')
+    expect(pill.getAttribute('title')).toContain('Gemini 周 剩余 64.5%（3d4h后重置')
+    expect(pill.getAttribute('title')).toContain('缓存非本小时')
+
+    // Expand card with expired Gemini reset timestamp and verify expired notice
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('button[aria-label="展开「旧缓存」额度"]')!.click()
+    })
+    const details = document.body.querySelector('[data-account-quota-details="p2"]')!
+    expect(details.textContent).toContain('含已过重置时段')
+    expect(details.textContent).toContain('已过重置 · 待刷新')
+
+    // Switch pill check to expired profile p2
+    await act(async () => root.unmount())
+    host.remove()
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        active: 'p2',
+        login_profile: null,
+        profiles: [
+          {
+            id: 'p2',
+            name: '旧缓存',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            usage: {
+              checked_at: '2026-12-14T05:00:00Z',
+              min_remaining_pct: 15,
+              rows: [
+                {
+                  model: 'Gemini',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 15,
+                  resets_at: '2026-12-14T09:00:00Z',
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    })))
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Harness />
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-anti-account-pill]')?.textContent).toContain('15%')
+    })
+    const expiredPill = host.querySelector<HTMLButtonElement>('[data-anti-account-pill]')!
+    expect(expiredPill.getAttribute('title')).toContain('Gemini 5h 剩余 15%（已过重置时间，待刷新）')
+    expect(expiredPill.querySelector('.opacity-75')).not.toBeNull()
   })
 })

@@ -1,23 +1,30 @@
 import { describe, expect, it } from 'vitest'
 import {
   currentHourStartMs,
+  describeQuotaReset,
+  fiveHourGeminiReading,
   fiveHourRemainingPct,
   formatCompactStepUsageSummary,
   formatCompactTokens,
   formatEstimatedUsd,
+  formatQuotaDuration,
   formatQuotaModelName,
   formatQuotaPct,
   formatRunUsage,
   formatTtftMs,
+  geminiPreferredRemainingPct,
   geminiQuotaSummary,
+  hasExpiredQuotaReset,
   isUsageStaleForHour,
   mergeAntiRunUsage,
   minVisibleRemainingPct,
   modelRoleLabel,
   nextTopOfHourMs,
+  parseQuotaResetMs,
   quotaLimitDisplayLabel,
   resolveAccountTier,
   sortQuotaRows,
+  weeklyGeminiReading,
 } from './antiUsage'
 
 describe('formatCompactTokens', () => {
@@ -585,5 +592,77 @@ describe('mergeAntiRunUsage & formatCompactStepUsageSummary', () => {
     expect(merged?.actual_models).toHaveLength(2)
     const formatted = formatRunUsage(merged)
     expect(formatted?.title).toContain('不一致调用 1 次（gemini-4-hydrogen-tiered-high [MODEL_PLACEHOLDER_M530](压缩) ×1）')
+  })
+})
+
+describe('Gemini primary readings, reset countdowns, and preferred failover scoring', () => {
+  it('picks primary Gemini 5h and weekly readings including resets_at without Claude leakage', () => {
+    const usage = {
+      rows: [
+        { model: 'Gemini Argon', limit: 'Five Hour Limit Remaining', remaining_pct: 40, resets_at: '2026-12-14T15:00:00Z' },
+        { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 82, resets_at: '2026-12-14T14:30:00Z' },
+        { model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 64.5, resets_at: '2026-12-18T00:00:00Z' },
+        { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 5, resets_at: '2026-12-15T00:00:00Z' },
+      ],
+    }
+    expect(fiveHourGeminiReading(usage)).toEqual({
+      model: 'Gemini',
+      limit: 'Five Hour Limit Remaining',
+      remaining_pct: 82,
+      resets_at: '2026-12-14T14:30:00Z',
+    })
+    expect(weeklyGeminiReading(usage)).toEqual({
+      model: 'Gemini',
+      limit: 'Weekly Limit Remaining',
+      remaining_pct: 64.5,
+      resets_at: '2026-12-18T00:00:00Z',
+    })
+    // Failover score uses Gemini pool (ignoring Claude Weekly 5%) when Gemini rows exist
+    expect(geminiPreferredRemainingPct(usage)).toBe(40)
+    expect(geminiPreferredRemainingPct({
+      rows: [
+        { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 90 },
+        { model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 75 },
+        { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 2 },
+      ],
+    })).toBe(75)
+    // Falls back cleanly when no Gemini rows exist
+    expect(geminiPreferredRemainingPct({
+      rows: [{ model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 33 }],
+    })).toBe(33)
+  })
+
+  it('describes future reset countdowns, expired reset timestamps, and filters epoch sentinels', () => {
+    const now = Date.parse('2026-12-14T12:00:00Z')
+    expect(parseQuotaResetMs(null)).toBeNull()
+    expect(parseQuotaResetMs('1970-01-01T00:00:00Z')).toBeNull()
+    expect(parseQuotaResetMs('0001-01-01T00:00:00Z')).toBeNull()
+
+    expect(formatQuotaDuration(30_000)).toBe('<1m')
+    expect(formatQuotaDuration(25 * 60_000)).toBe('25m')
+    expect(formatQuotaDuration(2 * 3_600_000)).toBe('2h')
+    expect(formatQuotaDuration((2 * 60 + 15) * 60_000)).toBe('2h15m')
+    expect(formatQuotaDuration(3 * 86_400_000 + 4 * 3_600_000)).toBe('3d4h')
+
+    expect(describeQuotaReset('1970-01-01T00:00:00Z', now)).toBeNull()
+    expect(describeQuotaReset('2026-12-14T14:15:00Z', now)).toEqual({
+      ms: Date.parse('2026-12-14T14:15:00Z'),
+      expired: false,
+      countdownText: '2h15m',
+    })
+    expect(describeQuotaReset('2026-12-14T11:55:00Z', now)).toEqual({
+      ms: Date.parse('2026-12-14T11:55:00Z'),
+      expired: true,
+      countdownText: null,
+    })
+
+    // Ignores hidden Claude 5h rows when checking expired reset timestamps
+    expect(hasExpiredQuotaReset([
+      { model: 'Claude & GPT (shared)', limit: 'Five Hour Limit Remaining', resets_at: '2026-12-14T11:00:00Z' },
+      { model: 'Gemini', limit: 'Five Hour Limit Remaining', resets_at: '2026-12-14T14:00:00Z' },
+    ], now)).toBe(false)
+    expect(hasExpiredQuotaReset([
+      { model: 'Gemini', limit: 'Five Hour Limit Remaining', resets_at: '2026-12-14T11:00:00Z' },
+    ], now)).toBe(true)
   })
 })

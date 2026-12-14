@@ -7574,3 +7574,129 @@ it('auto-translates English task_steps and updates header pill tooltip while fal
     vi.unstubAllGlobals()
   }
 })
+
+it('shows Gemini reset countdown in 429 banner and ranks failover by Gemini pool over Claude quota', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-14T10:00:00Z'))
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const session = {
+    id: 's-429-gemini',
+    title: 'Rate Limited Session',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    profile_id: null as string | null,
+    grants: [],
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const reply = (data: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => JSON.parse(JSON.stringify(data)),
+    })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') {
+      return reply({
+        active: 'default',
+        profiles: [
+          {
+            id: 'default',
+            name: '系统默认',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            usage: {
+              state: 'authenticated',
+              checked_at: '2026-12-14T09:50:00Z',
+              min_remaining_pct: 0,
+              rows: [
+                {
+                  model: 'Gemini',
+                  limit: 'Five Hour Limit Remaining',
+                  remaining_pct: 0,
+                  resets_at: '2026-12-14T11:42:00Z',
+                },
+              ],
+            },
+          },
+          {
+            id: 'gemini-rich',
+            name: 'Gemini充沛号',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            usage: {
+              state: 'authenticated',
+              checked_at: '2026-12-14T09:50:00Z',
+              min_remaining_pct: 2,
+              rows: [
+                { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 90 },
+                { model: 'Gemini', limit: 'Weekly Limit Remaining', remaining_pct: 80 },
+                { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 2 },
+              ],
+            },
+          },
+          {
+            id: 'claude-only-higher',
+            name: '低Gemini号',
+            has_credentials: true,
+            auth_state: 'authenticated',
+            usage: {
+              state: 'authenticated',
+              checked_at: '2026-12-14T09:50:00Z',
+              min_remaining_pct: 25,
+              rows: [
+                { model: 'Gemini', limit: 'Five Hour Limit Remaining', remaining_pct: 25 },
+                { model: 'Claude & GPT (shared)', limit: 'Weekly Limit Remaining', remaining_pct: 50 },
+              ],
+            },
+          },
+        ],
+      })
+    }
+    if (path.startsWith('/api/anti/models')) return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path.startsWith('/api/anti/commands')) return reply({ items: [] })
+    if (path === '/api/anti/workers') return reply({ items: [] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) {
+      return reply([
+        {
+          id: 'r-limited',
+          operation: 'op-rl',
+          prompt: 'hello',
+          status: 'rate_limited',
+          answer: '',
+          mode: 'plan',
+          permission_mode: 'approval-required',
+        },
+      ])
+    }
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.endsWith('/events')) return reply([])
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      const banner = host.querySelector('[data-anti-rate-limit-switch]')
+      expect(banner).not.toBeNull()
+      expect(banner?.textContent).toContain('Gemini 5h 约 1h42m 后重置')
+      expect(banner?.textContent).toContain('一键切换到「Gemini充沛号」（剩余 80%）并重试')
+    })
+  } finally {
+    vi.useRealTimers()
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
