@@ -46,25 +46,6 @@ function NavIcon({ name }: { name: NavIconName }) {
           <circle {...filledDot} cx="16.4" cy="9.8" r="1.05" />
         </>
       )}
-      {name === 'conductor' && (
-        <>
-          {/* 指挥模式：横眼监看 + 向下派发三支箭头 */}
-          <path {...common} d="M6.9 6.1C8.3 4.2 10 3.1 12 3.1s3.7 1.1 5.1 3C15.7 8 14 9.1 12 9.1s-3.7-1.1-5.1-3Z" />
-          <circle {...filledDot} cx="12" cy="6.1" r="1.4" />
-          <path {...common} d="M12 9.4 3.4 18.9M12 9.4v12.2M12 9.4l8.6 9.5" />
-          <path {...common} d="m5.9 18.3-2.5.6.4-2.5" />
-          <path {...common} d="m18.1 18.3 2.5.6-.4-2.5" />
-          <path {...common} d="m10.1 19.7 1.9 1.9 1.9-1.9" />
-        </>
-      )}
-      {name === 'goalHive' && (
-        <>
-          {/* Goal 模式：靶心 */}
-          <circle {...common} cx="12" cy="12" r="8.6" />
-          <circle {...common} cx="12" cy="12" r="4.5" />
-          <circle {...filledDot} cx="12" cy="12" r="1.4" />
-        </>
-      )}
       {name === 'conversations' && (
         <>
           {/* 历史对话：书叠（归档成册） */}

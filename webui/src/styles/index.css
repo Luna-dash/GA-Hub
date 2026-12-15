@@ -360,7 +360,7 @@ code, pre, .font-mono {
 
 /* 会话区字体作用域：仅作用于会话转录、消息气泡、输入框与 Markdown 渲染区，
    不影响侧边栏、会话管理栏与系统设置等 UI 界面框架。 */
-:is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) {
+:is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) {
   --ga-font-sans: var(--ga-chat-font-sans);
   --ga-font-mono: var(--ga-chat-font-mono);
   --ga-body-weight: var(--ga-chat-body-weight, 400);
@@ -386,16 +386,16 @@ code, pre, .font-mono {
       克制模式下保持正文 400 字形尺寸不跳 msyhbd.ttc，用无级微描边实现不膨胀的层次；
       同时豁免等宽/代码/消息头饰/数学公式，避免小字数字、等宽列与代码出现糊边和字距偏移；
    2) enhanced 下已具备原生 500/600 或 100–900 连续字重，直接由 --ga-medium-weight / --ga-bold-weight 无级驱动。 */
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-medium-stroke, 0.14px) currentColor;
 }
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(strong, b, .font-semibold, h3):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) :is(strong, b, .font-semibold, h3):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: var(--ga-static-bold-stroke, 0.22px) currentColor;
   letter-spacing: 0.01em;
 }
-html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(.font-bold, h1, h2):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
+html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) :is(.font-bold, h1, h2):not(.font-mono, code, pre, kbd, .ga-kbd, .prose-chat pre *, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-body-weight, 400);
   -webkit-text-stroke: calc(var(--ga-static-bold-stroke, 0.22px) + 0.06px) currentColor;
   letter-spacing: 0.01em;
@@ -403,10 +403,10 @@ html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] :is([data-ch
 html:not([data-font-pack="enhanced"])[data-bold-style="restrained"] .prose-chat :is(strong, b):not(code, pre *, .font-mono) {
   color: var(--c-strong-ink);
 }
-html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
+html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) .font-medium:not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-medium-weight, 500);
 }
-html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat, .conductor-main-chat) :is(.font-semibold, .prose-chat strong, .prose-chat b, strong, b):not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
+html[data-font-pack="enhanced"] :is([data-chat-scope], [data-chat-area], [data-chat-box], .prose-chat) :is(.font-semibold, .prose-chat strong, .prose-chat b, strong, b):not(.font-mono, code, pre, kbd, .ga-kbd, .katex, .katex *, [data-chat-box-chrome], [data-chat-box-chrome] *) {
   font-weight: var(--ga-bold-weight, 600);
 }
 html[data-font-pack="enhanced"][data-bold-style="restrained"] .prose-chat :is(strong, b) {
@@ -1377,7 +1377,6 @@ html[data-page-hidden="true"] .cursor-blink .prose-chat ::after,
 html[data-page-hidden="true"] .animate-pulse,
 html[data-page-hidden="true"] .animate-spin,
 html[data-page-hidden="true"] .motion-safe\:animate-spin,
-html[data-page-hidden="true"] .conductor-history-running,
 [data-collapsed="true"] aside .ga-session-dot-running::after,
 [data-collapsed="false"] [aria-label="最近活动会话"] .ga-session-dot-running::after {
   animation-play-state: paused !important;

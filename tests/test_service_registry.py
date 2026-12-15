@@ -149,78 +149,6 @@ def test_panel_omits_hidden_service() -> None:
     assert [item["id"] for item in panel["services"]] == ["visible"]
 
 
-def test_conductor_and_goalhive_share_inactive_semantics_before_use() -> None:
-    with (
-        mock.patch("server.services.conductor_service.ConductorService._instance", None),
-        mock.patch("server.services.goalhive_service._service", None),
-    ):
-        conductor = ServiceRegistry()._conductor()
-        goalhive = ServiceRegistry._goalhive()
-
-    assert (conductor.state, conductor.summary) == ("stopped", "尚未启用")
-    assert (goalhive.state, goalhive.summary) == ("stopped", "尚未启用")
-
-
-def test_conductor_and_goalhive_share_inactive_semantics_when_idle() -> None:
-    conductor_service = SimpleNamespace(
-        _started=False,
-        pool=SimpleNamespace(counts=lambda: (0, 0)),
-        chat_messages=[],
-    )
-    goalhive_service = SimpleNamespace(
-        is_running=lambda: False,
-        get_messages=lambda: [],
-    )
-
-    with (
-        mock.patch("server.services.conductor_service.ConductorService._instance", conductor_service),
-        mock.patch("server.services.goalhive_service._service", goalhive_service),
-    ):
-        conductor = ServiceRegistry()._conductor()
-        goalhive = ServiceRegistry._goalhive()
-
-    assert (conductor.state, conductor.summary) == ("stopped", "当前未运行")
-    assert (goalhive.state, goalhive.summary) == ("stopped", "当前未运行")
-
-
-def test_conductor_panel_uses_live_lifecycle_instead_of_cached_started() -> None:
-    lifecycle_status = mock.Mock(return_value={"started": False})
-    conductor_service = SimpleNamespace(
-        _started=True,
-        lifecycle_status=lifecycle_status,
-        pool=SimpleNamespace(counts=lambda: (0, 1)),
-        chat_messages=[],
-    )
-
-    with mock.patch(
-        "server.services.conductor_service.ConductorService._instance",
-        conductor_service,
-    ):
-        conductor = ServiceRegistry()._conductor()
-
-    assert (conductor.state, conductor.summary) == ("stopped", "当前未运行")
-    lifecycle_status.assert_called_once_with()
-
-
-def test_conductor_panel_skips_http_probe_when_never_started() -> None:
-    lifecycle_status = mock.Mock(side_effect=AssertionError("must not HTTP-probe stopped engine"))
-    conductor_service = SimpleNamespace(
-        _started=False,
-        lifecycle_status=lifecycle_status,
-        pool=SimpleNamespace(counts=lambda: (0, 0)),
-        chat_messages=[],
-    )
-
-    with mock.patch(
-        "server.services.conductor_service.ConductorService._instance",
-        conductor_service,
-    ):
-        conductor = ServiceRegistry()._conductor()
-
-    assert (conductor.state, conductor.summary) == ("stopped", "当前未运行")
-    lifecycle_status.assert_not_called()
-
-
 def test_agent_status_reader_never_constructs_service(tmp_path) -> None:
     from server import _paths
     from server.services.agent_service import AgentService
@@ -388,33 +316,6 @@ def test_im_registry_panel_omits_empty_and_surfaces_registered_adapters() -> Non
     assert (items[0].id, items[0].name, items[0].state, items[0].summary) == (
         "im:telegram", "Telegram Bot", "running", "已连接",
     )
-
-
-def test_goalhive_panel_read_never_constructs_service() -> None:
-    from server.services import goalhive_service
-    from server.services.app_services import AppServices
-
-    goalhive_factory = mock.Mock(side_effect=AssertionError("status must not construct GoalHive"))
-
-    with (
-        mock.patch.object(goalhive_service, "_service", None),
-        mock.patch.object(goalhive_service, "get_goalhive_service", goalhive_factory),
-    ):
-        goalhive_item = ServiceRegistry()._goalhive()
-
-    assert (goalhive_item.state, goalhive_item.summary) == ("stopped", "尚未启用")
-    goalhive_factory.assert_not_called()
-
-    owned_goalhive = mock.Mock()
-    owned_goalhive.panel_status.return_value = {"running": True, "message_count": 4}
-    bound = ServiceRegistry(AppServices(goalhive=owned_goalhive))
-
-    with (
-        mock.patch.object(goalhive_service, "_service", None),
-    ):
-        g_item = bound._goalhive()
-
-    assert (g_item.state, g_item.metrics) == ("running", {"消息": 4})
 
 
 def test_scheduler_host_service_of_returns_registered_service() -> None:

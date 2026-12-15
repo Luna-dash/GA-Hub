@@ -36,7 +36,6 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
 
     with (
         mock.patch("server.services.agent_service.AgentService.instance") as agent,
-        mock.patch("server.services.conductor_service.ConductorService.instance") as conductor,
         mock.patch("server.routes.tokens.initialize_usage_tracking") as usage,
     ):
         app = main.create_app()
@@ -60,7 +59,6 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
                 ("/api/sessions", {"title": "must not be created"}),
                 ("/api/sessions/test/runs", {"text": "must not run"}),
                 ("/api/agent/new", {}),
-                ("/api/conductor/start", {}),
             ):
                 response = client.post(path, json=payload, headers={"Origin": "http://localhost:5173"})
                 assert response.status_code == 503
@@ -88,7 +86,7 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
             assert lifecycle.peek_coordinator() is None
             assert lifecycle.runtime_states() == ()
 
-        for factory in (agent, conductor, usage):
+        for factory in (agent, usage):
             factory.assert_not_called()
 
 

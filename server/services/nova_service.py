@@ -80,9 +80,9 @@ class NovaService:
             self.connector = importlib.import_module("connector")
             # Bundled assets live in _MEIPASS, while deliverables live in GA's
             # configured workspace. Never derive the latter from the bundle.
-            from .._paths import conductor_deliverables_dir
+            from .._paths import ga_deliverables_dir
 
-            roots = [conductor_deliverables_dir()]
+            roots = [ga_deliverables_dir()]
             if not getattr(sys, "frozen", False):
                 roots.append(repo_root / "temp")
             self.connector.ARTIFACT_ROOTS = tuple(roots)

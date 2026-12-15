@@ -500,16 +500,18 @@ def _session_rows(data: dict[str, Any], metadata: Any = None) -> list[dict[str, 
             title = _session_title(metadata)
             engine = engine or "ga"
         elif session_id == "conductor":
+            # Read-only historical token ledger compatibility after Conductor removal.
             title = "Conductor"
             engine = engine or "ga"
         elif session_id.startswith("conductor-subagent-"):
+            # Read-only historical token ledger compatibility after Conductor removal.
             title = f"Conductor Subagent {session_id.removeprefix('conductor-subagent-')}"
             engine = engine or "ga"
         elif engine == "anti":
             title = str(value.get("title") or "").strip() or "未命名会话"
         else:
             # Ordinary sessions without metadata are stale/orphaned and remain
-            # hidden; conductor workers and active Agy sessions keep explicit identities.
+            # hidden; historical conductor workers and active Agy sessions keep explicit identities.
             continue
         totals = _with_rate(_normalise_totals(value.get("totals")))
         rows.append({

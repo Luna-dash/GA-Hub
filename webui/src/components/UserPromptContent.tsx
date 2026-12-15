@@ -26,7 +26,7 @@ export function estimateUserPromptOverflow(content: string, compact = false): bo
 
 export interface UserPromptContentProps {
   content: string
-  /** Compact surfaces (side drawers / conductor log) use a slightly tighter cap. */
+  /** Compact surfaces (such as side drawers) use a slightly tighter cap. */
   compact?: boolean
   /** CSS background color expression matching the enclosing bubble for the fade mask. */
   fadeBg?: string

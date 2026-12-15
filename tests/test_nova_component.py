@@ -34,7 +34,7 @@ class NovaComponentTest(unittest.TestCase):
         component = NovaService()
         configured = Path(self.tmp.name) / 'actual-ga' / 'temp'
         with patch('server.services.nova_service.importlib.import_module', return_value=connector), \
-             patch.object(paths, 'conductor_deliverables_dir', return_value=configured), \
+             patch.object(paths, 'ga_deliverables_dir', return_value=configured), \
              patch.object(sys, 'frozen', True, create=True), \
              patch.object(sys, '_MEIPASS', str(Path(self.tmp.name) / 'bundle'), create=True), \
              patch.object(sys, 'path', list(sys.path)):

@@ -4,7 +4,6 @@ import {
   llmIndexForKey,
   resolveMainLlmKey,
   resolveSessionLlmKey,
-  resolveSubagentLlmKey,
 } from './llm'
 
 describe('live-chat model selection', () => {
@@ -40,12 +39,6 @@ describe('shared model identity', () => {
   it('uses the same first-model fallback for every main-model selector', () => {
     expect(resolveMainLlmKey(llms, null)).toBe('alpha')
     expect(resolveMainLlmKey(llms, 'deleted')).toBe('alpha')
-  })
-
-  it('falls back to following the main model when a subagent model is missing', () => {
-    expect(resolveSubagentLlmKey(llms, 'beta')).toBe('beta')
-    expect(resolveSubagentLlmKey(llms, 'deleted')).toBeNull()
-    expect(resolveSubagentLlmKey(llms, null)).toBeNull()
   })
 
   it('converts a durable key with the latest backend index', () => {

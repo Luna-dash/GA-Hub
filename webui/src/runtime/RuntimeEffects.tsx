@@ -1,7 +1,6 @@
 import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { hubEventClient } from '@/runtime/hubEventClient'
-import { useConductorRuntimeEffects } from '@/hooks/useConductorRuntimeEffects'
 import { useDesktopNotifyEffects } from '@/hooks/useDesktopNotifyEffects'
 import { useDocumentTitle } from '@/hooks/useDocumentTitle'
 import { useSessionUnreadEffects } from '@/hooks/useSessionUnreadEffects'
@@ -15,7 +14,6 @@ export function RuntimeEffects() {
   useDesktopNotifyEffects()
   useSessionUnreadEffects()
   useThemeCompletionEffects()
-  useConductorRuntimeEffects()
 
   useEffect(() => installChatSelectionGuard(), [])
 

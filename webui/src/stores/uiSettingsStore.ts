@@ -7,9 +7,6 @@ import { storageKeys } from '@/config/storageKeys'
 export const DURABLE_UI_SETTING_KEYS = [
   storageKeys.sidebarCollapsed,
   storageKeys.conversationIndexCollapsed,
-  storageKeys.conductorSubagentModelLocked,
-  storageKeys.modelSelectionMainLlm,
-  storageKeys.modelSelectionSubagentLlm,
   storageKeys.chatFontScaleRelative,
   storageKeys.railTitleScaleRelative,
   storageKeys.chatPerformance,

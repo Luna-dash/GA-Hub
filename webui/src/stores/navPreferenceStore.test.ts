@@ -45,11 +45,13 @@ describe('navigation preference persistence', () => {
     expect(apiMock.saveNavigationPreferences).not.toHaveBeenCalled()
   })
 
-  it('drops the retired Feishu page from saved navigation preferences', async () => {
+  it('drops the retired Feishu, Conductor, and GoalHive pages from saved navigation preferences', async () => {
     const current = defaultNavPreferences()
     const legacy = [
       ...current.slice(0, 2),
       { id: 'feishu', visible: true },
+      { id: 'conductor', visible: true },
+      { id: 'goal-hive', visible: false },
       ...current.slice(2),
     ]
     apiMock.navigationPreferences.mockResolvedValue({ configured: true, preferences: legacy })

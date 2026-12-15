@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MainModelSelect, SubagentModelSelect, modelPresentation } from './ModelSelect'
+import { MainModelSelect, modelPresentation } from './ModelSelect'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const llms = [
@@ -71,14 +71,6 @@ describe('model selectors', () => {
     expect(onChange).toHaveBeenCalledWith('beta')
     expect(document.querySelector('[role="listbox"]')).toBeNull()
     expect(document.activeElement).toBe(trigger())
-  })
-  it('keeps the follow-main option first and sends null for it', () => {
-    const onChange = vi.fn()
-    act(() => root.render(<SubagentModelSelect llms={llms} value="beta" onChange={onChange} />))
-    click(trigger())
-    expect(document.querySelector('[role="option"]')?.textContent).toBe('跟随主模型')
-    key('Home'); key('Enter')
-    expect(onChange).toHaveBeenCalledWith(null)
   })
   it('supports arrows, Home, End, typeahead, Escape and Tab without changing on dismissal', () => {
     const onChange = vi.fn()

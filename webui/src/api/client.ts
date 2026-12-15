@@ -8,17 +8,8 @@ import type {
   AutonomousRunListResponse,
   BtwResp,
   ChatRetryConfig,
-  ConductorChatMessage,
-  ConductorChatListResponse,
-  ConductorActivityListResponse,
-  ConductorLifecycleResponse,
-  ConductorStatus,
-  ConductorSubagentActionResponse,
-  ConductorSubagentListResponse,
-  ConductorWorkflowListResponse,
   TokenStatsResponse,
   ServicePanelResponse,
-  ConductorSubagent,
   Conversation,
   ConversationDeleteResponse,
   ConversationImportResponse,
@@ -130,17 +121,6 @@ type NavigationPreferences = ApiComponents['schemas']['NavPreferencesResp']
 type UiSettings = ApiComponents['schemas']['UiSettingsResp']
 type SessionList = Omit<ApiComponents['schemas']['SessionListResp'], 'items'> & { items: GeneratedHubSession[] }
 type AbortSource = 'timeout' | 'external' | null
-export type ConductorSubagentModelPolicy = 'follow_main' | 'default' | 'locked'
-export interface ConductorModelSettings {
-  llmIndex?: number | null
-  subagentLlmIndex?: number | null
-  subagentModelPolicy?: ConductorSubagentModelPolicy
-}
-export type ConductorActionVersion = {
-  expected_boot_id?: string
-  expected_generation?: number
-  expected_command_revision?: number
-}
 
 function requestAbortContext(externalSignal: AbortSignal | null | undefined, timeoutMs: number) {
   const controller = new AbortController()
@@ -163,14 +143,6 @@ function requestAbortContext(externalSignal: AbortSignal | null | undefined, tim
       externalSignal?.removeEventListener('abort', abortFromExternal)
     },
   }
-}
-
-/** One id per logical mutating call; the conductor boundary replays it. */
-function newOperationId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID()
-  }
-  return `op-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 async function http<T>(method: string, path: string, body?: unknown, init?: HttpOptions): Promise<T> {
@@ -228,68 +200,6 @@ async function http<T>(method: string, path: string, body?: unknown, init?: Http
     throw error
   } finally {
     abortContext.cleanup()
-  }
-}
-
-type ConductorOperation = ApiComponents['schemas']['ConductorOperationResp']
-type PendingConductorOperation = { id: string; body: Record<string, unknown> }
-const pendingConductorOperations = new Map<string, PendingConductorOperation>()
-const pendingOperationStorageKey = 'conductor.pendingOperations.v1'
-
-function persistConductorOperations() {
-  try {
-    sessionStorage.setItem(pendingOperationStorageKey, JSON.stringify([...pendingConductorOperations]))
-  } catch { /* In-memory identities still cover retries when storage is unavailable. */ }
-}
-
-async function conductorWrite<T>(path: string, body: Record<string, unknown>, init?: HttpOptions): Promise<T> {
-  try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(pendingOperationStorageKey) || '[]')
-    if (Array.isArray(saved)) {
-      for (const entry of saved) {
-        if (Array.isArray(entry) && typeof entry[0] === 'string') {
-          const value = entry[1]
-          if (value && typeof value.id === 'string' && value.body && typeof value.body === 'object') {
-            pendingConductorOperations.set(entry[0], value)
-          } else if (typeof value === 'string') {
-            const [, originalBody] = JSON.parse(entry[0])
-            if (originalBody && typeof originalBody === 'object') {
-              pendingConductorOperations.set(entry[0], { id: value, body: originalBody })
-            }
-          }
-        }
-      }
-    }
-  } catch { /* Storage is optional; invalid data cannot supply an operation id. */ }
-  // Snapshot updates must not change an unconfirmed command's identity or guards.
-  const intent = Object.fromEntries(Object.entries(body).filter(([key]) => !key.startsWith('expected_')))
-  const key = JSON.stringify([resolveApiUrl(path), intent])
-  const pending = pendingConductorOperations.get(key) || { id: newOperationId(), body }
-  const operationId = pending.id
-  pendingConductorOperations.set(key, pending)
-  persistConductorOperations()
-  const complete = (result: T) => {
-    pendingConductorOperations.delete(key)
-    persistConductorOperations()
-    return result
-  }
-  try {
-    return complete(await http<T>('POST', path, { ...pending.body, operation_id: operationId }, init))
-  } catch (error) {
-    const detail = error instanceof HttpError ? error.body?.detail ?? error.body : undefined
-    const uncertain = !(error instanceof HttpError) || error.status >= 500
-      || ['operation_in_progress', 'operation_unknown', 'recovery_pending'].includes(detail?.error)
-      || detail?.operation_state === 'unknown'
-    if (uncertain) {
-      try {
-        const receipt = await http<ConductorOperation>('GET', `/api/conductor/operations/${encodeURIComponent(operationId)}`)
-        if (receipt.state === 'succeeded' && receipt.result) return complete(receipt.result as T)
-        if (receipt.state === 'rejected') complete(undefined as T)
-      } catch { /* Keep the original id and original error for the next retry. */ }
-    } else {
-      complete(undefined as T)
-    }
-    throw error
   }
 }
 
@@ -483,84 +393,8 @@ export const api = {
     http<RevealFileResponse>('POST', '/api/files/reveal', { path, mode, session_id: sessionId }),
   resolveFile: (path: string, sessionId?: string, engine?: 'chat' | 'anti') =>
     http<ResolveFileResponse>('POST', '/api/files/resolve', { path, session_id: sessionId, engine }),
-
-
-  // ── conductor ────────────────────────────────────────
-  conductorChat: (last = 50) => http<ConductorChatListResponse>('GET', `/api/conductor/chat?last=${last}`),
-  conductorSendChat: (
-    msg: string,
-    role: 'user' | 'assistant' = 'user',
-    models: ConductorModelSettings = {},
-    // Continuity: when set to the request id of an open workflow, the hub
-    // appends to that workflow instead of admitting a new task. Undefined or
-    // unknown ids keep the legacy fresh-admission behavior.
-    requestId?: string,
-    antiProject?: string,
-  ) =>
-    // Cold-starting gahub_app can legitimately take longer than the generic
-    // 30s request budget. The server cannot cancel admission after a client
-    // timeout, so avoid presenting a still-running request as a clean failure.
-    conductorWrite<ConductorChatMessage>('/api/conductor/chat', {
-      msg,
-      role,
-      ...(requestId ? { request_id: requestId } : {}),
-      ...(antiProject ? { anti_project: antiProject } : {}),
-      llm_index: models.llmIndex,
-      subagent_llm_index: models.subagentLlmIndex,
-      subagent_model_policy: models.subagentModelPolicy,
-    }, { timeoutMs: 120_000 }),
-  conductorSubagents: () => http<ConductorSubagentListResponse>('GET', '/api/conductor/subagent'),
-  // Durable 动态 timeline for one task. The tab used to be a live-only SSE
-  // projection, so a task reopened from history showed nothing; this is the
-  // read that survives a reload. `beforeMs` pages backwards for scroll-up.
-  conductorActivity: (requestId: string, opts: { limit?: number; beforeMs?: number } = {}) => {
-    const limit = opts.limit ?? 200
-    const before = typeof opts.beforeMs === 'number' ? `&before_ms=${opts.beforeMs}` : ''
-    return http<ConductorActivityListResponse>(
-      'GET',
-      `/api/conductor/activity?request_id=${encodeURIComponent(requestId)}&limit=${limit}${before}`,
-    )
-  },
-  // The history bar lists every retained task, so pull the route's full
-  // window instead of the server's 20-item default.
-  conductorWorkflows: () => http<ConductorWorkflowListResponse>('GET', '/api/conductor/workflow?last=100'),
-  conductorDeleteWorkflow: (requestId: string) =>
-    http<{ ok: boolean; request_id: string }>('DELETE', `/api/conductor/workflow/${requestId}`),
-  conductorSubagent: (sid: string, max_len = 5000) => http<ConductorSubagent>('GET', `/api/conductor/subagent/${sid}?max_len=${max_len}`),
-  conductorSubagentAction: (
-    sid: string,
-    action: 'keyinfo' | 'input' | 'reply' | 'append' | 'message' | 'msg' | 'accept' | 'rework' | 'abort' | 'stop',
-    msg: string,
-    llm_index?: number | null,
-    models: ConductorModelSettings = {},
-    force = false,
-    expected: ConductorActionVersion = {},
-  ) =>
-    conductorWrite<ConductorSubagentActionResponse>(`/api/conductor/subagent/${sid}`, {
-      action,
-      msg,
-      llm_index,
-      conductor_llm_index: models.llmIndex,
-      subagent_llm_index: models.subagentLlmIndex,
-      subagent_model_policy: models.subagentModelPolicy,
-      force,
-      ...expected,
-    }),
-  conductorOperation: (operationId: string) =>
-    http<ConductorOperation>('GET', `/api/conductor/operations/${encodeURIComponent(operationId)}`),
   tokenStats: () => http<TokenStatsResponse>('GET', '/api/tokens/stats'),
   servicePanel: () => http<ServicePanelResponse>('GET', '/api/services/panel'),
-  conductorStatus: () => http<ConductorStatus>('GET', '/api/conductor/status'),
-  conductorSettings: (autoAccept: boolean) =>
-    http<ConductorStatus>('POST', '/api/conductor/settings', { auto_accept: autoAccept }),
-  conductorStart: (models: ConductorModelSettings = {}) =>
-    http<ConductorLifecycleResponse>('POST', '/api/conductor/start', {
-      llm_index: models.llmIndex,
-      subagent_llm_index: models.subagentLlmIndex,
-      subagent_model_policy: models.subagentModelPolicy,
-    }),
-  conductorResumeWorkflow: (requestId: string) =>
-    http<ConductorLifecycleResponse>('POST', `/api/conductor/workflow/${encodeURIComponent(requestId)}/resume`),
   sessions: () => http<SessionList>('GET', '/api/sessions'),
   themeConfig: (id: string, theme_task: import('./types').ThemeTaskConfig | null, title?: string) => http<GeneratedHubSession>('PATCH', `/api/sessions/${encodeURIComponent(id)}`, { theme_task, ...(title === undefined ? {} : { title }) }),
   themeRun: (id: string) => http<{ run: import('./types').ThemeRun | null }>('GET', `/api/sessions/${encodeURIComponent(id)}/theme-run`),
@@ -636,8 +470,6 @@ export const api = {
     }),
   cancelScheduledChat: (id: string, taskId: string) =>
     http<void>('DELETE', `/api/sessions/${encodeURIComponent(id)}/scheduled-chats/${encodeURIComponent(taskId)}`),
-
-  conductorStop: () => http<ConductorLifecycleResponse>('POST', '/api/conductor/stop'),
 }
 
 // Local-only Nova settings. Never persist account passwords or cloud cookies.

@@ -233,38 +233,6 @@ describe('state notifications', () => {
     expect(m.start).not.toHaveBeenCalled()
   })
 
-  it('reports Conductor workflow completion and failure with real title and preview', () => {
-    m.handlers.get('conductor:workflow_completed')?.({
-      payload: { request_id: 'w0', title: '夜间代码审查', item: { msg: '**已完成**：发现 2 处潜在空指针。' } },
-    })
-    expect(m.notify).toHaveBeenCalledWith('夜间代码审查', expect.objectContaining({
-      eyebrow: 'Gyra · Conductor 已完成',
-      status: 'success',
-      body: '已完成：发现 2 处潜在空指针。',
-      confirmText: '查看流程',
-      tag: 'conductor-task-done:w0',
-    }))
-
-    m.handlers.get('conductor:workflow_failed')?.({
-      payload: { status: 'failed', request_id: 'w1', title: '发布流水线', error: 'worker exited with code 1\nmore' },
-    })
-    expect(m.notify).toHaveBeenLastCalledWith('发布流水线', expect.objectContaining({
-      eyebrow: 'Gyra · Conductor 失败',
-      status: 'danger',
-      body: 'worker exited with code 1',
-      confirmText: '查看原因',
-      tag: 'conductor-task-failed:w1',
-    }))
-    m.notify.mock.calls[1][1].onOpen()
-    expect(m.navigate).toHaveBeenCalledWith('/conductor')
-    expect(m.handlers.has('conductor:request_outcome')).toBe(false)
-  })
-
-  it.each(['cancelled', 'killed'])('does not alert for a %s workflow', (status) => {
-    m.handlers.get('conductor:workflow_failed')?.({ payload: { status, error: 'ignored' } })
-    expect(m.notify).not.toHaveBeenCalled()
-  })
-
   it('notifies Agy approvals with jump-to-approval action, deduplicates by approval id, and auto-dismisses when resolved', async () => {
     const approval = {
       id: 'ap-1',

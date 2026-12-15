@@ -123,7 +123,7 @@ WEBUI_DIST = _paths.ADMIN_ROOT / "webui" / "dist"
 # Keep in sync with webui/src/config/pages.ts plus explicit legacy redirects.
 SPA_ROUTES = frozenset({
     "chat", "dashboard", "theme-tasks", "conversations",
-    "memory", "goal-hive", "conductor", "mykey", "tasks",
+    "memory", "mykey", "tasks",
     "autonomous", "tokens", "settings", "anti",
 })
 
@@ -234,14 +234,14 @@ def _mount_static(app: FastAPI) -> None:
 def _normal_routers() -> tuple[APIRouter, ...]:
     """Load the runtime routes atomically; diagnostics have no GA dependency."""
     from .routes import (
-        agent, im, conversations, memory, autonomous, conductor, upload,
+        agent, im, conversations, memory, autonomous, upload,
         logs, mykey, services, sessions, preferences,
-        tokens, goalhive, anti, file_transfer,
+        tokens, anti, file_transfer,
     )
     return tuple(module.router for module in (
-        agent, im, conversations, memory, autonomous, conductor, upload,
+        agent, im, conversations, memory, autonomous, upload,
         logs, mykey, services, sessions, preferences,
-        tokens, goalhive, anti, file_transfer,
+        tokens, anti, file_transfer,
     ))
 
 
@@ -446,14 +446,6 @@ def create_app() -> FastAPI:
         scheduler_host.start_all()
         log.info("scheduler host started %s", scheduler_host.status())
 
-        # Conductor completes the 16b4f08 ownership pattern: constructed
-        # here instead of on the first conductor request, so status reads
-        # and teardown observe the one real instance and no request path
-        # pays for lazy construction (TimeoutMonitor thread included).
-        from .services.conductor_service import ConductorService
-        services.conductor = ConductorService.instance()
-        log.info("conductor service owned (monitor running)")
-
         try:
             lifecycle.coordinator.start_reaper()
         except Exception:
@@ -522,8 +514,7 @@ def create_app() -> FastAPI:
                     )
                 except Exception:
                     log.exception("session runtime abort failed")
-                # Closes every lifespan-owned service (including lazily constructed
-                # Goal/Hive and the conductor engine), reaping spawned child
+                # Closes every lifespan-owned service, reaping spawned child
                 # processes cleanly. The desktop sidecar shares this exact lifespan.
                 services.shutdown_all()
             finally:

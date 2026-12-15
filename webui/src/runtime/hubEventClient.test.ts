@@ -42,9 +42,9 @@ describe('HubEventClient', () => {
   it('uses one control-plane socket for many subscribers and excludes chat', () => {
     const client = new HubEventClient()
     const agent = vi.fn()
-    const conductor = vi.fn()
+    const task = vi.fn()
     client.subscribe('agent:', agent)
-    client.subscribe('conductor:', conductor)
+    client.subscribe('task:', task)
 
     client.start()
     client.start()
@@ -55,6 +55,7 @@ describe('HubEventClient', () => {
     expect(url.searchParams.getAll('prefix')).toEqual(CONTROL_EVENT_PREFIXES)
     expect(url.searchParams.getAll('prefix')).not.toContain('chat:')
     expect(url.searchParams.getAll('prefix')).not.toContain('feishu:')
+    expect(url.searchParams.getAll('prefix')).not.toContain('conductor:')
     expect(url.searchParams.get('cursor')).toBe('1')
     expect(url.searchParams.get('replay')).toBe('0')
     expect(url.searchParams.has('after_event_id')).toBe(false)
@@ -62,10 +63,10 @@ describe('HubEventClient', () => {
 
     socket.open()
     socket.message({ topic: 'chat:next', payload: { content: 'excluded' }, ts: 1 })
-    socket.message({ topic: 'conductor:workflow_failed', payload: { text: 'hello' }, ts: 2 })
+    socket.message({ topic: 'task:done', payload: { text: 'hello' }, ts: 2 })
 
     expect(agent).not.toHaveBeenCalled()
-    expect(conductor).toHaveBeenCalledTimes(1)
+    expect(task).toHaveBeenCalledTimes(1)
     client.stop()
   })
 

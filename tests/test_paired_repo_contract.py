@@ -1,13 +1,11 @@
 """Paired-checkout contract tests without importing GA runtime code.
 
-Hub consumes four GA-side declarations that live in the *other* checkout:
+Hub consumes two GA-side declarations that live in the *other* checkout:
 
-* the Conductor wire contract (``bridge/contract.py``);
 * the native archive block format — Hub slices archives inside bounded byte
   windows itself, because the bridge only projects whole archives;
 * the failure copy Hub matches to tell "unreadable archive" (rotate it) from
-  "occupied / transient" (raise);
-* the Goal/Hive prompts replicated verbatim into ``goalhive_service``.
+  "occupied / transient" (raise).
 
 Each is asserted against the paired GA source here so a GA change fails a named
 test, instead of silently degrading a feature. Every test skips when no paired
@@ -21,7 +19,6 @@ from pathlib import Path
 import pytest
 
 from server import _paths
-from server.services import conductor_protocol
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,36 +48,6 @@ def _literal_assignments(path: Path) -> dict[str, object]:
             except (TypeError, ValueError):
                 pass
     return values
-
-
-def _string_literals(node: ast.AST) -> str:
-    """Literal parts of a string expression, ignoring interpolated tails."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        return "".join(_string_literals(value) for value in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _string_literals(node.left) + _string_literals(node.right)
-    return ""
-
-
-def _returned_prompt(path: Path, function: str) -> str:
-    """The literal text a ``build_*_prompt``-style function returns."""
-    tree = ast.parse(path.read_text("utf-8"), filename=str(path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == function:
-            for child in ast.walk(node):
-                if isinstance(child, ast.Return) and child.value is not None:
-                    return _string_literals(child.value)
-    raise AssertionError(f"{function} not found in {path}")
-
-
-def test_paired_ga_checkout_matches_hub_conductor_requirements():
-    contract_path = _require("frontends/gahub/bridge/contract.py")
-    provider = _literal_assignments(contract_path)
-    assert provider["PROTOCOL_VERSION"] == conductor_protocol.PROTOCOL_VERSION
-    assert provider["SERVICE_NAME"] == conductor_protocol.SERVICE_NAME
-    assert set(provider["CAPABILITIES"]) >= conductor_protocol.REQUIRED_CAPABILITIES
 
 
 def test_hub_matches_the_ga_failure_copy_it_classifies():
@@ -159,27 +126,3 @@ def test_hub_archive_block_format_matches_the_ga_writer():
     assert not missing, (
         f"GA's archive writer renamed a block header Hub parses: {missing}"
     )
-
-
-def test_hub_goal_and_hive_prompts_still_match_ga():
-    """The two prompts are replicated verbatim, so they must stay identical.
-
-    Hub cannot import ``slash_cmds`` (it drags GA's command layer in), so it
-    keeps a copy. If GA rewords a prompt, users would get different behaviour
-    depending on which entry point started the run.
-    """
-    hub_assignments = _literal_assignments(
-        ROOT / "server" / "services" / "goalhive_service.py"
-    )
-    slash_cmds = _require("frontends/slash_cmds.py")
-    pairs = {
-        "_GOAL_PROMPT": _returned_prompt(slash_cmds, "build_goal_prompt"),
-        "_HIVE_PROMPT": _returned_prompt(slash_cmds, "build_hive_prompt"),
-    }
-    for name, ga_text in pairs.items():
-        hub_text = hub_assignments.get(name)
-        assert hub_text is not None, f"{name} missing from goalhive_service"
-        assert hub_text == ga_text, (
-            f"{name} drifted from GA's slash_cmds ({name}: {hub_text!r} != "
-            f"{ga_text!r}) — re-replicate it or move the prompt into the bridge"
-        )

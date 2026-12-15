@@ -51,7 +51,7 @@
 | 文档 | 状态 | 结论 |
 |---|---|---|
 | `docs/BACKLOG.md` | 📌 活文档 | 历史多轮扫描的条目绝大多数已勾销（`[x]`）；剩余 `[ ]` 已汇总进 `TODO_REMAINING.md` |
-| `docs/BUILD.md`、`docs/CONDUCTOR_SUBAGENT_MODEL_POLICY.md` | 📌 参考手册 | 非计划文档 |
+| `docs/BUILD.md`、`docs/archive/conductor-subagent-model-policy-20261215.md` | 📌 参考手册（后者已随 Conductor 下线归档） | 非计划文档 |
 | `temp/restore-session-scoped-implementation-checkpoint.md` | ⏹ 已过期 | 本地草稿（未跟踪），内容同 2.1 的 checkpoint |
 
 ---

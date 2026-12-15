@@ -29,13 +29,8 @@ export const storageKeys = {
   sessionRailGroupPinned: 'gahub.sessionRailGroupPinned',
   /** LEGACY: pre-terminal-state recent-activity list, removed on boot. */
   sessionRailLegacyRecentActivity: 'gahub.sessionRailRecentActivity',
-  /** Conductor: 'true' = subagent model switcher locked to engine default. */
-  conductorSubagentModelLocked: 'gahub.conductor.subagentModelLocked.v1',
   /** config/navigation.ts: ordering/visibility preferences (JSON). */
   navPreferences: 'gahub.nav.preferences.v1',
-  /** useSharedModelSelection: preferred LLM bindings (string keys). */
-  modelSelectionMainLlm: 'gahub.modelSelection.mainLlmKey.v1',
-  modelSelectionSubagentLlm: 'gahub.modelSelection.subagentLlmKey.v1',
   /** chatAppearance: chat font-scale percent (number-as-string). */
   chatFontScale: 'gahub.chat-font-scale',
   /** Relative to the desktop baseline (legacy chat scale 90%). */

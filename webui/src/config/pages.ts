@@ -6,8 +6,6 @@ export type NavIconName =
   | 'anti'
   | 'conversations'
   | 'memory'
-  | 'conductor'
-  | 'goalHive'
   | 'mykey'
   | 'themeTasks'
   | 'tasks'
@@ -70,24 +68,6 @@ export const APP_PAGES: readonly AppPageMeta[] = [
     inNav: true,
     palette: { label: '主题任务 / Theme Tasks', icon: '🗂' },
     loader: () => import('@/pages/ThemeTasks'),
-  },
-  {
-    id: 'conductor',
-    to: '/conductor',
-    label: '指挥模式',
-    navIcon: 'conductor',
-    inNav: true,
-    palette: { label: '指挥模式 / Conductor', icon: '🎼' },
-    loader: () => import('@/pages/Conductor'),
-  },
-  {
-    id: 'goal-hive',
-    to: '/goal-hive',
-    label: 'Goal模式',
-    navIcon: 'goalHive',
-    inNav: true,
-    palette: { label: 'Goal模式 / Goal Hive', icon: '🐝' },
-    loader: () => import('@/pages/GoalHive'),
   },
   {
     id: 'conversations',

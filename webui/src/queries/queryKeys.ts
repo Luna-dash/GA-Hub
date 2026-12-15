@@ -20,13 +20,6 @@ export const queryKeys = {
   runtimes: ['session.runtimes'] as const,
   scheduledChats: (sessionId: string | undefined) =>
     ['session.scheduledChats', sessionId] as const,
-  conductor: {
-    status: ['conductor', 'status'] as const,
-    subagents: ['conductor', 'subagents'] as const,
-    subagent: (sid: string) => ['conductor', 'subagent', sid] as const,
-    workflows: ['conductor', 'workflows'] as const,
-    chat: ['conductor', 'chat'] as const,
-  },
   autonomous: {
     runs: ['auto.runs'] as const,
     reports: ['auto.reports'] as const,

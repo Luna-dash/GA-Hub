@@ -47,7 +47,6 @@ LEGACY_DIRECT_IMPORTS = {
     ("server/services/core_contract.py", "import", "agentmain", ()),
     ("server/services/ga_external_worker.py", "dynamic", "ga", ()),
     ("server/services/ga_subprocess_patch.py", "import", "ga", ()),
-    ("server/services/goalhive_service.py", "from", "agentmain", ("GeneraticAgent",)),
     ("server/services/mykey_service.py", "from", "llmcore", ("resolve_client",)),
 }
 

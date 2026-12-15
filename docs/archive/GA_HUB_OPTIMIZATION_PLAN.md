@@ -146,7 +146,7 @@
 
 - 后端相关合同与回归：61 passed、10 subtests passed；后端全量：356 passed、1 skipped、10 subtests passed；前端全量：101 passed；TypeScript lint 和 production build 通过。
 - npm run api:check 的 120 个前端调用与 132 个 OpenAPI operation 匹配；最终退出码仅因脚本把本批次有意变更、尚未提交的 schema.d.ts 与 HEAD 比较。
-- 完整机制、兼容规则、已知限制和后续 llm_key 迁移方案见 docs/CONDUCTOR_SUBAGENT_MODEL_POLICY.md。
+- 完整机制、兼容规则、已知限制和后续 llm_key 迁移方案见 docs/archive/conductor-subagent-model-policy-20261215.md（已随 Conductor 下线归档）。
 
 ## 聊天渲染第二阶段：虚拟窗口 + Markdown 重用（2026-08-17）
 

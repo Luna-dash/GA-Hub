@@ -17,8 +17,6 @@ NAV = [
     {"id": "theme-tasks", "visible": True},
     {"id": "conversations", "visible": True},
     {"id": "memory", "visible": True},
-    {"id": "conductor", "visible": True},
-    {"id": "goal-hive", "visible": True},
     {"id": "mykey", "visible": True},
     {"id": "tasks", "visible": True},
     {"id": "autonomous", "visible": True},

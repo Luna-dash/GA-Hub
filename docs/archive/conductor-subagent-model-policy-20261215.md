@@ -1,3 +1,5 @@
+> **已下线归档（2026-12-15）**：Conductor 与 Goal Hive 已从主干移除，完整代码快照保留在本地 git tag `archive/pre-remove-conductor-goalhive`。
+
 # Conductor 子代理模型策略说明
 
 > 落实日期：2026-08-17。本文记录 GA-Hub 对 Conductor 子代理模型选择的最小扩展方案，作为后续调整模型路由策略的维护入口。

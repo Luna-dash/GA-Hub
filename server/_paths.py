@@ -25,7 +25,6 @@ table — keep the two lists in sync):
     scheduled_chats.json        → scheduled chat triggers (per-session)
     session_metadata/           → session sidecar labels/preferences (no messages)
     conversation_metadata/      → derived conversation titles (titles.json)
-    gahub_journal/journal.jsonl → conductor engine durable journal
     ui_preferences.json         → sidebar navigation visibility
     logs/                       → backend.log (run.py logging setup)
     mykey-backups/              → mykey.py backup rotation
@@ -59,11 +58,10 @@ log = logging.getLogger(__name__)
 ADMIN_ROOT = Path(__file__).resolve().parent.parent             # the admin checkout
 ADMIN_DATA = Path(os.environ.get("GA_ADMIN_DATA") or (Path.home() / ".genericagent-admin")).resolve()
 CONFIG_FILE = ADMIN_DATA / "config.json"
-# Default conductor output location. It follows the configured GA checkout so
+# Default deliverable output location. It follows the configured GA checkout so
 # the default is ``<ga_root>\\temp`` (for this installation,
-# ``D:\\study\\GA\\temp``), while an explicitly declared deliverable path is
-# still forwarded unchanged to the engine.
-def conductor_deliverables_dir() -> Path:
+# ``D:\\study\\GA\\temp``).
+def ga_deliverables_dir() -> Path:
     root = GA_ROOT
     if root is not None:
         return ga_layout_path("temp", root=root)
@@ -72,8 +70,8 @@ _UNSET = object()
 
 
 # ── config load/save ────────────────────────────────────────────
-# Cached parse keyed on (path, mtime_ns, size): ~a dozen scattered call sites
-# (conductor, chat retry, LLM preference, GA-root discovery) used to re-read
+# Cached parse keyed on (path, mtime_ns, size): scattered call sites
+# (chat retry, LLM preference, GA-root discovery) used to re-read
 # and re-parse config.json on every single call. mtime invalidation keeps the
 # semantics identical to a fresh read — a save_config or external write
 # changes the signature and the next load re-parses.
@@ -304,15 +302,10 @@ def user_python_candidates(
 
     config = load_config()
     add(config.get("python_path"), "config.python_path", report_invalid=True)
-    # ``config.gahub_python`` is the interpreter the user already declared for
-    # GA itself: the conductor engine spawns ``gahub_app.py`` with it
-    # (conductor_client._resolve_python_exe). Honour it here too, and above
-    # every *inferred* source below. Otherwise a host whose PATH carries an
-    # unrelated Python (tool-bundled runtimes, MSYS, conda base, ...) resolves
-    # here to that runtime, and any child needing GA's optional dependencies
-    # (feishu's lark_oapi, mykey's cryptography, ...) fails to start — while
-    # the engine happily runs in GA's environment. One declaration, one
-    # interpreter, everywhere.
+    # ``config.gahub_python`` is a user-declared Python interpreter for GA
+    # itself. Honour it here and above every *inferred* source below so a host
+    # whose PATH carries an unrelated runtime does not break child workers
+    # needing GA's optional dependencies. One declaration, one interpreter.
     add(config.get("gahub_python"), "config.gahub_python", report_invalid=True)
 
     for cand in _ga_venv_python_candidates(target_root):
@@ -360,8 +353,7 @@ def discover_user_python(
 
       1. ``$GA_PYTHON`` env override (escape hatch for tests / weird setups)
       2. saved config: ``python_path`` (UI-configured path)
-      3. saved config: ``gahub_python`` (the interpreter GA itself runs on,
-         i.e. what the conductor engine spawns ``gahub_app.py`` with)
+      3. saved config: ``gahub_python`` (the interpreter GA itself runs on)
       4. GenericAgent project virtualenvs (``.venv``, ``venv``, ``env``)
       5. macOS Homebrew, pyenv shim, Apple stub, common Windows installs
       6. ``python3`` / ``python`` against the parent process's PATH
@@ -634,16 +626,6 @@ def tasks_schedules_file() -> Path:
 
 def tasks_runs_file() -> Path:
     return ADMIN_DATA / "tasks_runs.jsonl"
-
-
-def gahub_journal_file() -> Path:
-    """Durable engine journal (P2-A) — hub-owned JSONL under ADMIN_DATA.
-
-    The hub passes this to gahub_app via GAHUB_JOURNAL_PATH when spawning
-    the engine, so the truth stream lives with the other hub-owned durable
-    state (never inside the GA repo).
-    """
-    return ADMIN_DATA / "gahub_journal" / "journal.jsonl"
 
 
 def child_processes_file() -> Path:

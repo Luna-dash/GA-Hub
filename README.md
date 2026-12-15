@@ -6,8 +6,8 @@
 > 会在用户操作下修改 GA 的 Memory、配置和运行状态文件。Memory 保存带版本冲突检测、
 > Hub 侧写前备份和原子替换，不会静默覆盖已检测到的外部修改。
 >
-> ⚙️ **运行时耦合说明**：本工具对主 Agent 高语义能力采用**进程内 bridge/helper**，
-> Conductor 通过 HTTP/SSE 协作。因此运行行为仍依赖这些受控入口的兼容性；若上游做了
+> ⚙️ **运行时耦合说明**：本工具对主 Agent 高语义能力采用**进程内 bridge/helper** 协作。
+> 因此运行行为仍依赖这些受控入口的兼容性；若上游做了
 > 不兼容改动，可能需要同步升级本工具。两者的边界是「源码工程独立、授权管理写入、
 > 受控运行时集成」，而非「完全无关的独立系统」。
 
@@ -82,7 +82,6 @@ cd GA-Hub
 | `~/.genericagent-admin/scheduled_chats.json` | 定时对话触发器（按会话） | ❌ |
 | `~/.genericagent-admin/session_metadata/` | 会话侧车元数据（标签/偏好，不含消息） | ❌ |
 | `~/.genericagent-admin/conversation_metadata/` | 派生的会话标题（titles.json） | ❌ |
-| `~/.genericagent-admin/gahub_journal/journal.jsonl` | Conductor 引擎持久化日志 | ❌ |
 | `~/.genericagent-admin/ui_preferences.json` | 侧边栏导航可见性 | ❌ |
 | `~/.genericagent-admin/logs/` | 后端日志（backend.log） | ❌ |
 | `~/.genericagent-admin/mykey-backups/` | mykey.py 编辑前的备份轮转 | ❌ |
@@ -203,7 +202,7 @@ GA-Hub/                              # 本项目 — 完全独立
 │   ├── main.py                      # 应用装配（setup mode / normal mode）
 │   ├── run.py                       # CLI 入口（浏览器模式）
 │   ├── desktop_sidecar.py           # Tauri sidecar 入口（生命周期协议）
-│   ├── routes/                      # 业务路由（agent / sessions / conductor / ...）
+│   ├── routes/                      # 业务路由（agent / sessions / anti / ...）
 │   └── services/                    # 业务服务（agent / event_bus / scheduler / ...）
 ├── webui/                           # Vite + React + TS 前端
 │   ├── src/

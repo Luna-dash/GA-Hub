@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .agent_service import AgentService
-    from .conductor_service import ConductorService
     from .im_adapter import IMRegistry
     from .scheduler_host import SchedulerHost
 
@@ -24,21 +23,17 @@ log = logging.getLogger(__name__)
 @dataclass(slots=True)
 class AppServices:
     agent: AgentService | None = None
-    conductor: ConductorService | None = None
     im: IMRegistry | None = None
     scheduler_host: SchedulerHost | None = None
     mykey_sync: Any | None = None
-    goalhive: Any | None = None
     agy_runtime: Any | None = None
 
     def clear(self) -> None:
         """Forget every owner before a new lifespan or after teardown."""
         self.agent = None
-        self.conductor = None
         self.im = None
         self.scheduler_host = None
         self.mykey_sync = None
-        self.goalhive = None
         self.agy_runtime = None
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -69,32 +64,11 @@ class AppServices:
                     log.warning("scheduler host shutdown exceeded its graceful deadline")
             except Exception:
                 log.exception("scheduler host shutdown failed")
-        # Goal/Hive runs its own agent/tools; stop it before conductor & agent.
-        try:
-            if self.goalhive is not None:
-                stopped = self.goalhive.shutdown()
-                if stopped is False:
-                    log.warning("goalhive shutdown exceeded its graceful deadline")
-                elif "server.services.goalhive_service" in sys.modules:
-                    sys.modules["server.services.goalhive_service"].clear_goalhive_service(self.goalhive)
-            elif "server.services.goalhive_service" in sys.modules:
-                if not sys.modules["server.services.goalhive_service"].shutdown_goalhive_service():
-                    log.warning("goalhive shutdown exceeded its graceful deadline")
-        except Exception:
-            log.exception("goalhive shutdown failed")
         if self.im is not None:
             try:
                 self.im.shutdown_all()
             except Exception:
                 log.exception("im shutdown failed")
-        # The conductor engine may still reach hub HTTP APIs while it is
-        # being stopped, so it closes before the agent that serves them.
-        if self.conductor is not None:
-            try:
-                if self.conductor.shutdown() is False:
-                    log.warning("conductor shutdown did not finish before its deadline")
-            except Exception:
-                log.exception("conductor shutdown failed")
         if self.agent is not None:
             try:
                 if self.agent.shutdown() is False:

@@ -18,7 +18,7 @@ export const DEFAULT_RECONNECT_DELAY_MS = (attempt: number): number =>
  * Small, protocol-neutral JSON WebSocket lifecycle.
  *
  * It deliberately does not queue outbound messages or interpret message
- * shapes.  Chat, control events, and GoalHive each have different replay and
+ * shapes.  Chat and control events each have different replay and
  * ordering rules; this class only makes their transport lifetime safe.
  */
 export class ManagedJsonSocket<TIncoming = unknown, TOutgoing = unknown> {

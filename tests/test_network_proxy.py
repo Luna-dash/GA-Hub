@@ -15,7 +15,6 @@ from server.services import (
     agy_profile,
     agy_runtime,
     agy_usage,
-    conductor_client,
     download_proxy,
     network_proxy,
 )
@@ -179,12 +178,6 @@ def test_channel_proxy_policies_for_fonts_mykey_updates_nova_and_loopback(monkey
     # Backward-compatible download_proxy facade agrees with updates channel.
     kw_updates = download_proxy.apply_requests_proxy(sess, "https://api.github.com/repos/a/b/releases")
     assert kw_updates == {"proxies": {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}}
-
-    # Conductor child env always preserves loopback exclusions in NO_PROXY.
-    spawn_env = conductor_client._engine_spawn_env()
-    for host in ("localhost", "127.0.0.1", "::1"):
-        assert host in spawn_env["NO_PROXY"]
-    assert conductor_client.NO_PROXY_KWARGS == {"proxies": {"http": None, "https": None}}
 
 
 def test_network_proxy_routes_roundtrip_and_probe(monkeypatch, tmp_path):

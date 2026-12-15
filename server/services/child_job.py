@@ -1,11 +1,9 @@
 """Process cage + spawn registry for GA-Hub's own long-lived children.
 
-GA-Hub spawns three long-lived children — the conductor engine
-(``frontends/gahub_app.py``), the feishu bot (``frontends/fsapp.py``) and the
-external GA browser-tool worker — and all three used to be naked
-``subprocess.Popen`` calls. A *graceful* close reaps them; a hard kill of
-GA-Hub (crash, ``taskkill /F``, panic) did not, and the observed residue was a
-6-day-old engine and a 3-day-old bot.
+GA-Hub spawns long-lived child workers (such as the external GA browser-tool
+worker) that used to be naked ``subprocess.Popen`` calls. A *graceful* close
+reaps them; a hard kill of GA-Hub (crash, ``taskkill /F``, panic) did not,
+leaving orphaned children behind.
 
 Two mechanisms close that hole. Neither needs the child's cooperation, which
 matters because the GA checkout is read-only to this project.
@@ -25,8 +23,7 @@ This is the belt to the cage's braces: it also collects children spawned by a
 build that predates the cage, and it is the only mechanism on POSIX.
 
 **Intermediaries.** A spawn may route through a system binary instead of the
-program itself (the engine goes through ``cmd.exe`` — see
-``conductor_client._shell_launch``), and then the process that matters is a
+program itself (for example ``cmd.exe``), and then the process that matters is a
 *child of the child*: it does not inherit the cage, because it can be created
 before the intermediary is assigned, and terminating the intermediary does not
 stop it. ``cage_descendants`` closes the first half (it re-assigns the live

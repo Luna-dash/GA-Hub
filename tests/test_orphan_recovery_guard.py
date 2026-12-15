@@ -194,11 +194,9 @@ def test_main_lifespan_skips_agy_maintenance_and_orphan_recovery_when_admin_lock
 
     scheduler_host = mock.Mock()
     scheduler_host.status.return_value = {"runtime": {"running": True}}
-    conductor = mock.Mock()
 
     with (
         _foreign_lock_holder(tmp_path),
-        mock.patch("server.services.conductor_service.ConductorService.instance", return_value=conductor),
         mock.patch("server.services.scheduler_host.SchedulerHost", return_value=scheduler_host),
         mock.patch.object(
             core_contract,
@@ -206,7 +204,6 @@ def test_main_lifespan_skips_agy_maintenance_and_orphan_recovery_when_admin_lock
             return_value=SimpleNamespace(ok=True, core_commit="test", errors=[]),
         ),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
-        mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
         mock.patch("server.services.agy_runtime.runtime.start_background_maintenance") as start_maint,
         mock.patch("server.services.anti_engine.AntiSessions.recover_orphaned_runs") as recover_orphans,
     ):

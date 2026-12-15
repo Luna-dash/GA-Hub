@@ -260,49 +260,10 @@ export function useDesktopNotifyEffects() {
       })().catch(() => undefined)
     })
 
-    const unsubscribeConductor = hubEventClient.subscribe('conductor:workflow_completed', (event) => {
-      const payload = (event.payload ?? {}) as Record<string, unknown>
-      const item = payload.item && typeof payload.item === 'object'
-        ? (payload.item as Record<string, unknown>)
-        : null
-      const title = cleanNotificationTitle(payload.title, 'Conductor 协作流程')
-      const preview = extractPlainTextPreview(
-        item?.msg ?? item?.content ?? item?.text ?? item?.summary ?? payload.summary,
-        76,
-      )
-      const reqId = typeof payload.request_id === 'string' && payload.request_id ? `:${payload.request_id}` : ''
-      void notify(title, {
-        eyebrow: 'Gyra · Conductor 已完成',
-        status: 'success',
-        body: preview,
-        confirmText: '查看流程',
-        tag: `conductor-task-done${reqId}`,
-        onOpen: () => navigate('/conductor'),
-      })
-    })
-
-    const unsubscribeConductorFailed = hubEventClient.subscribe('conductor:workflow_failed', (event) => {
-      const payload = (event.payload ?? {}) as Record<string, unknown>
-      // The backend also emits workflow_failed for deliberate cancellation.
-      if (payload.status === 'cancelled' || payload.status === 'killed') return
-      const title = cleanNotificationTitle(payload.title, 'Conductor 协作流程')
-      const preview = extractErrorPreview(payload.error)
-      void notify(title, {
-        eyebrow: 'Gyra · Conductor 失败',
-        status: 'danger',
-        body: preview,
-        confirmText: '查看原因',
-        tag: `conductor-task-failed:${String(payload.request_id ?? '')}`,
-        onOpen: () => navigate('/conductor'),
-      })
-    })
-
     return () => {
       alive = false
       unsubscribeRuntime()
       unsubscribeAnti()
-      unsubscribeConductor()
-      unsubscribeConductorFailed()
     }
   }, [navigate, qc])
 }

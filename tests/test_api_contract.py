@@ -57,6 +57,25 @@ class GeneratedApiContractTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_conductor_and_goalhive_endpoints_are_removed(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        self.assertFalse(any("/conductor" in path for path in app.openapi()["paths"]))
+        self.assertFalse(any("/conductor" in route.path for route in app.routes))
+        self.assertFalse(any("goalhive" in route.path for route in app.routes))
+        routing_app = FastAPI()
+        routing_app.router.routes = list(app.router.routes)
+        client = TestClient(routing_app)
+        try:
+            has_spa_fallback = any(route.path == "/{path:path}" for route in routing_app.routes)
+            response = client.post("/api/conductor/start", json={})
+            self.assertEqual(response.status_code, 405 if has_spa_fallback else 404)
+            response = client.get("/api/conductor/status")
+            self.assertEqual(response.status_code, 404)
+        finally:
+            client.close()
+
     def test_generated_typescript_contract_is_fresh(self) -> None:
         """schema.d.ts must match docs/api/openapi.json (webui checker)."""
         webui = ROOT / "webui"

@@ -40,18 +40,6 @@ class _IMRegistry:
             raise RuntimeError("im shutdown exploded")
 
 
-class _Conductor:
-    def __init__(self, *, explode: bool = False) -> None:
-        self.shutdown_calls = 0
-        self._explode = explode
-
-    def shutdown(self) -> bool:
-        self.shutdown_calls += 1
-        if self._explode:
-            raise RuntimeError("conductor shutdown exploded")
-        return True
-
-
 class _SchedulerHost:
     def __init__(self) -> None:
         self.shutdown_calls = 0
@@ -107,23 +95,11 @@ def test_shutdown_all_follows_dependency_order() -> None:
 
     services = AppServices(
         agent=_Tracked("agent"),
-        conductor=_Tracked("conductor"),
         im=_Tracked("im"),
-        goalhive=_Tracked("goalhive"),
         scheduler_host=_Host("unused-name"),
     )
     services.shutdown_all()
-    assert order == ["scheduler_host", "goalhive", "im", "conductor", "agent"]
-
-
-def test_shutdown_all_isolates_goalhive_failure() -> None:
-    agent = _Agent()
-    goalhive = mock.Mock()
-    goalhive.shutdown.side_effect = RuntimeError("goalhive boom")
-    services = AppServices(agent=agent, goalhive=goalhive)
-    services.shutdown_all()
-    goalhive.shutdown.assert_called_once_with()
-    assert agent.shutdown_calls == 1
+    assert order == ["scheduler_host", "im", "agent"]
 
 
 def test_shutdown_all_isolates_one_service_failure() -> None:
@@ -135,29 +111,16 @@ def test_shutdown_all_isolates_one_service_failure() -> None:
     assert agent.shutdown_calls == 1
 
 
-def test_shutdown_all_isolates_conductor_failure() -> None:
-    agent = _Agent()
-    services = AppServices(agent=agent, conductor=_Conductor(explode=True),
-                           scheduler_host=_SchedulerHost())
-    services.shutdown_all()
-    # conductor exploded, but the agent still got its shutdown.
-    assert agent.shutdown_calls == 1
-
-
 def test_clear_releases_every_owner() -> None:
     services = AppServices(
         agent=_Agent(),
-        conductor=_Conductor(),
         im=_IMRegistry(),
-        goalhive=object(),
         scheduler_host=_SchedulerHost(),
         mykey_sync=object(),
     )
     services.clear()
     assert services.agent is None
-    assert services.conductor is None
     assert services.im is None
-    assert services.goalhive is None
     assert services.scheduler_host is None
     assert services.mykey_sync is None
     # A cleared snapshot observes nothing and shuts nothing down.

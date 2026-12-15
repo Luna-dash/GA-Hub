@@ -27,16 +27,6 @@ export function resolveMainLlmKey(
   return defaultMainLlmKey(llms)
 }
 
-/** An invalid explicit subagent binding falls back to following the main
- * model. It must never drift to a neighbouring item after list changes.
- */
-export function resolveSubagentLlmKey(
-  llms: ReadonlyArray<LlmIdentity>,
-  llmKey: string | null | undefined,
-): string | null {
-  return llmKey && llms.some((item) => item.key === llmKey) ? llmKey : null
-}
-
 /** Convert a durable key to the index expected by legacy runtime APIs. Always
  * use the latest LLM snapshot so reordering does not change model identity.
  */

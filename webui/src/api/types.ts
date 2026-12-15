@@ -272,8 +272,6 @@ export interface KnownEventPayloadMap {
   }
   'chat:error': { session_id: string; run_id: string; stream_id: string; code: string; detail: string }
   'chat:rewound': { session_id: string; removed_sids: string[]; kept: number; history_lines: number }
-  'conductor:subagents': { items: ConductorSubagent[]; boot_id?: string | null; snapshot_revision?: number }
-  'conductor:chat': { item: ConductorChatMessage }
 }
 export type KnownEventBusEnvelope = {
   [K in keyof KnownEventPayloadMap]: EventBusBase & { topic: K; payload: KnownEventPayloadMap[K] }
@@ -295,21 +293,6 @@ export type HubEventControl =
   | { type: 'replay_done'; event_id: number; epoch: string }
 export type HubEventMessage = BusEvent | HubEventControl
 export type LogLinesResponse = ApiSchemas['LogLinesResp']
-
-// ── Conductor ─────────────────────────────────────────────
-export type ConductorChatMessage = ApiSchemas['ConductorChatMessage']
-export type ConductorSubagent = ApiSchemas['ConductorSubagent']
-export type ConductorStatus = ApiSchemas['ConductorStatusResp']
-export type ConductorTextResponse = ApiSchemas['ConductorTextResp']
-export type ConductorChatListResponse = ApiSchemas['ConductorChatListResp']
-export type ConductorLogResponse = ApiSchemas['ConductorLogResp']
-export type ConductorSubagentListResponse = ApiSchemas['ConductorSubagentListResp']
-export type ConductorSubagentActionResponse = ApiSchemas['ConductorSubagentActionResp']
-export type ConductorLifecycleResponse = ApiSchemas['ConductorLifecycleResp']
-export type ConductorWorkflow = ApiSchemas['ConductorWorkflow']
-export type ConductorWorkflowListResponse = ApiSchemas['ConductorWorkflowListResp']
-export type ConductorActivityEvent = ApiSchemas['ConductorActivityEvent']
-export type ConductorActivityListResponse = ApiSchemas['ConductorActivityListResp']
 
 export type TokenTotals = ApiSchemas['TokenTotalsResp']
 export type TokenThreadStats = Omit<ApiSchemas['TokenThreadStatsResp'], 'updated_at'> & {

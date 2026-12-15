@@ -23,7 +23,7 @@ def test_helpers_resolve_under_the_configured_root(monkeypatch):
     assert _paths.ga_l4_sessions_dir() == Path("D:/ga/memory/L4_raw_sessions")
     assert _paths.ga_archives_dir() == Path("D:/ga/temp/model_responses")
     assert _paths.memory_dir() == Path("D:/ga/memory")
-    assert _paths.conductor_deliverables_dir() == Path("D:/ga/temp")
+    assert _paths.ga_deliverables_dir() == Path("D:/ga/temp")
 
 
 def test_an_explicit_root_overrides_the_configured_one(monkeypatch):
@@ -52,9 +52,9 @@ def test_a_missing_root_raises_rather_than_building_a_relative_path(monkeypatch)
             helper()
 
 
-def test_conductor_deliverables_falls_back_without_a_checkout(monkeypatch):
+def test_ga_deliverables_falls_back_without_a_checkout(monkeypatch):
     monkeypatch.setattr(_paths, "GA_ROOT", None)
-    assert _paths.conductor_deliverables_dir() == _paths.ADMIN_DATA / "deliverables"
+    assert _paths.ga_deliverables_dir() == _paths.ADMIN_DATA / "deliverables"
 
 
 def test_layout_constants_are_relative_posix_paths():

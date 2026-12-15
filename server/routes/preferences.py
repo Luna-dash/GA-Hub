@@ -21,15 +21,12 @@ _LOCK = threading.RLock()
 _STORE = UiPreferencesStore()
 _ALLOWED_NAV_IDS = {
     "dashboard", "chat", "anti", "theme-tasks", "conversations",
-    "memory", "conductor", "goal-hive", "mykey", "tasks",
+    "memory", "mykey", "tasks",
     "autonomous", "tokens",
 }
 _ALLOWED_SETTING_KEYS = {
     "gahub.sidebar.collapsed",
     "gahub.conversationIndexCollapsed",
-    "gahub.conductor.subagentModelLocked.v1",
-    "gahub.modelSelection.mainLlmKey.v1",
-    "gahub.modelSelection.subagentLlmKey.v1",
     "gahub.chat-font-scale.relative.v2",
     "gahub.rail-title-scale.relative.v2",
     "gahub.mykey-show-upload",

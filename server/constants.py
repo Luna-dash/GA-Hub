@@ -15,8 +15,6 @@ from __future__ import annotations
 # (webui_port / webui_host); the singleton lock socket binds port+1.
 DEFAULT_WEBUI_PORT = 8765
 SINGLETON_LOCK_PORT_OFFSET = 1
-# GA conductor engine's default listen port (server.services.conductor_client).
-CONDUCTOR_ENGINE_PORT = 18770
 # Frontend dev server (webui/vite.config.ts), mirrored by the Tauri dev
 # origin allowance in src-tauri/src/main.rs. Not imported anywhere in Python.
 VITE_DEV_PORT = 5173
@@ -54,30 +52,13 @@ ENV_MYKEY_BASE_URL = "GA_MYKEY_BASE_URL"
 # is shared by webui chat, scheduled and autonomous producers, so
 # the ceiling must leave headroom above interactive use alone (default 10).
 ENV_SESSION_RUN_CAPACITY = "GAHUB_SESSION_RUN_CAPACITY"
-# gahub_app engine (conductor_client): engine temp/journal locations.
-ENV_GAHUB_TEMP_DIR = "GAHUB_TEMP_DIR"
-ENV_GAHUB_JOURNAL_PATH = "GAHUB_JOURNAL_PATH"
-# gahub_app engine (conductor_client): comma-separated deliverable allow-list.
-# Without it the engine only accepts deliverable paths under the GA repo root,
-# so any user task naming an outside folder strands before dispatch (422).
-ENV_GAHUB_DELIVERABLE_ROOTS = "GAHUB_DELIVERABLE_ROOTS"
-# gahub_app engine (conductor_client/conductor_recovery): how declared
-# deliverable paths are interpreted. "allowed_roots" restricts them to
-# GAHUB_DELIVERABLE_ROOTS; "explicit_absolute" accepts declared absolute
-# paths on any drive. The recovery handshake refuses an engine whose policy
-# mode differs from the hub value instead of guessing.
-ENV_GAHUB_PATH_POLICY = "GAHUB_PATH_POLICY"
-# gahub_app engine (conductor_client): whether one supervisor turn may
-# coalesce several requests (F1 batching). The hub runs one task at a time
-# (task = request_id = one archive), so every spawned engine gets "off".
-ENV_GAHUB_MULTI_REQUEST_TURNS = "GAHUB_MULTI_REQUEST_TURNS"
 # UI origin allowlist beyond localhost (main.py).
 ENV_GAHUB_ALLOWED_HOSTS = "GAHUB_ALLOWED_HOSTS"
 # services/child_job: escape hatch for debugging across a GA-Hub restart.
-# Truthy means this run does NOT put its long-lived children (engine, feishu
-# bot, external GA worker) under the kill-on-close job, does not register them,
-# and does not sweep the registry — so they outlive GA-Hub on purpose. Unset
-# (the default) means GA-Hub's exit takes its children with it, however it dies.
+# Truthy means this run does NOT put its long-lived children (external GA worker)
+# under the kill-on-close job, does not register them, and does not sweep the
+# registry — so they outlive GA-Hub on purpose. Unset (the default) means
+# GA-Hub's exit takes its children with it, however it dies.
 ENV_GAHUB_KEEP_CHILDREN_ON_EXIT = "GAHUB_KEEP_CHILDREN_ON_EXIT"
 # MEI cleanup test gates (src-tauri/src/mei_cleanup.rs): explicit opt-ins for
 # the ignored real-%TEMP% dry-run; these never enable cleanup by default.
@@ -91,19 +72,9 @@ ENV_MYKEY_SYNC_PASSPHRASE = "GA_MYKEY_SYNC_PASSPHRASE"
 ENV_MYKEY_UPLOAD_TOKEN = "GA_MYKEY_UPLOAD_TOKEN"
 ENV_DOWNLOAD_PROXY = "GA_HUB_DOWNLOAD_PROXY"
 ENV_AGY_PROXY = "GA_HUB_AGY_PROXY"
-# gahub_app engine overrides (conductor_client): config keys gahub_python/
-# gahub_port/gahub_token resolve to env GAHUB_<KEY.upper()> — the doubled
-# prefix is historical and wire-compatible. Built dynamically by
-# _config_int/_config_str, so the env-name scan cannot see them; they are
-# registered here by hand.
-ENV_GAHUB_GAHUB_PYTHON = "GAHUB_GAHUB_PYTHON"
-ENV_GAHUB_GAHUB_PORT = "GAHUB_GAHUB_PORT"
-ENV_GAHUB_GAHUB_TOKEN = "GAHUB_GAHUB_TOKEN"
-# AntiCLI / Agy binary override and Hub-to-Conductor child configuration.
+# AntiCLI / Agy binary override.
 ENV_ANTICLI_PORT = "GA_HUB_ANTICLI_PORT"
 ENV_AGY_PATH = "GA_HUB_AGY_PATH"
-ENV_GAHUB_ANTI_ORIGIN = "GAHUB_ANTI_ORIGIN"
-ENV_GAHUB_ANTI_BIND_KEY = "GAHUB_ANTI_BIND_KEY"
 # Thought translation backend overrides (server/services/thought_translate.py).
 ENV_THOUGHT_TRANSLATE_URL = "GA_HUB_THOUGHT_TRANSLATE_URL"
 ENV_THOUGHT_TRANSLATE_MODEL = "GA_HUB_THOUGHT_TRANSLATE_MODEL"

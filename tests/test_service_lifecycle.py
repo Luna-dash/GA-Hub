@@ -212,19 +212,15 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
     scheduler_host = mock.Mock()
     scheduler_host.status.return_value = scheduler_status
     agent_factory = mock.Mock(side_effect=AssertionError("startup must not eagerly construct legacy AgentService"))
-    conductor = mock.Mock()
 
     with (
         mock.patch.object(_paths, "GA_ROOT", _paths.GA_ROOT),
         mock.patch("server.services.agent_service.AgentService.instance", agent_factory),
-        mock.patch("server.services.conductor_service.ConductorService.instance",
-                   mock.Mock(return_value=conductor)),
         mock.patch("server.services.scheduler_host.SchedulerHost", return_value=scheduler_host),
         mock.patch("server.services.autonomous_scheduler.AutonomousScheduler.instance", side_effect=AssertionError("status constructed autonomous")) as autonomous_factory,
         mock.patch("server.services.task_scheduler.TaskScheduler.instance", side_effect=AssertionError("status constructed tasks")) as task_factory,
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
-        mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
         mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
     ):
         app = main.create_app()
@@ -243,7 +239,6 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
     autonomous_factory.assert_not_called()
     task_factory.assert_not_called()
     scheduler_host.shutdown_all.assert_called_once_with()
-    conductor.shutdown.assert_called_once_with()
     assert app.state.session_lifecycle.admission_open is True
 
 
@@ -257,15 +252,13 @@ def test_reentered_lifespan_never_reaps_previous_round_services_twice() -> None:
         pytest.skip("normal-mode app lifecycle needs an importable GA core")
 
     scheduler_host = mock.Mock()
-    conductor = mock.Mock()
-    conductor_factory = mock.Mock(side_effect=[conductor, RuntimeError("second startup boom")])
+    scheduler_host_2 = mock.Mock()
+    scheduler_host_2.start_all.side_effect = RuntimeError("second startup boom")
 
     with (
-        mock.patch("server.services.conductor_service.ConductorService.instance", conductor_factory),
-        mock.patch("server.services.scheduler_host.SchedulerHost", side_effect=[scheduler_host, mock.Mock()]),
+        mock.patch("server.services.scheduler_host.SchedulerHost", side_effect=[scheduler_host, scheduler_host_2]),
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
-        mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
         mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
     ):
         app = main.create_app()
@@ -275,9 +268,8 @@ def test_reentered_lifespan_never_reaps_previous_round_services_twice() -> None:
             with TestClient(app, base_url="http://127.0.0.1"):
                 pass
 
-    assert conductor_factory.call_count == 2
     scheduler_host.shutdown_all.assert_called_once_with()
-    conductor.shutdown.assert_called_once_with()
+    scheduler_host_2.shutdown_all.assert_called_once_with()
 
 
 def test_partial_startup_failure_reaps_already_owned_services() -> None:
@@ -291,17 +283,12 @@ def test_partial_startup_failure_reaps_already_owned_services() -> None:
 
     scheduler_host = mock.Mock()
     scheduler_host.start_all.side_effect = RuntimeError("scheduler boom")
-    conductor_factory = mock.Mock(
-        side_effect=AssertionError("startup must stop before conductor"))
 
     with (
-        mock.patch("server.services.conductor_service.ConductorService.instance",
-                   conductor_factory),
         mock.patch("server.services.scheduler_host.SchedulerHost", return_value=scheduler_host),
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
-        mock.patch("server.services.goalhive_service.shutdown_goalhive_service", return_value=True),
-        mock.patch("server.services.agy_runtime.runtime.start_background_maintenance"),
+        mock.patch("server.services.agy_runtime.runtime.start_background_maintenance") as start_maint,
     ):
         app = main.create_app()
         with pytest.raises(RuntimeError, match="scheduler boom"):
@@ -309,4 +296,4 @@ def test_partial_startup_failure_reaps_already_owned_services() -> None:
                 pass
 
     scheduler_host.shutdown_all.assert_called_once_with()
-    conductor_factory.assert_not_called()
+    start_maint.assert_not_called()

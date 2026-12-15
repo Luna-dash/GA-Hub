@@ -529,7 +529,7 @@ def test_escape_hatch_parsing(monkeypatch, value, expected):
 # ── deployment contract ─────────────────────────────────────────
 
 def test_every_long_lived_spawn_goes_through_child_job():
-    """The three naked ``Popen`` call sites that leaked orphans stay fixed.
+    """The naked ``Popen`` call sites that leaked orphans stay fixed.
 
     A new long-lived child added with a bare ``subprocess.Popen`` would silently
     lose both the cage and the registry, which is invisible in review — this
@@ -537,7 +537,6 @@ def test_every_long_lived_spawn_goes_through_child_job():
     """
     package_root = Path(server.__file__).resolve().parent
     sites = {
-        "services/conductor_client.py": "engine",
         "services/ga_external_worker.py": "ga_worker",
     }
     for relative, kind in sites.items():

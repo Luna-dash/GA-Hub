@@ -1,7 +1,7 @@
 // bubbleTone — single role→surface mapping for every surface that renders
-// role-tagged content (LiveChat MessageBubble, Conversations, Conductor,
-// GoalHive). Layout, alignment and labels stay per-surface; only the role
-// surface classes are shared, defined once here.
+// role-tagged content (LiveChat MessageBubble, Conversations). Layout,
+// alignment and labels stay per-surface; only the role surface classes are
+// shared, defined once here.
 export type BubbleVariant = 'chat' | 'card'
 
 export interface BubbleTone {

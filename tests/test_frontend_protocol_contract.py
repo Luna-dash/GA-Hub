@@ -72,25 +72,3 @@ def test_chat_store_session_socket_is_receive_only():
 
     assert "new ChatSocket(() => sessionSocketPath(sessionId))" in source
     assert ".send(" not in source
-
-
-def test_conductor_renders_request_scoped_semantic_worker_progress():
-    source = _read("pages/Conductor.tsx")
-    # Worker/workflow stage labels live in the presentation module since the
-    # 2026-09 Conductor page split; the page itself keeps the request filter.
-    presentation = _read("components/conductor/presentation.ts")
-
-    assert "sub.request_id === currentWorkflow.request_id" in source
-    assert "sub.review_status === 'accepted'" in source
-    assert "label: '待你验收'" in presentation
-    assert "label: '返工中'" in presentation
-    assert "T{item.turn}" not in source
-    assert "api.conductorLog()" not in source
-    # Non-user rows render plain markdown through the shared content primitive.
-    # The 2026-09 page split moved that rendering out of the page into the
-    # conversation rows and the worker dossier.
-    task_conversation = _read("components/conductor/TaskConversation.tsx")
-    worker_dossier = _read("components/conductor/WorkerDossier.tsx")
-    plain_markdown = "format=\"markdown\" markdownMode=\"plain\""
-    assert plain_markdown in task_conversation
-    assert plain_markdown in worker_dossier

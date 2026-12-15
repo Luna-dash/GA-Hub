@@ -3,7 +3,7 @@
 // and virtualization; they choose only a content format:
 //   text     → literal pre-wrapped text (user prompts everywhere)
 //   markdown → MarkdownView with an explicit mode + cache policy
-//   pre      → literal <pre> (GoalHive's intentionally raw output)
+//   pre      → literal <pre> (intentionally raw output)
 import { memo, useMemo } from 'react'
 import clsx from 'clsx'
 import { MarkdownView, type MarkdownMode } from './MarkdownView'

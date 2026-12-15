@@ -60,8 +60,7 @@ class ServiceRegistry:
         self._sessions = sessions
         self._nova_component = nova
         self._readers: list[Callable[[], ServicePanelItem | None]] = [
-            self._agent, self._conductor,
-            self._goalhive, self._anti, self._autonomous, self._tasks,
+            self._agent, self._anti, self._autonomous, self._tasks,
         ]
         if nova is not None:
             self._readers.append(self._nova)
@@ -106,7 +105,7 @@ class ServiceRegistry:
                 if item is not None:
                     items.append(item)
             except Exception as exc:
-                name = reader.__name__.lstrip("_").replace("goalhive", "Goal / Hive")
+                name = reader.__name__.lstrip("_")
                 items.append(ServicePanelItem(name, name, "error", "状态读取失败", "/dashboard", error=str(exc)))
         items.extend(self._im_items())
         return {"services": [asdict(item) for item in items], "timestamp": int(time.time())}
@@ -204,42 +203,6 @@ class ServiceRegistry:
                 health=health,
             ))
         return items
-
-    def _conductor(self) -> ServicePanelItem:
-        from .conductor_service import ConductorService
-        svc = getattr(self._owned_services(), "conductor", None) or ConductorService.peek_instance()
-        if svc is None:
-            return ServicePanelItem("conductor", "Conductor", "stopped", "尚未启用", "/conductor")
-        running, stopped = svc.pool.counts()
-        started = bool(getattr(svc, "_started", False))
-        lifecycle_status = getattr(svc, "lifecycle_status", None)
-        if started and callable(lifecycle_status):
-            started = bool(lifecycle_status()["started"])
-        chat_guard = getattr(svc, "chat_guard", None)
-        if callable(chat_guard):
-            with chat_guard():
-                message_count = len(svc.chat_messages)
-        else:
-            message_count = len(svc.chat_messages)
-        return ServicePanelItem(
-            "conductor", "Conductor", "running" if started else "stopped",
-            "编排器运行中" if started else "当前未运行", "/conductor",
-            {"子 Agent": running, "已停止": stopped, "消息": message_count},
-        )
-
-    def _goalhive(self=None) -> ServicePanelItem:
-        from . import goalhive_service
-
-        owned = getattr(self._owned_services(), "goalhive", None) if self is not None else None
-        status = goalhive_service.peek_goalhive_status(owned)
-        if status is None:
-            return ServicePanelItem("goalhive", "Goal / Hive", "stopped", "尚未启用", "/goal-hive")
-        running = bool(status.get("running"))
-        return ServicePanelItem(
-            "goalhive", "Goal / Hive", "running" if running else "stopped",
-            "独立 Agent 正在执行" if running else "当前未运行", "/goal-hive",
-            {"消息": status.get("message_count", 0)},
-        )
 
     @staticmethod
     def _anti() -> ServicePanelItem:

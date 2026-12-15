@@ -1,4 +1,4 @@
-// timeFormat — pure epoch-seconds formatters shared by Conductor surfaces.
+// timeFormat — pure epoch-seconds formatters.
 // Timestamps from the hub/engine are epoch seconds (floats); the UI renders
 // local time. Keep these pure so tests can pin `nowSeconds`.
 
