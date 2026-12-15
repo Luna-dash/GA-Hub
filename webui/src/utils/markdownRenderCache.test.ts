@@ -58,4 +58,31 @@ describe('Markdown render cache', () => {
     const listBlocks = splitStreamingMarkdownBlocks(listDoc)
     expect(listBlocks.some(b => b.includes('- item one') && b.includes('- item two'))).toBe(true)
   })
+
+  it('scopes streaming cursor-blink selectors to the trailing .prose-chat block', () => {
+    const proc = (globalThis as {
+      process?: {
+        cwd: () => string
+        getBuiltinModule?: (id: string) => Record<string, (...args: any[]) => any>
+      }
+    }).process
+    const fsMod = proc?.getBuiltinModule?.('node:fs') as
+      | { existsSync: (p: string) => boolean; readFileSync: (p: string, enc: 'utf8') => string }
+      | undefined
+    const pathMod = proc?.getBuiltinModule?.('node:path') as
+      | { resolve: (...parts: string[]) => string }
+      | undefined
+    const cwd = proc?.cwd() ?? ''
+    const cssPath = [
+      pathMod!.resolve(cwd, 'src/styles/index.css'),
+      pathMod!.resolve(cwd, 'webui/src/styles/index.css'),
+    ].find((p) => fsMod!.existsSync(p))!
+    const css = fsMod!.readFileSync(cssPath, 'utf8')
+    const match = css.match(/\.cursor-blink[^{]*\{[^}]*content:\s*['"]▌['"][^}]*\}/)
+    expect(match).not.toBeNull()
+    const rule = match![0]
+    const matches = rule.match(/\.prose-chat(?::last-child)?/g) ?? []
+    expect(matches.length).toBeGreaterThanOrEqual(4)
+    expect(matches.every((token: string) => token === '.prose-chat:last-child')).toBe(true)
+  })
 })
