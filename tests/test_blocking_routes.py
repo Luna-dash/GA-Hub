@@ -173,8 +173,9 @@ def test_session_delete_release_runs_in_worker_thread() -> None:
     coordinator = SimpleNamespace(release_runtime=lambda *_a, **_k: _slow_result(None))
     store = SimpleNamespace(get=lambda _sid: {"id": "s1"}, delete=mock.Mock())
     domain = _domain(store=store, coordinator=coordinator)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
 
-    result = asyncio.run(_run_with_probe(sessions.delete_session(domain, "s1")))
+    result = asyncio.run(_run_with_probe(sessions.delete_session(req, domain, "s1")))
 
     assert result.status_code == 204
 

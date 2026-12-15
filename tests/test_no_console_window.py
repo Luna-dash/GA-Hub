@@ -25,7 +25,7 @@ _PYTHON_SPAWN_ALLOWLIST: dict[tuple[str, str], str] = {
     ("server/services/child_job.py", "ChildJob.spawn"): "generic Popen wrapper",
     ("server/services/file_manager.py", "ExplorerWindow._reveal"): "GUI explorer.exe must stay visible",
     ("server/services/mykey_service.py", "open_mykey_file"): "GUI notepad.exe editor fallback must stay visible",
-    ("server/services/agy_runtime.py", "AgyRuntimeManager.login_profile"): "explicit interactive terminal login TUI",
+    ("server/services/agy_runtime_models.py", "_AgyRuntimeModelsAndProfilesMixin.login_profile"): "explicit interactive terminal login TUI",
 }
 
 _SUBPROCESS_CALL_NAMES = {"Popen", "run", "call", "check_call", "check_output"}
@@ -119,7 +119,7 @@ def test_every_server_subprocess_call_suppresses_windows_console():
         if rel not in {
             "server/process_utils.py",
             "server/services/ga_external_worker.py",
-            "server/services/agy_runtime.py",
+            "server/services/agy_runtime_models.py",
         } and "CREATE_NEW_CONSOLE" in source:
             violations.append(f"{rel} references CREATE_NEW_CONSOLE")
 

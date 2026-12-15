@@ -492,7 +492,6 @@ def test_managed_dir_scandir_inbox_cache_incremental_transcript_and_tracker_fing
         return real_resolve(*args, **kwargs)
 
     monkeypatch.setattr(agy_protocol, "_resolve_managed_path", counted_resolve)
-    monkeypatch.setattr(agy_subagent_tracker, "_resolve_managed_path", counted_resolve)
 
     dt = agy_protocol.DiskTaskActivityTracker(app_dir, root_cid)
     dt.prepare()
