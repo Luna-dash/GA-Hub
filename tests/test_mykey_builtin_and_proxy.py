@@ -30,7 +30,6 @@ def test_builtin_sync_crypto_matches_cryptography_gamk2_bytes():
     assert mykey_sync_client.derive_storage_key(secret) == ref_hkdf(mykey_sync_client.INFO_KEYNAME, 16).hex()
     assert mykey_sync_client.derive_meta_key(secret) == ref_hkdf(mykey_sync_client.INFO_META_KEY, 32)
     assert mykey_sync_client.derive_data_key(secret) == ref_hkdf(mykey_sync_client.INFO_DATA_KEY, 32)
-    assert mykey_sync_client.derive_write_token(secret) == ref_hkdf(mykey_sync_client.INFO_WRITE_AUTH, 32).hex()
 
     container, meta = mykey_sync_client.build_container(secret, 7, payload, device="workstation", client="gyra")
     parsed_meta, parsed_plain = mykey_sync_client.parse_container(secret, container)
@@ -62,12 +61,6 @@ def test_sync_key_resolution_migration_and_rw_separation(monkeypatch, tmp_path):
     monkeypatch.setattr(mykey_sync_client._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(mykey_sync_client._paths, "CONFIG_FILE", cfg)
     mykey_sync_client._paths.reset_config_cache()
-    monkeypatch.setattr(mykey_sync_client, "_read_local_secrets_entry", lambda names: None)
-    monkeypatch.setattr(
-        mykey_sync_client,
-        "read_ga_keychain_entry",
-        lambda name, home_dir=None: "keychain-read-key" if name == "ga_mykey_sync_key" else None,
-    )
     monkeypatch.delenv("GA_MYKEY_SYNC_PASSPHRASE", raising=False)
     monkeypatch.delenv("GA_MYKEY_UPLOAD_TOKEN", raising=False)
 
@@ -82,17 +75,18 @@ def test_sync_key_resolution_migration_and_rw_separation(monkeypatch, tmp_path):
         status = mykey_sync_client.get_sync_key_status()
         assert status["key_configured"] is True
         assert status["has_custom_key"] is True
-        assert status["has_builtin_key"] is False
         assert status["write_key_configured"] is False
         assert status["can_upload"] is False
         assert "legacy-cfg-secret" not in status["key_preview"]
 
-        # Clearing read key falls back to keychain; saving new write key enables upload.
+        # Clearing read key leaves device unconfigured; saving read + write keys enables upload.
         cleared = mykey_service.save_sync_key("", clear=True)
-        assert cleared["key_source"] == "keychain"
+        assert cleared["key_configured"] is False
+        assert cleared["key_source"] == "none"
         assert cleared["has_custom_key"] is False
         assert cleared["can_upload"] is False
 
+        mykey_service.save_sync_key("restored-read-key-1234")
         saved_write = mykey_service.save_write_token("admin-write-token-8888")
         assert saved_write["write_key_configured"] is True
         assert saved_write["has_custom_write_key"] is True
@@ -132,9 +126,6 @@ def test_onboarding_code_exports_only_url_and_read_key_never_write_token(monkeyp
     # Simulate a clean device without consulting the developer's real secrets.
     monkeypatch.delenv(mykey_sync_client.constants.ENV_MYKEY_UPLOAD_TOKEN, raising=False)
     monkeypatch.delenv(mykey_sync_client.constants.ENV_MYKEY_SYNC_PASSPHRASE, raising=False)
-    monkeypatch.setattr(mykey_sync_client, "_read_local_secrets_entry", lambda _names: None)
-    monkeypatch.setattr(mykey_sync_client, "read_ga_keychain_write_token", lambda: None)
-    monkeypatch.setattr(mykey_sync_client, "read_ga_keychain_sync_key", lambda: None)
     monkeypatch.setattr(credential_store, "_is_windows", lambda: False)
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"mykey_sync_url": "https://sync.example.com"}), encoding="utf-8")
@@ -305,7 +296,7 @@ def test_direct_sync_ignores_proxy_uses_etag_and_checks_status_diff(monkeypatch,
         def put(self, url, data=None, headers=None, timeout=None, **kwargs):
             session_flags.append((self.trust_env, kwargs.get("proxies")))
             assert headers["Authorization"] == f"Bearer {write_token}"
-            assert headers["Authorization"] != f"Bearer {mykey_sync_client.derive_write_token(read_key)}"
+            assert headers["Authorization"] != f"Bearer {read_key}"
             key = url.rsplit("/", 1)[-1]
             existing = kv_store.get(key)
             cur_etag = f'"{hashlib.sha256(existing).hexdigest()}"' if existing else None

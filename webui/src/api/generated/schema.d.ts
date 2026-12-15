@@ -5323,11 +5323,6 @@ export interface components {
              */
             has_custom_key: boolean;
             /**
-             * Has Builtin Key
-             * @default false
-             */
-            has_builtin_key: boolean;
-            /**
              * Write Key Configured
              * @default false
              */

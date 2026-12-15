@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import getpass
 import hashlib
 import json
 import logging
@@ -41,7 +40,6 @@ HKDF_SALT = b"GA-mykey-sync/v1"
 INFO_KEYNAME = b"manifest-path"
 INFO_META_KEY = b"manifest-key"
 INFO_DATA_KEY = b"blob-key"
-INFO_WRITE_AUTH = b"write-auth"
 
 MAGIC = b"GAMK2"
 MAGIC_LEGACY = b"GAMK1"
@@ -142,71 +140,40 @@ def _save_sync_state(storage_key: str, entry: dict[str, Any]) -> None:
         os.replace(tmp, path)
 
 
-# ── secret storage & resolution (read key vs write token) ───────────────
-def _read_local_secrets_entry(names: tuple[str, ...]) -> str | None:
-    candidates = [Path(_paths.ADMIN_ROOT) / "secrets.json", Path(_paths.ADMIN_DATA) / "secrets.json"]
-    for path in candidates:
-        try:
-            if not path.is_file():
-                continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        for name in names:
-            val = data.get(name)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def read_ga_keychain_entry(entry_name: str, home_dir: Path | None = None) -> str | None:
-    """Read one named entry from GA's ``~/ga_keychain.enc`` if present."""
-    enc_path = (home_dir or Path.home()) / "ga_keychain.enc"
-    try:
-        if not enc_path.is_file():
-            return None
-        blob = enc_path.read_bytes()
-    except OSError:
+def _header(headers: Any, name: str) -> str | None:
+    if not headers:
         return None
-
-    users: list[str] = []
-    try:
-        users.append(os.getlogin())
-    except OSError:
-        pass
-    try:
-        fallback_user = getpass.getuser()
-        if fallback_user and fallback_user not in users:
-            users.append(fallback_user)
-    except Exception:
-        pass
-
-    for user in users:
-        mask = hashlib.sha256(f"{user}@ga_keychain".encode()).digest()
-        plain = bytes(b ^ mask[i % len(mask)] for i, b in enumerate(blob))
-        try:
-            data = json.loads(plain.decode("utf-8"))
-        except Exception:
-            continue
-        if isinstance(data, dict):
-            val = data.get(entry_name)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
+    value = headers.get(name) or headers.get(name.lower())
+    return str(value) if value else None
 
 
-def read_ga_keychain_sync_key(home_dir: Path | None = None) -> str | None:
-    """Read ``ga_mykey_sync_key`` from GA's ``~/ga_keychain.enc`` if present."""
-    return read_ga_keychain_entry("ga_mykey_sync_key", home_dir=home_dir)
+def _save_remote_meta_state(
+    storage_key: str,
+    *,
+    etag: str,
+    source_sha: str,
+    version: int,
+    meta: dict[str, Any],
+) -> None:
+    _save_sync_state(
+        storage_key,
+        {
+            "etag": etag,
+            "source_sha256": source_sha,
+            "version": version,
+            "ts": meta.get("ts"),
+            "device": meta.get("device"),
+            "client": meta.get("client"),
+            "checked_at": _utc_now_iso(),
+        },
+    )
 
 
-def read_ga_keychain_write_token(home_dir: Path | None = None) -> str | None:
-    """Read ``ga_mykey_write_token`` from GA's ``~/ga_keychain.enc`` if present."""
-    return read_ga_keychain_entry("ga_mykey_write_token", home_dir=home_dir)
-
-
+# ── secret storage & resolution (read key vs write token) ───────────────
 def mask_sync_key(value: str | None) -> str:
     if not value:
         return ""
@@ -250,14 +217,6 @@ def resolve_sync_key() -> tuple[str | None, str]:
     if migrated:
         return migrated, credential_store.backend_source()
 
-    local_secret = _read_local_secrets_entry(("mykey_sync_key", "ga_mykey_sync_key", "sync_key"))
-    if local_secret:
-        return local_secret, "local_secrets"
-
-    keychain_key = read_ga_keychain_sync_key()
-    if keychain_key:
-        return keychain_key, "keychain"
-
     return None, "none"
 
 
@@ -270,14 +229,6 @@ def resolve_write_token() -> tuple[str | None, str]:
     stored = credential_store.read_secret("mykey_sync_write")
     if stored:
         return stored, credential_store.backend_source()
-
-    local_secret = _read_local_secrets_entry(("mykey_write_token", "ga_mykey_write_token", "write_token"))
-    if local_secret:
-        return local_secret, "local_secrets"
-
-    keychain_token = read_ga_keychain_write_token()
-    if keychain_token:
-        return keychain_token, "keychain"
 
     return None, "none"
 
@@ -293,7 +244,6 @@ def get_sync_key_status() -> dict[str, Any]:
         "key_source": read_source,
         "key_preview": mask_sync_key(read_key),
         "has_custom_key": has_custom_read,
-        "has_builtin_key": False,
         "write_key_configured": bool(write_token),
         "write_key_source": write_source,
         "write_key_preview": mask_sync_key(write_token),
@@ -312,36 +262,43 @@ def _validate_secret_input(cleaned: str, *, error_code: str, label: str) -> None
             raise SyncClientError(400, error_code, str(exc)) from None
 
 
-def save_sync_key(sync_key: str | None, *, clear: bool = False) -> dict[str, Any]:
-    """Persist or clear the read-only sync key in OS credential storage."""
-    if not clear and sync_key is None:
-        return get_sync_key_status()
-    cleaned = "" if clear else (sync_key or "").strip()
-    _validate_secret_input(cleaned, error_code="invalid_sync_key", label="同步密钥")
+def _save_credential_secret(
+    slot: credential_store.CredentialSlot,
+    value: str | None,
+    *,
+    clear: bool,
+    error_code: str,
+    label: str,
+) -> bool:
+    """Validate and persist/delete one secret slot; returns False when no-op."""
+    if not clear and value is None:
+        return False
+    cleaned = "" if clear else (value or "").strip()
+    _validate_secret_input(cleaned, error_code=error_code, label=label)
     try:
         if cleaned:
-            credential_store.write_secret("mykey_sync_read", cleaned)
+            credential_store.write_secret(slot, cleaned)
         else:
-            credential_store.delete_secret("mykey_sync_read")
+            credential_store.delete_secret(slot)
     except credential_store.CredentialStorageError as exc:
         raise SyncClientError(500, "credential_storage_error", str(exc)) from None
-    _erase_legacy_config_sync_key()
+    return True
+
+
+def save_sync_key(sync_key: str | None, *, clear: bool = False) -> dict[str, Any]:
+    """Persist or clear the read-only sync key in OS credential storage."""
+    if _save_credential_secret(
+        "mykey_sync_read", sync_key, clear=clear, error_code="invalid_sync_key", label="同步密钥"
+    ):
+        _erase_legacy_config_sync_key()
     return get_sync_key_status()
 
 
 def save_write_token(write_token: str | None, *, clear: bool = False) -> dict[str, Any]:
     """Persist or clear the independent upload token in OS credential storage."""
-    if not clear and write_token is None:
-        return get_sync_key_status()
-    cleaned = "" if clear else (write_token or "").strip()
-    _validate_secret_input(cleaned, error_code="invalid_write_token", label="上传口令")
-    try:
-        if cleaned:
-            credential_store.write_secret("mykey_sync_write", cleaned)
-        else:
-            credential_store.delete_secret("mykey_sync_write")
-    except credential_store.CredentialStorageError as exc:
-        raise SyncClientError(500, "credential_storage_error", str(exc)) from None
+    _save_credential_secret(
+        "mykey_sync_write", write_token, clear=clear, error_code="invalid_write_token", label="上传口令"
+    )
     return get_sync_key_status()
 
 
@@ -428,11 +385,6 @@ def derive_data_key(passphrase: str) -> bytes:
     return _hkdf(passphrase, INFO_DATA_KEY, 32)
 
 
-def derive_write_token(passphrase: str) -> str:
-    """Legacy helper retained for reference vector tests; never used for upload auth."""
-    return _hkdf(passphrase, INFO_WRITE_AUTH, 32).hex()
-
-
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -478,7 +430,7 @@ def build_container(
     meta: dict[str, Any] = {
         "v": 2,
         "version": version,
-        "ts": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "ts": _utc_now_iso(),
         "source_sha256": sha256_hex(data),
         "size": len(data),
         "alg": "AES-256-GCM/HKDF-SHA256",
@@ -543,7 +495,7 @@ def _norm_etag(value: str | None) -> str:
 
 def _response_diag(resp: requests.Response) -> tuple[str | None, str | None]:
     headers = getattr(resp, "headers", None) or {}
-    req_id = headers.get("X-Request-ID") or headers.get("x-request-id")
+    req_id = _header(headers, "X-Request-ID")
     remote_code: str | None = None
     content = getattr(resp, "content", b"")
     if isinstance(content, (bytes, bytearray)) and content.lstrip().startswith(b"{"):
@@ -553,7 +505,7 @@ def _response_diag(resp: requests.Response) -> tuple[str | None, str | None]:
                 remote_code = payload["code"]
         except Exception:
             pass
-    return (str(req_id) if req_id else None), remote_code
+    return req_id, remote_code
 
 
 def _transport_error(exc: requests.RequestException) -> SyncClientError:
@@ -699,9 +651,9 @@ def fetch_remote_container(
     latency_ms = int((time.perf_counter() - started) * 1000)
 
     resp_headers = getattr(resp, "headers", None) or {}
-    req_id = resp_headers.get("X-Request-ID") or resp_headers.get("x-request-id")
-    origin = resp_headers.get("X-MyKey-Origin") or resp_headers.get("x-mykey-origin")
-    etag = _norm_etag(resp_headers.get("ETag") or resp_headers.get("etag"))
+    req_id = _header(resp_headers, "X-Request-ID")
+    origin = _header(resp_headers, "X-MyKey-Origin")
+    etag = _norm_etag(_header(resp_headers, "ETag"))
 
     if resp.status_code == 304:
         return RemoteSnapshot(
@@ -742,17 +694,12 @@ def fetch_remote_container(
             request_id=req_id,
         )
 
-    _save_sync_state(
+    _save_remote_meta_state(
         storage_key,
-        {
-            "etag": etag,
-            "source_sha256": remote_sha,
-            "version": int(meta.get("version", 0)),
-            "ts": meta.get("ts"),
-            "device": meta.get("device"),
-            "client": meta.get("client"),
-            "checked_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        },
+        etag=etag,
+        source_sha=remote_sha,
+        version=int(meta.get("version", 0)),
+        meta=meta,
     )
 
     return RemoteSnapshot(
@@ -952,8 +899,8 @@ def test_sync_connection(
             return {"ok": False, "can_upload": bool(write_token), "steps": steps}
         latency_ms = int((time.perf_counter() - started) * 1000)
         hdrs = getattr(resp, "headers", None) or {}
-        origin = hdrs.get("X-MyKey-Origin") or hdrs.get("x-mykey-origin")
-        req_id = hdrs.get("X-Request-ID") or hdrs.get("x-request-id")
+        origin = _header(hdrs, "X-MyKey-Origin")
+        req_id = _header(hdrs, "X-Request-ID")
         detail = f"直连可达（{latency_ms} ms" + (f"，源站 {origin}" if origin else "") + "）"
         steps.append({"id": "network", "label": "连接与 TLS", "ok": True, "detail": detail, "latency_ms": latency_ms, "origin": origin, "request_id": req_id})
         steps.append({"id": "decrypt", "label": "同步密钥校验", "ok": False, "detail": "尚未配置只读同步密钥"})
@@ -1038,7 +985,7 @@ def upload_mykey(
         cur_bytes = None if cur_resp.status_code == 404 else cur_resp.content
         if cur_resp.status_code == 200:
             hdrs = getattr(cur_resp, "headers", None) or {}
-            current_etag = _norm_etag(hdrs.get("ETag") or hdrs.get("etag")) or (
+            current_etag = _norm_etag(_header(hdrs, "ETag")) or (
                 sha256_hex(cur_bytes) if cur_bytes else None
             )
 
@@ -1061,17 +1008,12 @@ def upload_mykey(
 
         if not force and remote_version and rmeta.get("source_sha256") == source_sha:
             if current_etag:
-                _save_sync_state(
+                _save_remote_meta_state(
                     storage_key,
-                    {
-                        "etag": current_etag,
-                        "source_sha256": source_sha,
-                        "version": remote_version,
-                        "ts": rmeta.get("ts"),
-                        "device": rmeta.get("device"),
-                        "client": rmeta.get("client"),
-                        "checked_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                    },
+                    etag=current_etag,
+                    source_sha=source_sha,
+                    version=remote_version,
+                    meta=rmeta,
                 )
             return {
                 "returncode": 0,
@@ -1157,7 +1099,7 @@ def upload_mykey(
             else:
                 # Single-origin SV returns matching ETag directly on 200.
                 hdrs = getattr(put_resp, "headers", None) or {}
-                resp_etag = _norm_etag(hdrs.get("ETag") or hdrs.get("etag"))
+                resp_etag = _norm_etag(_header(hdrs, "ETag"))
                 if not resp_etag:
                     content = getattr(put_resp, "content", b"")
                     if isinstance(content, (bytes, bytearray)) and content.lstrip().startswith(b"{"):
@@ -1213,17 +1155,12 @@ def upload_mykey(
                     "stderr": "",
                 }
 
-    _save_sync_state(
+    _save_remote_meta_state(
         storage_key,
-        {
-            "etag": want,
-            "source_sha256": source_sha,
-            "version": version,
-            "ts": meta.get("ts"),
-            "device": meta.get("device"),
-            "client": meta.get("client"),
-            "checked_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        },
+        etag=want,
+        source_sha=source_sha,
+        version=version,
+        meta=meta,
     )
 
     return {

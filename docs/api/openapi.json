@@ -14753,11 +14753,6 @@
             "title": "Has Custom Key",
             "default": false
           },
-          "has_builtin_key": {
-            "type": "boolean",
-            "title": "Has Builtin Key",
-            "default": false
-          },
           "write_key_configured": {
             "type": "boolean",
             "title": "Write Key Configured",

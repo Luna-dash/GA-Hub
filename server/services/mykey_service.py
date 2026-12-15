@@ -387,61 +387,44 @@ def _sync_base_url() -> str:
     })
 
 
+def _call_sync_client(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except mykey_sync_client.SyncClientError as exc:
+        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+
+
 def get_sync_key_status() -> dict[str, Any]:
     return mykey_sync_client.get_sync_key_status()
 
 
 def save_sync_key(sync_key: str, *, clear: bool = False) -> dict[str, Any]:
-    try:
-        return mykey_sync_client.save_sync_key(sync_key, clear=clear)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    return _call_sync_client(mykey_sync_client.save_sync_key, sync_key, clear=clear)
 
 
 def save_write_token(write_token: str, *, clear: bool = False) -> dict[str, Any]:
-    try:
-        return mykey_sync_client.save_write_token(write_token, clear=clear)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    return _call_sync_client(mykey_sync_client.save_write_token, write_token, clear=clear)
 
 
 def export_onboarding_code() -> dict[str, str]:
-    base_url = _sync_base_url()
-    try:
-        code = mykey_sync_client.export_onboarding_code(base_url)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
-    return {"code": code}
+    return {"code": _call_sync_client(mykey_sync_client.export_onboarding_code, _sync_base_url())}
 
 
 def import_onboarding_code(raw_code: str) -> dict[str, Any]:
-    try:
-        raw_url, read_key = mykey_sync_client.parse_onboarding_code(raw_code)
-        normalized_url = _normalize_sync_url(raw_url)
-        if not normalized_url:
-            raise MykeyHttpError(400, "接入码缺少有效的同步域名")
-        key_status = mykey_sync_client.save_sync_key(read_key, clear=False)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
-    config_status = save_sync_config(normalized_url)
-    return {"config": config_status, "key": key_status}
+    raw_url, read_key = _call_sync_client(mykey_sync_client.parse_onboarding_code, raw_code)
+    normalized_url = _normalize_sync_url(raw_url)
+    if not normalized_url:
+        raise MykeyHttpError(400, "接入码缺少有效的同步域名")
+    key_status = _call_sync_client(mykey_sync_client.save_sync_key, read_key, clear=False)
+    return {"config": save_sync_config(normalized_url), "key": key_status}
 
 
 def sync_status() -> dict[str, Any]:
-    p = _mykey_path()
-    base_url = _sync_base_url()
-    try:
-        return mykey_sync_client.inspect_sync_status(base_url, p)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    return _call_sync_client(mykey_sync_client.inspect_sync_status, _sync_base_url(), _mykey_path())
 
 
 def test_sync_connection() -> dict[str, Any]:
-    base_url = _sync_base_url()
-    try:
-        return mykey_sync_client.test_sync_connection(base_url)
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    return _call_sync_client(mykey_sync_client.test_sync_connection, _sync_base_url())
 
 
 def sync_upload(*, expected_etag: str | None = None, force: bool = False) -> dict:
@@ -449,16 +432,13 @@ def sync_upload(*, expected_etag: str | None = None, force: bool = False) -> dic
     p = _mykey_path()
     if not p.is_file():
         raise MykeyHttpError(404, "mykey.py 不存在")
-    base_url = _sync_base_url()
-    try:
-        result = mykey_sync_client.upload_mykey(
-            base_url,
-            p,
-            expected_etag=expected_etag,
-            force=force,
-        )
-    except mykey_sync_client.SyncClientError as exc:
-        raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+    result = _call_sync_client(
+        mykey_sync_client.upload_mykey,
+        _sync_base_url(),
+        p,
+        expected_etag=expected_etag,
+        force=force,
+    )
     return {"ok": True, "action": "upload", "path": str(p), **result}
 
 
@@ -472,11 +452,7 @@ def sync_fetch(*, expected_sha256: str | None = None, check_only_if_unchanged: b
     _paths.ADMIN_DATA.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mykey-fetch-", dir=_paths.ADMIN_DATA) as staging:
         target = Path(staging) / "mykey.py"
-        base_url = _sync_base_url()
-        try:
-            result = mykey_sync_client.fetch_mykey(base_url, target, local_sha256=local_sha)
-        except mykey_sync_client.SyncClientError as exc:
-            raise MykeyHttpError(exc.status_code, exc.to_detail()) from exc
+        result = _call_sync_client(mykey_sync_client.fetch_mykey, _sync_base_url(), target, local_sha256=local_sha)
 
         if result.get("changed") is False:
             return {"ok": True, "action": "fetch", "path": str(p), **result}

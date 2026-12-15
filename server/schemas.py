@@ -725,7 +725,6 @@ class MyKeySyncKeyResp(BaseModel):
     key_source: str = "none"
     key_preview: str = ""
     has_custom_key: bool = False
-    has_builtin_key: bool = False
     write_key_configured: bool = False
     write_key_source: str = "none"
     write_key_preview: str = ""
