@@ -1,7 +1,10 @@
 """Tests for optional UI font pack manager and appearance routes."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
+import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,12 +35,12 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
     r = client.get("/api/appearance/fonts")
     assert r.status_code == 200
     body = r.json()
-    assert body["active_pack"] == "system"
+    assert "active_pack" not in body
+    assert "bold_style" not in body
     assert body["active_cjk_pack"] == "system"
     assert body["active_latin_pack"] == "system"
     assert body["active_mono_pack"] == "system"
     assert body["ui_font_pack"] == "system"
-    assert body["bold_style"] == "restrained"
     assert body["body_weight"] == 400
     assert body["bold_weight"] == 600
     ids = [p["id"] for p in body["packs"]]
@@ -69,11 +72,6 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
     assert misans["variable"] is True
     assert misans["weight_range"] == "150 700"
 
-    r2 = client.put("/api/appearance/fonts/preferences", json={"bold_style": "standard"})
-    assert r2.status_code == 200
-    assert r2.json()["bold_style"] == "standard"
-    assert r2.json()["bold_weight"] == 700
-
     r3 = client.put(
         "/api/appearance/fonts/preferences",
         json={"body_weight": 435, "bold_weight": 625},
@@ -91,6 +89,87 @@ def test_font_catalog_defaults_and_preferences(tmp_path, monkeypatch):
 
     uninstalled_ui = client.put("/api/appearance/fonts/preferences", json={"ui_font_pack": "harmonyos-sans-sc"})
     assert uninstalled_ui.status_code == 400
+
+
+def test_legacy_preferences_migration_and_bold_style_ignored(tmp_path):
+    mgr = font_service.FontManager(tmp_path / "fonts")
+    mgr.root.mkdir(parents=True, exist_ok=True)
+
+    mgr.prefs_path.write_text(
+        json.dumps({"active_pack": "latin-only", "bold_style": "standard"}),
+        encoding="utf-8",
+    )
+    migrated = mgr._prefs()
+    assert migrated == {
+        "active_cjk_pack": "system",
+        "active_latin_pack": "inter",
+        "active_mono_pack": "jetbrains-mono",
+        "ui_font_pack": "system",
+        "body_weight": 400,
+        "bold_weight": 600,
+    }
+
+    cdir = mgr.packs_dir / "custom"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "custom.woff2").write_bytes(_woff2_bytes(b"custom"))
+    font_service.atomic_json(cdir / "manifest.json", {
+        "pack_id": "custom",
+        "name": "custom",
+        "role": "cjk",
+        "mode": "enhanced",
+        "faces": [{"family": "GA CJK Sans", "file": "custom.woff2", "weight": "100 900", "style": "normal", "format": "woff2"}],
+    })
+    mgr.prefs_path.write_text(
+        json.dumps({"active_pack": "custom", "bold_style": "standard"}),
+        encoding="utf-8",
+    )
+    state = mgr.state()
+    assert "active_pack" not in state
+    assert "bold_style" not in state
+    assert state["active_cjk_pack"] == "custom"
+    assert state["active_latin_pack"] == "system"
+    assert state["bold_weight"] == 600
+
+    gdir = mgr.packs_dir / "geist"
+    gdir.mkdir(parents=True, exist_ok=True)
+    (gdir / "geist.woff2").write_bytes(_woff2_bytes(b"geist"))
+    font_service.atomic_json(gdir / "manifest.json", {
+        "pack_id": "geist",
+        "name": "geist",
+        "role": "latin",
+        "mode": "latin-enhanced",
+        "faces": [{"family": "GA Latin Sans", "file": "geist.woff2", "weight": "100 900", "style": "normal", "format": "woff2"}],
+    })
+    mgr.prefs_path.write_text(json.dumps({"active_pack": "geist"}), encoding="utf-8")
+    assert mgr.state()["active_latin_pack"] == "geist"
+
+
+def test_catalog_sources_and_urls_integrity():
+    sha_re = re.compile(r"^[0-9a-f]{64}$")
+    assert len(font_service.CATALOG) == 12
+    for spec in font_service.CATALOG:
+        assert spec.role in font_service.FONT_ROLES
+        assert spec.summary
+        assert spec.license
+        assert spec.approx_bytes > 0
+        src = spec.source
+        if isinstance(src, font_service.DirectAssetsSource):
+            assert src.assets
+            for asset in src.assets:
+                assert len(asset.urls) == 2
+                assert all(u.startswith("https://") for u in asset.urls)
+                assert sha_re.match(asset.sha256)
+                assert asset.size > 0
+        elif isinstance(src, font_service.TarballCssSource):
+            assert len(src.urls) == 2 and all(u.startswith("https://") and u.endswith(".tgz") for u in src.urls)
+            assert sha_re.match(src.sha256)
+            assert len(src.preview_css_urls) == 2 and all(u.endswith(".css") for u in src.preview_css_urls)
+            assert len(src.preview_bases) == 2 and all(u.endswith("/") for u in src.preview_bases)
+        elif isinstance(src, font_service.RemoteCssSource):
+            assert len(src.base_urls) == 2 and all(u.startswith("https://") for u in src.base_urls)
+            assert src.css_variants
+        else:
+            raise AssertionError(f"Unknown source type for {spec.id}: {type(src)}")
 
 
 def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
@@ -115,7 +194,7 @@ def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
     )
     assert ok.status_code == 200
     state = ok.json()
-    assert state["active_pack"] == "custom"
+    assert state["active_cjk_pack"] == "custom"
     custom = next(p for p in state["packs"] if p["id"] == "custom")
     assert custom["installed"] and custom["active"]
 
@@ -136,7 +215,7 @@ def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
     # Switching back to system keeps custom installed, deleting custom restores system cleanly.
     sys_resp = client.post("/api/appearance/fonts/activate", json={"pack_id": "system"})
     assert sys_resp.status_code == 200
-    assert sys_resp.json()["active_pack"] == "system"
+    assert sys_resp.json()["active_cjk_pack"] == "system"
 
     client.post("/api/appearance/fonts/activate", json={"pack_id": "custom"})
     ui_custom = client.put("/api/appearance/fonts/preferences", json={"ui_font_pack": "custom"})
@@ -144,7 +223,7 @@ def test_import_local_font_validates_and_serves_files(tmp_path, monkeypatch):
     assert ui_custom.json()["ui_font_pack"] == "custom"
     deleted = client.delete("/api/appearance/fonts/custom")
     assert deleted.status_code == 200
-    assert deleted.json()["active_pack"] == "system"
+    assert deleted.json()["active_cjk_pack"] == "system"
     assert deleted.json()["ui_font_pack"] == "system"
     assert all(p["id"] != "custom" for p in deleted.json()["packs"])
 
@@ -156,15 +235,16 @@ def test_activate_uninstalled_returns_404(tmp_path, monkeypatch):
 
 
 def test_latin_only_download_verifies_sha256_and_installs(tmp_path):
-    mgr = font_service.FontManager(tmp_path / "fonts")
-    blobs_by_url = {}
-    patched_assets = []
-    for item in font_service.LATIN_ASSET_PACKS["inter"]:
-        blob = _woff2_bytes(item["file"].encode("ascii"))
+    inter_spec = font_service.CATALOG_BY_ID["inter"]
+    assert isinstance(inter_spec.source, font_service.DirectAssetsSource)
+    blobs_by_url: dict[str, bytes] = {}
+    patched_assets: list[font_service.FontAsset] = []
+    for asset in inter_spec.source.assets:
+        blob = _woff2_bytes(asset.file.encode("ascii"))
         digest = hashlib.sha256(blob).hexdigest()
-        patched = {**item, "sha256": digest, "size": len(blob)}
+        patched = replace(asset, sha256=digest, size=len(blob))
         patched_assets.append(patched)
-        for u in item["urls"]:
+        for u in asset.urls:
             blobs_by_url[u] = blob
 
     class FakeResp:
@@ -179,16 +259,21 @@ def test_latin_only_download_verifies_sha256_and_installs(tmp_path):
         def iter_content(self, chunk_size=65536):
             yield self._content
 
-    with mock.patch.dict(font_service.LATIN_ASSET_PACKS, {"inter": tuple(patched_assets)}), \
-         mock.patch.object(font_service.requests.Session, "get", side_effect=lambda _self, u, **kw: FakeResp(blobs_by_url[u]), autospec=True):
+    patched_spec = replace(inter_spec, source=font_service.DirectAssetsSource(assets=tuple(patched_assets)))
+    with mock.patch.object(
+        font_service.requests.Session,
+        "get",
+        side_effect=lambda _self, u, **kw: FakeResp(blobs_by_url[u]),
+        autospec=True,
+    ):
         stage = tmp_path / "stage"
         stage.mkdir()
-        manifest = font_service._install_asset_pack("inter", font_service.LATIN_ASSET_PACKS["inter"], stage, lambda _n: None)
+        manifest = font_service._install_spec(patched_spec, stage, lambda _n: None)
         assert manifest["role"] == "latin"
         assert manifest["mode"] == "latin-enhanced"
         assert len(manifest["faces"]) == 2
-        for item in patched_assets:
-            assert (stage / item["file"]).is_file()
+        for asset in patched_assets:
+            assert (stage / asset.file).is_file()
 
 
 def test_independent_cjk_latin_mono_activation_slots(tmp_path, monkeypatch):
@@ -252,11 +337,7 @@ def test_download_all_installs_uninstalled_packs_without_changing_active_slots(t
             "faces": [{"family": "GA Mono", "file": fname, "weight": "400", "style": "normal", "format": "woff2"}],
         }
 
-    patched_installers = {
-        pid: (lambda stage, on_chunk, _pid=pid: fake_install(_pid, stage, on_chunk))
-        for pid in font_service._INSTALLERS
-    }
-    monkeypatch.setattr(font_service, "_INSTALLERS", patched_installers)
+    monkeypatch.setattr(font_service, "_install_pack", fake_install)
 
     resp = client.post("/api/appearance/fonts/download-all", json={"role": "mono"})
     assert resp.status_code == 200
@@ -305,7 +386,9 @@ def test_concurrent_misans_chunks_serialize_progress_writes(tmp_path, monkeypatc
             done.set()
         return result
 
-    def install(_stage, on_chunk):
+    def install(pack_id, _stage, on_chunk):
+        assert pack_id == "misans"
+
         def download(_):
             all_workers_ready.wait(timeout=3)
             on_chunk(8)
@@ -321,7 +404,7 @@ def test_concurrent_misans_chunks_serialize_progress_writes(tmp_path, monkeypatc
         return {"faces": []}
 
     monkeypatch.setattr(font_service, "atomic_json", record_json)
-    monkeypatch.setitem(font_service._INSTALLERS, "misans", install)
+    monkeypatch.setattr(font_service, "_install_pack", install)
     mgr.start_download("misans")
     assert done.wait(5), mgr.download_status()
     task = mgr.download_status()
@@ -338,11 +421,13 @@ def test_preview_manifest_and_preview_files_before_install(tmp_path, monkeypatch
         b"src:url(./files/noto-serif-sc-0-wght-normal.woff2) format('woff2');"
         b"unicode-range:U+4E00-4E10;}"
     )
+    src = font_service.CATALOG_BY_ID["noto-serif-sc"].source
+    assert isinstance(src, font_service.TarballCssSource)
     slice_urls = {
         u + "noto-serif-sc-0-wght-normal.woff2": sample_slice
-        for u in font_service.NOTO_SERIF_SC_TARBALL["files_bases"]
+        for u in src.preview_bases
     }
-    css_urls = {u: css_payload for u in font_service.NOTO_SERIF_SC_TARBALL["css_urls"]}
+    css_urls = {u: css_payload for u in src.preview_css_urls}
 
     def fake_download(urls, **_kw):
         for u in urls:

@@ -50,12 +50,10 @@ vi.mock('@/utils/fontLoader', async () => {
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const baseSettings: FontSettings = {
-  active_pack: 'system',
   active_cjk_pack: 'system',
   active_latin_pack: 'system',
   active_mono_pack: 'system',
   ui_font_pack: 'system',
-  bold_style: 'restrained',
   body_weight: 400,
   bold_weight: 600,
   packs: [
@@ -156,12 +154,10 @@ describe('FontAppearancePanel', () => {
 
   it('guards all async actions against same-tick rapid double-clicks and unlocks cleanly on rejection', async () => {
     const withDownloadable: FontSettings = {
-      active_pack: 'lxgw',
       active_cjk_pack: 'lxgw',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
       ui_font_pack: 'system',
-      bold_style: 'restrained',
       body_weight: 400,
       bold_weight: 600,
       packs: [
@@ -266,8 +262,7 @@ describe('FontAppearancePanel', () => {
     expect(retryBtn.type).toBe('button')
 
     fontApiMock.settings.mockResolvedValueOnce({
-      active_pack: 'system',
-      bold_style: 'restrained',
+      active_cjk_pack: 'system',
       packs: [{
         id: 'harmonyos-sans-sc',
         name: 'HarmonyOS Sans SC',
@@ -427,7 +422,6 @@ describe('FontAppearancePanel', () => {
     const canvas = host.querySelector<HTMLElement>('[data-font-preview-canvas]')!
     expect(canvas.style.getPropertyValue('--ga-body-weight')).toBe('445')
     expect(fontLoaderMock.applyLiveWeightVars).toHaveBeenCalledWith({
-      boldStyle: 'restrained',
       bodyWeight: 445,
       boldWeight: 600,
     })
@@ -525,7 +519,6 @@ describe('FontAppearancePanel', () => {
     const weightSection = host.querySelector<HTMLElement>('[data-font-weight-controls]')!
     const roleTablist = host.querySelector<HTMLElement>('[role="tablist"]')!
 
-    expect(previewSection.dataset.previewBoldStyle).toBe('restrained')
     expect(previewSection.compareDocumentPosition(weightSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(weightSection.compareDocumentPosition(roleTablist) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
@@ -534,12 +527,11 @@ describe('FontAppearancePanel', () => {
     expect(sampleBox.querySelector('p')?.className).toContain('whitespace-nowrap')
   })
 
-  it('portals global buttons to headerActionsTarget and styles card comments with their corresponding fonts', async () => {
+  it('portals global buttons to headerActionsTarget and loads specimen faces only for installed cards', async () => {
     const headerTarget = document.createElement('div')
     document.body.appendChild(headerTarget)
     fontApiMock.settings.mockResolvedValue({
       ...baseSettings,
-      active_pack: 'lxgw',
       active_cjk_pack: 'lxgw',
       packs: [
         ...baseSettings.packs.map((p) => ({ ...p, active: true })),
@@ -593,8 +585,9 @@ describe('FontAppearancePanel', () => {
       expect(headerTarget.textContent).toContain('导入本地字体…')
       expect(host.textContent).not.toContain('导入本地字体…')
 
-      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('lxgw', { installed: true })
+      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('lxgw')
       const lxgwSummary = host.querySelector<HTMLElement>('[data-font-card-summary="lxgw"]')!
+      expect(lxgwSummary.dataset.cardSpecimenLoaded).toBe('true')
       expect(lxgwSummary.style.fontFamily).toContain('GA Card lxgw')
 
       const cjkSystemSummary = host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!
@@ -604,15 +597,24 @@ describe('FontAppearancePanel', () => {
         host.querySelector<HTMLButtonElement>('[data-font-role-tab="latin"]')!.click()
         await new Promise((r) => setTimeout(r, 20))
       })
-      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('geist', { installed: false })
-      expect(host.querySelector<HTMLElement>('[data-font-card-summary="geist"]')!.style.fontFamily).toContain('GA Card geist')
+      // Uninstalled cards do not fetch remote specimens in the list; clicking them previews in the top canvas.
+      expect(fontLoaderMock.loadCardSpecimenPack).not.toHaveBeenCalledWith('geist')
+      const geistSummary = host.querySelector<HTMLElement>('[data-font-card-summary="geist"]')!
+      expect(geistSummary.dataset.cardSpecimenLoaded).toBe('false')
+      expect(geistSummary.style.fontFamily).toContain('Segoe UI')
       expect(host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!.style.fontFamily).toContain('Segoe UI')
+
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-font-card="geist"] button[aria-pressed]')!.click()
+        await Promise.resolve()
+      })
+      expect(fontLoaderMock.loadPreviewRolePack).toHaveBeenCalledWith('latin', 'geist', { installed: false })
 
       await act(async () => {
         host.querySelector<HTMLButtonElement>('[data-font-role-tab="mono"]')!.click()
         await new Promise((r) => setTimeout(r, 20))
       })
-      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('fira-code', { installed: true })
+      expect(fontLoaderMock.loadCardSpecimenPack).toHaveBeenCalledWith('fira-code')
       expect(host.querySelector<HTMLElement>('[data-font-card-summary="fira-code"]')!.style.fontFamily).toContain('GA Card fira-code')
       expect(host.querySelector<HTMLElement>('[data-font-card-summary="system"]')!.style.fontFamily).toContain('Cascadia Mono')
     } finally {

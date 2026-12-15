@@ -10,7 +10,6 @@ import {
   computeFontWeightCssVars,
   initFontAppearance,
   loadCardSpecimenPack,
-  loadPreviewFontPack,
   loadPreviewRolePack,
   SYSTEM_MONO_STACK,
   SYSTEM_SANS_STACK,
@@ -48,7 +47,6 @@ describe('fontLoader', () => {
     added.clear()
     delete document.documentElement.dataset.fontPack
     delete document.documentElement.dataset.uiFontPack
-    delete document.documentElement.dataset.boldStyle
     document.documentElement.removeAttribute('style')
     vi.stubGlobal('FontFace', MockFontFace)
     Object.defineProperty(document, 'fonts', {
@@ -65,11 +63,10 @@ describe('fontLoader', () => {
     vi.resetAllMocks()
   })
 
-  it('defaults to system + restrained bold and hydrates from cache cleanly', () => {
+  it('defaults to system and hydrates from cache cleanly', () => {
     initFontAppearance()
     expect(document.documentElement.dataset.fontPack).toBe('system')
     expect(document.documentElement.dataset.uiFontPack).toBe('system')
-    expect(document.documentElement.dataset.boldStyle).toBe('restrained')
   })
 
   it('registers independent CJK, Latin, and Mono faces and composes font stacks orthogonally', async () => {
@@ -90,12 +87,10 @@ describe('fontLoader', () => {
     }))
 
     await applyFontSettings({
-      active_pack: 'noto-serif-sc',
       active_cjk_pack: 'noto-serif-sc',
       active_latin_pack: 'geist',
       active_mono_pack: 'fira-code',
       ui_font_pack: 'system',
-      bold_style: 'standard',
       body_weight: 400,
       bold_weight: 700,
       download: null,
@@ -153,7 +148,6 @@ describe('fontLoader', () => {
 
     expect(document.documentElement.dataset.fontPack).toBe('enhanced')
     expect(document.documentElement.dataset.uiFontPack).toBe('system')
-    expect(document.documentElement.dataset.boldStyle).toBe('standard')
     expect(document.documentElement.style.getPropertyValue('--ga-chat-font-sans')).toContain("'GA Latin Sans', 'GA CJK Sans'")
     expect(document.documentElement.style.getPropertyValue('--ga-chat-font-mono')).toContain("'GA Mono'")
     expect(document.documentElement.style.getPropertyValue('--ga-font-sans')).toBe(SYSTEM_SANS_STACK)
@@ -169,12 +163,10 @@ describe('fontLoader', () => {
     expect(cjkOnly.sansFamily.startsWith("'Segoe UI'")).toBe(true)
 
     await applyFontSettings({
-      active_pack: 'system',
       active_cjk_pack: 'system',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
       ui_font_pack: 'system',
-      bold_style: 'restrained',
       body_weight: 400,
       bold_weight: 600,
       download: null,
@@ -183,7 +175,6 @@ describe('fontLoader', () => {
 
     expect(document.documentElement.dataset.fontPack).toBe('system')
     expect(document.documentElement.dataset.uiFontPack).toBe('system')
-    expect(document.documentElement.dataset.boldStyle).toBe('restrained')
     expect(added.size).toBe(0)
   })
 
@@ -241,12 +232,10 @@ describe('fontLoader', () => {
 
     // 1. UI uses Geist independently while chat uses Noto Serif SC
     await applyFontSettings({
-      active_pack: 'noto-serif-sc',
       active_cjk_pack: 'noto-serif-sc',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
       ui_font_pack: 'geist',
-      bold_style: 'restrained',
       body_weight: 430,
       bold_weight: 620,
       download: null,
@@ -263,18 +252,16 @@ describe('fontLoader', () => {
     expect(added.size).toBe(2)
 
     // Live weight tweaks update only chat weights, keeping UI chrome at 400
-    applyLiveWeightVars({ boldStyle: 'restrained', bodyWeight: 480, boldWeight: 650 })
+    applyLiveWeightVars({ bodyWeight: 480, boldWeight: 650 })
     expect(document.documentElement.style.getPropertyValue('--ga-chat-body-weight')).toBe('480')
     expect(document.documentElement.style.getPropertyValue('--ga-body-weight')).toBe('400')
 
     // 2. UI set to follow-chat mirrors chat font stack and clears separate UI faces
     await applyFontSettings({
-      active_pack: 'noto-serif-sc',
       active_cjk_pack: 'noto-serif-sc',
       active_latin_pack: 'system',
       active_mono_pack: 'system',
       ui_font_pack: 'follow-chat',
-      bold_style: 'restrained',
       body_weight: 430,
       bold_weight: 620,
       download: null,
@@ -313,10 +300,6 @@ describe('fontLoader', () => {
     expect(latinToken).toBe("'GA Preview LATIN geist'")
     expect(added.size).toBe(2)
 
-    const spec = await loadPreviewFontPack('noto-serif-sc', { installed: false, mode: 'enhanced', role: 'cjk' })
-    expect(spec.mode).toBe('enhanced')
-    expect(spec.sansFamily).toContain('GA Preview CJK noto-serif-sc')
-
     clearPreviewFontFaces()
     expect(added.size).toBe(0)
   })
@@ -324,7 +307,6 @@ describe('fontLoader', () => {
   it('computes continuous CSS weight variables for both variable and static fonts', () => {
     const variableVars = computeFontWeightCssVars({
       mode: 'enhanced',
-      boldStyle: 'restrained',
       bodyWeight: 435,
       boldWeight: 615,
     })
@@ -334,7 +316,6 @@ describe('fontLoader', () => {
 
     const staticVars = computeFontWeightCssVars({
       mode: 'system',
-      boldStyle: 'restrained',
       bodyWeight: 475,
       boldWeight: 590,
     })
@@ -343,8 +324,8 @@ describe('fontLoader', () => {
     expect(staticVars['--ga-static-bold-stroke']).toBe('0.210px')
   })
 
-  it('loads and clears isolated card specimen faces and builds role-specific fallback stacks', async () => {
-    vi.mocked(fontApi.previewManifest).mockResolvedValueOnce({
+  it('loads local-only card specimen faces from installed manifests and builds role fallback stacks', async () => {
+    vi.mocked(fontApi.manifest).mockResolvedValueOnce({
       pack_id: 'geist',
       name: 'Geist',
       role: 'latin',
@@ -360,14 +341,16 @@ describe('fontLoader', () => {
       ],
     })
 
-    const cardToken = await loadCardSpecimenPack('geist', { installed: false })
+    const cardToken = await loadCardSpecimenPack('geist')
     expect(cardToken).toBe("'GA Card geist'")
+    expect(fontApi.manifest).toHaveBeenCalledTimes(1)
+    expect(fontApi.previewManifest).not.toHaveBeenCalled()
     expect(added.size).toBe(1)
 
     // Repeat call hits in-memory specimen cache without re-fetching manifest
-    const cachedToken = await loadCardSpecimenPack('geist', { installed: false })
+    const cachedToken = await loadCardSpecimenPack('geist')
     expect(cachedToken).toBe("'GA Card geist'")
-    expect(fontApi.previewManifest).toHaveBeenCalledTimes(1)
+    expect(fontApi.manifest).toHaveBeenCalledTimes(1)
 
     expect(buildCardSpecimenFontFamily('latin', cardToken)).toContain("'GA Card geist'")
     expect(buildCardSpecimenFontFamily('mono', null)).toContain("'Cascadia Mono'")

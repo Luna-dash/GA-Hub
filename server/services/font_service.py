@@ -32,287 +32,200 @@ FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:woff2|ttf|otf)$")
 ALLOWED_LOCAL_EXTS = {".woff2", ".ttf", ".otf"}
 MAX_LOCAL_FONT_BYTES = 40 * 1024 * 1024
 FONT_MAGIC_HEADERS = (b"wOF2", b"\x00\x01\x00\x00", b"OTTO", b"ttcf")
-BOLD_STYLES = {"restrained", "standard"}
 
 BODY_WEIGHT_MIN = 300
 BODY_WEIGHT_MAX = 550
 BODY_WEIGHT_DEFAULT = 400
 BOLD_WEIGHT_MIN = 480
 BOLD_WEIGHT_MAX = 750
-DEFAULT_BOLD_WEIGHT_BY_STYLE = {"restrained": 600, "standard": 700}
+BOLD_WEIGHT_DEFAULT = 600
 FONT_ROLES = {"cjk", "latin", "mono"}
-
-LATIN_ASSET_PACKS: dict[str, tuple[dict[str, Any], ...]] = {
-    "inter": (
-        {
-            "family": "GA Latin Sans",
-            "file": "inter-latin-wght-normal.woff2",
-            "weight": "100 900",
-            "style": "normal",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD",
-            "size": 48256,
-            "sha256": "3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/inter/5.3.0/files/files/inter-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/inter@5.3.0/files/inter-latin-wght-normal.woff2",
-            ),
-        },
-        {
-            "family": "GA Latin Sans",
-            "file": "inter-latin-wght-italic.woff2",
-            "weight": "100 900",
-            "style": "italic",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD",
-            "size": 51832,
-            "sha256": "7291b5970da2237441273c03b424a504b70b18f09791473fab99687dcc314720",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/inter/5.3.0/files/files/inter-latin-wght-italic.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/inter@5.3.0/files/inter-latin-wght-italic.woff2",
-            ),
-        },
-    ),
-    "geist": (
-        {
-            "family": "GA Latin Sans",
-            "file": "geist-latin-wght-normal.woff2",
-            "weight": "100 900",
-            "style": "normal",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 29400,
-            "sha256": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/geist/5.3.0/files/files/geist-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/files/geist-latin-wght-normal.woff2",
-            ),
-        },
-        {
-            "family": "GA Latin Sans",
-            "file": "geist-latin-wght-italic.woff2",
-            "weight": "100 900",
-            "style": "italic",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 31008,
-            "sha256": "9b10496762af92659f3b05d2b084b0c8f962c3ecdf637aa764e3b7fd17f5acaf",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/geist/5.3.0/files/files/geist-latin-wght-italic.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/files/geist-latin-wght-italic.woff2",
-            ),
-        },
-    ),
-    "plus-jakarta-sans": (
-        {
-            "family": "GA Latin Sans",
-            "file": "plus-jakarta-sans-latin-wght-normal.woff2",
-            "weight": "200 800",
-            "style": "normal",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 27348,
-            "sha256": "153fc85b70298beeb1d61a5f723331649e7f23bb77302a66e61cb3e2fbdb5e79",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/plus-jakarta-sans/5.3.0/files/files/plus-jakarta-sans-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/plus-jakarta-sans@5.3.0/files/plus-jakarta-sans-latin-wght-normal.woff2",
-            ),
-        },
-        {
-            "family": "GA Latin Sans",
-            "file": "plus-jakarta-sans-latin-wght-italic.woff2",
-            "weight": "200 800",
-            "style": "italic",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 29600,
-            "sha256": "bb113d8f5be89636a9a31ffa0966762126546b98be171d6fa81115abb2cd5352",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/plus-jakarta-sans/5.3.0/files/files/plus-jakarta-sans-latin-wght-italic.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/plus-jakarta-sans@5.3.0/files/plus-jakarta-sans-latin-wght-italic.woff2",
-            ),
-        },
-    ),
-    "ibm-plex-sans": (
-        {
-            "family": "GA Latin Sans",
-            "file": "ibm-plex-sans-latin-wght-normal.woff2",
-            "weight": "100 700",
-            "style": "normal",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 45712,
-            "sha256": "e2291e842cf5af167122a22881a740c7f2dda7716f1e8cd76680264f4a859470",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/ibm-plex-sans/5.3.0/files/files/ibm-plex-sans-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/ibm-plex-sans@5.3.0/files/ibm-plex-sans-latin-wght-normal.woff2",
-            ),
-        },
-        {
-            "family": "GA Latin Sans",
-            "file": "ibm-plex-sans-latin-wght-italic.woff2",
-            "weight": "100 700",
-            "style": "italic",
-            "unicodeRange": "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-            "size": 50184,
-            "sha256": "4363757d2695c7633f98472855849f7c30528eba869d7968ee35b58c87cf14c1",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/ibm-plex-sans/5.3.0/files/files/ibm-plex-sans-latin-wght-italic.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/ibm-plex-sans@5.3.0/files/ibm-plex-sans-latin-wght-italic.woff2",
-            ),
-        },
-    ),
+ROLE_FAMILY = {
+    "cjk": "GA CJK Sans",
+    "latin": "GA Latin Sans",
+    "mono": "GA Mono",
 }
 
-MONO_ASSET_PACKS: dict[str, tuple[dict[str, Any], ...]] = {
-    "jetbrains-mono": (
-        {
-            "family": "GA Mono",
-            "file": "jetbrains-mono-latin-wght-normal.woff2",
-            "weight": "100 800",
-            "style": "normal",
-            "size": 40404,
-            "sha256": "18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/jetbrains-mono/5.3.0/files/files/jetbrains-mono-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/jetbrains-mono@5.3.0/files/jetbrains-mono-latin-wght-normal.woff2",
-            ),
-        },
-    ),
-    "geist-mono": (
-        {
-            "family": "GA Mono",
-            "file": "geist-mono-latin-wght-normal.woff2",
-            "weight": "100 900",
-            "style": "normal",
-            "size": 23128,
-            "sha256": "684ad5b531f81d43c1e8c7038262d5db7cdc1f68006e04d6c7769efa8d33c8cc",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/geist-mono/5.3.0/files/files/geist-mono-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-mono@5.3.0/files/geist-mono-latin-wght-normal.woff2",
-            ),
-        },
-    ),
-    "fira-code": (
-        {
-            "family": "GA Mono",
-            "file": "fira-code-latin-wght-normal.woff2",
-            "weight": "300 700",
-            "style": "normal",
-            "size": 36276,
-            "sha256": "771bf4b79a97fc005d12866168bd39d868a9dd3d5903008fe8b796723c8a56f4",
-            "urls": (
-                "https://cdn.npmmirror.com/packages/@fontsource-variable/fira-code/5.3.0/files/files/fira-code-latin-wght-normal.woff2",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/fira-code@5.3.0/files/fira-code-latin-wght-normal.woff2",
-            ),
-        },
-    ),
-}
-
-HARMONYOS_ASSETS: tuple[dict[str, Any], ...] = (
-    {
-        "family": "GA CJK Sans",
-        "file": "HarmonyOS_Sans_SC_Regular.woff2",
-        "weight": "400",
-        "style": "normal",
-        "size": 4359364,
-        "sha256": "ed837bcd4bc515440e35504c255cdf648fc8611389904b4e44c01fb35b5a0059",
-        "urls": (
-            "https://cdn.npmmirror.com/packages/@lobehub/webfont-harmony-sans-sc/1.0.0/files/fonts/HarmonyOS_Sans_SC_Regular.woff2",
-            "https://cdn.jsdelivr.net/npm/@lobehub/webfont-harmony-sans-sc@1.0.0/fonts/HarmonyOS_Sans_SC_Regular.woff2",
-        ),
-    },
-    {
-        "family": "GA CJK Sans",
-        "file": "HarmonyOS_Sans_SC_Medium.woff2",
-        "weight": "500 600",
-        "style": "normal",
-        "size": 4440632,
-        "sha256": "2402beaeb6813ff143665de9da56e56e3f2b03dc4814bab87ca6e30b9b7f5fac",
-        "urls": (
-            "https://cdn.npmmirror.com/packages/@lobehub/webfont-harmony-sans-sc/1.0.0/files/fonts/HarmonyOS_Sans_SC_Medium.woff2",
-            "https://cdn.jsdelivr.net/npm/@lobehub/webfont-harmony-sans-sc@1.0.0/fonts/HarmonyOS_Sans_SC_Medium.woff2",
-        ),
-    },
-    {
-        "family": "GA CJK Sans",
-        "file": "HarmonyOS_Sans_SC_Bold.woff2",
-        "weight": "700 900",
-        "style": "normal",
-        "size": 4475560,
-        "sha256": "16bb07870bee433a6597e4f13f0e5b08ddffd13ad9d4363364c4c9f84dd6baec",
-        "urls": (
-            "https://cdn.npmmirror.com/packages/@lobehub/webfont-harmony-sans-sc/1.0.0/files/fonts/HarmonyOS_Sans_SC_Bold.woff2",
-            "https://cdn.jsdelivr.net/npm/@lobehub/webfont-harmony-sans-sc@1.0.0/fonts/HarmonyOS_Sans_SC_Bold.woff2",
-        ),
-    },
+_LATIN_UNICODE_INTER = (
+    "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, "
+    "U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF, U+FFFD"
+)
+_LATIN_UNICODE_STD = (
+    "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, "
+    "U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
 )
 
-NOTO_SC_TARBALL = {
-    "size": 4648850,
-    "sha256": "95a11c5bbacd9995d94fc8cf964ee687307aacf20957ca6a4a16077519388163",
-    "urls": (
-        "https://registry.npmmirror.com/@fontsource-variable/noto-sans-sc/-/noto-sans-sc-5.3.1.tgz",
-        "https://registry.npmjs.org/@fontsource-variable/noto-sans-sc/-/noto-sans-sc-5.3.1.tgz",
-    ),
-    "css_urls": (
-        "https://cdn.npmmirror.com/packages/@fontsource-variable/noto-sans-sc/5.3.1/files/wght.css",
-        "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-sans-sc@5.3.1/wght.css",
-    ),
-    "files_bases": (
-        "https://cdn.npmmirror.com/packages/@fontsource-variable/noto-sans-sc/5.3.1/files/files/",
-        "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-sans-sc@5.3.1/files/",
-    ),
-}
 
-NOTO_SERIF_SC_TARBALL = {
-    "size": 6180193,
-    "sha256": "ddadf818338639236bf2b968991856e2dfd788b2bdcb8aa62efe89161eb0a6b9",
-    "urls": (
-        "https://registry.npmmirror.com/@fontsource-variable/noto-serif-sc/-/noto-serif-sc-5.3.1.tgz",
-        "https://registry.npmjs.org/@fontsource-variable/noto-serif-sc/-/noto-serif-sc-5.3.1.tgz",
-    ),
-    "css_urls": (
-        "https://cdn.npmmirror.com/packages/@fontsource-variable/noto-serif-sc/5.3.1/files/wght.css",
-        "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-serif-sc@5.3.1/wght.css",
-    ),
-    "files_bases": (
-        "https://cdn.npmmirror.com/packages/@fontsource-variable/noto-serif-sc/5.3.1/files/files/",
-        "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-serif-sc@5.3.1/files/",
-    ),
-}
+def _cdn_urls(pkg: str, version: str, rel_path: str) -> tuple[str, str]:
+    return (
+        f"https://cdn.npmmirror.com/packages/{pkg}/{version}/files/{rel_path}",
+        f"https://cdn.jsdelivr.net/npm/{pkg}@{version}/{rel_path}",
+    )
 
-LXGW_WENKAI_SCREEN_TARBALL = {
-    "size": 9911496,
-    "sha256": "03aef427967833b623f61b7f4057a32f258ac19ea1cd0c2dabfa639b284f93ef",
-    "urls": (
-        "https://registry.npmmirror.com/cn-fontsource-lxgw-wen-kai-screen/-/cn-fontsource-lxgw-wen-kai-screen-1.0.6.tgz",
-        "https://registry.npmjs.org/cn-fontsource-lxgw-wen-kai-screen/-/cn-fontsource-lxgw-wen-kai-screen-1.0.6.tgz",
-    ),
-    "preview_css_urls": (
-        "https://cdn.npmmirror.com/packages/lxgw-wenkai-screen-webfont/1.7.0/files/lxgwwenkaiscreen.css",
-        "https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/lxgwwenkaiscreen.css",
-    ),
-    "preview_bases": (
-        "https://cdn.npmmirror.com/packages/lxgw-wenkai-screen-webfont/1.7.0/files/files/",
-        "https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/files/",
-    ),
-}
 
-MISANS_CSS_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("MiSansVF.min.css", "150 700"),
-)
-MISANS_BASE_URLS = (
-    "https://cdn.npmmirror.com/packages/misans/5.0.0/files/lib/Normal/",
-    "https://cdn.jsdelivr.net/npm/misans@5.0.0/lib/Normal/",
-)
+def _tgz_urls(pkg: str, version: str) -> tuple[str, str]:
+    base = pkg.split("/")[-1]
+    return (
+        f"https://registry.npmmirror.com/{pkg}/-/{base}-{version}.tgz",
+        f"https://registry.npmjs.org/{pkg}/-/{base}-{version}.tgz",
+    )
+
+
+@dataclass(frozen=True)
+class FontAsset:
+    """Single static/variable font file hosted on dual CDN mirrors."""
+
+    file: str
+    weight: str
+    size: int
+    sha256: str
+    urls: tuple[str, ...]
+    style: str = "normal"
+    unicode_range: str | None = None
+
+
+@dataclass(frozen=True)
+class DirectAssetsSource:
+    """Font pack installed by fetching verified individual font files."""
+
+    assets: tuple[FontAsset, ...]
+    preview_limit: int | None = None
+
+
+@dataclass(frozen=True)
+class TarballCssSource:
+    """Font pack installed from a verified npm tarball with slice CSS metadata."""
+
+    urls: tuple[str, ...]
+    sha256: str
+    size: int
+    css_member: str
+    woff_prefix: str
+    weight: str
+    preview_css_urls: tuple[str, ...]
+    preview_bases: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RemoteCssSource:
+    """Font pack installed directly from remote CSS slice declarations."""
+
+    base_urls: tuple[str, ...]
+    css_variants: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
 class FontPackSpec:
+    """Declarative catalog entry pairing pack metadata with its download source."""
+
     id: str
     role: str  # "cjk" | "latin" | "mono"
     name: str
     summary: str
     license: str
-    mode: str  # "latin-enhanced" | "enhanced"
     approx_bytes: int
+    source: DirectAssetsSource | TarballCssSource | RemoteCssSource
     variable: bool = False
     weight_range: str = "400"
     category: str = ""
+
+    @property
+    def mode(self) -> str:
+        return "enhanced" if self.role == "cjk" else "latin-enhanced"
+
+    @property
+    def family(self) -> str:
+        return ROLE_FAMILY[self.role]
+
+
+def _fontsource_asset(
+    pkg: str,
+    version: str,
+    file: str,
+    weight: str,
+    size: int,
+    sha256: str,
+    *,
+    style: str = "normal",
+    unicode_range: str | None = None,
+) -> FontAsset:
+    return FontAsset(
+        file=file,
+        weight=weight,
+        size=size,
+        sha256=sha256,
+        urls=_cdn_urls(pkg, version, f"files/{file}"),
+        style=style,
+        unicode_range=unicode_range,
+    )
+
+
+def _latin_var_pack(
+    pack_id: str,
+    pkg: str,
+    *,
+    name: str,
+    summary: str,
+    weight_range: str,
+    category: str,
+    normal_spec: tuple[int, str],
+    italic_spec: tuple[int, str],
+    unicode_range: str = _LATIN_UNICODE_STD,
+) -> FontPackSpec:
+    n_size, n_sha = normal_spec
+    i_size, i_sha = italic_spec
+    return FontPackSpec(
+        id=pack_id,
+        role="latin",
+        name=name,
+        summary=summary,
+        license="OFL-1.1",
+        approx_bytes=n_size + i_size,
+        variable=True,
+        weight_range=weight_range,
+        category=category,
+        source=DirectAssetsSource(
+            assets=(
+                _fontsource_asset(
+                    pkg, "5.3.0", f"{pack_id}-latin-wght-normal.woff2",
+                    weight_range, n_size, n_sha, style="normal", unicode_range=unicode_range,
+                ),
+                _fontsource_asset(
+                    pkg, "5.3.0", f"{pack_id}-latin-wght-italic.woff2",
+                    weight_range, i_size, i_sha, style="italic", unicode_range=unicode_range,
+                ),
+            ),
+        ),
+    )
+
+
+def _mono_var_pack(
+    pack_id: str,
+    pkg: str,
+    *,
+    name: str,
+    summary: str,
+    weight_range: str,
+    category: str,
+    size: int,
+    sha256: str,
+) -> FontPackSpec:
+    return FontPackSpec(
+        id=pack_id,
+        role="mono",
+        name=name,
+        summary=summary,
+        license="OFL-1.1",
+        approx_bytes=size,
+        variable=True,
+        weight_range=weight_range,
+        category=category,
+        source=DirectAssetsSource(
+            assets=(
+                _fontsource_asset(pkg, "5.3.0", f"{pack_id}-latin-wght-normal.woff2", weight_range, size, sha256),
+            ),
+        ),
+    )
 
 
 CATALOG: tuple[FontPackSpec, ...] = (
@@ -323,11 +236,36 @@ CATALOG: tuple[FontPackSpec, ...] = (
         name="HarmonyOS Sans SC",
         summary="华为鸿蒙黑体三档字重（Regular / Medium / Bold），字怀收敛耐看，界面阅读稳重统一。",
         license="HarmonyOS Sans License",
-        mode="enhanced",
         approx_bytes=13_275_556,
         variable=False,
         weight_range="400 / 500–600 / 700–900",
         category="无衬线 · 多字重",
+        source=DirectAssetsSource(
+            preview_limit=1,
+            assets=(
+                FontAsset(
+                    file="HarmonyOS_Sans_SC_Regular.woff2",
+                    weight="400",
+                    size=4_359_364,
+                    sha256="ed837bcd4bc515440e35504c255cdf648fc8611389904b4e44c01fb35b5a0059",
+                    urls=_cdn_urls("@lobehub/webfont-harmony-sans-sc", "1.0.0", "fonts/HarmonyOS_Sans_SC_Regular.woff2"),
+                ),
+                FontAsset(
+                    file="HarmonyOS_Sans_SC_Medium.woff2",
+                    weight="500 600",
+                    size=4_440_632,
+                    sha256="2402beaeb6813ff143665de9da56e56e3f2b03dc4814bab87ca6e30b9b7f5fac",
+                    urls=_cdn_urls("@lobehub/webfont-harmony-sans-sc", "1.0.0", "fonts/HarmonyOS_Sans_SC_Medium.woff2"),
+                ),
+                FontAsset(
+                    file="HarmonyOS_Sans_SC_Bold.woff2",
+                    weight="700 900",
+                    size=4_475_560,
+                    sha256="16bb07870bee433a6597e4f13f0e5b08ddffd13ad9d4363364c4c9f84dd6baec",
+                    urls=_cdn_urls("@lobehub/webfont-harmony-sans-sc", "1.0.0", "fonts/HarmonyOS_Sans_SC_Bold.woff2"),
+                ),
+            ),
+        ),
     ),
     FontPackSpec(
         id="noto-sans-sc",
@@ -335,11 +273,20 @@ CATALOG: tuple[FontPackSpec, ...] = (
         name="Noto Sans SC 可变体",
         summary="思源黑体 TrueType WOFF2 连续可变体（100–900 全字阶，约 4.6 MB），顺滑适配无级字重调节。",
         license="OFL-1.1",
-        mode="enhanced",
         approx_bytes=4_648_850,
         variable=True,
         weight_range="100 900",
         category="无衬线 · 连续可变",
+        source=TarballCssSource(
+            urls=_tgz_urls("@fontsource-variable/noto-sans-sc", "5.3.1"),
+            sha256="95a11c5bbacd9995d94fc8cf964ee687307aacf20957ca6a4a16077519388163",
+            size=4_648_850,
+            css_member="package/wght.css",
+            woff_prefix="package/files/",
+            weight="100 900",
+            preview_css_urls=_cdn_urls("@fontsource-variable/noto-sans-sc", "5.3.1", "wght.css"),
+            preview_bases=_cdn_urls("@fontsource-variable/noto-sans-sc", "5.3.1", "files/"),
+        ),
     ),
     FontPackSpec(
         id="misans",
@@ -347,11 +294,14 @@ CATALOG: tuple[FontPackSpec, ...] = (
         name="MiSans VF 可变体",
         summary="小米 MiSans 可变字重简体切片（150–700 无级字阶，约 4.6 MB），笔画平直现代。",
         license="Apache-2.0",
-        mode="enhanced",
         approx_bytes=4_551_884,
         variable=True,
         weight_range="150 700",
         category="无衬线 · 连续可变",
+        source=RemoteCssSource(
+            base_urls=_cdn_urls("misans", "5.0.0", "lib/Normal/"),
+            css_variants=(("MiSansVF.min.css", "150 700"),),
+        ),
     ),
     FontPackSpec(
         id="noto-serif-sc",
@@ -359,11 +309,20 @@ CATALOG: tuple[FontPackSpec, ...] = (
         name="Noto Serif SC 可变体",
         summary="思源宋体连续可变体（100–900 全字阶，约 6.2 MB），搭配宣纸纸墨主题长文阅读极具质感。",
         license="OFL-1.1",
-        mode="enhanced",
         approx_bytes=6_180_193,
         variable=True,
         weight_range="100 900",
         category="人文衬线 · 连续可变",
+        source=TarballCssSource(
+            urls=_tgz_urls("@fontsource-variable/noto-serif-sc", "5.3.1"),
+            sha256="ddadf818338639236bf2b968991856e2dfd788b2bdcb8aa62efe89161eb0a6b9",
+            size=6_180_193,
+            css_member="package/wght.css",
+            woff_prefix="package/files/",
+            weight="100 900",
+            preview_css_urls=_cdn_urls("@fontsource-variable/noto-serif-sc", "5.3.1", "wght.css"),
+            preview_bases=_cdn_urls("@fontsource-variable/noto-serif-sc", "5.3.1", "files/"),
+        ),
     ),
     FontPackSpec(
         id="lxgw-wenkai-screen",
@@ -371,97 +330,86 @@ CATALOG: tuple[FontPackSpec, ...] = (
         name="霞鹜文楷 Screen",
         summary="专为桌面高分屏校调的霞鹜文楷屏显版（约 9.9 MB），温润舒朗，兼顾长篇总结与笔记阅读。",
         license="OFL-1.1",
-        mode="enhanced",
         approx_bytes=9_911_496,
         variable=False,
         weight_range="400",
         category="屏显楷书 · 护眼阅读",
+        source=TarballCssSource(
+            urls=_tgz_urls("cn-fontsource-lxgw-wen-kai-screen", "1.0.6"),
+            sha256="03aef427967833b623f61b7f4057a32f258ac19ea1cd0c2dabfa639b284f93ef",
+            size=9_911_496,
+            css_member="package/font.css",
+            woff_prefix="package/",
+            weight="400",
+            preview_css_urls=_cdn_urls("lxgw-wenkai-screen-webfont", "1.7.0", "lxgwwenkaiscreen.css"),
+            preview_bases=_cdn_urls("lxgw-wenkai-screen-webfont", "1.7.0", "files/"),
+        ),
     ),
     # ─── 英文字体（Latin Sans） ────────────────────────────────
-    FontPackSpec(
-        id="inter",
-        role="latin",
+    _latin_var_pack(
+        "inter", "@fontsource-variable/inter",
         name="Inter 可变体",
         summary="Clean UI sans-serif 0123456789 · 高可读性现代界面西文（100–900 连续可变 · 含斜体，约 100 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=100_088,
-        variable=True,
         weight_range="100 900",
         category="几何平衡 · 连续可变",
+        normal_spec=(48256, "3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62"),
+        italic_spec=(51832, "7291b5970da2237441273c03b424a504b70b18f09791473fab99687dcc314720"),
+        unicode_range=_LATIN_UNICODE_INTER,
     ),
-    FontPackSpec(
-        id="geist",
-        role="latin",
+    _latin_var_pack(
+        "geist", "@fontsource-variable/geist",
         name="Geist 可变体",
         summary="Modern linear sans 0123456789 · Vercel 利落紧凑无衬线西文（100–900 连续可变 · 含斜体，约 60 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=60_408,
-        variable=True,
         weight_range="100 900",
         category="线性现代 · 连续可变",
+        normal_spec=(29400, "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1"),
+        italic_spec=(31008, "9b10496762af92659f3b05d2b084b0c8f962c3ecdf637aa764e3b7fd17f5acaf"),
     ),
-    FontPackSpec(
-        id="plus-jakarta-sans",
-        role="latin",
+    _latin_var_pack(
+        "plus-jakarta-sans", "@fontsource-variable/plus-jakarta-sans",
         name="Plus Jakarta Sans 可变体",
         summary="Warm geometric sans 0123456789 · 温润几何人文西文（200–800 连续可变 · 含斜体，约 57 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=56_948,
-        variable=True,
         weight_range="200 800",
         category="温润几何 · 连续可变",
+        normal_spec=(27348, "153fc85b70298beeb1d61a5f723331649e7f23bb77302a66e61cb3e2fbdb5e79"),
+        italic_spec=(29600, "bb113d8f5be89636a9a31ffa0966762126546b98be171d6fa81115abb2cd5352"),
     ),
-    FontPackSpec(
-        id="ibm-plex-sans",
-        role="latin",
+    _latin_var_pack(
+        "ibm-plex-sans", "@fontsource-variable/ibm-plex-sans",
         name="IBM Plex Sans 可变体",
         summary="Technical doc typography 0123456789 · 理性工整技术西文（100–700 连续可变 · 含斜体，约 96 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=95_896,
-        variable=True,
         weight_range="100 700",
         category="技术人文 · 连续可变",
+        normal_spec=(45712, "e2291e842cf5af167122a22881a740c7f2dda7716f1e8cd76680264f4a859470"),
+        italic_spec=(50184, "4363757d2695c7633f98472855849f7c30528eba869d7968ee35b58c87cf14c1"),
     ),
     # ─── 代码与等宽数字（Mono） ────────────────────────────────
-    FontPackSpec(
-        id="jetbrains-mono",
-        role="mono",
+    _mono_var_pack(
+        "jetbrains-mono", "@fontsource-variable/jetbrains-mono",
         name="JetBrains Mono 可变体",
         summary="fn main() -> 0123 != ok · 为长代码与数字对齐设计的等宽字体（100–800 连续可变，仅约 40 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=40_404,
-        variable=True,
         weight_range="100 800",
         category="编程等宽 · 连续可变",
+        size=40404,
+        sha256="18be452724bfdc236c074ca94a249a7f41a86752c7d04ab258ce9ed5651f6a7e",
     ),
-    FontPackSpec(
-        id="geist-mono",
-        role="mono",
+    _mono_var_pack(
+        "geist-mono", "@fontsource-variable/geist-mono",
         name="Geist Mono 可变体",
         summary="const ui = (x: 0123) => x !== 0; · 现代线性等宽字体（100–900 连续可变，仅约 23 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=23_128,
-        variable=True,
         weight_range="100 900",
         category="现代线性 · 连续可变",
+        size=23128,
+        sha256="684ad5b531f81d43c1e8c7038262d5db7cdc1f68006e04d6c7769efa8d33c8cc",
     ),
-    FontPackSpec(
-        id="fira-code",
-        role="mono",
+    _mono_var_pack(
+        "fira-code", "@fontsource-variable/fira-code",
         name="Fira Code 可变体",
         summary="let res = a !== b && c >= 0123; · 经典程序员等宽字体（300–700 连续可变，仅约 36 KB）。",
-        license="OFL-1.1",
-        mode="latin-enhanced",
-        approx_bytes=36_276,
-        variable=True,
         weight_range="300 700",
         category="经典代码 · 连续可变",
+        size=36276,
+        sha256="771bf4b79a97fc005d12866168bd39d868a9dd3d5903008fe8b796723c8a56f4",
     ),
 )
 CATALOG_BY_ID = {item.id: item for item in CATALOG}
@@ -497,6 +445,27 @@ def _font_format(filename: str) -> str:
     return "truetype"
 
 
+def _make_face(
+    family: str,
+    filename: str,
+    weight: str,
+    *,
+    style: str = "normal",
+    fmt: str | None = None,
+    unicode_range: str | None = None,
+) -> dict[str, Any]:
+    face: dict[str, Any] = {
+        "family": family,
+        "file": filename,
+        "weight": weight,
+        "style": style,
+        "format": fmt or _font_format(filename),
+    }
+    if unicode_range:
+        face["unicodeRange"] = unicode_range
+    return face
+
+
 def _dir_size(path: Path) -> int:
     total = 0
     try:
@@ -508,8 +477,13 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def _download_bytes(urls: tuple[str, ...], *, expected_sha256: str | None = None,
-                    on_chunk: Any = None, timeout: tuple[int, int] = (10, 60)) -> bytes:
+def _download_bytes(
+    urls: tuple[str, ...],
+    *,
+    expected_sha256: str | None = None,
+    on_chunk: Any = None,
+    timeout: tuple[int, int] = (10, 60),
+) -> bytes:
     last_exc: Exception | None = None
     for url in urls:
         try:
@@ -553,35 +527,30 @@ def _clamp_int(value: Any, lo: int, hi: int, default: int) -> int:
     return max(lo, min(hi, parsed))
 
 
-def _asset_to_face(asset: dict[str, Any]) -> dict[str, Any]:
-    face: dict[str, Any] = {
-        "family": asset["family"],
-        "file": asset["file"],
-        "weight": asset["weight"],
-        "style": asset["style"],
-        "format": _font_format(asset["file"]),
-    }
-    if "unicodeRange" in asset:
-        face["unicodeRange"] = asset["unicodeRange"]
-    return face
+def _asset_to_face(family: str, asset: FontAsset) -> dict[str, Any]:
+    return _make_face(
+        family,
+        asset.file,
+        asset.weight,
+        style=asset.style,
+        unicode_range=asset.unicode_range,
+    )
 
 
 def _download_assets_to_dir(
-    assets: tuple[dict[str, Any], ...],
+    assets: tuple[FontAsset, ...],
+    *,
+    family: str,
     target_dir: Path,
     progress: Any,
 ) -> list[dict[str, Any]]:
     faces: list[dict[str, Any]] = []
     for asset in assets:
-        blob = _download_bytes(asset["urls"], expected_sha256=asset["sha256"], on_chunk=progress)
+        blob = _download_bytes(asset.urls, expected_sha256=asset.sha256, on_chunk=progress)
         _check_magic(blob)
-        (target_dir / asset["file"]).write_bytes(blob)
-        faces.append(_asset_to_face(asset))
+        (target_dir / asset.file).write_bytes(blob)
+        faces.append(_asset_to_face(family, asset))
     return faces
-
-
-def _latin_faces_from_dir(target_dir: Path, progress: Any) -> list[dict[str, Any]]:
-    return _download_assets_to_dir(LATIN_MONO_ASSETS, target_dir, progress)
 
 
 def _parse_css_faces(
@@ -607,44 +576,26 @@ def _parse_css_faces(
     return jobs
 
 
-def _install_harmonyos(stage_dir: Path, progress: Any) -> dict[str, Any]:
-    faces = _download_assets_to_dir(HARMONYOS_ASSETS, stage_dir, progress)
-    return {
-        "pack_id": "harmonyos-sans-sc",
-        "name": CATALOG_BY_ID["harmonyos-sans-sc"].name,
-        "role": "cjk",
-        "mode": "enhanced",
-        "faces": faces,
-    }
-
-
 def _install_tarball_sc(
-    stage_dir: Path,
-    progress: Any,
+    src: TarballCssSource,
     *,
     pack_id: str,
-    tarball_spec: dict[str, Any],
-    css_member: str,
-    woff_prefix: str,
-    weight: str,
-) -> dict[str, Any]:
-    faces: list[dict[str, Any]] = []
-    tgz = _download_bytes(
-        tarball_spec["urls"],
-        expected_sha256=tarball_spec["sha256"],
-        on_chunk=progress,
-    )
+    family: str,
+    stage_dir: Path,
+    progress: Any,
+) -> list[dict[str, Any]]:
+    tgz = _download_bytes(src.urls, expected_sha256=src.sha256, on_chunk=progress)
     css_text = ""
     extracted: set[str] = set()
     with tarfile.open(fileobj=io.BytesIO(tgz), mode="r:gz") as tf:
         for member in tf.getmembers():
             if not member.isfile():
                 continue
-            if member.name == css_member:
+            if member.name == src.css_member:
                 f = tf.extractfile(member)
                 if f is not None:
                     css_text = f.read().decode("utf-8", errors="ignore")
-            elif member.name.startswith(woff_prefix) and member.name.endswith(".woff2"):
+            elif member.name.startswith(src.woff_prefix) and member.name.endswith(".woff2"):
                 fname = Path(member.name).name
                 if not FILENAME_RE.match(fname):
                     continue
@@ -655,77 +606,34 @@ def _install_tarball_sc(
                 _check_magic(blob)
                 (stage_dir / fname).write_bytes(blob)
                 extracted.add(fname)
-    jobs = _parse_css_faces(css_text, weight=weight, extracted=extracted)
-    for fname, face_weight, ur in jobs:
-        face: dict[str, Any] = {
-            "family": "GA CJK Sans",
-            "file": fname,
-            "weight": face_weight,
-            "style": "normal",
-            "format": "woff2",
-        }
-        if ur:
-            face["unicodeRange"] = ur
-        faces.append(face)
+    jobs = _parse_css_faces(css_text, weight=src.weight, extracted=extracted)
+    faces = [
+        _make_face(family, fname, face_weight, fmt="woff2", unicode_range=ur)
+        for fname, face_weight, ur in jobs
+    ]
     if not faces:
         raise ValueError(f"{pack_id} package produced no valid font slices")
-    return {
-        "pack_id": pack_id,
-        "name": CATALOG_BY_ID[pack_id].name,
-        "role": "cjk",
-        "mode": "enhanced",
-        "faces": faces,
-    }
+    return faces
 
 
-def _install_noto_sc(stage_dir: Path, progress: Any) -> dict[str, Any]:
-    return _install_tarball_sc(
-        stage_dir,
-        progress,
-        pack_id="noto-sans-sc",
-        tarball_spec=NOTO_SC_TARBALL,
-        css_member="package/wght.css",
-        woff_prefix="package/files/",
-        weight="100 900",
-    )
-
-
-def _install_noto_serif_sc(stage_dir: Path, progress: Any) -> dict[str, Any]:
-    return _install_tarball_sc(
-        stage_dir,
-        progress,
-        pack_id="noto-serif-sc",
-        tarball_spec=NOTO_SERIF_SC_TARBALL,
-        css_member="package/wght.css",
-        woff_prefix="package/files/",
-        weight="100 900",
-    )
-
-
-def _install_lxgw_wenkai_screen(stage_dir: Path, progress: Any) -> dict[str, Any]:
-    return _install_tarball_sc(
-        stage_dir,
-        progress,
-        pack_id="lxgw-wenkai-screen",
-        tarball_spec=LXGW_WENKAI_SCREEN_TARBALL,
-        css_member="package/font.css",
-        woff_prefix="package/",
-        weight="400",
-    )
-
-
-def _install_misans(stage_dir: Path, progress: Any) -> dict[str, Any]:
-    faces: list[dict[str, Any]] = []
+def _install_remote_css(
+    src: RemoteCssSource,
+    *,
+    pack_id: str,
+    family: str,
+    stage_dir: Path,
+    progress: Any,
+) -> list[dict[str, Any]]:
     jobs: list[tuple[str, str, str | None]] = []
-    for css_name, weight in MISANS_CSS_VARIANTS:
-        css_urls = tuple(urljoin(base, css_name) for base in MISANS_BASE_URLS)
+    for css_name, weight in src.css_variants:
+        css_urls = tuple(urljoin(base, css_name) for base in src.base_urls)
         css_text = _download_bytes(css_urls).decode("utf-8", errors="ignore")
         jobs.extend(_parse_css_faces(css_text, weight=weight))
     if not jobs:
-        raise ValueError("MiSans CSS produced no valid font chunks")
+        raise ValueError(f"{pack_id} CSS produced no valid font chunks")
 
     def fetch_one(fname: str) -> bytes:
-        urls = tuple(urljoin(base, fname) for base in MISANS_BASE_URLS)
+        urls = tuple(urljoin(base, fname) for base in src.base_urls)
         blob = _download_bytes(urls, on_chunk=progress)
         _check_magic(blob)
         return blob
@@ -736,36 +644,30 @@ def _install_misans(stage_dir: Path, progress: Any) -> dict[str, Any]:
     for fname, blob in zip(unique_names, results):
         (stage_dir / fname).write_bytes(blob)
 
-    for fname, weight, ur in jobs:
-        face: dict[str, Any] = {
-            "family": "GA CJK Sans",
-            "file": fname,
-            "weight": weight,
-            "style": "normal",
-            "format": "woff2",
-        }
-        if ur:
-            face["unicodeRange"] = ur
-        faces.append(face)
-    return {
-        "pack_id": "misans",
-        "name": CATALOG_BY_ID["misans"].name,
-        "role": "cjk",
-        "mode": "enhanced",
-        "faces": faces,
-    }
+    return [
+        _make_face(family, fname, weight, fmt="woff2", unicode_range=ur)
+        for fname, weight, ur in jobs
+    ]
 
 
-def _install_asset_pack(
-    pack_id: str,
-    assets: tuple[dict[str, Any], ...],
-    stage_dir: Path,
-    progress: Any,
-) -> dict[str, Any]:
-    spec = CATALOG_BY_ID[pack_id]
-    faces = _download_assets_to_dir(assets, stage_dir, progress)
+def _install_spec(spec: FontPackSpec, stage_dir: Path, progress: Any) -> dict[str, Any]:
+    src = spec.source
+    if isinstance(src, DirectAssetsSource):
+        faces = _download_assets_to_dir(
+            src.assets, family=spec.family, target_dir=stage_dir, progress=progress,
+        )
+    elif isinstance(src, TarballCssSource):
+        faces = _install_tarball_sc(
+            src, pack_id=spec.id, family=spec.family, stage_dir=stage_dir, progress=progress,
+        )
+    elif isinstance(src, RemoteCssSource):
+        faces = _install_remote_css(
+            src, pack_id=spec.id, family=spec.family, stage_dir=stage_dir, progress=progress,
+        )
+    else:
+        raise ValueError(f"不支持的字体源: {spec.id}")
     return {
-        "pack_id": pack_id,
+        "pack_id": spec.id,
         "name": spec.name,
         "role": spec.role,
         "mode": spec.mode,
@@ -773,17 +675,8 @@ def _install_asset_pack(
     }
 
 
-_INSTALLERS: dict[str, Any] = {
-    "harmonyos-sans-sc": _install_harmonyos,
-    "noto-sans-sc": _install_noto_sc,
-    "misans": _install_misans,
-    "noto-serif-sc": _install_noto_serif_sc,
-    "lxgw-wenkai-screen": _install_lxgw_wenkai_screen,
-    **{
-        pid: (lambda stage, progress, _pid=pid, _assets=assets: _install_asset_pack(_pid, _assets, stage, progress))
-        for pid, assets in {**LATIN_ASSET_PACKS, **MONO_ASSET_PACKS}.items()
-    },
-}
+def _install_pack(pack_id: str, stage_dir: Path, progress: Any) -> dict[str, Any]:
+    return _install_spec(CATALOG_BY_ID[pack_id], stage_dir, progress)
 
 
 class FontManager:
@@ -813,60 +706,41 @@ class FontManager:
             return str(manifest["role"])
         return "cjk"
 
+    def _slot_key(self, role: str) -> str:
+        return f"active_{role}_pack"
+
     def _prefs(self) -> dict[str, Any]:
         data = _read_json(self.prefs_path)
-        legacy_active = str(data.get("active_pack") or "system")
         has_split = any(k in data for k in ("active_cjk_pack", "active_latin_pack", "active_mono_pack"))
         if has_split:
-            cjk = str(data.get("active_cjk_pack") or "system")
-            latin = str(data.get("active_latin_pack") or "system")
-            mono = str(data.get("active_mono_pack") or "system")
+            slots = {role: str(data.get(self._slot_key(role)) or "system") for role in FONT_ROLES}
         else:
-            cjk = "system"
-            latin = "system"
-            mono = "system"
+            # One-way read migration from legacy single-slot preferences.json.
+            slots = {role: "system" for role in FONT_ROLES}
+            legacy_active = str(data.get("active_pack") or "system")
             if legacy_active == "latin-only":
-                latin = "inter"
-                mono = "jetbrains-mono"
+                slots["latin"] = "inter"
+                slots["mono"] = "jetbrains-mono"
             elif legacy_active in CATALOG_BY_ID:
-                spec_role = CATALOG_BY_ID[legacy_active].role
-                if spec_role == "cjk":
-                    cjk = legacy_active
-                elif spec_role == "latin":
-                    latin = legacy_active
-                elif spec_role == "mono":
-                    mono = legacy_active
+                slots[CATALOG_BY_ID[legacy_active].role] = legacy_active
             elif legacy_active == "custom":
-                cjk = "custom"
+                slots["cjk"] = "custom"
 
-        bold = str(data.get("bold_style") or "restrained")
-        if bold not in BOLD_STYLES:
-            bold = "restrained"
-        body_weight = _clamp_int(
-            data.get("body_weight"), BODY_WEIGHT_MIN, BODY_WEIGHT_MAX, BODY_WEIGHT_DEFAULT,
-        )
-        default_bold_weight = DEFAULT_BOLD_WEIGHT_BY_STYLE[bold]
-        bold_weight = _clamp_int(
-            data.get("bold_weight"), BOLD_WEIGHT_MIN, BOLD_WEIGHT_MAX, default_bold_weight,
-        )
-        ui_font_pack = str(data.get("ui_font_pack") or "system")
         return {
-            "active_pack": cjk if cjk != "system" else (latin if latin != "system" else mono),
-            "active_cjk_pack": cjk,
-            "active_latin_pack": latin,
-            "active_mono_pack": mono,
-            "ui_font_pack": ui_font_pack,
-            "bold_style": bold,
-            "body_weight": body_weight,
-            "bold_weight": bold_weight,
+            "active_cjk_pack": slots["cjk"],
+            "active_latin_pack": slots["latin"],
+            "active_mono_pack": slots["mono"],
+            "ui_font_pack": str(data.get("ui_font_pack") or "system"),
+            "body_weight": _clamp_int(
+                data.get("body_weight"), BODY_WEIGHT_MIN, BODY_WEIGHT_MAX, BODY_WEIGHT_DEFAULT,
+            ),
+            "bold_weight": _clamp_int(
+                data.get("bold_weight"), BOLD_WEIGHT_MIN, BOLD_WEIGHT_MAX, BOLD_WEIGHT_DEFAULT,
+            ),
         }
 
     def _save_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
         self._ensure_dirs()
-        cjk = prefs.get("active_cjk_pack", "system")
-        latin = prefs.get("active_latin_pack", "system")
-        mono = prefs.get("active_mono_pack", "system")
-        prefs["active_pack"] = cjk if cjk != "system" else (latin if latin != "system" else mono)
         atomic_json(self.prefs_path, prefs)
         return prefs
 
@@ -897,24 +771,20 @@ class FontManager:
                 pass
         return task or None
 
-    def _slot_key(self, role: str) -> str:
-        return f"active_{role}_pack"
-
     def state(self) -> dict[str, Any]:
         prefs = self._prefs()
-        active_cjk = prefs["active_cjk_pack"]
-        active_latin = prefs["active_latin_pack"]
-        active_mono = prefs["active_mono_pack"]
-        if active_cjk != "system" and self._installed_manifest(active_cjk) is None:
-            active_cjk = "system"
-        if active_latin != "system" and self._installed_manifest(active_latin) is None:
-            active_latin = "system"
-        if active_mono != "system" and self._installed_manifest(active_mono) is None:
-            active_mono = "system"
+        active_by_role = {
+            role: (
+                prefs[self._slot_key(role)]
+                if prefs[self._slot_key(role)] != "system"
+                and self._installed_manifest(prefs[self._slot_key(role)]) is not None
+                else "system"
+            )
+            for role in ("cjk", "latin", "mono")
+        }
         ui_font_pack = prefs["ui_font_pack"]
         if ui_font_pack not in ("system", "follow-chat") and self._installed_manifest(ui_font_pack) is None:
             ui_font_pack = "system"
-        active_by_role = {"cjk": active_cjk, "latin": active_latin, "mono": active_mono}
 
         packs: list[dict[str, Any]] = []
         for spec in CATALOG:
@@ -966,14 +836,11 @@ class FontManager:
                 "weight_range": "100 900",
                 "category": "本地导入",
             })
-        active_pack = active_cjk if active_cjk != "system" else (active_latin if active_latin != "system" else active_mono)
         return {
-            "active_pack": active_pack,
-            "active_cjk_pack": active_cjk,
-            "active_latin_pack": active_latin,
-            "active_mono_pack": active_mono,
+            "active_cjk_pack": active_by_role["cjk"],
+            "active_latin_pack": active_by_role["latin"],
+            "active_mono_pack": active_by_role["mono"],
             "ui_font_pack": ui_font_pack,
-            "bold_style": prefs["bold_style"],
             "body_weight": prefs["body_weight"],
             "bold_weight": prefs["bold_weight"],
             "packs": packs,
@@ -983,7 +850,7 @@ class FontManager:
     def _install_one_pack(self, pack_id: str, on_chunk: Any) -> int:
         with tempfile.TemporaryDirectory(prefix=f"{pack_id}-", dir=self.root) as tmp:
             stage = Path(tmp)
-            manifest = _INSTALLERS[pack_id](stage, on_chunk)
+            manifest = _install_pack(pack_id, stage, on_chunk)
             atomic_json(stage / "manifest.json", manifest)
             dest = self.packs_dir / pack_id
             backup = self.root / f"{pack_id}.old"
@@ -1060,7 +927,7 @@ class FontManager:
         return self.state()
 
     def start_download(self, pack_id: str) -> dict[str, Any]:
-        if pack_id not in _INSTALLERS:
+        if pack_id not in CATALOG_BY_ID:
             raise ValueError(f"未知字体包: {pack_id}")
         spec = CATALOG_BY_ID[pack_id]
         initial_task: dict[str, Any] = {
@@ -1154,9 +1021,8 @@ class FontManager:
             if role is not None:
                 prefs[self._slot_key(role)] = "system"
             else:
-                prefs["active_cjk_pack"] = "system"
-                prefs["active_latin_pack"] = "system"
-                prefs["active_mono_pack"] = "system"
+                for r in FONT_ROLES:
+                    prefs[self._slot_key(r)] = "system"
             self._save_prefs(prefs)
             return self.state()
         if self._installed_manifest(pack_id) is None:
@@ -1170,18 +1036,11 @@ class FontManager:
     def set_preferences(
         self,
         *,
-        bold_style: str | None = None,
         body_weight: int | None = None,
         bold_weight: int | None = None,
         ui_font_pack: str | None = None,
     ) -> dict[str, Any]:
         prefs = self._prefs()
-        if bold_style is not None:
-            if bold_style not in BOLD_STYLES:
-                raise ValueError("不支持的字重策略")
-            prefs["bold_style"] = bold_style
-            if bold_weight is None:
-                prefs["bold_weight"] = DEFAULT_BOLD_WEIGHT_BY_STYLE[bold_style]
         if body_weight is not None:
             if not (BODY_WEIGHT_MIN <= body_weight <= BODY_WEIGHT_MAX):
                 raise ValueError(f"正文字重必须在 {BODY_WEIGHT_MIN}–{BODY_WEIGHT_MAX} 之间")
@@ -1233,11 +1092,6 @@ class FontManager:
         _check_magic(blob)
         safe_file = f"custom{ext}"
         self._ensure_dirs()
-        family_by_role = {
-            "cjk": "GA CJK Sans",
-            "latin": "GA Latin Sans",
-            "mono": "GA Mono",
-        }
         with tempfile.TemporaryDirectory(prefix="custom-", dir=self.root) as tmp:
             stage = Path(tmp)
             (stage / safe_file).write_bytes(blob)
@@ -1246,13 +1100,7 @@ class FontManager:
                 "name": f"本地导入：{clean_name}",
                 "role": role,
                 "mode": "enhanced" if role == "cjk" else "latin-enhanced",
-                "faces": [{
-                    "family": family_by_role[role],
-                    "file": safe_file,
-                    "weight": "100 900",
-                    "style": "normal",
-                    "format": _font_format(safe_file),
-                }],
+                "faces": [_make_face(ROLE_FAMILY[role], safe_file, "100 900")],
             }
             atomic_json(stage / "manifest.json", manifest)
             dest = self.packs_dir / "custom"
@@ -1284,52 +1132,35 @@ class FontManager:
         faces: list[dict[str, Any]] = []
         sources: dict[str, list[str]] = {}
 
-        def register_assets(assets: tuple[dict[str, Any], ...]) -> None:
-            for asset in assets:
-                faces.append(_asset_to_face(asset))
-                sources[asset["file"]] = list(asset["urls"])
-
-        def register_css_slices(css_urls: tuple[str, ...], file_bases: tuple[str, ...], weight: str) -> None:
+        def register_css_slices(
+            css_urls: tuple[str, ...],
+            file_bases: tuple[str, ...],
+            weight: str,
+        ) -> None:
             css_text = _download_bytes(css_urls).decode("utf-8", errors="ignore")
             jobs = _parse_css_faces(css_text, weight=weight)
             if not jobs:
                 raise ValueError(f"{pack_id} 预览清单为空")
             for fname, face_weight, ur in jobs:
                 sources.setdefault(fname, [urljoin(base, fname) for base in file_bases])
-                face: dict[str, Any] = {
-                    "family": "GA CJK Sans",
-                    "file": fname,
-                    "weight": face_weight,
-                    "style": "normal",
-                    "format": "woff2",
-                }
-                if ur:
-                    face["unicodeRange"] = ur
-                faces.append(face)
+                faces.append(
+                    _make_face(spec.family, fname, face_weight, fmt="woff2", unicode_range=ur),
+                )
 
-        if pack_id in LATIN_ASSET_PACKS:
-            register_assets(LATIN_ASSET_PACKS[pack_id])
-        elif pack_id in MONO_ASSET_PACKS:
-            register_assets(MONO_ASSET_PACKS[pack_id])
-        elif pack_id == "harmonyos-sans-sc":
-            register_assets((HARMONYOS_ASSETS[0],))
-        elif pack_id == "misans":
-            for css_name, weight in MISANS_CSS_VARIANTS:
+        src = spec.source
+        if isinstance(src, DirectAssetsSource):
+            for asset in src.assets[: src.preview_limit]:
+                faces.append(_asset_to_face(spec.family, asset))
+                sources[asset.file] = list(asset.urls)
+        elif isinstance(src, TarballCssSource):
+            register_css_slices(src.preview_css_urls, src.preview_bases, src.weight)
+        elif isinstance(src, RemoteCssSource):
+            for css_name, weight in src.css_variants:
                 register_css_slices(
-                    tuple(urljoin(base, css_name) for base in MISANS_BASE_URLS),
-                    MISANS_BASE_URLS,
+                    tuple(urljoin(base, css_name) for base in src.base_urls),
+                    src.base_urls,
                     weight,
                 )
-        elif pack_id == "noto-sans-sc":
-            register_css_slices(NOTO_SC_TARBALL["css_urls"], NOTO_SC_TARBALL["files_bases"], "100 900")
-        elif pack_id == "noto-serif-sc":
-            register_css_slices(NOTO_SERIF_SC_TARBALL["css_urls"], NOTO_SERIF_SC_TARBALL["files_bases"], "100 900")
-        elif pack_id == "lxgw-wenkai-screen":
-            register_css_slices(
-                LXGW_WENKAI_SCREEN_TARBALL["preview_css_urls"],
-                LXGW_WENKAI_SCREEN_TARBALL["preview_bases"],
-                "400",
-            )
         else:
             raise ValueError(f"不支持预览的字体包: {pack_id}")
 

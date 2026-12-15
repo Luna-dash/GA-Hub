@@ -114,12 +114,10 @@ beforeEach(() => {
     ],
   })
   vi.mocked(fontApi.settings).mockResolvedValue({
-    active_pack: 'system',
     active_cjk_pack: 'system',
     active_latin_pack: 'system',
     active_mono_pack: 'system',
     ui_font_pack: 'system',
-    bold_style: 'restrained',
     body_weight: 400,
     bold_weight: 600,
     packs: [{
@@ -300,8 +298,12 @@ describe('Settings functional tabs', () => {
 
   it('requires danger confirmation before removing an installed font pack', async () => {
     const installedSettings = {
-      active_pack: 'system',
-      bold_style: 'restrained',
+      active_cjk_pack: 'system',
+      active_latin_pack: 'system',
+      active_mono_pack: 'system',
+      ui_font_pack: 'system',
+      body_weight: 400,
+      bold_weight: 600,
       packs: [{
         id: 'harmonyos-sans-sc',
         name: 'HarmonyOS Sans SC',

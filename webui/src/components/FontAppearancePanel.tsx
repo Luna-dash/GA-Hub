@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Download, Trash2, Upload } from 'lucide-react'
+import { Download, Upload } from 'lucide-react'
 import { RotateCcw } from '@/components/ActionIcons'
 import { fontApi, type FontPackInfo, type FontRole, type FontSettings } from '@/api/client'
+import { FontPackCard, formatMegabytes, packRole } from '@/components/FontPackCard'
+import { FontPreviewCanvas } from '@/components/FontPreviewCanvas'
 import { QueryLoadState } from '@/components/QueryLoadState'
 import { queryKeys } from '@/queries/queryKeys'
 import { dialog } from '@/stores/dialogStore'
@@ -15,28 +17,23 @@ import {
   BODY_WEIGHT_MAX,
   BODY_WEIGHT_MIN,
   BODY_WEIGHT_STEP,
-  BOLD_WEIGHT_DEFAULT_RESTRAINED,
+  BOLD_WEIGHT_DEFAULT,
   BOLD_WEIGHT_MAX,
   BOLD_WEIGHT_MIN,
   BOLD_WEIGHT_STEP,
-  buildCardSpecimenFontFamily,
   buildComposedFontStacks,
   clampBodyWeight,
   clampBoldWeight,
   clearCardSpecimenFaces,
   clearPreviewFontFaces,
-  computeFontWeightCssVars,
   loadCardSpecimenPack,
   loadPreviewRolePack,
-  type BoldStyle,
 } from '@/utils/fontLoader'
 import { errorMessageFromError } from '@/utils/sessionUi'
 
 export interface FontAppearancePanelProps {
   headerActionsTarget?: HTMLElement | null
 }
-
-const DEFAULT_BOLD_STYLE: BoldStyle = 'restrained'
 
 const ROLE_TABS: ReadonlyArray<{
   role: FontRole
@@ -64,26 +61,6 @@ const ROLE_TABS: ReadonlyArray<{
   },
 ]
 
-const CHROME_RESET_STYLE = {
-  '--ga-body-weight': '400',
-  '--ga-medium-weight': '500',
-  '--ga-bold-weight': '600',
-  '--ga-static-body-stroke': '0px',
-  '--ga-static-medium-stroke': '0px',
-  '--ga-static-bold-stroke': '0px',
-} as CSSProperties
-
-function formatMegabytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function packRole(pack: FontPackInfo): FontRole {
-  if (pack.role === 'latin' || pack.role === 'mono') return pack.role
-  return pack.mode === 'latin-enhanced' ? 'latin' : 'cjk'
-}
-
 export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanelProps = {}) {
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement | null>(null)
@@ -107,24 +84,19 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
   const downloading = data?.download?.phase === 'downloading' ? data.download : null
   const downloadError = data?.download?.phase === 'error' ? data.download.error : null
 
-  const activeCjk = data?.active_cjk_pack ?? data?.active_pack ?? 'system'
-  const activeLatin = data?.active_latin_pack ?? 'system'
-  const activeMono = data?.active_mono_pack ?? 'system'
-  const activeUiFont = data?.ui_font_pack ?? 'system'
   const activeByRole: Record<FontRole, string> = {
-    cjk: activeCjk,
-    latin: activeLatin,
-    mono: activeMono,
+    cjk: data?.active_cjk_pack ?? 'system',
+    latin: data?.active_latin_pack ?? 'system',
+    mono: data?.active_mono_pack ?? 'system',
   }
+  const activeUiFont = data?.ui_font_pack ?? 'system'
   const hasAnyCustomPack =
-    activeCjk !== 'system' || activeLatin !== 'system' || activeMono !== 'system'
+    activeByRole.cjk !== 'system' || activeByRole.latin !== 'system' || activeByRole.mono !== 'system'
   const installedUiPacks = (data?.packs ?? []).filter((p) => p.installed && packRole(p) !== 'mono')
   const selectUiFontValue =
     activeUiFont === 'system' || activeUiFont === 'follow-chat' || installedUiPacks.some((p) => p.id === activeUiFont)
       ? activeUiFont
       : 'system'
-
-  const boldStyle: BoldStyle = DEFAULT_BOLD_STYLE
 
   const [previewByRole, setPreviewByRole] = useState<Record<FontRole, string>>({
     cjk: 'system',
@@ -147,7 +119,7 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
   const previewSeqRef = useRef<Record<FontRole, number>>({ cjk: 0, latin: 0, mono: 0 })
 
   const [draftBodyWeight, setDraftBodyWeight] = useState<number>(BODY_WEIGHT_DEFAULT)
-  const [draftBoldWeight, setDraftBoldWeight] = useState<number>(BOLD_WEIGHT_DEFAULT_RESTRAINED)
+  const [draftBoldWeight, setDraftBoldWeight] = useState<number>(BOLD_WEIGHT_DEFAULT)
   const sliderSaveTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -164,7 +136,7 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
     }
     lastDownloadPhaseRef.current = phase
     const nextActive: Record<FontRole, string> = {
-      cjk: data.active_cjk_pack ?? data.active_pack ?? 'system',
+      cjk: data.active_cjk_pack ?? 'system',
       latin: data.active_latin_pack ?? 'system',
       mono: data.active_mono_pack ?? 'system',
     }
@@ -174,10 +146,8 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
       mono: userPickedRoleRef.current.mono ? prev.mono : nextActive.mono,
     }))
     setDraftBodyWeight(clampBodyWeight(data.body_weight))
-    setDraftBoldWeight(clampBoldWeight(data.bold_weight, DEFAULT_BOLD_STYLE))
-    void applyFontSettings(
-      data.bold_style === DEFAULT_BOLD_STYLE ? data : { ...data, bold_style: DEFAULT_BOLD_STYLE },
-    )
+    setDraftBoldWeight(clampBoldWeight(data.bold_weight))
+    void applyFontSettings(data)
   }, [data])
 
   useEffect(() => {
@@ -190,7 +160,7 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
     }
   }, [])
 
-  const previewInstalledByRole = (role: FontRole, packId: string) =>
+  const previewInstalledByRole = (packId: string) =>
     packId === 'system' ? true : Boolean(data?.packs.find((p) => p.id === packId)?.installed)
 
   const syncRolePreview = (role: FontRole, packId: string) => {
@@ -202,7 +172,7 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
       setPreviewError(null)
       return
     }
-    const installed = previewInstalledByRole(role, packId)
+    const installed = previewInstalledByRole(packId)
     setPreviewLoadingRole(role)
     setPreviewError(null)
     void loadPreviewRolePack(role, packId, { installed })
@@ -237,19 +207,20 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
     previewByRole.mono,
   ])
 
+  // Load specimen faces only for already-installed packs to avoid background remote slice fetches.
   useEffect(() => {
     if (!data) return
     let alive = true
-    const packsForRole = data.packs.filter((p) => packRole(p) === roleTab)
-    for (const pack of packsForRole) {
-      void loadCardSpecimenPack(pack.id, { installed: pack.installed })
+    const installedForRole = data.packs.filter((p) => p.installed && packRole(p) === roleTab)
+    for (const pack of installedForRole) {
+      void loadCardSpecimenPack(pack.id)
         .then((familyToken) => {
           if (!alive || !familyToken) return
           setCardFamilies((prev) => (
             prev[pack.id] === familyToken ? prev : { ...prev, [pack.id]: familyToken }
           ))
         })
-        .catch(() => { /* keep fallback specimen quietly if offline or preview unavailable */ })
+        .catch(() => { /* keep fallback specimen cleanly if manifest unavailable */ })
     }
     return () => { alive = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -257,10 +228,31 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
 
   const applyAndCache = async (next: FontSettings) => {
     qc.setQueryData(queryKeys.appearance.fonts, next)
-    await applyFontSettings(
-      next.bold_style === DEFAULT_BOLD_STYLE ? next : { ...next, bold_style: DEFAULT_BOLD_STYLE },
-    )
+    await applyFontSettings(next)
   }
+
+  const runLockedAction = async (
+    lockId: string | null,
+    task: () => Promise<void>,
+    errorPrefix: string,
+  ) => {
+    if (busyRef.current) return
+    busyRef.current = true
+    if (lockId !== null) setBusyId(lockId)
+    try {
+      await task()
+    } catch (error) {
+      toast.error(`${errorPrefix}：${errorMessageFromError(error)}`)
+    } finally {
+      busyRef.current = false
+      setBusyId(null)
+    }
+  }
+
+  const shortNameById = (id: string) =>
+    id === 'system'
+      ? '系统默认'
+      : (data?.packs.find((p) => p.id === id)?.name ?? id)
 
   const handleSelectPreview = (role: FontRole, packId: string) => {
     userPickedRoleRef.current[role] = packId !== activeByRole[role]
@@ -272,69 +264,40 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
     setPreviewByRole({ ...activeByRole })
   }
 
-  const handleDownload = async (packId: string) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusyId(packId)
-    try {
+  const handleDownload = (packId: string) =>
+    runLockedAction(packId, async () => {
       const next = await fontApi.download(packId)
       const targetPack = next.packs.find((p) => p.id === packId)
       const r = targetPack ? packRole(targetPack) : roleTab
       userPickedRoleRef.current[r] = false
       setPreviewByRole((prev) => ({ ...prev, [r]: packId }))
       await applyAndCache(next)
-    } catch (error) {
-      toast.error('字体下载启动失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
-  }
+    }, '字体下载启动失败')
 
-  const handleDownloadAll = async () => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusyId('download-all')
-    try {
+  const handleDownloadAll = () =>
+    runLockedAction('download-all', async () => {
       const next = await fontApi.downloadAll()
       await applyAndCache(next)
-    } catch (error) {
-      toast.error('一键下载启动失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
-  }
+    }, '一键下载启动失败')
 
-  const handleActivate = async (packId: string, role?: FontRole) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusyId(`activate:${packId}${role ? `:${role}` : ''}`)
-    try {
+  const handleActivate = (packId: string, role?: FontRole) =>
+    runLockedAction(`activate:${packId}${role ? `:${role}` : ''}`, async () => {
       const next = await fontApi.activate(packId, role)
       if (packId === 'system' && !role) {
         userPickedRoleRef.current = { cjk: false, latin: false, mono: false }
         setPreviewByRole({ cjk: 'system', latin: 'system', mono: 'system' })
       } else {
-        const targetRole =
-          role ?? (data?.packs.find((p) => p.id === packId) ? packRole(data.packs.find((p) => p.id === packId)!) : roleTab)
+        const matched = data?.packs.find((p) => p.id === packId)
+        const targetRole = role ?? (matched ? packRole(matched) : roleTab)
         userPickedRoleRef.current[targetRole] = false
         setPreviewByRole((prev) => ({ ...prev, [targetRole]: packId }))
       }
       await applyAndCache(next)
       toast.success(packId === 'system' ? '已切回系统默认字体策略' : '已切换字体方案')
-    } catch (error) {
-      toast.error('切换字体失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
-  }
+    }, '切换字体失败')
 
-  const handleDelete = async (pack: FontPackInfo) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    try {
+  const handleDelete = (pack: FontPackInfo) =>
+    runLockedAction(null, async () => {
       const ok = await dialog.confirm(
         `移除字体包「${pack.name}」？`,
         '将删除本地已下载的字体文件，之后如需使用需重新下载。',
@@ -364,31 +327,17 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
       }
       await applyAndCache(next)
       toast.success(`已移除 ${pack.name}`)
-    } catch (error) {
-      toast.error('移除字体失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
-  }
+    }, '移除字体失败')
 
   const scheduleWeightPersist = (nextBodyWeight: number, nextBoldWeight: number) => {
-    applyLiveWeightVars({
-      boldStyle,
-      bodyWeight: nextBodyWeight,
-      boldWeight: nextBoldWeight,
-    })
+    applyLiveWeightVars({ bodyWeight: nextBodyWeight, boldWeight: nextBoldWeight })
     if (sliderSaveTimerRef.current !== null) {
       window.clearTimeout(sliderSaveTimerRef.current)
     }
     sliderSaveTimerRef.current = window.setTimeout(() => {
       sliderSaveTimerRef.current = null
-      const payload =
-        data?.bold_style && data.bold_style !== DEFAULT_BOLD_STYLE
-          ? { bold_style: DEFAULT_BOLD_STYLE, body_weight: nextBodyWeight, bold_weight: nextBoldWeight }
-          : { body_weight: nextBodyWeight, bold_weight: nextBoldWeight }
       void fontApi
-        .updatePreferences(payload)
+        .updatePreferences({ body_weight: nextBodyWeight, bold_weight: nextBoldWeight })
         .then((next) => applyAndCache(next))
         .catch((error) => {
           toast.error('保存字重微调失败：' + errorMessageFromError(error))
@@ -403,16 +352,14 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
   }
 
   const handleBoldWeightChange = (value: number) => {
-    const next = clampBoldWeight(value, boldStyle)
+    const next = clampBoldWeight(value)
     setDraftBoldWeight(next)
     scheduleWeightPersist(draftBodyWeight, next)
   }
 
-  const handleUiFontChange = async (nextUiPack: string) => {
-    if (busyRef.current || nextUiPack === activeUiFont) return
-    busyRef.current = true
-    setBusyId(`ui-font:${nextUiPack}`)
-    try {
+  const handleUiFontChange = (nextUiPack: string) => {
+    if (nextUiPack === activeUiFont) return
+    return runLockedAction(`ui-font:${nextUiPack}`, async () => {
       const next = await fontApi.updatePreferences({ ui_font_pack: nextUiPack })
       await applyAndCache(next)
       toast.success(
@@ -422,77 +369,43 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
             ? 'UI 界面字体已设为跟随会话区'
             : `UI 界面字体已切换为 ${shortNameById(nextUiPack)}`,
       )
-    } catch (error) {
-      toast.error('切换 UI 界面字体失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setBusyId(null)
-    }
+    }, '切换 UI 界面字体失败')
   }
 
-  const handleImportChange = async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleImportChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file || busyRef.current) return
-    busyRef.current = true
-    setImporting(true)
-    try {
-      const next = await fontApi.importFile(file, roleTab)
-      clearCardSpecimenFaces('custom')
-      setCardFamilies((prev) => {
-        if (!('custom' in prev)) return prev
-        const nextMap = { ...prev }
-        delete nextMap.custom
-        return nextMap
-      })
-      userPickedRoleRef.current[roleTab] = false
-      setPreviewByRole((prev) => ({ ...prev, [roleTab]: 'custom' }))
-      await applyAndCache(next)
-      toast.success(`已导入并启用：${file.name}`)
-    } catch (error) {
-      toast.error('导入字体失败：' + errorMessageFromError(error))
-    } finally {
-      busyRef.current = false
-      setImporting(false)
-    }
+    if (!file) return
+    return runLockedAction(null, async () => {
+      setImporting(true)
+      try {
+        const next = await fontApi.importFile(file, roleTab)
+        clearCardSpecimenFaces('custom')
+        setCardFamilies((prev) => {
+          if (!('custom' in prev)) return prev
+          const nextMap = { ...prev }
+          delete nextMap.custom
+          return nextMap
+        })
+        userPickedRoleRef.current[roleTab] = false
+        setPreviewByRole((prev) => ({ ...prev, [roleTab]: 'custom' }))
+        await applyAndCache(next)
+        toast.success(`已导入并启用：${file.name}`)
+      } finally {
+        setImporting(false)
+      }
+    }, '导入字体失败')
   }
-
-  const shortNameById = (id: string) =>
-    id === 'system'
-      ? '系统默认'
-      : (data?.packs.find((p) => p.id === id)?.name ?? id)
 
   const composedPreview = buildComposedFontStacks({
     latinFamily: previewFamilies.latin,
     cjkFamily: previewFamilies.cjk,
     monoFamily: previewFamilies.mono,
   })
-  const previewIsModified =
-    previewByRole.cjk !== activeCjk ||
-    previewByRole.latin !== activeLatin ||
-    previewByRole.mono !== activeMono
-
   const currentTabPreviewId = previewByRole[roleTab]
   const currentTabActiveId = activeByRole[roleTab]
-  const currentTabPreviewInfo = data?.packs.find((p) => p.id === currentTabPreviewId) ?? null
-  const currentTabPreviewInstalled =
-    currentTabPreviewId === 'system' ? true : Boolean(currentTabPreviewInfo?.installed)
-
   const activeTabMeta = ROLE_TABS.find((t) => t.role === roleTab)!
   const rolePacks = (data?.packs ?? []).filter((p) => packRole(p) === roleTab)
-
-  const previewVars = computeFontWeightCssVars({
-    mode: composedPreview.mode,
-    boldStyle,
-    bodyWeight: draftBodyWeight,
-    boldWeight: draftBoldWeight,
-  })
-  const previewMediumWeight = Number(previewVars['--ga-medium-weight']) || 500
-  const previewCanvasStyle = {
-    ...previewVars,
-    '--ga-font-sans': composedPreview.sansFamily,
-    '--ga-font-mono': composedPreview.monoFamily,
-  } as CSSProperties
 
   const dlPercent =
     downloading && downloading.total_bytes && downloading.total_bytes > 0
@@ -526,8 +439,8 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
       max: BOLD_WEIGHT_MAX,
       step: BOLD_WEIGHT_STEP,
       value: draftBoldWeight,
-      def: BOLD_WEIGHT_DEFAULT_RESTRAINED,
-      resetTitle: `恢复默认加粗字重 (${BOLD_WEIGHT_DEFAULT_RESTRAINED})`,
+      def: BOLD_WEIGHT_DEFAULT,
+      resetTitle: `恢复默认加粗字重 (${BOLD_WEIGHT_DEFAULT})`,
       onChange: handleBoldWeightChange,
     },
   ] as const
@@ -642,123 +555,25 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
       </section>
 
       {/* 1. 效果展示区 */}
-      <section
-        aria-label="字体效果展示"
-        data-font-preview-canvas={currentTabPreviewId}
-        data-preview-cjk={previewByRole.cjk}
-        data-preview-latin={previewByRole.latin}
-        data-preview-mono={previewByRole.mono}
-        data-preview-font-pack={composedPreview.mode}
-        data-preview-bold-style={boldStyle}
-        style={previewCanvasStyle}
-        className="ga-paper-canvas rounded-xl border border-line/80 p-3.5 space-y-2.5"
-      >
-        <div
-          style={CHROME_RESET_STYLE}
-          className="flex h-7 items-center justify-between gap-2 text-[11px]"
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-            <span className="shrink-0 rounded-md bg-bg-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-muted ring-1 ring-line/45">
-              会话区方案
-            </span>
-            {!previewIsModified ? (
-              <span className="shrink-0 rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-success">
-                当前生效中
-              </span>
-            ) : (
-              <span className="shrink-0 rounded-md bg-accent-soft/70 border border-accent/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
-                试看中 · 尚未应用到全局
-              </span>
-            )}
-            <span
-              className="min-w-0 truncate text-ink-muted"
-              title={`中文 ${shortNameById(previewByRole.cjk)} · 英文 ${shortNameById(previewByRole.latin)} · 代码 ${shortNameById(previewByRole.mono)}`}
-            >
-              中 {shortNameById(previewByRole.cjk)} · 英 {shortNameById(previewByRole.latin)} · 码 {shortNameById(previewByRole.mono)}
-            </span>
-            {previewLoadingRole && (
-              <span className="shrink-0 text-[10px] text-status-info">加载切片中…</span>
-            )}
-          </div>
+      <FontPreviewCanvas
+        roleTab={roleTab}
+        previewByRole={previewByRole}
+        activeByRole={activeByRole}
+        previewInstalled={previewInstalledByRole(currentTabPreviewId)}
+        previewLoadingRole={previewLoadingRole}
+        previewError={previewError}
+        draftBodyWeight={draftBodyWeight}
+        draftBoldWeight={draftBoldWeight}
+        composedPreview={composedPreview}
+        anyDownloading={anyDownloading}
+        busyOrLocked={busyOrLocked}
+        shortNameById={shortNameById}
+        onResetAll={handleResetAllPreview}
+        onActivate={(packId, role) => { void handleActivate(packId, role) }}
+        onDownload={(packId) => { void handleDownload(packId) }}
+      />
 
-          <div className="flex h-7 shrink-0 items-center gap-1.5">
-            {previewIsModified && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleResetAllPreview}
-                  className="ga-btn-sm px-2 py-0.5 text-[11px]"
-                >
-                  回到当前字体
-                </button>
-                {currentTabPreviewId !== currentTabActiveId && (
-                  currentTabPreviewId === 'system' ? (
-                    <button
-                      type="button"
-                      disabled={busyOrLocked}
-                      onClick={() => { void handleActivate('system', roleTab) }}
-                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                    >
-                      应用系统默认
-                    </button>
-                  ) : currentTabPreviewInstalled ? (
-                    <button
-                      type="button"
-                      disabled={anyDownloading || busyOrLocked}
-                      onClick={() => { void handleActivate(currentTabPreviewId, roleTab) }}
-                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                    >
-                      应用此字体
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={anyDownloading || busyOrLocked}
-                      onClick={() => { void handleDownload(currentTabPreviewId) }}
-                      className="ga-btn-sm-primary px-2.5 py-0.5 text-[11px]"
-                    >
-                      下载并应用
-                    </button>
-                  )
-                )}
-              </>
-            )}
-          </div>
-        </div>
-
-        {previewError && (
-          <div className="rounded-md border border-status-warning-line bg-status-warning-soft px-2.5 py-1.5 text-[11px] text-status-warning">
-            预览字体切片加载失败（{previewError}），暂时以回退字体展示；仍可直接下载安装。
-          </div>
-        )}
-
-        <div
-          data-font-preview-sample
-          className="rounded-lg border border-line/70 bg-bg-card px-3.5 py-2.5 space-y-1.5 text-ink"
-        >
-          <div className="flex h-6 items-center overflow-hidden text-sm leading-6">
-            <p className="m-0 whitespace-nowrap truncate">
-              汉字阅读质感与 Western Typography 混排对照（Gyra 2026）
-            </p>
-          </div>
-          <div className="flex h-6 items-center gap-3 overflow-hidden whitespace-nowrap text-xs leading-6 tabular-nums">
-            <span>正文 Regular ({draftBodyWeight})</span>
-            <span className="text-ink-faint">·</span>
-            <span className="font-medium">次标题 Medium ({previewMediumWeight})</span>
-            <span className="text-ink-faint">·</span>
-            <strong>粗体 Bold ({draftBoldWeight})</strong>
-            <span className="text-ink-faint">·</span>
-            <span className="italic text-ink-muted">Italic 斜体</span>
-          </div>
-          <div className="flex h-7 items-center overflow-hidden whitespace-nowrap text-xs leading-6">
-            <code className="font-mono text-[11px] px-2 py-0.5 rounded bg-bg-soft border border-line/70 tabular-nums">
-              0123456789 · fn preview(a, b) =&gt; a !== b
-            </code>
-          </div>
-        </div>
-      </section>
-
-      {/* 2. 比例调整区（默认防膨胀策略） */}
+      {/* 2. 字重比例调节 */}
       <section
         aria-label="字重比例调节"
         data-font-weight-controls
@@ -856,184 +671,45 @@ export function FontAppearancePanel({ headerActionsTarget }: FontAppearancePanel
             })}
           </div>
           <span className="text-[11px] text-ink-faint">
-            点击卡片预览，三类独立组合
+            点击卡片在顶部预览，三类独立组合
           </span>
         </div>
 
         <QueryLoadState query={fontsQuery} label="字体列表" compact showDetail>
           <div className="space-y-2">
-            {/* 当前分类的系统默认卡片 */}
-            <div
-              data-font-card="system"
-              className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
-                currentTabPreviewId === 'system'
-                  ? 'border-accent bg-accent-soft/35 ring-1 ring-accent/30'
-                  : currentTabActiveId === 'system'
-                    ? 'border-accent/55 bg-accent-soft/20'
-                    : 'border-line/45 bg-bg-soft/55 hover:border-accent/45'
-              }`}
-            >
-              <button
-                type="button"
-                aria-pressed={currentTabPreviewId === 'system'}
-                onClick={() => handleSelectPreview(roleTab, 'system')}
-                className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-ink">{activeTabMeta.systemTitle}</span>
-                  <span className="rounded-md bg-bg-card px-1.5 py-0.5 text-[11px] text-ink-muted ring-1 ring-line/45">
-                    零下载
-                  </span>
-                  {currentTabActiveId === 'system' && (
-                    <span className="rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[11px] font-medium text-status-success">
-                      使用中
-                    </span>
-                  )}
-                  {currentTabPreviewId === 'system' && currentTabActiveId !== 'system' && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-accent text-[var(--c-accent-fg)] px-1.5 py-0.5 text-[11px] font-medium">
-                      <Check className="h-3 w-3" aria-hidden="true" />
-                      <span>预览中</span>
-                    </span>
-                  )}
-                </div>
-                <p
-                  data-font-card-summary="system"
-                  style={{
-                    fontFamily: buildCardSpecimenFontFamily(roleTab, null),
-                    fontWeight: 400,
-                    WebkitTextStroke: '0px',
-                  }}
-                  className="text-[13px] leading-5 text-ink/85"
-                >
-                  {activeTabMeta.systemDesc}
-                </p>
-              </button>
+            <FontPackCard
+              kind="system"
+              roleTab={roleTab}
+              title={activeTabMeta.systemTitle}
+              summary={activeTabMeta.systemDesc}
+              isPreviewing={currentTabPreviewId === 'system'}
+              isActiveInSlot={currentTabActiveId === 'system'}
+              anyDownloading={anyDownloading}
+              busyOrLocked={busyOrLocked}
+              busyId={busyId}
+              onSelectPreview={() => handleSelectPreview(roleTab, 'system')}
+              onActivate={() => { void handleActivate('system', roleTab) }}
+            />
 
-              <div className="flex shrink-0 items-center gap-2">
-                {currentTabActiveId !== 'system' && (
-                  <button
-                    type="button"
-                    disabled={busyOrLocked}
-                    onClick={() => { void handleActivate('system', roleTab) }}
-                    className="ga-btn-sm-primary"
-                  >
-                    {busyId === `activate:system:${roleTab}` ? '启用中…' : '启用'}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {rolePacks.map((pack) => {
-              const isDownloadingThis = downloading?.pack_id === pack.id
-              const isPreviewing = currentTabPreviewId === pack.id
-              const isActiveInSlot = currentTabActiveId === pack.id || pack.active
-              const specimenFamily = cardFamilies[pack.id] ?? null
-              const cardFontFamily = buildCardSpecimenFontFamily(packRole(pack), specimenFamily)
-              return (
-                <div
-                  key={pack.id}
-                  data-font-card={pack.id}
-                  className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3 transition-colors ${
-                    isPreviewing
-                      ? 'border-accent bg-accent-soft/35 ring-1 ring-accent/30'
-                      : isActiveInSlot
-                        ? 'border-accent/55 bg-accent-soft/20'
-                        : 'border-line/45 bg-bg-soft/55 hover:border-accent/45'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    aria-pressed={isPreviewing}
-                    onClick={() => handleSelectPreview(roleTab, pack.id)}
-                    className="min-w-0 flex-1 space-y-1 text-left focus-visible:outline-none"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-ink">{pack.name}</span>
-                      {pack.variable && (
-                        <span className="rounded-md bg-accent-soft/80 border border-accent/35 px-1.5 py-0.5 text-[11px] font-medium text-accent">
-                          无级字重 {pack.weight_range || '100 900'}
-                        </span>
-                      )}
-                      {!pack.variable && pack.category && (
-                        <span className="rounded-md bg-bg-card px-1.5 py-0.5 text-[11px] text-ink-muted ring-1 ring-line/45">
-                          {pack.category}
-                        </span>
-                      )}
-                      <span className="rounded-md bg-bg-card px-1.5 py-0.5 text-[11px] text-ink-muted ring-1 ring-line/45">
-                        {pack.license}
-                      </span>
-                      <span className="text-[11px] font-mono tabular-nums text-ink-faint">
-                        {pack.installed ? `已下载 ${formatMegabytes(pack.installed_bytes)}` : `约 ${formatMegabytes(pack.approx_bytes)}`}
-                      </span>
-                      {isActiveInSlot && (
-                        <span className="rounded-md bg-status-success-soft border border-status-success-line px-1.5 py-0.5 text-[11px] font-medium text-status-success">
-                          使用中
-                        </span>
-                      )}
-                      {isPreviewing && !isActiveInSlot && (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-accent text-[var(--c-accent-fg)] px-1.5 py-0.5 text-[11px] font-medium">
-                          <Check className="h-3 w-3" aria-hidden="true" />
-                          <span>预览中</span>
-                        </span>
-                      )}
-                    </div>
-                    {pack.summary && (
-                      <p
-                        data-font-card-summary={pack.id}
-                        data-card-specimen-loaded={specimenFamily ? 'true' : 'false'}
-                        style={{
-                          fontFamily: cardFontFamily,
-                          fontWeight: 400,
-                          WebkitTextStroke: '0px',
-                        }}
-                        className="text-[13px] leading-5 text-ink/85"
-                      >
-                        {pack.summary}
-                      </p>
-                    )}
-                  </button>
-
-                  <div className="flex shrink-0 items-center gap-2">
-                    {!pack.installed ? (
-                      <button
-                        type="button"
-                        disabled={anyDownloading || busyOrLocked}
-                        onClick={() => { void handleDownload(pack.id) }}
-                        className="ga-btn-sm-primary"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{isDownloadingThis ? '下载中…' : '下载并启用'}</span>
-                      </button>
-                    ) : (
-                      <>
-                        {!isActiveInSlot && (
-                          <button
-                            type="button"
-                            disabled={anyDownloading || busyOrLocked}
-                            onClick={() => { void handleActivate(pack.id, roleTab) }}
-                            className="ga-btn-sm-primary"
-                          >
-                            {busyId === `activate:${pack.id}:${roleTab}` ? '启用中…' : '启用'}
-                          </button>
-                        )}
-                        {pack.removable && (
-                          <button
-                            type="button"
-                            disabled={anyDownloading || busyOrLocked}
-                            onClick={() => { void handleDelete(pack) }}
-                            title="删除已下载字体文件"
-                            className="ga-btn-sm-danger"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{busyId === `delete:${pack.id}` ? '移除中…' : '移除'}</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
+            {rolePacks.map((pack) => (
+              <FontPackCard
+                key={pack.id}
+                kind="pack"
+                pack={pack}
+                roleTab={roleTab}
+                specimenFamily={pack.installed ? (cardFamilies[pack.id] ?? null) : null}
+                isPreviewing={currentTabPreviewId === pack.id}
+                isActiveInSlot={currentTabActiveId === pack.id || pack.active}
+                isDownloading={downloading?.pack_id === pack.id}
+                anyDownloading={anyDownloading}
+                busyOrLocked={busyOrLocked}
+                busyId={busyId}
+                onSelectPreview={() => handleSelectPreview(roleTab, pack.id)}
+                onActivate={() => { void handleActivate(pack.id, roleTab) }}
+                onDownload={() => { void handleDownload(pack.id) }}
+                onDelete={() => { void handleDelete(pack) }}
+              />
+            ))}
           </div>
         </QueryLoadState>
       </section>

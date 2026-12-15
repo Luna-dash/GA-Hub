@@ -499,7 +499,6 @@ export type FontPackManifest = ApiComponents['schemas']['FontPackManifestResp']
 export type FontRole = 'cjk' | 'latin' | 'mono'
 
 export type FontPreferencePatch = {
-  bold_style?: 'restrained' | 'standard'
   body_weight?: number
   bold_weight?: number
   ui_font_pack?: string
@@ -512,10 +511,8 @@ export const fontApi = {
     http<FontSettings>('POST', '/api/appearance/fonts/download-all', role ? { role } : {}),
   activate: (packId: string, role?: FontRole) =>
     http<FontSettings>('POST', '/api/appearance/fonts/activate', role ? { pack_id: packId, role } : { pack_id: packId }),
-  updatePreferences: (patch: FontPreferencePatch | 'restrained' | 'standard') => {
-    const body = typeof patch === 'string' ? { bold_style: patch } : patch
-    return http<FontSettings>('PUT', '/api/appearance/fonts/preferences', body)
-  },
+  updatePreferences: (patch: FontPreferencePatch) =>
+    http<FontSettings>('PUT', '/api/appearance/fonts/preferences', patch),
   deletePack: (packId: string) => http<FontSettings>('DELETE', `/api/appearance/fonts/${encodeURIComponent(packId)}`),
   manifest: (packId: string) => http<FontPackManifest>('GET', `/api/appearance/fonts/packs/${encodeURIComponent(packId)}/manifest`),
   previewManifest: (packId: string) =>

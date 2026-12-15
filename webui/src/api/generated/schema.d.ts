@@ -4890,8 +4890,6 @@ export interface components {
         };
         /** FontPreferencesReq */
         FontPreferencesReq: {
-            /** Bold Style */
-            bold_style?: string | null;
             /** Body Weight */
             body_weight?: number | null;
             /** Bold Weight */
@@ -4901,8 +4899,6 @@ export interface components {
         };
         /** FontSettingsResp */
         FontSettingsResp: {
-            /** Active Pack */
-            active_pack: string;
             /**
              * Active Cjk Pack
              * @default system
@@ -4923,8 +4919,6 @@ export interface components {
              * @default system
              */
             ui_font_pack: string;
-            /** Bold Style */
-            bold_style: string;
             /**
              * Body Weight
              * @default 400

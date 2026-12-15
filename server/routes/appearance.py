@@ -10,6 +10,7 @@ from ..services.font_service import (
     BODY_WEIGHT_DEFAULT,
     BODY_WEIGHT_MAX,
     BODY_WEIGHT_MIN,
+    BOLD_WEIGHT_DEFAULT,
     BOLD_WEIGHT_MAX,
     BOLD_WEIGHT_MIN,
     MAX_LOCAL_FONT_BYTES,
@@ -54,14 +55,12 @@ class FontDownloadResp(BaseModel):
 
 
 class FontSettingsResp(BaseModel):
-    active_pack: str
     active_cjk_pack: str = "system"
     active_latin_pack: str = "system"
     active_mono_pack: str = "system"
     ui_font_pack: str = "system"
-    bold_style: str
     body_weight: int = BODY_WEIGHT_DEFAULT
-    bold_weight: int = 600
+    bold_weight: int = BOLD_WEIGHT_DEFAULT
     packs: list[FontPackInfoResp]
     download: FontDownloadResp | None = None
 
@@ -89,7 +88,6 @@ class FontPackSelectReq(BaseModel):
 
 
 class FontPreferencesReq(BaseModel):
-    bold_style: str | None = Field(default=None, pattern=r"^(?:restrained|standard)$")
     body_weight: int | None = Field(default=None, ge=BODY_WEIGHT_MIN, le=BODY_WEIGHT_MAX)
     bold_weight: int | None = Field(default=None, ge=BOLD_WEIGHT_MIN, le=BOLD_WEIGHT_MAX)
     ui_font_pack: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^(?:system|follow-chat|[a-z0-9-]+)$")
@@ -142,7 +140,6 @@ def activate_font_pack(body: FontPackSelectReq):
 def update_font_preferences(body: FontPreferencesReq):
     try:
         return _manager().set_preferences(
-            bold_style=body.bold_style,
             body_weight=body.body_weight,
             bold_weight=body.bold_weight,
             ui_font_pack=body.ui_font_pack,

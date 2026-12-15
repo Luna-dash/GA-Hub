@@ -13661,18 +13661,6 @@
       },
       "FontPreferencesReq": {
         "properties": {
-          "bold_style": {
-            "anyOf": [
-              {
-                "type": "string",
-                "pattern": "^(?:restrained|standard)$"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Bold Style"
-          },
           "body_weight": {
             "anyOf": [
               {
@@ -13719,10 +13707,6 @@
       },
       "FontSettingsResp": {
         "properties": {
-          "active_pack": {
-            "type": "string",
-            "title": "Active Pack"
-          },
           "active_cjk_pack": {
             "type": "string",
             "title": "Active Cjk Pack",
@@ -13742,10 +13726,6 @@
             "type": "string",
             "title": "Ui Font Pack",
             "default": "system"
-          },
-          "bold_style": {
-            "type": "string",
-            "title": "Bold Style"
           },
           "body_weight": {
             "type": "integer",
@@ -13777,8 +13757,6 @@
         },
         "type": "object",
         "required": [
-          "active_pack",
-          "bold_style",
           "packs"
         ],
         "title": "FontSettingsResp"
