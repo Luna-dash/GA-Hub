@@ -4,10 +4,9 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from ..origin_policy import is_allowed_ui_origin
-from ..schemas import EventRecentResp
 from ..services.event_bus import Event, bus
 from ..services.event_cursor import subscribe_with_cursor
 
@@ -131,16 +130,3 @@ async def ws_events(ws: WebSocket):
             pass
     finally:
         await subscription.close()
-
-
-@router.get("/api/events/recent")
-async def recent_events(
-    prefix: str = "",
-    limit: int = Query(default=100, ge=1, le=1000),
-) -> EventRecentResp:
-    return {
-        "events": [
-            {"topic": e.topic, "payload": e.payload, "ts": e.ts}
-            for e in bus.history(prefix=prefix, limit=limit)
-        ]
-    }

@@ -6,7 +6,6 @@ import { DialogHost } from '@/components/DialogHost'
 import { ToastHost } from '@/components/ToastHost'
 import { CommandPalette } from '@/components/CommandPalette'
 import { ErrorBoundary } from '@/components/ErrorBoundary'
-import { useAgentStore } from '@/stores/agentStore'
 import { hydrateNavPreferences } from '@/stores/navPreferenceStore'
 import { hydrateUiSettings } from '@/stores/uiSettingsStore'
 import { api } from '@/api/client'
@@ -33,8 +32,6 @@ const SettingsPage = PAGE_ROUTES.find((page) => page.id === 'settings')!.Compone
 export default function App() {
   const { pathname } = useLocation()
   const navigate = useNavigate()
-  const start = useAgentStore((s) => s.start)
-  const stop = useAgentStore((s) => s.stop)
 
   useEffect(() => {
     initThemeAppearance()
@@ -56,14 +53,12 @@ export default function App() {
     if (setup?.configured) {
       void hydrateNavPreferences()
       void hydrateUiSettings()
-      start()
       hubEventClient.start()
       return () => {
         hubEventClient.stop()
-        stop()
       }
     }
-  }, [setup?.configured, start, stop])
+  }, [setup?.configured])
 
   // Persistent backend error: show actionable fallback instead of an
   // infinite "正在连接后端…" spinner. retry: 1 in main.tsx means after

@@ -26,8 +26,8 @@
 | `restore-session-scoped-fix-plan.md` | ✅ 已完成 → 已归档 | 步骤 1–5 全部落地并提交 `46ffcb4`（09-15）。`conversations.py:342/:369` 使用 `session_id` + `archive_override`；`session_runtime_factory.py:170` 支持 override |
 | `restore-session-scoped-fix-checkpoint-2026-09-15.md` | ⏹ 已过期 → 已归档 | 文中「route 仍调进程级 `AgentService.instance()`」已不成立 |
 | `restore-ui-interaction-spec.md` | 🟡 部分完成 | adopt / 来源徽标 / 入口 / 后端契约已落地（`a7c3cab`、`f2061ff`、`64df128`）；§1.1、§2.2、§2.3、§2.4 因「restore 动作整体下线」而作废；剩 §6.3 一个决策 |
-| `feishu-import-task-brief.md` | ✅ 主体完成 | T1 / T2 / T3 均落地；§3 五条待办只剩决策项 |
-| `conductor-task-model.md` | 🟡 部分完成 | H1–H3 ✅（`a1d5659`）、G1+G2 ✅（GA `04f0d9d`）；**G3 未开工**、G4 待复核、追加 reopen 缺口 |
+| `feishu-import-task-brief.md` | ✅ 主体完成 → 已归档（`docs/archive/feishu-import-task-brief-20261215.md`） | 飞书集成与 `IMRegistry` 已下线移除，保留历史记录 |
+| `conductor-task-model.md` | ⏹ 已下线 → 已归档（`docs/archive/conductor-task-model-20261215.md`） | Conductor 已从主干移除（`431782f`），完整代码快照保留在 tag `archive/pre-remove-conductor-goalhive` |
 | `child-process-lifecycle.md` | 🟡 代码已实施并进包 | 实现已提交（`f6f5732`、`20ad092`）；**2026-09-18 重建后新包已含 `20ad092`**（见 §4.1）；**§8.5 实机验收仍未做** |
 | `ga-supervisor-protocol-patch.md` | ✅ 已完成 → 已归档 | 补丁包已执行完毕：GA `04f0d9d`（2026-09-18 06:25） |
 | `ga-side-handover-g1g2.md` | ✅ 已完成 → 已归档 | 交接单已被接收方执行（GA `04f0d9d`）；文中「GA HEAD `aba30f7`」已过期 |
@@ -43,7 +43,7 @@
 |---|---|---|
 | `GA_HUB_BOUNDARY_PLAN.md` | ⛔ 已作废 | 旧“只允许 HTTP/SSE、Hub 不 import GA”方案不再采用；文件已改为跳转页 |
 | `GA_HUB_DEPENDENCY_PLAN.md` | ⛔ 已作废 | 有效分析已合并到权威实施方案；文件已改为跳转页 |
-| `conductor-reliability-plan.md` | 🟡 主体已实施 | §8.4 遗留未清零（逐项见 `TODO_REMAINING.md` 并行轨） |
+| `conductor-reliability-plan.md` | ⏹ 已下线 → 已归档（`docs/archive/conductor-reliability-plan-20261215.md`） | Conductor 已从主干移除（`431782f`），完整代码快照保留在 tag `archive/pre-remove-conductor-goalhive` |
 | `api-contract-generation.md`、`llm-preference-store.md`、`session-runtime-controls.md` | 📌 架构参考 | 非计划文档，随实现更新 |
 
 ### 2.3 docs/ 根与其他

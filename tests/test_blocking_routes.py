@@ -78,20 +78,6 @@ def test_task_schedule_list_runs_in_worker_thread() -> None:
     assert result == {"schedules": [{"id": "t1"}]}
 
 
-def test_session_restore_runs_in_worker_thread() -> None:
-    reset = mock.Mock()
-    service = SimpleNamespace(agent=object(), reset_live_snapshots=reset)
-
-    with (
-        mock.patch.object(agent, "svc", return_value=service),
-        mock.patch.object(agent, "_restore_session_sync", side_effect=lambda *_args: _slow_result(("ok", "full"))),
-    ):
-        result = asyncio.run(_run_with_probe(agent.restore_session(0)))
-
-    assert result == {"ok": True, "message": "ok", "full": "full"}
-    reset.assert_called_once_with("session_restored")
-
-
 def test_archive_page_projection_runs_in_worker_thread() -> None:
     projection = {
         "archive_bound": True,
@@ -168,40 +154,6 @@ def test_memory_read_write_run_in_worker_thread(tmp_path) -> None:
 
     assert written == write_response
     assert read == snapshot.response()
-
-
-def test_memory_skill_search_runs_in_worker_thread() -> None:
-    payload = {"hits": [], "scanned": 0, "truncated": False}
-    with mock.patch.object(
-        memory,
-        "_search_skills",
-        side_effect=lambda *_args: _slow_result(payload),
-    ):
-        result = asyncio.run(_run_with_probe(memory.search_skills(q="x")))
-
-    assert result == payload
-
-
-def test_archive_zip_reads_run_in_worker_thread(tmp_path) -> None:
-    (tmp_path / "a.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
-    with (
-        mock.patch.object(conversations, "_archive_dir", return_value=str(tmp_path)),
-        mock.patch.object(
-            conversations,
-            "_list_zip_entries_sync",
-            side_effect=lambda _p: _slow_result({"entries": []}),
-        ),
-        mock.patch.object(
-            conversations,
-            "_read_zip_entry_sync",
-            side_effect=lambda _p, _e: _slow_result(b"data"),
-        ),
-    ):
-        entries = asyncio.run(_run_with_probe(conversations.list_zip_entries("a.zip")))
-        body = asyncio.run(_run_with_probe(conversations.read_zip_entry("a.zip", "x.txt")))
-
-    assert entries == {"entries": []}
-    assert body.body == b"data"
 
 
 def test_upload_write_runs_in_worker_thread(tmp_path) -> None:

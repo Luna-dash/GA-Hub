@@ -21,7 +21,6 @@ MARKERS = {
     "GA_HUB_MYKEY_PYTHON",  # stdout probe marker (routes/mykey.py)
     "GA_HUB_HIDE_LOADING",  # Tauri loading gate (main.rs)
     "GA_HUB_RUNTIME",       # window global injected by main.rs
-    "GA_HUB_PERF",          # __GA_HUB_PERF__ webui window global (chatPerformance.ts)
     "GA_HUB_UPDATE", "GA_HUB_CORE",  # namespace prefixes stripped for child isolation
     "GA_HUB_MSVC_ENV",      # cmd stdout boundary in scripts/build_all.py
 }

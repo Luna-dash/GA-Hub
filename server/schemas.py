@@ -21,10 +21,6 @@ class BtwResp(BaseModel):
     error: str = ""
 
 
-class AgentTitleReq(BaseModel):
-    title: str = ""
-
-
 class SetupCandidateResp(BaseModel):
     path: str
     valid: bool
@@ -61,17 +57,6 @@ class LLMListResp(BaseModel):
 
 
 # ── application status ─────────────────────────────────────────────────────
-class GlobalAgentStatus(BaseModel):
-    is_running: bool
-    llm_no: int
-    llm_name: str
-    llm_model: str
-    last_reply_time: int
-    queued_tasks: int
-    history_lines: int
-    current_title: str
-
-
 class SchedulerRuntimeStatus(BaseModel):
     running: bool
 
@@ -80,25 +65,6 @@ class SchedulerDomainStatus(BaseModel):
     state: Literal["running", "stopped", "error"]
     schedule_count: int | None
     error: str | None
-
-
-class IMAdapterStatus(BaseModel):
-    """Status reported by a registered generic IM channel adapter."""
-
-    id: str
-    name: str
-    running: bool = False
-    state: str = "stopped"
-    summary: str = ""
-    error: str | None = None
-    details: dict[str, Any] = Field(default_factory=dict)
-
-
-class IMStatusResp(BaseModel):
-    """Read-only status of the generic IM adapter registry."""
-
-    configured: bool = False
-    adapters: list[IMAdapterStatus] = Field(default_factory=list)
 
 
 class SchedulerDomainCount(BaseModel):
@@ -120,8 +86,6 @@ class AppStatusResp(BaseModel):
     resolved_python: str | None
     resolved_python_source: str | None
     mode: Literal["setup"] | None = None
-    agent: GlobalAgentStatus | None = None
-    im: IMStatusResp | None = None
     autonomous: SchedulerDomainCount | None = None
     tasks: SchedulerDomainCount | None = None
     schedulers: dict[str, SchedulerRuntimeStatus | SchedulerDomainStatus] | None = None
@@ -273,22 +237,6 @@ class ConversationImportResp(BaseModel):
     title: str
     imported_lines: int
 
-class ArchiveZipResp(BaseModel):
-    name: str
-    size: int
-    mtime: int
-
-class ArchiveZipListResp(BaseModel):
-    zips: list[ArchiveZipResp]
-
-class ArchiveZipEntryResp(BaseModel):
-    name: str
-    size: int
-    date: tuple[int, int, int, int, int, int]
-
-class ArchiveZipEntryListResp(BaseModel):
-    entries: list[ArchiveZipEntryResp]
-
 
 # ── memory ───────────────────────────────────────────────────────
 class MemoryWriteReq(BaseModel):
@@ -351,23 +299,6 @@ class SkillListResp(BaseModel):
 class SkillDetailResp(BaseModel):
     path: str
     content: str
-
-
-class SkillSearchMatch(BaseModel):
-    line: int
-    text: str
-
-
-class SkillSearchHit(BaseModel):
-    path: str
-    matches: list[SkillSearchMatch]
-
-
-class SkillSearchResp(BaseModel):
-    hits: list[SkillSearchHit]
-    scanned: int
-    truncated: bool
-    query: str
 
 
 # ── autonomous ───────────────────────────────────────────────────
@@ -980,22 +911,7 @@ class MyKeyOpenResp(BaseModel):
     path: str
 
 
-# ── events / service panel / file reveal & upload ────────────────
-class LogLinesResp(BaseModel):
-    lines: list[str]
-    file: str | None = None
-
-
-class EventBusEnvelope(BaseModel):
-    topic: str
-    payload: dict[str, Any]
-    ts: float
-
-
-class EventRecentResp(BaseModel):
-    events: list[EventBusEnvelope]
-
-
+# ── service panel / file reveal & upload ─────────────────────────
 class ServicePanelItem(BaseModel):
     id: str
     name: str

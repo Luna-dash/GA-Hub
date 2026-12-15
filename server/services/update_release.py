@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import download_proxy
+from . import network_proxy
 from .self_update import MAX_ARCHIVE_BYTES, UpdateStore, digest, atomic_json
 from .update_lock import FileMutex
 
@@ -81,9 +81,10 @@ def fetch(url: str, destination: Path, limit: int, progress=None) -> None:
             parsed = urlsplit(url)
             if parsed.scheme != "https" or parsed.hostname not in allowed or parsed.username or parsed.password or parsed.port not in (None, 443):
                 raise ValueError("Untrusted release download location")
-            proxy_options = download_proxy.apply_requests_proxy(
+            proxy_options = network_proxy.apply_requests_proxy(
                 session,
                 url,
+                channel="updates",
                 platform_name=platform,
                 proxy_settings_mod=proxy_settings,
             )

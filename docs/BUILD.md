@@ -169,8 +169,7 @@ site-packages 才能恢复会话。GA 源码仍从设置指定的仓库加载，
 - `GET /api/health/core-contract` 会报告 `rich` 与
   `frontends.gahub.bridge.rewind` 契约的可导入性；任一项变红，先核对设置里
   的 GA 解释器能否 `import rich`。
-- 桌面版后端日志落盘在 admin-data 目录的 `logs/backend.log`
-  （`GET /api/logs/backend` 可读），恢复失败同时会把截断原因写进接口返回
+- 桌面版后端日志落盘在 admin-data 目录的 `logs/backend.log`，恢复失败同时会把截断原因写进接口返回
   （`error_mapping`）。
 
 

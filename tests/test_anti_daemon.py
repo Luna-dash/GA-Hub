@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server.routes import anti
-from server.services import agy_profile, agy_runtime, agy_usage, anti_daemon as svc
+from server.services import agy_profile, agy_runtime, agy_usage
 from server.services import anti_engine, anti_profiles
 
 

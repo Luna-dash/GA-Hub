@@ -5,7 +5,7 @@ import asyncio
 import secrets
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr
 
 from ..origin_policy import TAURI_UI_ORIGINS
@@ -67,7 +67,7 @@ def _guard(request: Request, nonce: str) -> None:
             request.headers.get("x-nova-local", ""),
             nonce,
         ):
-            raise HTTPException(403, "Open /nova on this computer to confirm")
+            raise HTTPException(403, "Local Nova confirmation required")
 
 
 async def _run(coro):
@@ -80,46 +80,10 @@ async def _run(coro):
 def build_nova_router(service: NovaService) -> APIRouter:
     router = APIRouter()
 
-    @router.get("/nova", response_class=HTMLResponse)
-    async def page(r: Request):
-        _guard(r, service.nonce)
-        return HTMLResponse(
-            PAGE.replace("__NONCE__", service.nonce),
-            headers={
-                "Cache-Control": "no-store",
-                "X-Frame-Options": "DENY",
-                "Content-Security-Policy": (
-                    "default-src 'none'; script-src 'unsafe-inline'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
-                    "form-action 'none'; frame-ancestors 'none'"
-                ),
-            },
-        )
-
     @router.get("/nova/status")
     async def status(r: Request):
         _guard(r, service.nonce)
         return await asyncio.to_thread(service.snapshot)
-
-    @router.post("/nova/unpair")
-    async def unpair(r: Request):
-        _guard(r, service.nonce)
-        return await _run(service.unpair())
-
-    @router.post("/nova/pair/start")
-    async def start_pair(r: Request):
-        _guard(r, service.nonce)
-
-        async def read_name() -> str:
-            body = await r.json()
-            return str(body.get("name", "Gyra"))[:80].strip() or "Gyra"
-
-        return await _run(service.start_pair(read_name))
-
-    @router.post("/nova/pair/finish")
-    async def finish_pair(r: Request):
-        _guard(r, service.nonce)
-        return await _run(service.finish_pair())
 
     @router.get("/nova/settings", response_model=NovaStatusResp)
     async def settings(r: Request):
@@ -171,14 +135,3 @@ def build_nova_router(service: NovaService) -> APIRouter:
         return await _run(service.resume())
 
     return router
-
-
-PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova 连接设置</title><style>body{font:16px system-ui;max-width:720px;margin:40px auto;padding:20px;background:#111827;color:#e5e7eb}button,input{font:inherit;padding:10px;margin:8px 0}a{color:#93c5fd}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Nova 远程连接</h1><p>此配置入口仅限本机。旧隧道和手机操作页面保持不变。</p><pre id="state">加载中…</pre><p><a href="https://nova.lunadash.me/devices" target="_blank" rel="noopener">打开 Nova 账号与设备页</a></p><input id="name" placeholder="电脑名称" value="Gyra"><br><button id="start">1. 生成配对码</button><pre id="pair"></pre><p>在 Nova 登录账号并批准配对码后，确认允许该账号远程操作本机：</p><button id="finish">2. 我确认授权，完成绑定</button><pre id="message"></pre><p>更换账号前，请先在云端撤销设备，再清除本机绑定。固定编码不会改变。</p><button id="unpair">清除本机绑定</button><script>
-const $=id=>document.getElementById(id);
-async function call(path,data){const r=await fetch('/nova/'+path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Nova-Local':'__NONCE__'},body:JSON.stringify(data)});const result=await r.json();if(!r.ok)throw Error(JSON.stringify(result));return result;}
-async function status(){try{const s=await call('status');$('state').textContent='固定编码：'+(s.device||'不可用')+'\\n已绑定：'+!!s.paired+'\\n连接器运行：'+!!s.running+'\\n'+(s.error||'')+'\\n实际在线状态请查看 Nova 设备页';$('start').disabled=!!s.paired;}catch(e){$('state').textContent=e.message;}}
-$('start').onclick=async()=>{try{const s=await call('pair/start',{name:$('name').value});$('pair').textContent='配对码：'+s.code+'（10 分钟有效）\\n请在 Nova 账号页面批准。';}catch(e){$('message').textContent=e.message;}};
-$('finish').onclick=async()=>{try{await call('pair/finish',{});$('message').textContent='绑定完成。以后随 Gyra 自动启动。';await status();}catch(e){$('message').textContent=e.message;}};
-$('unpair').onclick=async()=>{if(!confirm('先确认云端已撤销设备。清除本机绑定并停止 Nova？'))return;try{await call('unpair',{});await status();$('message').textContent='本机绑定已清除，固定编码保留。';}catch(e){$('message').textContent=e.message;}};
-status();setInterval(status,5000);
-</script></html>'''

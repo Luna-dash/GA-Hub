@@ -13,8 +13,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .agent_service import AgentService
-    from .im_adapter import IMRegistry
     from .scheduler_host import SchedulerHost
 
 log = logging.getLogger(__name__)
@@ -22,16 +20,12 @@ log = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class AppServices:
-    agent: AgentService | None = None
-    im: IMRegistry | None = None
     scheduler_host: SchedulerHost | None = None
     mykey_sync: Any | None = None
     agy_runtime: Any | None = None
 
     def clear(self) -> None:
         """Forget every owner before a new lifespan or after teardown."""
-        self.agent = None
-        self.im = None
         self.scheduler_host = None
         self.mykey_sync = None
         self.agy_runtime = None
@@ -39,13 +33,6 @@ class AppServices:
     def status_snapshot(self) -> dict[str, Any]:
         """Merge per-service status reports; failures degrade, never raise."""
         out: dict[str, Any] = {}
-        if self.agent is not None:
-            out["agent"] = self.agent.status().__dict__
-        if self.im is not None:
-            try:
-                out["im"] = self.im.status_snapshot()
-            except Exception:
-                log.exception("im status read failed")
         if self.scheduler_host is not None:
             scheduler_status = self.scheduler_host.status()
             out["schedulers"] = scheduler_status
@@ -64,18 +51,7 @@ class AppServices:
                     log.warning("scheduler host shutdown exceeded its graceful deadline")
             except Exception:
                 log.exception("scheduler host shutdown failed")
-        if self.im is not None:
-            try:
-                self.im.shutdown_all()
-            except Exception:
-                log.exception("im shutdown failed")
-        if self.agent is not None:
-            try:
-                if self.agent.shutdown() is False:
-                    log.warning("agent shutdown missed its graceful deadline")
-            except Exception:
-                log.exception("agent shutdown failed")
-        elif "server.services.agent_service" in sys.modules:
+        if "server.services.agent_service" in sys.modules:
             try:
                 peek = sys.modules["server.services.agent_service"].AgentService.peek_instance()
                 if peek is not None and peek.shutdown() is False:

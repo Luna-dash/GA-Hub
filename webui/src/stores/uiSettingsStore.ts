@@ -9,7 +9,6 @@ export const DURABLE_UI_SETTING_KEYS = [
   storageKeys.conversationIndexCollapsed,
   storageKeys.chatFontScaleRelative,
   storageKeys.railTitleScaleRelative,
-  storageKeys.chatPerformance,
   storageKeys.desktopNotifications,
   storageKeys.uiTheme,
   storageKeys.uiPaperTexture,

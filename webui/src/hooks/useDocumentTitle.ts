@@ -7,14 +7,12 @@
 // Mounted once at App level so it works regardless of which page is shown.
 
 import { useEffect, useRef } from 'react'
-import { useAgentStore } from '@/stores/agentStore'
 import { useChatStore } from '@/stores/chatStore'
 
 const DEFAULT = 'Gyra · 管理控制台'
 
 export function useDocumentTitle() {
   const streaming = useChatStore((s) => s.streaming)
-  const queued = useAgentStore((s) => s.status?.queued_tasks ?? 0)
   const wasStreamingRef = useRef(false)
   const flashTimerRef = useRef<number | undefined>(undefined)
 
@@ -23,8 +21,7 @@ export function useDocumentTitle() {
       if (document.title !== t) document.title = t
     }
     if (streaming) {
-      const q = queued > 0 ? ` (+${queued})` : ''
-      setTitle(`⏳ Agent 思考中…${q} · Gyra`)
+      setTitle(`⏳ Agent 思考中… · Gyra`)
       wasStreamingRef.current = true
       // Cancel any pending revert
       if (flashTimerRef.current) {
@@ -44,7 +41,7 @@ export function useDocumentTitle() {
       return
     }
     setTitle(DEFAULT)
-  }, [streaming, queued])
+  }, [streaming])
 
   // Revert to default on unmount (e.g. setup mode)
   useEffect(

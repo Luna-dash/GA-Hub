@@ -1,3 +1,5 @@
+> **已下线归档（2026-12-15）**：Conductor 与 Goal Hive 已从主干移除（见 `431782f`），完整代码快照保留在本地 git tag `archive/pre-remove-conductor-goalhive`。
+
 # GA-Hub 与 GA Conductor 可靠性优化方案
 
 > **状态标记（2026-09-18 复核）：🟡 主体已实施，§8.4 遗留未清零。**
@@ -13,7 +15,7 @@
 
 已验证的性能措施包括 snapshot 摘要缓存、有界 milestone 队列、journal 批量追赶和 SQLite command 索引。前端真实 viewport 验证覆盖桌面、平板和手机尺寸，未发现横向溢出。
 
-范围：`D:/study/GA-Hub` 与 `D:/study/GA/frontends/gahub` 的 Conductor 链路。依据[联合续审报告](../archive/GA_HUB_ENGINE_JOINT_REVIEW_20260908_FOLLOWUP.md)，基线为 Hub `85a0a7b` 加已有工作区修改、GA `aba30f7`。本文给出实施选择和验收边界，不代表生产代码已经修复。
+范围：`D:/study/GA-Hub` 与 `D:/study/GA/frontends/gahub` 的 Conductor 链路。依据[联合续审报告](./GA_HUB_ENGINE_JOINT_REVIEW_20260908_FOLLOWUP.md)，基线为 Hub `85a0a7b` 加已有工作区修改、GA `aba30f7`。本文给出实施选择和验收边界，不代表生产代码已经修复。
 
 ## 1. 推荐决策
 

@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from server import logging_config
-from server.routes import logs as log_routes
 from server.services.service_registry import ServiceRegistry
 
 
@@ -52,22 +51,6 @@ def test_application_logging_quiets_apscheduler_executor_info_chatter() -> None:
         exec_logger.setLevel(prev_level)
         root_logger.handlers[:] = prev_handlers
         root_logger.setLevel(prev_root_level)
-
-
-def test_backend_log_redaction_and_tail_limit() -> None:
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "backend.log"
-        path.write_text(
-            "Bearer super-secret\napi_key=abc123 password: hunter2\nordinary message\n",
-            encoding="utf-8",
-        )
-        lines = log_routes._tail(str(path), 2, redact=True)
-
-    assert lines == [
-        "api_key=[REDACTED] password: [REDACTED]",
-        "ordinary message",
-    ]
-    assert all(secret not in "\n".join(lines) for secret in ("super-secret", "abc123", "hunter2"))
 
 
 def _summary_for(healths: list[str]) -> dict:

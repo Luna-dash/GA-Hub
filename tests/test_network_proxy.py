@@ -15,7 +15,6 @@ from server.services import (
     agy_profile,
     agy_runtime,
     agy_usage,
-    download_proxy,
     network_proxy,
 )
 
@@ -174,10 +173,6 @@ def test_channel_proxy_policies_for_fonts_mykey_updates_nova_and_loopback(monkey
     assert network_proxy.effective_nova_proxy_url() is None
     network_proxy.save_network_governance_config(nova_mode="updates_proxy", check_agy_tcp=False)
     assert network_proxy.effective_nova_proxy_url() == "http://127.0.0.1:7890"
-
-    # Backward-compatible download_proxy facade agrees with updates channel.
-    kw_updates = download_proxy.apply_requests_proxy(sess, "https://api.github.com/repos/a/b/releases")
-    assert kw_updates == {"proxies": {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}}
 
 
 def test_network_proxy_routes_roundtrip_and_probe(monkeypatch, tmp_path):

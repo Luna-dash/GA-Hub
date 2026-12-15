@@ -208,27 +208,6 @@
         }
       }
     },
-    "/api/updates/release/prepare": {
-      "post": {
-        "tags": [
-          "updates"
-        ],
-        "summary": "Prepare Release",
-        "operationId": "prepare_release_api_updates_release_prepare_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UpdatePlanResp"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/updates/apply": {
       "post": {
         "tags": [
@@ -295,68 +274,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UpdatePlanResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/updates/proxy": {
-      "get": {
-        "tags": [
-          "updates"
-        ],
-        "summary": "Get Download Proxy",
-        "description": "Return locally configured dedicated proxy for updates and mykey sync.",
-        "operationId": "get_download_proxy_api_updates_proxy_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DownloadProxyResp"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "tags": [
-          "updates"
-        ],
-        "summary": "Save Download Proxy",
-        "description": "Persist optional dedicated download proxy to local config.json.",
-        "operationId": "save_download_proxy_api_updates_proxy_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DownloadProxyReq"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DownloadProxyResp"
                 }
               }
             }
@@ -928,58 +845,6 @@
         }
       }
     },
-    "/api/events/recent": {
-      "get": {
-        "summary": "Recent Events",
-        "operationId": "recent_events_api_events_recent_get",
-        "parameters": [
-          {
-            "name": "prefix",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Prefix"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 1000,
-              "minimum": 1,
-              "default": 100,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/EventRecentResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/status": {
       "get": {
         "summary": "Status",
@@ -1020,23 +885,6 @@
         "summary": "Core Contract Health",
         "description": "P0: surface the GA core contract probe result.\n\nReturns ``ga_root``, ``core_commit``, per-item capability bits and\nerror list — no secrets. In setup mode (no GA_ROOT) or if the probe\nhas not run (e.g. crashed), reports that explicitly rather than 500.",
         "operationId": "core_contract_health_api_health_core_contract_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/system/processes": {
-      "get": {
-        "summary": "Managed Processes",
-        "description": "Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry.",
-        "operationId": "managed_processes_api_system_processes_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1482,145 +1330,6 @@
         }
       }
     },
-    "/api/agent/status": {
-      "get": {
-        "summary": "Status",
-        "operationId": "status_api_agent_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/title": {
-      "put": {
-        "summary": "Set Agent Title",
-        "operationId": "set_agent_title_api_agent_title_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentTitleReq"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/abort": {
-      "post": {
-        "summary": "Abort",
-        "operationId": "abort_api_agent_abort_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/new": {
-      "post": {
-        "summary": "New Conv",
-        "operationId": "new_conv_api_agent_new_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/btw": {
-      "post": {
-        "summary": "Btw",
-        "description": "Run a side question against current agent history without touching chat stream.",
-        "operationId": "btw_api_agent_btw_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BtwReq"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BtwResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/history": {
-      "get": {
-        "summary": "History",
-        "operationId": "history_api_agent_history_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/agent/chat-retry-config": {
       "get": {
         "summary": "Get Chat Retry Config",
@@ -1659,60 +1368,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/ChatRetryConfigReq"
                 }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/sessions": {
-      "get": {
-        "summary": "Sessions",
-        "description": "Recoverable model_responses snapshots (used by /continue).\n\nReads go through the shared archive catalogue (services.archive_messages)\nso list, point lookup and search observe one enumeration + cache instead\nof racing a second raw scan of GA's log directory.",
-        "operationId": "sessions_api_agent_sessions_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/agent/sessions/{idx}/restore": {
-      "post": {
-        "summary": "Restore Session",
-        "operationId": "restore_session_api_agent_sessions__idx__restore_post",
-        "parameters": [
-          {
-            "name": "idx",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Idx"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
               }
             }
           },
@@ -1776,24 +1431,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/im/status": {
-      "get": {
-        "summary": "Status",
-        "operationId": "status_api_im_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IMStatusResp"
                 }
               }
             }
@@ -2329,109 +1966,6 @@
         }
       }
     },
-    "/api/archive/zips": {
-      "get": {
-        "summary": "List Archive Zips",
-        "operationId": "list_archive_zips_api_archive_zips_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ArchiveZipListResp"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/archive/zips/{name}/entries": {
-      "get": {
-        "summary": "List Zip Entries",
-        "operationId": "list_zip_entries_api_archive_zips__name__entries_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ArchiveZipEntryListResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/archive/zips/{name}/read": {
-      "get": {
-        "summary": "Read Zip Entry",
-        "operationId": "read_zip_entry_api_archive_zips__name__read_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          },
-          {
-            "name": "entry",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Entry"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/memory/global": {
       "get": {
         "summary": "Get Global",
@@ -2709,58 +2243,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SkillDetailResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/memory/skills/search": {
-      "get": {
-        "summary": "Search Skills",
-        "description": "Full-text grep over memory/skill_search/*.\n\nWalks the skill tree, scans every text file (.md/.json/.py/.txt/no-ext)\nline by line, returns matches with surrounding line numbers. Case\ninsensitive substring match — keeps the implementation portable across\nOSes (no system grep dependency) and predictable.\n\nResponse shape::\n\n    {\"query\": \"...\", \"hits\": [{\"path\": \"...\", \"matches\": [{\"line\": 42, \"text\": \"...\"}, ...]}],\n     \"scanned\": <int>, \"truncated\": <bool>}",
-        "operationId": "search_skills_api_memory_skills_search_get",
-        "parameters": [
-          {
-            "name": "q",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Q"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 200,
-              "minimum": 1,
-              "default": 60,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SkillSearchResp"
                 }
               }
             }
@@ -3184,92 +2666,6 @@
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/logs/backend": {
-      "get": {
-        "summary": "Log Backend",
-        "description": "Return a bounded, redacted tail of the admin backend log.",
-        "operationId": "log_backend_api_logs_backend_get",
-        "parameters": [
-          {
-            "name": "tail",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 5000,
-              "minimum": 1,
-              "default": 200,
-              "title": "Tail"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LogLinesResp"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/logs/agent": {
-      "get": {
-        "summary": "Log Agent",
-        "description": "Returns tail of the most recent model_responses log for the current PID.",
-        "operationId": "log_agent_api_logs_agent_get",
-        "parameters": [
-          {
-            "name": "tail",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 5000,
-              "minimum": 1,
-              "default": 200,
-              "title": "Tail"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LogLinesResp"
-                }
               }
             }
           },
@@ -8295,76 +7691,10 @@
         }
       }
     },
-    "/nova": {
-      "get": {
-        "summary": "Page",
-        "operationId": "page_nova_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "text/html": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/nova/status": {
       "get": {
         "summary": "Status",
         "operationId": "status_nova_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/nova/unpair": {
-      "post": {
-        "summary": "Unpair",
-        "operationId": "unpair_nova_unpair_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/nova/pair/start": {
-      "post": {
-        "summary": "Start Pair",
-        "operationId": "start_pair_nova_pair_start_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/nova/pair/finish": {
-      "post": {
-        "summary": "Finish Pair",
-        "operationId": "finish_pair_nova_pair_finish_post",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -8570,17 +7900,6 @@
           "path"
         ],
         "title": "AddTransferredFile"
-      },
-      "AgentTitleReq": {
-        "properties": {
-          "title": {
-            "type": "string",
-            "title": "Title",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "AgentTitleReq"
       },
       "AgyAcpCandidate": {
         "properties": {
@@ -13625,26 +12944,6 @@
             ],
             "title": "Mode"
           },
-          "agent": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/GlobalAgentStatus"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "im": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/IMStatusResp"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "autonomous": {
             "anyOf": [
               {
@@ -13698,106 +12997,6 @@
         ],
         "title": "AppStatusResp",
         "description": "Always-available application status contract.\n\nOptional fields are deliberately omitted rather than null in setup mode;\nuse ``response_model_exclude_unset=True`` to preserve that compatibility."
-      },
-      "ArchiveZipEntryListResp": {
-        "properties": {
-          "entries": {
-            "items": {
-              "$ref": "#/components/schemas/ArchiveZipEntryResp"
-            },
-            "type": "array",
-            "title": "Entries"
-          }
-        },
-        "type": "object",
-        "required": [
-          "entries"
-        ],
-        "title": "ArchiveZipEntryListResp"
-      },
-      "ArchiveZipEntryResp": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "size": {
-            "type": "integer",
-            "title": "Size"
-          },
-          "date": {
-            "prefixItems": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "integer"
-              }
-            ],
-            "type": "array",
-            "maxItems": 6,
-            "minItems": 6,
-            "title": "Date"
-          }
-        },
-        "type": "object",
-        "required": [
-          "name",
-          "size",
-          "date"
-        ],
-        "title": "ArchiveZipEntryResp"
-      },
-      "ArchiveZipListResp": {
-        "properties": {
-          "zips": {
-            "items": {
-              "$ref": "#/components/schemas/ArchiveZipResp"
-            },
-            "type": "array",
-            "title": "Zips"
-          }
-        },
-        "type": "object",
-        "required": [
-          "zips"
-        ],
-        "title": "ArchiveZipListResp"
-      },
-      "ArchiveZipResp": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "size": {
-            "type": "integer",
-            "title": "Size"
-          },
-          "mtime": {
-            "type": "integer",
-            "title": "Mtime"
-          }
-        },
-        "type": "object",
-        "required": [
-          "name",
-          "size",
-          "mtime"
-        ],
-        "title": "ArchiveZipResp"
       },
       "AttachmentRef": {
         "properties": {
@@ -14626,78 +13825,6 @@
         ],
         "title": "ConversationUpdateResp"
       },
-      "DownloadProxyReq": {
-        "properties": {
-          "proxy": {
-            "type": "string",
-            "title": "Proxy",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "DownloadProxyReq"
-      },
-      "DownloadProxyResp": {
-        "properties": {
-          "proxy": {
-            "type": "string",
-            "title": "Proxy",
-            "default": ""
-          },
-          "effective_proxy": {
-            "type": "string",
-            "title": "Effective Proxy",
-            "default": ""
-          },
-          "env_override": {
-            "type": "boolean",
-            "title": "Env Override",
-            "default": false
-          }
-        },
-        "type": "object",
-        "title": "DownloadProxyResp"
-      },
-      "EventBusEnvelope": {
-        "properties": {
-          "topic": {
-            "type": "string",
-            "title": "Topic"
-          },
-          "payload": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Payload"
-          },
-          "ts": {
-            "type": "number",
-            "title": "Ts"
-          }
-        },
-        "type": "object",
-        "required": [
-          "topic",
-          "payload",
-          "ts"
-        ],
-        "title": "EventBusEnvelope"
-      },
-      "EventRecentResp": {
-        "properties": {
-          "events": {
-            "items": {
-              "$ref": "#/components/schemas/EventBusEnvelope"
-            },
-            "type": "array",
-            "title": "Events"
-          }
-        },
-        "type": "object",
-        "required": [
-          "events"
-        ],
-        "title": "EventRecentResp"
-      },
       "FontDownloadResp": {
         "properties": {
           "pack_id": {
@@ -15115,54 +14242,6 @@
         ],
         "title": "FontSettingsResp"
       },
-      "GlobalAgentStatus": {
-        "properties": {
-          "is_running": {
-            "type": "boolean",
-            "title": "Is Running"
-          },
-          "llm_no": {
-            "type": "integer",
-            "title": "Llm No"
-          },
-          "llm_name": {
-            "type": "string",
-            "title": "Llm Name"
-          },
-          "llm_model": {
-            "type": "string",
-            "title": "Llm Model"
-          },
-          "last_reply_time": {
-            "type": "integer",
-            "title": "Last Reply Time"
-          },
-          "queued_tasks": {
-            "type": "integer",
-            "title": "Queued Tasks"
-          },
-          "history_lines": {
-            "type": "integer",
-            "title": "History Lines"
-          },
-          "current_title": {
-            "type": "string",
-            "title": "Current Title"
-          }
-        },
-        "type": "object",
-        "required": [
-          "is_running",
-          "llm_no",
-          "llm_name",
-          "llm_model",
-          "last_reply_time",
-          "queued_tasks",
-          "history_lines",
-          "current_title"
-        ],
-        "title": "GlobalAgentStatus"
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -15291,75 +14370,6 @@
         ],
         "title": "HubSession"
       },
-      "IMAdapterStatus": {
-        "properties": {
-          "id": {
-            "type": "string",
-            "title": "Id"
-          },
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "running": {
-            "type": "boolean",
-            "title": "Running",
-            "default": false
-          },
-          "state": {
-            "type": "string",
-            "title": "State",
-            "default": "stopped"
-          },
-          "summary": {
-            "type": "string",
-            "title": "Summary",
-            "default": ""
-          },
-          "error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          },
-          "details": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Details"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "name"
-        ],
-        "title": "IMAdapterStatus",
-        "description": "Status reported by a registered generic IM channel adapter."
-      },
-      "IMStatusResp": {
-        "properties": {
-          "configured": {
-            "type": "boolean",
-            "title": "Configured",
-            "default": false
-          },
-          "adapters": {
-            "items": {
-              "$ref": "#/components/schemas/IMAdapterStatus"
-            },
-            "type": "array",
-            "title": "Adapters"
-          }
-        },
-        "type": "object",
-        "title": "IMStatusResp",
-        "description": "Read-only status of the generic IM adapter registry."
-      },
       "LLMInfoResp": {
         "properties": {
           "index": {
@@ -15462,33 +14472,6 @@
           "index"
         ],
         "title": "LLMSwitch"
-      },
-      "LogLinesResp": {
-        "properties": {
-          "lines": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Lines"
-          },
-          "file": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "File"
-          }
-        },
-        "type": "object",
-        "required": [
-          "lines"
-        ],
-        "title": "LogLinesResp"
       },
       "MemoryTextResp": {
         "properties": {
@@ -18990,76 +17973,6 @@
           "count"
         ],
         "title": "SkillListResp"
-      },
-      "SkillSearchHit": {
-        "properties": {
-          "path": {
-            "type": "string",
-            "title": "Path"
-          },
-          "matches": {
-            "items": {
-              "$ref": "#/components/schemas/SkillSearchMatch"
-            },
-            "type": "array",
-            "title": "Matches"
-          }
-        },
-        "type": "object",
-        "required": [
-          "path",
-          "matches"
-        ],
-        "title": "SkillSearchHit"
-      },
-      "SkillSearchMatch": {
-        "properties": {
-          "line": {
-            "type": "integer",
-            "title": "Line"
-          },
-          "text": {
-            "type": "string",
-            "title": "Text"
-          }
-        },
-        "type": "object",
-        "required": [
-          "line",
-          "text"
-        ],
-        "title": "SkillSearchMatch"
-      },
-      "SkillSearchResp": {
-        "properties": {
-          "hits": {
-            "items": {
-              "$ref": "#/components/schemas/SkillSearchHit"
-            },
-            "type": "array",
-            "title": "Hits"
-          },
-          "scanned": {
-            "type": "integer",
-            "title": "Scanned"
-          },
-          "truncated": {
-            "type": "boolean",
-            "title": "Truncated"
-          },
-          "query": {
-            "type": "string",
-            "title": "Query"
-          }
-        },
-        "type": "object",
-        "required": [
-          "hits",
-          "scanned",
-          "truncated",
-          "query"
-        ],
-        "title": "SkillSearchResp"
       },
       "StorageCategoryResp": {
         "properties": {

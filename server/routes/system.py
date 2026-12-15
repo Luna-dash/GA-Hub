@@ -77,7 +77,7 @@ def health_summary(request: Request):
         }
     if request.headers.get("x-hub-liveness") == "1":
         # Fast liveness probe for Nova 5s heartbeat: core_contract is already verified above;
-        # avoid running full panel diagnostics (proxy TCP handshake, Windows Registry, Conductor HTTP).
+        # avoid running full panel diagnostics (proxy TCP handshake, Windows Registry).
         return {"status": "healthy", "services": [], "timestamp": int(time.time())}
     return request.app.state.service_registry.health_summary()
 
@@ -94,11 +94,3 @@ async def core_contract_health(request: Request):
     if report is None:
         return {"ok": False, "status": "not_probed", "ga_root": None}
     return report.to_dict()
-
-
-@router.get("/api/system/processes")
-def managed_processes():
-    """Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry."""
-    from ..services import process_supervisor
-
-    return process_supervisor.snapshot_processes()

@@ -168,38 +168,6 @@ def test_agent_status_reader_never_constructs_service(tmp_path) -> None:
     agent_factory.assert_not_called()
 
 
-def test_app_bound_registry_prefers_owned_services_over_singletons(tmp_path) -> None:
-    """Ownership binding: the lifespan-owned instance wins over class singletons,
-    so /api/status, /api/health and /api/services/panel cannot disagree."""
-    from server import _paths
-    from server.services.agent_service import AgentService
-    from server.services.app_services import AppServices
-
-    owned_status = SimpleNamespace(is_running=True, llm_name="owned-model", queued_tasks=1, history_lines=7)
-    owned_agent = mock.Mock()
-    owned_agent.status.return_value = owned_status
-    singleton_agent = mock.Mock()
-    singleton_agent.status.return_value = SimpleNamespace(
-        is_running=False, llm_name="singleton-model", queued_tasks=0, history_lines=0
-    )
-
-    services = AppServices(agent=owned_agent)
-    bound = ServiceRegistry(services)
-    unbound = ServiceRegistry()
-
-    with (
-        mock.patch.object(_paths, "GA_ROOT", tmp_path),
-        mock.patch.object(AgentService, "_instance", singleton_agent),
-        mock.patch.object(AgentService, "instance", mock.Mock(side_effect=AssertionError("must not construct"))),
-    ):
-        owned_item = bound._agent()
-        singleton_item = unbound._agent()
-
-    assert owned_item.metrics["LLM"] == "owned-model"
-    assert owned_item.state == "running"
-    assert singleton_item.metrics["LLM"] == "singleton-model"
-
-
 def test_scheduler_domain_reader_prefers_the_host_registration() -> None:
     from server.services.app_services import AppServices
 
@@ -232,20 +200,23 @@ def test_cleared_app_services_do_not_degrade_to_stale_owned_references() -> None
     """After lifespan teardown clears AppServices, readers fall back to the
     singleton probes (which report 'not initialized') instead of observing
     a torn-down instance."""
-    from server.services.agent_service import AgentService
     from server.services.app_services import AppServices
+    from server.services.autonomous_scheduler import AutonomousScheduler
 
-    services = AppServices(agent=mock.Mock())
+    host = SimpleNamespace(service_of=mock.Mock(return_value=SimpleNamespace(
+        panel_status=lambda: {"running": True, "total": 1, "enabled": 1},
+    )))
+    services = AppServices(scheduler_host=host)
     bound = ServiceRegistry(services)
     services.clear()
 
     with (
-        mock.patch.object(AgentService, "_instance", None),
-        mock.patch.object(AgentService, "instance", mock.Mock(side_effect=AssertionError("must not construct"))),
+        mock.patch.object(AutonomousScheduler, "_instance", None),
+        mock.patch.object(AutonomousScheduler, "instance", mock.Mock(side_effect=AssertionError("must not construct"))),
     ):
-        item = bound._agent()
+        item = bound._autonomous()
 
-    assert (item.state, item.summary) == ("stopped", "服务尚未初始化")
+    assert (item.state, item.summary) == ("stopped", "调度器尚未初始化")
 
 
 def test_services_panel_route_reads_the_app_bound_registry() -> None:
@@ -281,41 +252,6 @@ def test_services_panel_route_reads_the_app_bound_registry() -> None:
             response = client.get("/api/services/panel")
     assert response.status_code == 200
     assert response.json()["services"][0]["id"] == "marker"
-
-
-def test_im_registry_panel_omits_empty_and_surfaces_registered_adapters() -> None:
-    from server.services.app_services import AppServices
-    from server.services.im_adapter import IMRegistry
-
-    reg = IMRegistry()
-    bound = ServiceRegistry(AppServices(im=reg))
-    assert bound._im_items() == []
-
-    class _StubAdapter:
-        id = "telegram"
-        name = "Telegram Bot"
-
-        def status(self) -> dict:
-            return {"running": True, "summary": "已连接"}
-
-        def start(self) -> dict:
-            return {"running": True}
-
-        def stop(self) -> dict:
-            return {"running": False}
-
-        def send_text(self, target_id: str, text: str, **kwargs) -> dict:
-            return {"ok": True}
-
-        def shutdown(self) -> None:
-            pass
-
-    reg.register(_StubAdapter())
-    items = bound._im_items()
-    assert len(items) == 1
-    assert (items[0].id, items[0].name, items[0].state, items[0].summary) == (
-        "im:telegram", "Telegram Bot", "running", "已连接",
-    )
 
 
 def test_scheduler_host_service_of_returns_registered_service() -> None:
@@ -419,11 +355,11 @@ def test_scheduler_panel_status_and_peek_instance_never_construct() -> None:
 
 
 def test_anti_daemon_panel_states_surface_in_registry_and_panel() -> None:
-    from server.services import anti_daemon
-    from server.services.anti_daemon import AntiDaemonStatus
+    from server.services import agy_runtime
+    from server.services.agy_runtime import AntiDaemonStatus
 
     fake_daemon = mock.Mock()
-    with mock.patch.object(anti_daemon, "daemon", fake_daemon):
+    with mock.patch.object(agy_runtime, "runtime", fake_daemon):
         fake_daemon.panel_status.return_value = AntiDaemonStatus(state="stopped")
         item = ServiceRegistry()._anti()
         assert (item.id, item.state, item.health, item.href, item.expected_running) == (

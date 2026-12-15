@@ -41,9 +41,9 @@ describe('HubEventClient', () => {
 
   it('uses one control-plane socket for many subscribers and excludes chat', () => {
     const client = new HubEventClient()
-    const agent = vi.fn()
+    const session = vi.fn()
     const task = vi.fn()
-    client.subscribe('agent:', agent)
+    client.subscribe('session:', session)
     client.subscribe('task:', task)
 
     client.start()
@@ -53,6 +53,7 @@ describe('HubEventClient', () => {
     const socket = FakeWebSocket.instances[0]
     const url = new URL(socket.url)
     expect(url.searchParams.getAll('prefix')).toEqual(CONTROL_EVENT_PREFIXES)
+    expect(url.searchParams.getAll('prefix')).not.toContain('agent:')
     expect(url.searchParams.getAll('prefix')).not.toContain('chat:')
     expect(url.searchParams.getAll('prefix')).not.toContain('feishu:')
     expect(url.searchParams.getAll('prefix')).not.toContain('conductor:')
@@ -65,7 +66,7 @@ describe('HubEventClient', () => {
     socket.message({ topic: 'chat:next', payload: { content: 'excluded' }, ts: 1 })
     socket.message({ topic: 'task:done', payload: { text: 'hello' }, ts: 2 })
 
-    expect(agent).not.toHaveBeenCalled()
+    expect(session).not.toHaveBeenCalled()
     expect(task).toHaveBeenCalledTimes(1)
     client.stop()
   })

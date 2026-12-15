@@ -18,7 +18,7 @@ from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, Validat
 from ..origin_policy import is_allowed_ui_origin
 from ..schemas import AttachmentRef
 from ..services import agy_models, agy_profile, agy_usage, anti_engine, anti_profiles, thought_translate
-from ..services.anti_daemon import AntiAuthState, AntiDaemonState, daemon
+from ..services.agy_runtime import AntiAuthState, AntiDaemonState, runtime as daemon
 from ..services.anti_engine import DEFAULT_EFFORT, DEFAULT_MODEL, AntiError, AntiSessions
 from ..services.agy_usage import AgyLedger
 

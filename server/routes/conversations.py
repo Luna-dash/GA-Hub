@@ -1,5 +1,5 @@
 """Conversation history routes — read GA's raw session archives
-(temp/model_responses/*.txt) and browse memory/L4_raw_sessions/ archives.
+(temp/model_responses/*.txt).
 
 Mostly read-only with respect to GA: `restore` loads a chosen archive into
 the agent's in-memory working history via GA's own `restore()` helper, and
@@ -8,7 +8,7 @@ through the sessions junction). Nothing else writes into GA's files.
 
 GA enumeration/signature/lookup mechanics live in the archive service
 (`services/archive_messages.py`); this route keeps HTTP shaping, title
-metadata, delete orchestration, restore, export and ZIP browsing.
+metadata, delete orchestration, restore, and export.
 """
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ import logging
 import os
 import threading
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -39,8 +38,6 @@ from ..schemas import (
     ConversationRestoreReq,
     ConversationRestoreResp,
     ConversationImportResp,
-    ArchiveZipListResp,
-    ArchiveZipEntryListResp,
     MessageProcessResp,
 )
 from ..services.archive_import import (
@@ -111,7 +108,6 @@ _scoped_metadata: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 _legacy_titles_migrated = False
 _legacy_titles_lock = threading.Lock()
-_ZIP_ENTRY_MAX_SIZE = 10 * 1024 * 1024
 
 
 def _metadata_for(target: Request | SessionLifecycle | Any | None = None) -> Any:
@@ -139,22 +135,6 @@ def _request_lifecycle(request: Request) -> SessionLifecycle:
 # The run coordinator belongs to the app-owned session domain; this route no
 # longer reaches into a sibling route for it.
 SessionDomain = Annotated[SessionLifecycle, Depends(_request_lifecycle)]
-_ZIP_READ_CHUNK_SIZE = 64 * 1024
-
-
-class ZipEntryTooLarge(Exception):
-    pass
-
-
-def _read_zip_entry_limited(entry) -> bytes:
-    data = bytearray()
-    while True:
-        chunk = entry.read(_ZIP_READ_CHUNK_SIZE)
-        if not chunk:
-            return bytes(data)
-        if len(data) + len(chunk) > _ZIP_ENTRY_MAX_SIZE:
-            raise ZipEntryTooLarge
-        data.extend(chunk)
 
 
 # ── GA archive helpers ────────────────────────────────────────────
@@ -754,91 +734,3 @@ async def export_conversation(
         media_type="text/markdown",
         headers={"Content-Disposition": f'attachment; filename="{cid}.md"'},
     )
-
-
-# ── L4 archive browsing (read-only) ───────────────────────────────
-def _archive_dir() -> str:
-    return str(_paths.memory_dir() / "L4_raw_sessions")
-
-
-def _list_archive_zips_sync() -> dict:
-    adir = _archive_dir()
-    if not os.path.isdir(adir):
-        return {"zips": []}
-    zips = []
-    for n in sorted(os.listdir(adir), reverse=True):
-        if n.endswith(".zip"):
-            p = os.path.join(adir, n)
-            try:
-                st = os.stat(p)
-                zips.append({"name": n, "size": st.st_size, "mtime": int(st.st_mtime)})
-            except OSError:
-                pass
-    return {"zips": zips}
-
-
-@router.get("/api/archive/zips", response_model=ArchiveZipListResp)
-async def list_archive_zips():
-    return await asyncio.to_thread(_list_archive_zips_sync)
-
-
-def _list_zip_entries_sync(path: str) -> dict:
-    with zipfile.ZipFile(path) as z:
-        return {"entries": [
-            {"name": i.filename, "size": i.file_size, "date": list(i.date_time)}
-            for i in z.infolist()
-            if not i.is_dir()
-        ]}
-
-
-def _archive_zip_path(name: str) -> str:
-    if any(ch in name for ch in ("/", "\\", ":", "\x00")) or ".." in name or not name.endswith(".zip"):
-        raise HTTPException(400, "bad name")
-    return os.path.join(_archive_dir(), name)
-
-
-@router.get(
-    "/api/archive/zips/{name}/entries",
-    response_model=ArchiveZipEntryListResp,
-)
-async def list_zip_entries(name: str):
-    p = _archive_zip_path(name)
-    if not os.path.isfile(p):
-        raise HTTPException(404, "zip not found")
-    try:
-        # Zip listing reads the central directory — keep it off the loop.
-        return await asyncio.to_thread(_list_zip_entries_sync, p)
-    except Exception as e:
-        raise HTTPException(500, str(e))
-
-
-def _read_zip_entry_sync(path: str, entry: str) -> bytes:
-    with zipfile.ZipFile(path) as z:
-        info = z.getinfo(entry)
-        if info.file_size > _ZIP_ENTRY_MAX_SIZE:
-            raise ZipEntryTooLarge
-        with z.open(entry) as f:
-            return _read_zip_entry_limited(f)
-
-
-@router.get("/api/archive/zips/{name}/read")
-async def read_zip_entry(name: str, entry: str):
-    p = _archive_zip_path(name)
-    if ".." in entry or any(ch in entry for ch in ("\\", ":", "\x00")) or entry.startswith("/"):
-        raise HTTPException(400, "bad entry")
-    if not os.path.isfile(p):
-        raise HTTPException(404, "zip not found")
-    try:
-        # Decompression is bounded but still disk IO — keep it off the loop.
-        data = await asyncio.to_thread(_read_zip_entry_sync, p, entry)
-    except KeyError:
-        raise HTTPException(404, "entry not found")
-    except ZipEntryTooLarge:
-        raise HTTPException(413, "zip entry too large")
-    except Exception as e:
-        raise HTTPException(500, str(e))
-    try:
-        text = data.decode("utf-8")
-        return PlainTextResponse(content=text, media_type="text/plain; charset=utf-8")
-    except UnicodeDecodeError:
-        return Response(content=data, media_type="application/octet-stream")

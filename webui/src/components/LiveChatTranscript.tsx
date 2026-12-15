@@ -17,7 +17,6 @@ import type { AssistantTranscriptTurn } from '@/utils/assistantTranscript'
 import { formatDateTime } from '@/utils/formatTime'
 import { useTranscriptViewport } from '@/hooks/useTranscriptViewport'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
-import { useChatPerformanceProbe } from '@/utils/useChatPerformanceProbe'
 import { MessageBubble } from './MessageBubble'
 import { ConversationCollapseProvider, ConversationCollapseControl } from './ConversationCollapse'
 import { ConversationTurnMinimap } from './ConversationTurnMinimap'
@@ -228,14 +227,6 @@ export const LiveChatTranscript = forwardRef<LiveChatTranscriptHandle, LiveChatT
       () => navEntries.map(({ id, index, label }) => ({ id, index, label })),
       [navEntries],
     )
-
-    useChatPerformanceProbe({
-      rootRef: scrollRef,
-      sessionId,
-      historyStatus,
-      messages: msgs,
-      streaming,
-    })
 
     // Final landing is gated by the projection barrier: cached messages may
     // render, but a running session waits for replay before following latest.

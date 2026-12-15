@@ -39,7 +39,7 @@ vi.mock('@/api/client', () => ({
   novaApi: { status: vi.fn(), action: vi.fn() },
   networkApi: { status: vi.fn(), save: vi.fn(), probeAgy: vi.fn() },
   storageApi: { summary: vi.fn(), agyGcPolicy: vi.fn(), updateAgyGcPolicy: vi.fn(), cleanup: vi.fn() },
-  updateApi: { status: vi.fn(), release: vi.fn(), download: vi.fn(), prepare: vi.fn(), apply: vi.fn(), cancel: vi.fn(), proxy: vi.fn(), saveProxy: vi.fn() },
+  updateApi: { status: vi.fn(), release: vi.fn(), download: vi.fn(), prepare: vi.fn(), apply: vi.fn(), cancel: vi.fn() },
 }))
 vi.mock('@/utils/notify', () => {
   const state = { optedIn: false, backendName: 'test', setOptIn: vi.fn(), refresh: vi.fn() }
@@ -78,7 +78,6 @@ beforeEach(() => {
   vi.mocked(api.myKeySyncKey).mockResolvedValue({ key_configured: false, key_source: 'none', key_preview: '', has_custom_key: false, has_builtin_key: false, write_key_configured: false, write_key_source: 'none', write_key_preview: '', has_custom_write_key: false, can_upload: false } as any)
   vi.mocked(api.myKeyAutoSync).mockResolvedValue({ enabled: false, mode: 'auto', running: false, schedule: '每天 12:00（本机时间）', message: '尚未检查' } as any)
   vi.mocked(updateApi.status).mockResolvedValue({ plan: { state: 'idle' }, supported: true, sources: ['github_release', 'trusted_local_archive'], data_epoch: 2 })
-  vi.mocked(updateApi.proxy).mockResolvedValue({ proxy: '', effective_proxy: '', env_override: false })
   vi.mocked(storageApi.summary).mockResolvedValue({ total_bytes: 0, categories: [] } as never)
   vi.mocked(storageApi.agyGcPolicy).mockRejectedValue(new Error('policy unavailable'))
   vi.mocked(novaApi.status).mockResolvedValue({ device: 'device-test', paired: false, running: false, connected: false, paused: false })

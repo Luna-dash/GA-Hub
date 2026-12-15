@@ -227,14 +227,10 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
         with TestClient(app, base_url="http://127.0.0.1") as client:
             response = client.get("/api/status")
             assert client.get("/api/sessions").status_code == 200
-            im_resp = client.get("/api/im/status")
-            assert im_resp.status_code == 200
-            assert im_resp.json() == {"configured": False, "adapters": []}
 
     assert response.status_code == 200
     assert response.json()["autonomous"] == {"schedule_count": 2}
     assert response.json()["tasks"] == {"schedule_count": 3}
-    assert response.json()["im"] == {"configured": False, "adapters": []}
     agent_factory.assert_not_called()
     autonomous_factory.assert_not_called()
     task_factory.assert_not_called()

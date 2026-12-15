@@ -10,7 +10,6 @@ import { ArrowDown, ArrowUp, BellOff, FolderOpen, RefreshIcon, RotateCcw, Save, 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 import { AgyAcpPanel } from '@/components/AgyAcpPanel'
-import { DownloadProxyCard } from '@/components/DownloadProxyCard'
 import { NetworkProxyPanel } from '@/components/NetworkProxyPanel'
 import { NovaSettingsPanel } from '@/components/NovaSettingsPanel'
 import { StorageSettingsPanel } from '@/components/StorageSettingsPanel'
@@ -386,10 +385,7 @@ function SettingsInner({
               {activeTab === 'remote' && <NovaSettingsPanel active={!inSetup && activeTab === 'remote'} />}
             </div>
             <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab !== 'updates'} className="space-y-3">
-              {activeTab === 'updates' && <>
-                <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />
-                <DownloadProxyCard />
-              </>}
+              {activeTab === 'updates' && <UpdateSettingsPanel active={!inSetup && activeTab === 'updates'} />}
             </div>
             <div id="settings-panel-network" role="tabpanel" aria-labelledby="settings-tab-network" tabIndex={0} hidden={activeTab !== 'network'}>
               {activeTab === 'network' && <NetworkProxyPanel />}

@@ -8,10 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from server.routes.im import router as im_router
 from server.services import agy_profile
 from server.services.agy_runtime import (
     IDLE_SESSION_TTL,
@@ -19,66 +16,11 @@ from server.services.agy_runtime import (
     AgyRuntimeManager,
 )
 from server.services.event_bus import EventBus
-from server.services.im_adapter import IMAdapter, IMRegistry
 from server.services.session_coordinator import (
     IDLE_RUNTIME_TTL,
     MAX_IDLE_RUNTIMES,
     SessionCoordinator,
 )
-
-
-class _DummyIMAdapter:
-    def __init__(self, adapter_id: str = "demo", name: str = "Demo IM", *, explode: bool = False) -> None:
-        self.id = adapter_id
-        self.name = name
-        self._explode = explode
-        self.shutdown_called = False
-
-    def status(self) -> dict:
-        if self._explode:
-            raise RuntimeError("boom")
-        return {"running": True, "summary": "已连接"}
-
-    def start(self) -> dict:
-        return {"running": True}
-
-    def stop(self) -> dict:
-        return {"running": False}
-
-    def send_text(self, target_id: str, text: str, **kwargs) -> dict:
-        return {"ok": True, "target_id": target_id, "text": text}
-
-    def shutdown(self) -> None:
-        self.shutdown_called = True
-
-
-def test_im_registry_empty_and_adapter_lifecycle() -> None:
-    reg = IMRegistry()
-    assert not reg.has_adapters()
-    assert reg.status_snapshot() == {"configured": False, "adapters": []}
-
-    adapter = _DummyIMAdapter()
-    assert isinstance(adapter, IMAdapter)
-    reg.register(adapter)
-    assert reg.has_adapters()
-    snap = reg.status_snapshot()
-    assert snap["configured"] is True
-    assert snap["adapters"][0]["id"] == "demo"
-    assert snap["adapters"][0]["running"] is True
-
-    app = FastAPI()
-    app.state.im_registry = reg
-    app.include_router(im_router)
-    with TestClient(app) as client:
-        res = client.get("/api/im/status")
-        assert res.status_code == 200
-        assert res.json()["configured"] is True
-        assert res.json()["adapters"][0]["id"] == "demo"
-
-    reg.shutdown_all()
-    assert adapter.shutdown_called is True
-    reg.unregister("demo")
-    assert not reg.has_adapters()
 
 
 def test_agy_runtime_balanced_defaults_and_lru_eviction(tmp_path: Path) -> None:

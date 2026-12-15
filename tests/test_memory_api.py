@@ -274,37 +274,6 @@ def _plant_linked_outside_tree(memory_dir: Path) -> None:
     assert _make_link(skill_dir / "linked_dir", outside, directory=True)
 
 
-def test_skill_search_ignores_links_outside_skill_root(memory_client) -> None:
-    client, memory_dir, _admin_data = memory_client
-    _plant_linked_outside_tree(memory_dir)
-
-    response = client.get("/api/memory/skills/search", params={"q": "needle"})
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert [hit["path"] for hit in payload["hits"]] == ["real_skill.md"]
-    assert payload["scanned"] == 1
-    assert "outside the root" not in str(payload)
-
-
-def test_skill_search_still_reads_nested_files_inside_root(memory_client) -> None:
-    client, memory_dir, _admin_data = memory_client
-    skill_dir = memory_dir / "skill_search" / "family" / "child"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "deep.md").write_bytes(b"deep needle\n")
-
-    response = client.get("/api/memory/skills/search", params={"q": "needle"})
-
-    assert response.status_code == 200
-    payload = response.json()
-    # A fixed literal, never os.path.join("family", "child", "deep.md"):
-    # re-deriving the expectation with the same native-separator API the
-    # producer uses just re-asserts whatever the host OS does, which is how a
-    # Windows-only path shape passed review in the first place.
-    assert [hit["path"] for hit in payload["hits"]] == ["family/child/deep.md"]
-    assert payload["hits"][0]["matches"][0]["line"] == 1
-
-
 def test_skill_list_skips_links_outside_skill_root(memory_client) -> None:
     client, memory_dir, _admin_data = memory_client
     _plant_linked_outside_tree(memory_dir)
@@ -318,17 +287,16 @@ def test_skill_list_skips_links_outside_skill_root(memory_client) -> None:
 
 
 def test_skill_endpoints_agree_on_which_files_are_skills(memory_client) -> None:
-    """list, search and read must agree on the same set of text skills.
+    """list and read must agree on the same set of text skills.
 
-    They used to carry three drifting copies of the extension allow-list, so
-    search could report a hit that read then refused to open, and read could
-    serve a file the list never advertised.
+    They used to carry drifting copies of the extension allow-list, so
+    read could serve or reject a file differently from list.
     """
     client, memory_dir, _admin_data = memory_client
     skill_dir = memory_dir / "skill_search"
     skill_dir.mkdir()
     # name -> bytes: every extension the shared allow-list has to accept, plus
-    # one extensionless binary that has to stay out of all three endpoints.
+    # one extensionless binary that has to stay out of both endpoints.
     planted = {
         "plain.md": b"# plain needle\n",
         "notes.txt": b"txt needle\n",
@@ -342,11 +310,9 @@ def test_skill_endpoints_agree_on_which_files_are_skills(memory_client) -> None:
         (skill_dir / name).write_bytes(data)
 
     listed = {item["path"] for item in client.get("/api/memory/skills").json()["skills"]}
-    hits = {hit["path"] for hit in client.get("/api/memory/skills/search", params={"q": "needle"}).json()["hits"]}
 
     expected = set(planted) - {"bundle"}
     assert listed == expected
-    assert hits == expected
 
     for name in sorted(expected):
         detail = client.get("/api/memory/skills/read", params={"path": name})
@@ -382,13 +348,12 @@ def test_skill_endpoints_reject_binary_even_without_an_extension(memory_client) 
     assert detail.status_code == 400
     assert "binary" in detail.json()["detail"]
     assert client.get("/api/memory/skills").json()["skills"] == []
-    assert client.get("/api/memory/skills/search", params={"q": "binary"}).json()["hits"] == []
 
 
 def test_skill_endpoints_advertise_nested_paths_with_posix_separators(memory_client) -> None:
     """An advertised path must not carry the host's native separator.
 
-    list and search built their paths with os.path.relpath, so on Windows they
+    list used to build paths with os.path.relpath, so on Windows it
     published 'family\\child\\deep.md' while read only ever accepted
     'family/child/deep.md': every nested skill was listed but unopenable.
     """
@@ -398,16 +363,14 @@ def test_skill_endpoints_advertise_nested_paths_with_posix_separators(memory_cli
     (skill_dir / "deep.md").write_bytes(b"deep needle\n")
 
     listed = client.get("/api/memory/skills").json()["skills"]
-    hits = client.get("/api/memory/skills/search", params={"q": "needle"}).json()["hits"]
 
     assert [item["path"] for item in listed] == ["family/child/deep.md"]
-    assert [hit["path"] for hit in hits] == ["family/child/deep.md"]
 
 
 def test_every_advertised_skill_path_is_readable(memory_client) -> None:
-    """The round trip that was missing: whatever list/search advertises, read opens.
+    """The round trip that was missing: whatever list advertises, read opens.
 
-    The three-endpoint agreement test only walked top-level names, so a nested
+    The endpoint agreement test only walked top-level names, so a nested
     path could be advertised and then refused by read with 400.
     """
     client, memory_dir, _admin_data = memory_client
@@ -418,13 +381,9 @@ def test_every_advertised_skill_path_is_readable(memory_client) -> None:
     (skill_dir / "family" / "child" / "deep.md").write_bytes(b"needle deep\n")
 
     listed = [item["path"] for item in client.get("/api/memory/skills").json()["skills"]]
-    hits = [
-        hit["path"]
-        for hit in client.get("/api/memory/skills/search", params={"q": "needle"}).json()["hits"]
-    ]
 
-    assert sorted(set(listed + hits)) == ["family/child/deep.md", "family/mid.md", "top.md"]
-    for path in listed + hits:
+    assert sorted(listed) == ["family/child/deep.md", "family/mid.md", "top.md"]
+    for path in listed:
         detail = client.get("/api/memory/skills/read", params={"path": path})
         assert detail.status_code == 200, f"{path!r} advertised but read refused it"
         assert detail.json()["path"] == path

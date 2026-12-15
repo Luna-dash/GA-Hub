@@ -58,7 +58,7 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
             for path, payload in (
                 ("/api/sessions", {"title": "must not be created"}),
                 ("/api/sessions/test/runs", {"text": "must not run"}),
-                ("/api/agent/new", {}),
+                ("/api/llms/switch", {"index": 0}),
             ):
                 response = client.post(path, json=payload, headers={"Origin": "http://localhost:5173"})
                 assert response.status_code == 503
@@ -163,7 +163,7 @@ with TestClient(app, base_url="http://127.0.0.1") as client:
                and row["note"] == "core_unavailable" for row in rows), rows
     assert any(row["task_id"] == schedule.json()["id"] and row["status"] == "error"
                and row["note"] == "action is not registered" for row in rows), rows
-    assert app.state.services.agent is None
+    assert "server.services.agent_service" not in sys.modules
     assert app.state.session_lifecycle.peek_coordinator() is None
 ''', tmp_path)
 

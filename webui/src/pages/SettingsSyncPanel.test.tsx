@@ -25,11 +25,6 @@ const apiMock = vi.hoisted(() => ({
   importMyKeyOnboarding: vi.fn(),
 }))
 
-const updateApiMock = vi.hoisted(() => ({
-  proxy: vi.fn(),
-  saveProxy: vi.fn(),
-}))
-
 const antiApiMock = vi.hoisted(() => ({
   acpConfig: vi.fn(),
   discoverAcp: vi.fn(),
@@ -42,7 +37,7 @@ const networkApiMock = vi.hoisted(() => ({
   probeAgy: vi.fn(),
 }))
 
-vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock, networkApi: networkApiMock, updateApi: updateApiMock }))
+vi.mock('@/api/client', () => ({ api: apiMock, antiApi: antiApiMock, networkApi: networkApiMock }))
 vi.mock('@/utils/notify', () => ({
   notify: vi.fn(async () => true),
   useNotifyStore: (sel: (s: { optedIn: boolean; backendName: string; setOptIn: () => void; refresh: () => void }) => unknown) =>
@@ -200,16 +195,6 @@ describe('Settings sync domain panel', () => {
         can_upload: false,
       },
     })
-    updateApiMock.proxy.mockResolvedValue({
-      proxy: '',
-      effective_proxy: '',
-      env_override: false,
-    })
-    updateApiMock.saveProxy.mockImplementation(async (proxy: string) => ({
-      proxy: proxy ? (proxy.includes('://') ? proxy : `http://${proxy}`) : '',
-      effective_proxy: proxy ? (proxy.includes('://') ? proxy : `http://${proxy}`) : '',
-      env_override: false,
-    }))
     antiApiMock.acpConfig.mockResolvedValue({
       saved_path: null,
       saved_exists: true,
@@ -266,7 +251,7 @@ describe('Settings sync domain panel', () => {
     })
   }
 
-  it('keeps download proxy in Updates only and supports read/write keys, connection test, and single onboarding code', async () => {
+  it('keeps download proxy in Network only and supports read/write keys, connection test, and single onboarding code', async () => {
     client.setQueryData(queryKeys.setup, { configured: true, ga_root: 'D:/ga', python_path: 'python' })
     await act(async () => {
       root.render(
@@ -333,11 +318,16 @@ describe('Settings sync domain panel', () => {
     expect(apiMock.importMyKeyOnboarding).toHaveBeenCalledWith('gamk1:test-onboarding-payload')
     expect(urlInput.value).toBe('https://sync.imported.example')
 
-    // Download proxy card remains available in Updates tab
+    // Download proxy lives in Network, not Updates
     await act(async () => { (host.querySelector('#settings-tab-updates') as HTMLButtonElement).click() })
     await settle()
     const updatesPanel = host.querySelector('#settings-panel-updates')!
-    expect(updatesPanel.querySelector('input[aria-label="下载专属代理"]')).toBeTruthy()
+    expect(updatesPanel.querySelector('input[aria-label="下载专属代理"]')).toBeNull()
+
+    await act(async () => { (host.querySelector('#settings-tab-network') as HTMLButtonElement).click() })
+    await settle()
+    const networkPanel = host.querySelector('#settings-panel-network')!
+    expect(networkPanel.querySelector('input[aria-label="更新下载代理地址"]')).toBeTruthy()
   })
 
   it('allows configuring and resetting Agy auto-compaction override in General settings', async () => {

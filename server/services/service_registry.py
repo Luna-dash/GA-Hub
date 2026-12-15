@@ -5,11 +5,10 @@ the useful registry idea from Bridge without depending on a Bridge process.
 Status reads never instantiate optional/heavy services.
 
 An application-bound registry prefers the lifespan-owned instances recorded
-in ``AppServices`` (agent, feishu, scheduler host) so ``/api/status``,
+in ``AppServices`` (scheduler host) so ``/api/status``,
 ``/api/health`` and ``/api/services/panel`` observe the same objects during
 partial startup/teardown. The module-global ``registry`` stays as a
-compatibility seam for tests and unbound callers, including Goal/Hive
-when it has not yet been registered with the app.
+compatibility seam for tests and unbound callers.
 """
 from __future__ import annotations
 
@@ -107,7 +106,6 @@ class ServiceRegistry:
             except Exception as exc:
                 name = reader.__name__.lstrip("_")
                 items.append(ServicePanelItem(name, name, "error", "状态读取失败", "/dashboard", error=str(exc)))
-        items.extend(self._im_items())
         return {"services": [asdict(item) for item in items], "timestamp": int(time.time())}
 
     def health_summary(self) -> dict[str, Any]:
@@ -140,19 +138,9 @@ class ServiceRegistry:
     def _agent(self) -> ServicePanelItem:
         if self._sessions is not None:
             return self._session_activity()
-        from .agent_service import AgentService
-        service = getattr(self._owned_services(), "agent", None) or AgentService.peek_instance()
-        if service is None:
-            return ServicePanelItem(
-                "agent", "Agent", "stopped", "服务尚未初始化", "/chat",
-                health="attention", expected_running=True,
-            )
-        status = service.status()
         return ServicePanelItem(
-            "agent", "Agent", "running" if status.is_running else "ready",
-            "正在执行任务" if status.is_running else "等待任务", "/chat",
-            {"LLM": status.llm_name, "队列": status.queued_tasks, "上下文": status.history_lines},
-            expected_running=True,
+            "agent", "Agent", "stopped", "服务尚未初始化", "/chat",
+            health="attention", expected_running=True,
         )
 
     def _session_activity(self) -> ServicePanelItem:
@@ -181,32 +169,9 @@ class ServiceRegistry:
             health="attention" if errors else "healthy", expected_running=True,
         )
 
-    def _im_items(self) -> list[ServicePanelItem]:
-        """Emit panel entries only for registered IM adapters (empty when unused)."""
-        owned = self._owned_services()
-        registry_obj = getattr(owned, "im", None) if owned is not None else None
-        if registry_obj is None or not registry_obj.has_adapters():
-            return []
-        snap = registry_obj.status_snapshot()
-        items: list[ServicePanelItem] = []
-        for entry in snap.get("adapters") or []:
-            state = str(entry.get("state") or ("running" if entry.get("running") else "stopped"))
-            err = entry.get("error")
-            health = "attention" if state == "error" or err else "healthy"
-            items.append(ServicePanelItem(
-                f"im:{entry['id']}",
-                str(entry.get("name") or entry["id"]),
-                state,
-                str(entry.get("summary") or ""),
-                "/dashboard",
-                error=str(err) if err else None,
-                health=health,
-            ))
-        return items
-
     @staticmethod
     def _anti() -> ServicePanelItem:
-        from .anti_daemon import daemon
+        from .agy_runtime import runtime as daemon
         from .anti_engine import AntiError
 
         try:

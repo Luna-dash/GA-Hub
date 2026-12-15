@@ -123,23 +123,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/updates/release/prepare": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Prepare Release */
-        post: operations["prepare_release_api_updates_release_prepare_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/updates/apply": {
         parameters: {
             query?: never;
@@ -171,30 +154,6 @@ export interface paths {
         put?: never;
         /** Cancel Update */
         post: operations["cancel_update_api_updates_cancel_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/updates/proxy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Download Proxy
-         * @description Return locally configured dedicated proxy for updates and mykey sync.
-         */
-        get: operations["get_download_proxy_api_updates_proxy_get"];
-        /**
-         * Save Download Proxy
-         * @description Persist optional dedicated download proxy to local config.json.
-         */
-        put: operations["save_download_proxy_api_updates_proxy_put"];
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -432,23 +391,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/events/recent": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Recent Events */
-        get: operations["recent_events_api_events_recent_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/status": {
         parameters: {
             query?: never;
@@ -502,26 +444,6 @@ export interface paths {
          *     has not run (e.g. crashed), reports that explicitly rather than 500.
          */
         get: operations["core_contract_health_api_health_core_contract_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/system/processes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Managed Processes
-         * @description Diagnostic snapshot of GA-Hub managed child processes, Windows Job cage, and registry.
-         */
-        get: operations["managed_processes_api_system_processes_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -702,111 +624,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/agent/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Status */
-        get: operations["status_api_agent_status_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/title": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Set Agent Title */
-        put: operations["set_agent_title_api_agent_title_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/abort": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Abort */
-        post: operations["abort_api_agent_abort_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/new": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** New Conv */
-        post: operations["new_conv_api_agent_new_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/btw": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Btw
-         * @description Run a side question against current agent history without touching chat stream.
-         */
-        post: operations["btw_api_agent_btw_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/history": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** History */
-        get: operations["history_api_agent_history_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/agent/chat-retry-config": {
         parameters: {
             query?: never;
@@ -819,47 +636,6 @@ export interface paths {
         /** Put Chat Retry Config */
         put: operations["put_chat_retry_config_api_agent_chat_retry_config_put"];
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/sessions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Sessions
-         * @description Recoverable model_responses snapshots (used by /continue).
-         *
-         *     Reads go through the shared archive catalogue (services.archive_messages)
-         *     so list, point lookup and search observe one enumeration + cache instead
-         *     of racing a second raw scan of GA's log directory.
-         */
-        get: operations["sessions_api_agent_sessions_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent/sessions/{idx}/restore": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Restore Session */
-        post: operations["restore_session_api_agent_sessions__idx__restore_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -894,23 +670,6 @@ export interface paths {
         put?: never;
         /** Switch Llm */
         post: operations["switch_llm_api_llms_switch_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/im/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Status */
-        get: operations["status_api_im_status_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1060,57 +819,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/archive/zips": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Archive Zips */
-        get: operations["list_archive_zips_api_archive_zips_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/archive/zips/{name}/entries": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Zip Entries */
-        get: operations["list_zip_entries_api_archive_zips__name__entries_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/archive/zips/{name}/read": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Read Zip Entry */
-        get: operations["read_zip_entry_api_archive_zips__name__read_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/memory/global": {
         parameters: {
             query?: never;
@@ -1211,36 +919,6 @@ export interface paths {
         };
         /** Read Skill */
         get: operations["read_skill_api_memory_skills_read_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/memory/skills/search": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Search Skills
-         * @description Full-text grep over memory/skill_search/*.
-         *
-         *     Walks the skill tree, scans every text file (.md/.json/.py/.txt/no-ext)
-         *     line by line, returns matches with surrounding line numbers. Case
-         *     insensitive substring match — keeps the implementation portable across
-         *     OSes (no system grep dependency) and predictable.
-         *
-         *     Response shape::
-         *
-         *         {"query": "...", "hits": [{"path": "...", "matches": [{"line": 42, "text": "..."}, ...]}],
-         *          "scanned": <int>, "truncated": <bool>}
-         */
-        get: operations["search_skills_api_memory_skills_search_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1443,46 +1121,6 @@ export interface paths {
          * @description Serve any file under GA's temp/ or admin's uploads/ for previewing.
          */
         get: operations["get_file_by_path_api_files_by_path_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/logs/backend": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Log Backend
-         * @description Return a bounded, redacted tail of the admin backend log.
-         */
-        get: operations["log_backend_api_logs_backend_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/logs/agent": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Log Agent
-         * @description Returns tail of the most recent model_responses log for the current PID.
-         */
-        get: operations["log_agent_api_logs_agent_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3176,23 +2814,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/nova": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Page */
-        get: operations["page_nova_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/nova/status": {
         parameters: {
             query?: never;
@@ -3204,57 +2825,6 @@ export interface paths {
         get: operations["status_nova_status_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/nova/unpair": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Unpair */
-        post: operations["unpair_nova_unpair_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/nova/pair/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Start Pair */
-        post: operations["start_pair_nova_pair_start_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/nova/pair/finish": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Finish Pair */
-        post: operations["finish_pair_nova_pair_finish_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3380,14 +2950,6 @@ export interface components {
             project?: string | null;
             /** Path */
             path: string;
-        };
-        /** AgentTitleReq */
-        AgentTitleReq: {
-            /**
-             * Title
-             * @default
-             */
-            title: string;
         };
         /** AgyAcpCandidate */
         AgyAcpCandidate: {
@@ -5048,49 +4610,12 @@ export interface components {
             resolved_python_source: string | null;
             /** Mode */
             mode?: "setup" | null;
-            agent?: components["schemas"]["GlobalAgentStatus"] | null;
-            im?: components["schemas"]["IMStatusResp"] | null;
             autonomous?: components["schemas"]["SchedulerDomainCount"] | null;
             tasks?: components["schemas"]["SchedulerDomainCount"] | null;
             /** Schedulers */
             schedulers?: {
                 [key: string]: components["schemas"]["SchedulerRuntimeStatus"] | components["schemas"]["SchedulerDomainStatus"];
             } | null;
-        };
-        /** ArchiveZipEntryListResp */
-        ArchiveZipEntryListResp: {
-            /** Entries */
-            entries: components["schemas"]["ArchiveZipEntryResp"][];
-        };
-        /** ArchiveZipEntryResp */
-        ArchiveZipEntryResp: {
-            /** Name */
-            name: string;
-            /** Size */
-            size: number;
-            /** Date */
-            date: [
-                number,
-                number,
-                number,
-                number,
-                number,
-                number
-            ];
-        };
-        /** ArchiveZipListResp */
-        ArchiveZipListResp: {
-            /** Zips */
-            zips: components["schemas"]["ArchiveZipResp"][];
-        };
-        /** ArchiveZipResp */
-        ArchiveZipResp: {
-            /** Name */
-            name: string;
-            /** Size */
-            size: number;
-            /** Mtime */
-            mtime: number;
         };
         /** AttachmentRef */
         AttachmentRef: {
@@ -5441,48 +4966,6 @@ export interface components {
             /** Title */
             title: string;
         };
-        /** DownloadProxyReq */
-        DownloadProxyReq: {
-            /**
-             * Proxy
-             * @default
-             */
-            proxy: string;
-        };
-        /** DownloadProxyResp */
-        DownloadProxyResp: {
-            /**
-             * Proxy
-             * @default
-             */
-            proxy: string;
-            /**
-             * Effective Proxy
-             * @default
-             */
-            effective_proxy: string;
-            /**
-             * Env Override
-             * @default false
-             */
-            env_override: boolean;
-        };
-        /** EventBusEnvelope */
-        EventBusEnvelope: {
-            /** Topic */
-            topic: string;
-            /** Payload */
-            payload: {
-                [key: string]: unknown;
-            };
-            /** Ts */
-            ts: number;
-        };
-        /** EventRecentResp */
-        EventRecentResp: {
-            /** Events */
-            events: components["schemas"]["EventBusEnvelope"][];
-        };
         /** FontDownloadResp */
         FontDownloadResp: {
             /** Pack Id */
@@ -5644,25 +5127,6 @@ export interface components {
             packs: components["schemas"]["FontPackInfoResp"][];
             download?: components["schemas"]["FontDownloadResp"] | null;
         };
-        /** GlobalAgentStatus */
-        GlobalAgentStatus: {
-            /** Is Running */
-            is_running: boolean;
-            /** Llm No */
-            llm_no: number;
-            /** Llm Name */
-            llm_name: string;
-            /** Llm Model */
-            llm_model: string;
-            /** Last Reply Time */
-            last_reply_time: number;
-            /** Queued Tasks */
-            queued_tasks: number;
-            /** History Lines */
-            history_lines: number;
-            /** Current Title */
-            current_title: string;
-        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -5700,50 +5164,6 @@ export interface components {
             created_at: string;
             /** Updated At */
             updated_at: string;
-        };
-        /**
-         * IMAdapterStatus
-         * @description Status reported by a registered generic IM channel adapter.
-         */
-        IMAdapterStatus: {
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * Running
-             * @default false
-             */
-            running: boolean;
-            /**
-             * State
-             * @default stopped
-             */
-            state: string;
-            /**
-             * Summary
-             * @default
-             */
-            summary: string;
-            /** Error */
-            error?: string | null;
-            /** Details */
-            details?: {
-                [key: string]: unknown;
-            };
-        };
-        /**
-         * IMStatusResp
-         * @description Read-only status of the generic IM adapter registry.
-         */
-        IMStatusResp: {
-            /**
-             * Configured
-             * @default false
-             */
-            configured: boolean;
-            /** Adapters */
-            adapters?: components["schemas"]["IMAdapterStatus"][];
         };
         /** LLMInfoResp */
         LLMInfoResp: {
@@ -5803,13 +5223,6 @@ export interface components {
         LLMSwitch: {
             /** Index */
             index: number;
-        };
-        /** LogLinesResp */
-        LogLinesResp: {
-            /** Lines */
-            lines: string[];
-            /** File */
-            file?: string | null;
         };
         /** MemoryTextResp */
         MemoryTextResp: {
@@ -7090,31 +6503,6 @@ export interface components {
             /** Count */
             count: number;
         };
-        /** SkillSearchHit */
-        SkillSearchHit: {
-            /** Path */
-            path: string;
-            /** Matches */
-            matches: components["schemas"]["SkillSearchMatch"][];
-        };
-        /** SkillSearchMatch */
-        SkillSearchMatch: {
-            /** Line */
-            line: number;
-            /** Text */
-            text: string;
-        };
-        /** SkillSearchResp */
-        SkillSearchResp: {
-            /** Hits */
-            hits: components["schemas"]["SkillSearchHit"][];
-            /** Scanned */
-            scanned: number;
-            /** Truncated */
-            truncated: boolean;
-            /** Query */
-            query: string;
-        };
         /** StorageCategoryResp */
         StorageCategoryResp: {
             /** Id */
@@ -7936,26 +7324,6 @@ export interface operations {
             };
         };
     };
-    prepare_release_api_updates_release_prepare_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["UpdatePlanResp"];
-                };
-            };
-        };
-    };
     apply_update_api_updates_apply_post: {
         parameters: {
             query?: never;
@@ -8009,59 +7377,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpdatePlanResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_download_proxy_api_updates_proxy_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DownloadProxyResp"];
-                };
-            };
-        };
-    };
-    save_download_proxy_api_updates_proxy_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DownloadProxyReq"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DownloadProxyResp"];
                 };
             };
             /** @description Validation Error */
@@ -8492,38 +7807,6 @@ export interface operations {
             };
         };
     };
-    recent_events_api_events_recent_get: {
-        parameters: {
-            query?: {
-                prefix?: string;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EventRecentResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     status_api_status_get: {
         parameters: {
             query?: never;
@@ -8565,26 +7848,6 @@ export interface operations {
         };
     };
     core_contract_health_api_health_core_contract_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    managed_processes_api_system_processes_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -8939,152 +8202,6 @@ export interface operations {
             };
         };
     };
-    status_api_agent_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    set_agent_title_api_agent_title_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AgentTitleReq"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    abort_api_agent_abort_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    new_conv_api_agent_new_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    btw_api_agent_btw_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["BtwReq"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BtwResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    history_api_agent_history_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     get_chat_retry_config_api_agent_chat_retry_config_get: {
         parameters: {
             query?: never;
@@ -9125,57 +8242,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChatRetryConfigReq"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    sessions_api_agent_sessions_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    restore_session_api_agent_sessions__idx__restore_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                idx: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -9238,26 +8304,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    status_api_im_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IMStatusResp"];
                 };
             };
         };
@@ -9563,90 +8609,6 @@ export interface operations {
             };
         };
     };
-    list_archive_zips_api_archive_zips_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArchiveZipListResp"];
-                };
-            };
-        };
-    };
-    list_zip_entries_api_archive_zips__name__entries_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArchiveZipEntryListResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    read_zip_entry_api_archive_zips__name__read_get: {
-        parameters: {
-            query: {
-                entry: string;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     get_global_api_memory_global_get: {
         parameters: {
             query?: never;
@@ -9888,38 +8850,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillDetailResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    search_skills_api_memory_skills_search_get: {
-        parameters: {
-            query: {
-                q: string;
-                limit?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SkillSearchResp"];
                 };
             };
             /** @description Validation Error */
@@ -10278,68 +9208,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    log_backend_api_logs_backend_get: {
-        parameters: {
-            query?: {
-                tail?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LogLinesResp"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    log_agent_api_logs_agent_get: {
-        parameters: {
-            query?: {
-                tail?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["LogLinesResp"];
                 };
             };
             /** @description Validation Error */
@@ -13934,87 +12802,7 @@ export interface operations {
             };
         };
     };
-    page_nova_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
-                };
-            };
-        };
-    };
     status_nova_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    unpair_nova_unpair_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    start_pair_nova_pair_start_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    finish_pair_nova_pair_finish_post: {
         parameters: {
             query?: never;
             header?: never;

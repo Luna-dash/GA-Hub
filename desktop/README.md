@@ -52,6 +52,5 @@ Troubleshooting a session-runtime restore failure:
 - `GET /api/health/core-contract` reports `rich` and the registered
   `frontends.gahub.bridge.rewind` contract. If either fails, the configured
   GA interpreter is wrong - verify with `<ga_python> -c "import rich"`.
-- Desktop logs go to `<admin-data>/logs/backend.log`, served by
-  `/api/logs/backend`. Restore failures also append a truncated cause
-  summary to the API payload.
+- Desktop logs go to `<admin-data>/logs/backend.log`. Restore failures also
+  append a truncated cause summary to the API payload.

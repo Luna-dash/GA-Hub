@@ -41,73 +41,24 @@ class NovaComponentTest(unittest.TestCase):
             self.assertIs(component.load(), connector)
         self.assertEqual(connector.ARTIFACT_ROOTS, (configured,))
 
-    def test_local_page_status_and_csrf(self):
-        r = self.client.get('/nova')
-        self.assertEqual(r.status_code, 200)
-        self.assertIn(self.component.nonce, r.text)
-        self.assertEqual(r.headers['cache-control'], 'no-store')
+    def test_local_status_and_csrf(self):
         self.assertEqual(self.client.get('/nova/status').json()['device'], 'a'*24)
-        self.assertEqual(self.client.post('/nova/pair/start', json={}).status_code, 403)
-        self.assertEqual(self.client.post('/nova/pair/start', json={}, headers={
+        self.assertEqual(self.client.post('/nova/pause', json={}).status_code, 403)
+        self.assertEqual(self.client.post('/nova/pause', json={}, headers={
             'Origin': 'https://evil.example', 'X-Nova-Local': self.component.nonce}).status_code, 403)
-        headers={'Origin':'http://testserver','X-Nova-Local':self.component.nonce}
-        self.assertEqual(self.client.post('/nova/pair/finish',json={},headers=headers).status_code,409)
-
-    def test_pair_start_checks_existing_binding_before_reading_request_body(self):
-        (Path(self.tmp.name) / 'device.json').touch()
-        headers = {
-            'Origin': 'http://testserver',
-            'X-Nova-Local': self.component.nonce,
-            'Content-Type': 'application/json',
-        }
-        with TestClient(self.client.app, raise_server_exceptions=False) as client:
-            for body in ('{}', '', 'null'):
-                with self.subTest(body=body):
-                    response = client.post('/nova/pair/start', content=body, headers=headers)
-                    self.assertEqual(response.status_code, 409, response.text)
-                    self.assertEqual(response.json(), {
-                        'detail': 'Already paired; revoke the device in Nova before rebinding',
-                    })
 
     def test_remote_configuration_blocked(self):
         app=FastAPI();app.include_router(build_nova_router(self.component))
         with TestClient(app, client=('203.0.113.7',5000)) as client:
-            self.assertEqual(client.get('/nova').status_code,403)
             self.assertEqual(client.get('/nova/status').status_code,403)
-
-    def test_unpair_preserves_identity(self):
-        path=Path(self.tmp.name)/'device.json'
-        path.write_text(json.dumps({'server':'https://nova.lunadash.me'}))
-        headers={'Origin':'http://testserver','X-Nova-Local':self.component.nonce}
-        r=self.client.post('/nova/unpair',json={},headers=headers)
-        self.assertEqual(r.status_code,200)
-        self.assertFalse(path.exists())
-        self.assertEqual(r.json()['device'],'a'*24)
-        self.component.connector.win32cred.CredDelete.assert_called_once_with('target',1)
-
-
-    def test_unpair_retries_credential_failure_and_accepts_missing_credential(self):
-        class CredentialError(Exception):
-            def __init__(self, winerror):
-                self.winerror = winerror
-
-        path = Path(self.tmp.name) / 'device.json'
-        path.write_text(json.dumps({'server': 'https://nova.lunadash.me'}))
-        delete = self.component.connector.win32cred.CredDelete
-        delete.side_effect = [CredentialError(5), CredentialError(1168)]
-        headers = {'Origin': 'http://testserver', 'X-Nova-Local': self.component.nonce}
-        first = self.client.post('/nova/unpair', json={}, headers=headers)
-        self.assertEqual(first.status_code, 502, first.text)
-        self.assertTrue(path.exists())
-        retry = self.client.post('/nova/unpair', json={}, headers=headers)
-        self.assertEqual(retry.status_code, 200, retry.text)
-        self.assertFalse(path.exists())
+            self.assertEqual(client.get('/nova/settings').status_code,403)
 
     def test_optional_connector_unavailable_returns_503_on_mutation(self):
         self.component.connector = None
         headers = {'Origin': 'http://testserver', 'X-Nova-Local': self.component.nonce}
+        body = {'username': 'example', 'password': 'example-password', 'confirm': True}
         with patch('server.services.nova_service.sys.platform', 'linux'), patch.object(self.component, 'load') as load:
-            response = self.client.post('/nova/unpair', json={}, headers=headers)
+            response = self.client.post('/nova/associate', json=body, headers=headers)
         self.assertEqual(response.status_code, 503, response.text)
         load.assert_not_called()
 

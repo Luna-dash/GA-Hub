@@ -37,12 +37,6 @@ SESSION_RUNTIME = "session:runtime"
 # ── anti (agy) runtime status ───────────────────────────────────
 ANTI_RUNTIME = "anti:runtime"
 
-# ── IM adapter channel (generic extension point) ────────────────
-IM_STARTED = "im:started"
-IM_STOPPED = "im:stopped"
-IM_MESSAGE = "im:message"
-IM_STATUS = "im:status"
-
 # ── scheduled task domain ───────────────────────────────────────
 TASK_FIRED = "task:fired"
 TASK_UPSERT = "task:upsert"

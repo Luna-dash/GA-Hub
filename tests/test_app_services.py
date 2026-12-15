@@ -17,27 +17,8 @@ class _Agent:
     def __init__(self) -> None:
         self.shutdown_calls = 0
 
-    def status(self) -> SimpleNamespace:
-        return SimpleNamespace(running=True, pid=42)
-
     def shutdown(self) -> None:
         self.shutdown_calls += 1
-
-
-class _IMRegistry:
-    def __init__(self, *, explode: bool = False) -> None:
-        self.shutdown_calls = 0
-        self._explode = explode
-
-    def status_snapshot(self) -> dict:
-        if self._explode:
-            raise RuntimeError("im status exploded")
-        return {"configured": False, "adapters": []}
-
-    def shutdown_all(self) -> None:
-        self.shutdown_calls += 1
-        if self._explode:
-            raise RuntimeError("im shutdown exploded")
 
 
 class _SchedulerHost:
@@ -58,71 +39,74 @@ def test_status_snapshot_reads_only_owned_services() -> None:
     # could lazily construct a fresh service during partial startup.
     assert services.status_snapshot() == {}
 
-    owned = AppServices(agent=_Agent(), im=_IMRegistry(), scheduler_host=_SchedulerHost())
+    owned = AppServices(scheduler_host=_SchedulerHost())
     snap = owned.status_snapshot()
-    assert snap["agent"] == {"running": True, "pid": 42}
-    assert snap["im"] == {"configured": False, "adapters": []}
     assert snap["autonomous"] == {"schedule_count": 2}
     assert snap["tasks"] == {"schedule_count": 3}
     assert snap["schedulers"]["autonomous"]["schedule_count"] == 2
 
 
-def test_status_snapshot_degrades_when_im_status_raises() -> None:
-    services = AppServices(agent=_Agent(), im=_IMRegistry(explode=True))
-    snap = services.status_snapshot()
-    assert "im" not in snap
-    assert snap["agent"]["running"] is True
-
-
 def test_shutdown_all_follows_dependency_order() -> None:
     order: list[str] = []
 
-    class _Tracked:
-        def __init__(self, name: str) -> None:
-            self._name = name
-            self.status = lambda: {}  # unused here
+    class _Host:
+        def status(self) -> dict:
+            return {}
 
-        def shutdown(self) -> None:
-            order.append(self._name)
-
-        def shutdown_all(self) -> None:
-            order.append(self._name)
-
-    class _Host(_Tracked):
         def shutdown_all(self) -> bool:
             order.append("scheduler_host")
             return True
 
+    class _AgyRuntime:
+        def shutdown(self) -> None:
+            order.append("agy_runtime")
+
+    class _LazyAgent:
+        def shutdown(self) -> bool:
+            order.append("lazy_agent")
+            return True
+
     services = AppServices(
-        agent=_Tracked("agent"),
-        im=_Tracked("im"),
-        scheduler_host=_Host("unused-name"),
+        scheduler_host=_Host(),
+        agy_runtime=_AgyRuntime(),
     )
-    services.shutdown_all()
-    assert order == ["scheduler_host", "im", "agent"]
+    with mock.patch(
+        "server.services.agent_service.AgentService.peek_instance",
+        return_value=_LazyAgent(),
+    ):
+        services.shutdown_all()
+    assert order == ["scheduler_host", "lazy_agent", "agy_runtime"]
 
 
 def test_shutdown_all_isolates_one_service_failure() -> None:
-    agent = _Agent()
-    services = AppServices(agent=agent, im=_IMRegistry(explode=True),
-                           scheduler_host=_SchedulerHost())
+    class _ExplodingHost:
+        def shutdown_all(self) -> bool:
+            raise RuntimeError("scheduler host exploded")
+
+    class _AgyRuntime:
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    runtime = _AgyRuntime()
+    services = AppServices(scheduler_host=_ExplodingHost(), agy_runtime=runtime)
     services.shutdown_all()
-    # im exploded, but the agent still got its shutdown.
-    assert agent.shutdown_calls == 1
+    # scheduler_host exploded, but downstream runtime teardown still ran.
+    assert runtime.shutdown_calls == 1
 
 
 def test_clear_releases_every_owner() -> None:
     services = AppServices(
-        agent=_Agent(),
-        im=_IMRegistry(),
         scheduler_host=_SchedulerHost(),
         mykey_sync=object(),
+        agy_runtime=object(),
     )
     services.clear()
-    assert services.agent is None
-    assert services.im is None
     assert services.scheduler_host is None
     assert services.mykey_sync is None
+    assert services.agy_runtime is None
     # A cleared snapshot observes nothing and shuts nothing down.
     assert services.status_snapshot() == {}
     services.shutdown_all()

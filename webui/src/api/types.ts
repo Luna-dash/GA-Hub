@@ -8,7 +8,6 @@ type ApiSchemas = GeneratedApiComponents['schemas']
 export type SetupCandidate = ApiSchemas['SetupCandidateResp']
 export type SetupStatus = ApiSchemas['SetupStatusResp']
 
-export type AgentStatus = ApiSchemas['GlobalAgentStatus']
 export type ConversationSummary = ApiSchemas['ConversationSummaryResp']
 export type Conversation = ApiSchemas['ConversationDetailResp']
 export type ConversationSummaryDetail = ApiSchemas['ConversationSummaryDetailResp']
@@ -29,13 +28,6 @@ export type LLMInfo = ApiSchemas['LLMInfoResp']
 export type MemoryTextResponse = ApiSchemas['MemoryTextResp']
 export type MemoryWriteRequest = ApiSchemas['MemoryWriteReq']
 export type MemoryWriteResponse = ApiSchemas['MemoryWriteResp']
-
-export interface SessionSnapshot {
-  path: string
-  mtime: number
-  preview: string
-  rounds: number
-}
 
 export type ThemeTaskConfig = ApiSchemas['ThemeTaskConfig']
 // ThemeRunResp allows extra keys (index signature); Omit<> would collapse the
@@ -165,7 +157,6 @@ export type MyKeySyncTestResult = ApiSchemas['MyKeySyncTestResp']
 export type MyKeyOnboardingImportResult = ApiSchemas['MyKeyOnboardingImportResp']
 export type MyKeySyncResult = ApiSchemas['MyKeySyncResultResp']
 export type MyKeyOpenResponse = ApiSchemas['MyKeyOpenResp']
-export type DownloadProxyConfig = ApiSchemas['DownloadProxyResp']
 
 // ── Chat WS protocol ─────────────────────────────────────
 export type ChatWSIn =
@@ -239,7 +230,7 @@ type WithChatWSMeta<T> = T extends { run_id?: string | null }
 
 export type ChatWSOut = WithChatWSMeta<ChatWSVariant>
 
-type EventBusBase = Omit<ApiSchemas['EventBusEnvelope'], 'topic' | 'payload'>
+type EventBusBase = { ts: number }
 export interface KnownEventPayloadMap {
   'session:runtime': SessionRuntime
   'anti:runtime': {
@@ -292,7 +283,6 @@ export type HubEventControl =
   | { type: 'resync_required'; reason: string; epoch: string }
   | { type: 'replay_done'; event_id: number; epoch: string }
 export type HubEventMessage = BusEvent | HubEventControl
-export type LogLinesResponse = ApiSchemas['LogLinesResp']
 
 export type TokenTotals = ApiSchemas['TokenTotalsResp']
 export type TokenThreadStats = Omit<ApiSchemas['TokenThreadStatsResp'], 'updated_at'> & {

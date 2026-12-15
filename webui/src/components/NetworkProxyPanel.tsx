@@ -52,9 +52,6 @@ export function NetworkProxyPanel() {
     try {
       const next = await networkApi.save(patch)
       qc.setQueryData<NetworkGovernanceConfig>(queryKeys.network.proxy, next)
-      if (patch.download_proxy !== undefined) {
-        await qc.invalidateQueries({ queryKey: queryKeys.updates.downloadProxy })
-      }
       toast.success(okText)
     } catch (e: unknown) {
       toast.error(`保存失败：${extractErrorMessage(e)}`)

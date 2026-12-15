@@ -11,8 +11,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from server.routes import mykey as mykey_routes
-from server.routes import updates as updates_routes
-from server.services import credential_store, download_proxy, mykey_auto_sync, mykey_service, mykey_sync_client
+from server.routes import network as network_routes
+from server.services import credential_store, mykey_auto_sync, mykey_service, mykey_sync_client, network_proxy
 from server.services import update_release
 
 
@@ -181,31 +181,32 @@ def test_proxy_api_omits_credentials_and_keeps_passwords_out_of_config(monkeypat
     cfg_file.write_text(json.dumps({"download_proxy": local}), encoding="utf-8")
     monkeypatch.setattr(credential_store._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(credential_store._paths, "CONFIG_FILE", cfg_file)
-    monkeypatch.setattr(download_proxy._paths, "ADMIN_DATA", tmp_path)
-    monkeypatch.setattr(download_proxy._paths, "CONFIG_FILE", cfg_file)
-    download_proxy._paths.reset_config_cache()
-    monkeypatch.setenv(download_proxy.constants.ENV_DOWNLOAD_PROXY, env)
+    monkeypatch.setattr(network_proxy._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(network_proxy._paths, "CONFIG_FILE", cfg_file)
+    network_proxy._paths.reset_config_cache()
+    monkeypatch.setenv(network_proxy.constants.ENV_DOWNLOAD_PROXY, env)
 
     try:
-        route = next(r for r in updates_routes.router.routes if r.path == "/api/updates/proxy" and "GET" in r.methods)
-        assert any(d.call is require_desktop_instance for d in route.dependant.dependencies)
-        assert route.endpoint() == {
+        for method in ("GET", "PUT"):
+            route = next(r for r in network_routes.router.routes if r.path == "/api/network/proxy" and method in r.methods)
+            assert any(d.call is require_desktop_instance for d in route.dependant.dependencies)
+        assert network_proxy.get_download_proxy_config() == {
             "proxy": "http://127.0.0.1:16981",
             "effective_proxy": "socks5h://[::1]:16982",
             "env_override": True,
         }
         assert "local-placeholder" not in cfg_file.read_text(encoding="utf-8")
-        assert download_proxy.effective_download_proxy() == env
+        assert network_proxy.effective_download_proxy() == env
 
         replacement = "http://next-user:next-placeholder@127.0.0.1:16983"
-        assert download_proxy.save_download_proxy_config(replacement)["proxy"] == "http://127.0.0.1:16983"
+        assert network_proxy.save_download_proxy_config(replacement)["proxy"] == "http://127.0.0.1:16983"
         assert "next-placeholder" not in cfg_file.read_text(encoding="utf-8")
         assert json.loads(cfg_file.read_text(encoding="utf-8"))["download_proxy"] == "http://127.0.0.1:16983"
-        monkeypatch.delenv(download_proxy.constants.ENV_DOWNLOAD_PROXY)
-        assert download_proxy.effective_download_proxy() == replacement
+        monkeypatch.delenv(network_proxy.constants.ENV_DOWNLOAD_PROXY)
+        assert network_proxy.effective_download_proxy() == replacement
     finally:
         credential_store.delete_secret("download_proxy")
-        download_proxy._paths.reset_config_cache()
+        network_proxy._paths.reset_config_cache()
 
 
 def test_download_proxy_validation_and_update_release_override(monkeypatch, tmp_path):
@@ -213,20 +214,20 @@ def test_download_proxy_validation_and_update_release_override(monkeypatch, tmp_
     cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(credential_store._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(credential_store._paths, "CONFIG_FILE", cfg)
-    monkeypatch.setattr(download_proxy._paths, "ADMIN_DATA", tmp_path)
-    monkeypatch.setattr(download_proxy._paths, "CONFIG_FILE", cfg)
-    download_proxy._paths.reset_config_cache()
+    monkeypatch.setattr(network_proxy._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(network_proxy._paths, "CONFIG_FILE", cfg)
+    network_proxy._paths.reset_config_cache()
     monkeypatch.delenv("GA_HUB_DOWNLOAD_PROXY", raising=False)
 
     try:
-        assert updates_routes.get_download_proxy() == {"proxy": "", "effective_proxy": "", "env_override": False}
-        saved = updates_routes.save_download_proxy(updates_routes.DownloadProxyReq(proxy="127.0.0.1:7890"))
+        assert network_proxy.get_download_proxy_config() == {"proxy": "", "effective_proxy": "", "env_override": False}
+        saved = network_proxy.save_download_proxy_config("127.0.0.1:7890")
         assert saved == {"proxy": "http://127.0.0.1:7890", "effective_proxy": "http://127.0.0.1:7890", "env_override": False}
 
         with pytest.raises(Exception):
-            download_proxy.normalize_download_proxy("ftp://127.0.0.1:7890")
+            network_proxy.normalize_proxy_url("ftp://127.0.0.1:7890")
         with pytest.raises(Exception):
-            download_proxy.normalize_download_proxy("http://127.0.0.1:99999")
+            network_proxy.normalize_proxy_url("http://127.0.0.1:99999")
 
         seen_calls = []
 
@@ -252,11 +253,11 @@ def test_download_proxy_validation_and_update_release_override(monkeypatch, tmp_
         assert dest.read_bytes() == b"release-zip-bytes"
         assert seen_calls == [(False, {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})]
 
-        cleared = updates_routes.save_download_proxy(updates_routes.DownloadProxyReq(proxy="   "))
+        cleared = network_proxy.save_download_proxy_config("   ")
         assert cleared["effective_proxy"] == ""
     finally:
         credential_store.delete_secret("download_proxy")
-        download_proxy._paths.reset_config_cache()
+        network_proxy._paths.reset_config_cache()
 
 
 def test_direct_sync_ignores_proxy_uses_etag_and_checks_status_diff(monkeypatch, tmp_path):

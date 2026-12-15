@@ -24,9 +24,6 @@ from ..schemas import (
     SkillDetailResp,
     SkillItem,
     SkillListResp,
-    SkillSearchHit,
-    SkillSearchMatch,
-    SkillSearchResp,
 )
 from .. import _paths
 
@@ -449,81 +446,3 @@ def _read_skill(path: str) -> dict:
 @router.get("/api/memory/skills/read", response_model=SkillDetailResp)
 async def read_skill(path: str):
     return await asyncio.to_thread(_read_skill, path)
-
-
-def _search_skills(q: str, limit: int) -> dict:
-    needle = q.lower()
-    sd = _skill_dir()
-    if not os.path.isdir(sd):
-        return {"hits": [], "scanned": 0, "truncated": False, "query": q}
-
-    root = _skill_root()
-    MAX_FILE_BYTES = 512 * 1024     # skip pathological files (a scan cost, not a
-                                    # format rule, so this one stays search-only)
-    PER_FILE_HITS = 5               # cap matches per file in the preview
-    hits: list[SkillSearchHit] = []
-    scanned = 0
-    truncated = False
-
-    for base, dirs, files in os.walk(sd):
-        _prune_escaping_dirs(dirs, base, root)
-        for name in files:
-            if not _is_skill_text(name):
-                continue
-            p = os.path.join(base, name)
-            # A link into the rest of the machine is not a skill: never read it,
-            # or the match preview would leak content from outside the root.
-            if _escapes_skill_root(p, root):
-                continue
-            if _is_binary_blob(p):
-                continue
-            try:
-                if os.path.getsize(p) > MAX_FILE_BYTES:
-                    continue
-                scanned += 1
-                with open(p, encoding="utf-8-sig", errors="replace") as f:
-                    matches: list[SkillSearchMatch] = []
-                    for i, line in enumerate(f, start=1):
-                        if needle in line.lower():
-                            matches.append(
-                                SkillSearchMatch(line=i, text=line.rstrip("\n")[:240])
-                            )
-                            if len(matches) >= PER_FILE_HITS:
-                                break
-                    if matches:
-                        hits.append(
-                            SkillSearchHit(
-                                path=_advertised_path(p, sd),
-                                matches=matches,
-                            )
-                        )
-                        if len(hits) >= limit:
-                            truncated = True
-                            break
-            except OSError:
-                continue
-        if len(hits) >= limit:
-            truncated = True
-            break
-
-    return {"hits": hits, "scanned": scanned, "truncated": truncated, "query": q}
-
-
-@router.get("/api/memory/skills/search", response_model=SkillSearchResp)
-async def search_skills(q: str, limit: int = Query(default=60, ge=1, le=200)):
-    """Full-text grep over memory/skill_search/*.
-
-    Walks the skill tree, scans every text file (.md/.json/.py/.txt/no-ext)
-    line by line, returns matches with surrounding line numbers. Case
-    insensitive substring match — keeps the implementation portable across
-    OSes (no system grep dependency) and predictable.
-
-    Response shape::
-
-        {"query": "...", "hits": [{"path": "...", "matches": [{"line": 42, "text": "..."}, ...]}],
-         "scanned": <int>, "truncated": <bool>}
-    """
-    q = (q or "").strip()
-    if not q:
-        return {"hits": [], "scanned": 0, "truncated": False, "query": q}
-    return await asyncio.to_thread(_search_skills, q, limit)

@@ -76,6 +76,38 @@ class GeneratedApiContractTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_batch1_removed_legacy_endpoints_are_absent(self) -> None:
+        paths = set(app.openapi()["paths"])
+        route_paths = {getattr(route, "path", "") for route in app.routes}
+        removed_paths = (
+            "/api/im/status",
+            "/api/logs/backend",
+            "/api/logs/agent",
+            "/api/agent/status",
+            "/api/agent/title",
+            "/api/agent/abort",
+            "/api/agent/new",
+            "/api/agent/btw",
+            "/api/agent/history",
+            "/api/agent/sessions",
+            "/api/agent/sessions/{idx}/restore",
+            "/api/archive/zips",
+            "/api/archive/zips/{name}/entries",
+            "/api/archive/zips/{name}/read",
+            "/api/memory/skills/search",
+            "/api/events/recent",
+            "/api/updates/proxy",
+            "/api/updates/release/prepare",
+            "/api/system/processes",
+            "/nova",
+            "/nova/pair/start",
+            "/nova/pair/finish",
+            "/nova/unpair",
+        )
+        for path in removed_paths:
+            self.assertNotIn(path, paths, path)
+            self.assertNotIn(path, route_paths, path)
+
     def test_generated_typescript_contract_is_fresh(self) -> None:
         """schema.d.ts must match docs/api/openapi.json (webui checker)."""
         webui = ROOT / "webui"

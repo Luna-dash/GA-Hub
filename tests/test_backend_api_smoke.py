@@ -88,10 +88,6 @@ class BackendApiSmokeTests(unittest.TestCase):
             self.assertIn("candidates", data)
             self.assertIn("resolved_python", data)
 
-            events = client.get("/api/events/recent?limit=5")
-            self.assertEqual(events.status_code, 200)
-            self.assertIn("events", events.json())
-
     def test_setup_candidates_report_probe_errors(self) -> None:
         candidates = [Path("valid"), Path("invalid"), Path("broken")]
         app = main.create_app()
@@ -134,8 +130,6 @@ class BackendApiSmokeTests(unittest.TestCase):
                 "resolved_python",
                 "resolved_python_source",
                 "mode",
-                "agent",
-                "im",
                 "autonomous",
                 "tasks",
                 "schedulers",

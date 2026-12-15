@@ -11,7 +11,7 @@ from starlette.requests import Request
 
 from server.routes import anti
 from server.services import agy_profile
-from server.services.anti_daemon import daemon
+from server.services.agy_runtime import runtime as daemon
 
 
 def _fake_runner_factory(valid_paths: dict[str, str]):

@@ -1,3 +1,5 @@
+> **已下线归档（2026-12-15）**：Conductor 与 Goal Hive 已从主干移除（见 `431782f`），完整代码快照保留在本地 git tag `archive/pre-remove-conductor-goalhive`。
+
 # Conductor 任务提交模型与引擎生命周期改造计划
 
 > **状态标记（2026-09-20 复核）：🟡 部分完成 —— H1–H3 ✅、G1+G2 ✅、G3 ✅、G4 待复核。**
@@ -22,7 +24,7 @@
 - 日期：2026-09-15
 - 状态：GA-Hub 侧 H1–H3 **已实现**；GA 侧 **G1+G2 已完成（GA `04f0d9d`，09-18）、G3 已完成（2026-09-20）、G4 待复核**
 - 范围：GA-Hub（引擎生命周期、Conductor 输入框）+ GA 仓（提示词模板化、任务级归档/上下文切换）
-- 关联：`feishu-import-task-brief.md`、`restore-ui-interaction-spec.md`
+- 关联：`feishu-import-task-brief-20261215.md`、`restore-ui-interaction-spec.md`
 
 ## 0. 背景与已核实事实
 

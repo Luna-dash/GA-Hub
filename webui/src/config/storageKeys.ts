@@ -45,8 +45,6 @@ export const storageKeys = {
   uiTheme: 'gahub.uiTheme.v1',
   /** themeAppearance: selected paper texture mode ('fiber' | 'cotton' | 'none'). */
   uiPaperTexture: 'gahub.uiPaperTexture.v1',
-  /** chatPerformance: '1' = performance mode enabled. */
-  chatPerformance: 'gahub.chatPerformance',
   /** AntiTaskProgress: 'summary' | 'bilingual' | 'original' for Agy thought blocks. */
   agyThoughtTranslationMode: 'gahub.agyThoughtTranslationMode.v1',
   /** AntiTaskProgress: persisted summary/bilingual thought translations LRU. */

@@ -30,7 +30,6 @@ _ALLOWED_SETTING_KEYS = {
     "gahub.chat-font-scale.relative.v2",
     "gahub.rail-title-scale.relative.v2",
     "gahub.mykey-show-upload",
-    "gahub.chatPerformance",
     "ga.desktopNotifications.v1",
     "gahub.uiTheme.v1",
     "gahub.uiPaperTexture.v1",

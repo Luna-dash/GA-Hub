@@ -52,9 +52,6 @@ export const queryKeys = {
     syncKey: ['mykey.syncKey'] as const,
     syncStatus: ['mykey.syncStatus'] as const,
   },
-  updates: {
-    downloadProxy: ['updates.downloadProxy'] as const,
-  },
   network: {
     proxy: ['network.proxy'] as const,
   },

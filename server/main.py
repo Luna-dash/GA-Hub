@@ -234,13 +234,13 @@ def _mount_static(app: FastAPI) -> None:
 def _normal_routers() -> tuple[APIRouter, ...]:
     """Load the runtime routes atomically; diagnostics have no GA dependency."""
     from .routes import (
-        agent, im, conversations, memory, autonomous, upload,
-        logs, mykey, services, sessions, preferences,
+        agent, conversations, memory, autonomous, upload,
+        mykey, services, sessions, preferences,
         tokens, anti, file_transfer,
     )
     return tuple(module.router for module in (
-        agent, im, conversations, memory, autonomous, upload,
-        logs, mykey, services, sessions, preferences,
+        agent, conversations, memory, autonomous, upload,
+        mykey, services, sessions, preferences,
         tokens, anti, file_transfer,
     ))
 
@@ -254,12 +254,10 @@ def create_app() -> FastAPI:
     # objects this app created (no cross-app singleton leakage, no lazy
     # construction from a status read).
     from .routes.nova import build_nova_router
-    from .services.im_adapter import IMRegistry
     from .services.nova_service import NovaService
     from .services.service_registry import ServiceRegistry
     from .services.session_lifecycle import SessionLifecycle
 
-    im_reg = IMRegistry()
     lifecycle = SessionLifecycle(
         ensure_runtime_available=lambda: require_core_contract(app.state.core_contract),
     )
@@ -305,7 +303,6 @@ def create_app() -> FastAPI:
     )
     app.state.setup_mode = setup_mode
     app.state.services = services
-    app.state.im_registry = im_reg
     app.state.service_registry = app_registry
     app.state.core_contract = None
     app.state.route_load_error = None
@@ -356,7 +353,6 @@ def create_app() -> FastAPI:
     async def _startup():
         nonlocal runtime_initialized
         services.clear()
-        services.im = im_reg
         runtime_initialized = False
         bus.attach_loop(asyncio.get_running_loop())
         # Collect long-lived children a previous GA-Hub left behind (crash or

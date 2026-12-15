@@ -2,7 +2,6 @@
 // relative same-origin paths; packaged Tauri injects the owned sidecar's
 // random loopback origins before this module is evaluated.
 import type {
-  AgentStatus,
   AutonomousReportDetailResponse,
   AutonomousReportListResponse,
   AutonomousRunListResponse,
@@ -32,7 +31,6 @@ import type {
   MyKeySyncKeyStatus,
   MyKeySyncResult,
   MyKeyWriteResult,
-  DownloadProxyConfig,
   ProjectItem,
   RevealFileResponse,
   ResolveFileResponse,
@@ -230,8 +228,6 @@ export const api = {
     http<UiSettings>('PUT', '/api/preferences/ui', { settings }),
 
   // ── agent ────────────────────────────────────────────
-  agentStatus: (init?: Pick<RequestInit, 'signal'>) =>
-    http<AgentStatus>('GET', '/api/agent/status', undefined, init),
   chatRetryConfig: () => http<ChatRetryConfig>('GET', '/api/agent/chat-retry-config'),
   saveChatRetryConfig: (cfg: ChatRetryConfig) =>
     http<ChatRetryConfig>('PUT', '/api/agent/chat-retry-config', cfg),
@@ -512,8 +508,6 @@ export const updateApi = {
     }, { timeoutMs: 180000 }),
   apply: (id: string) => http<UpdatePlan>('POST', '/api/updates/apply', { id }),
   cancel: (id: string) => http<UpdatePlan>('POST', '/api/updates/cancel', { id }),
-  proxy: () => http<DownloadProxyConfig>('GET', '/api/updates/proxy'),
-  saveProxy: (proxy: string) => http<DownloadProxyConfig>('PUT', '/api/updates/proxy', { proxy }),
 }
 
 export type FontSettings = ApiComponents['schemas']['FontSettingsResp']

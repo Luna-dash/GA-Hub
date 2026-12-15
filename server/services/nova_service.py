@@ -14,7 +14,6 @@ import json
 import secrets
 import sys
 import time
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from . import network_proxy
@@ -61,7 +60,6 @@ class NovaService:
     def __init__(self) -> None:
         self.connector = None
         self.task = None
-        self.pending = None
         self.lock = asyncio.Lock()
         self.nonce = secrets.token_urlsafe(32)
         self.error: str | None = None
@@ -208,77 +206,6 @@ class NovaService:
             detail = exc.detail if isinstance(exc, NovaServiceError) else type(exc).__name__
             return {"error": detail, "error_detail": exc.detail if isinstance(exc, NovaServiceError) else None, "running": False}
 
-    async def unpair(self) -> dict[str, object]:
-        async with self.lock:
-            c = self._require_connector()
-            await self.stop()
-            config = c.STATE / "device.json"
-            try:
-                if await asyncio.to_thread(config.exists):
-                    data = json.loads(await asyncio.to_thread(config.read_text, encoding="utf-8"))
-                    await asyncio.to_thread(_clear_binding, c, config, data)
-                device = await asyncio.to_thread(c.identity)
-            except Exception as exc:
-                raise NovaServiceError(502, "本机 Nova 绑定清理未完成，请重试") from exc
-            self.pending = None
-            self.error = None
-            self.error_detail = None
-            self.paused = False
-            self.diagnostics = None
-            return {"paired": False, "device": device}
-
-    async def start_pair(self, read_name: Callable[[], Awaitable[str]]) -> dict[str, object]:
-        async with self.lock:
-            c = self._require_connector()
-            if await asyncio.to_thread((c.STATE / "device.json").exists):
-                raise NovaServiceError(409, "Already paired; revoke the device in Nova before rebinding")
-            # Preserve conflict precedence without moving HTTP parsing into the service.
-            name = await read_name()
-            proxy = network_proxy.effective_nova_proxy_url()
-            proxy_kw = {"proxy": proxy} if proxy else {}
-            async with c.aiohttp.ClientSession(trust_env=False, timeout=c.aiohttp.ClientTimeout(total=20)) as http:
-                async with http.post(PUBLIC + "/v1/agent/pair/start", json={"name": name}, **proxy_kw) as response:
-                    response.raise_for_status()
-                    data = await response.json()
-            self.pending = {**data, "name": name}
-            return {"code": data["code"], "confirm_url": PUBLIC + "/devices", "device": await asyncio.to_thread(c.identity)}
-
-    async def finish_pair(self) -> dict[str, object]:
-        async with self.lock:
-            c = self._require_connector()
-            if not self.pending:
-                raise NovaServiceError(409, "Start pairing first")
-            p = self.pending
-            proxy = network_proxy.effective_nova_proxy_url()
-            proxy_kw = {"proxy": proxy} if proxy else {}
-            async with c.aiohttp.ClientSession(trust_env=False, timeout=c.aiohttp.ClientTimeout(total=20)) as http:
-                async with http.post(
-                    PUBLIC + "/v1/agent/pair/poll",
-                    json={"code": p["code"], "secret": p["secret"]},
-                    **proxy_kw,
-                ) as response:
-                    response.raise_for_status()
-                    approved = await response.json()
-                if approved.get("status") != "approved":
-                    raise NovaServiceError(409, "Approve the pairing code in your Nova account first")
-                token = secrets.token_urlsafe(48)
-                async with http.post(
-                    PUBLIC + "/v1/agent/pair/finish",
-                    json={"code": p["code"], "secret": p["secret"], "token": token, "device_id": await asyncio.to_thread(c.identity)},
-                    **proxy_kw,
-                ) as response:
-                    if response.status != 200:
-                        raise NovaServiceError(response.status, (await response.text())[:200])
-                    done = await response.json()
-            await asyncio.to_thread(c.save_pair, PUBLIC, done["device"], p["name"], token)
-            self.pending = None
-            self.error = None
-            self.error_detail = None
-            self.paused = False
-            await self.stop()
-            await self.start()
-            return {"paired": True, "device": done["device"]}
-
     async def reconnect(self) -> dict[str, object]:
         async with self.lock:
             self.paused = False
@@ -385,7 +312,6 @@ class NovaService:
                         self.paused = False
                         await self.stop()
                         await self.start()
-                    self.pending = None
                     if unlink:
                         self.error = None
                         self.error_detail = None

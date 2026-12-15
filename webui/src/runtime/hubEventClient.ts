@@ -2,7 +2,6 @@ import type { BusEvent, BusEventFor, HubEventControl, HubEventMessage } from '@/
 import { ManagedJsonSocket, type ManagedSocketState } from './managedJsonSocket'
 
 export const CONTROL_EVENT_PREFIXES = [
-  'agent:',
   'session:',
   'anti:',
   'autonomous:',
