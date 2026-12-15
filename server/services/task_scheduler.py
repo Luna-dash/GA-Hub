@@ -1,12 +1,7 @@
-"""Generic scheduled task runner backed by APScheduler.
-
-The shared singleton/lifecycle/persistence/CRUD skeleton lives in
-``scheduler_domain_base.SchedulerDomainBase``; this module only carries the
-task-specific schedule/run models and the error-commit
-watcher semantics.
-"""
+"""Generic scheduled task runner backed by APScheduler."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,18 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from .. import _paths
-from .event_bus import bus
-from .file_tail import read_jsonl_matching_tail
-from .scheduler_domain_base import (  # noqa: F401 — MISFIRE_GRACE_SECONDS re-exported for test seams
-    MISFIRE_GRACE_SECONDS,
-    SchedulerDomainBase,
-)
-from .system_channels import SystemChannel
-from .session_coordinator import AgentBusyError
-from .core_contract import CoreRuntimeUnavailable
-from .task_actions import ActionRegistry, execute
 from ..event_topics import (
     TASK_DELETE,
     TASK_DONE,
@@ -37,8 +24,31 @@ from ..event_topics import (
     TASK_FIRED,
     TASK_UPSERT,
 )
+from .core_contract import CoreRuntimeUnavailable
+from .event_bus import bus
+from .file_tail import read_jsonl_matching_tail, read_jsonl_tail
+from .session_coordinator import AgentBusyError
+from .system_channels import SystemChannel
+from .task_actions import ActionRegistry, execute
+from .transcript_protocol import scan_transcript
+from .watcher_registry import WatcherRegistry
 
 log = logging.getLogger(__name__)
+
+# Desktop machines sleep/boot late: without an explicit grace window a missed
+# cron tick is silently discarded (APScheduler default misfire_grace_time=1s).
+# 6h mirrors the GenericAgent scheduler's max_delay_hours default so a late
+# boot still fires the same day, and coalesce collapses any backlog to one run.
+MISFIRE_GRACE_SECONDS = 6 * 3600
+
+
+def _local_tz():
+    """Resolve the local timezone in a way APScheduler accepts."""
+    try:
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).astimezone().tzinfo
+    except Exception:
+        return None
 
 
 @dataclass
@@ -80,18 +90,10 @@ class TaskRun:
         return {key: value for key, value in vars(self).items() if key != "result_text"}
 
 
-class TaskScheduler(SchedulerDomainBase):
+class TaskScheduler:
     _instance: "TaskScheduler | None" = None
-
-    schedule_cls = TaskSchedule
-    display_name = "task scheduler"
+    _instance_creation_lock = threading.Lock()
     source = "scheduled_task"
-    job_prefix = "task_"
-    id_prefix = "task_"
-    watch_prefix = "task"
-    topic_fired = TASK_FIRED
-    topic_upsert = TASK_UPSERT
-    topic_delete = TASK_DELETE
 
     # The scheduled-task system channel: admission goes through the same
     # SessionCoordinator gate as web sessions (merge of the two chat chains);
@@ -102,12 +104,48 @@ class TaskScheduler(SchedulerDomainBase):
         *,
         scheduler_runtime: Any | None = None,
     ):
+        self.channel = channel
+        self.schedules: dict[str, TaskSchedule] = {}
+        self._tz = _local_tz()
+        self._owns_sched = scheduler_runtime is None
+        self._sched = (
+            scheduler_runtime
+            if scheduler_runtime is not None
+            else (BackgroundScheduler(timezone=self._tz) if self._tz else BackgroundScheduler())
+        )
+        self._stop_event = threading.Event()
+        self._watchers = WatcherRegistry(self._stop_event)
+        self._admission_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._run_write_lock = threading.Lock()
         self.actions = ActionRegistry(Path(self._sched_file()).with_name("task_actions.json"))
         self._active: dict[str, TaskRun] = {}
         self._action_stops: dict[str, threading.Event] = {}
-        super().__init__(channel, scheduler_runtime=scheduler_runtime)
+        self._load()
 
-    # ── persistence paths ────────────────────────────────────────
+    @classmethod
+    def peek_instance(cls) -> "TaskScheduler | None":
+        """Return the active singleton without constructing one."""
+        return cls._instance
+
+    @classmethod
+    def instance(
+        cls,
+        channel: SystemChannel | None = None,
+        *,
+        scheduler_runtime: Any | None = None,
+    ) -> "TaskScheduler":
+        if cls._instance is not None and cls._instance._stop_event.is_set():
+            if not cls._instance.shutdown(timeout=0):
+                raise RuntimeError("previous task scheduler is still shutting down")
+        if cls._instance is None:
+            with cls._instance_creation_lock:
+                if cls._instance is None:
+                    assert channel is not None
+                    cls._instance = cls(channel, scheduler_runtime=scheduler_runtime)
+        return cls._instance
+
+    # ── persistence ──────────────────────────────────────────────
     def _sched_file(self) -> str:
         return str(_paths.tasks_schedules_file())
 
@@ -117,14 +155,47 @@ class TaskScheduler(SchedulerDomainBase):
     def _result_file(self, run_id: str) -> Path:
         return Path(self._runs_file()).with_suffix("") / f"{run_id}.txt"
 
+    def _load(self) -> None:
+        path = self._sched_file()
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+            allowed = {f.name for f in TaskSchedule.__dataclass_fields__.values()}
+            for raw in data.get("schedules", []):
+                # tolerate unknown keys from older builds (e.g. removed SMTP fields)
+                clean = {k: v for k, v in raw.items() if k in allowed}
+                sch = TaskSchedule(**clean)
+                self.schedules[sch.id] = sch
+        except Exception as e:
+            log.exception("failed to load schedules: %s", e)
+
+    def _persist(self) -> None:
+        path = self._sched_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {"schedules": [s.to_dict() for s in self.schedules.values()]},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        os.replace(tmp, path)
+
     def _record_run(self, run: TaskRun) -> None:
         if run.result_text:
-            path = self._result_file(run.id)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            result_path = self._result_file(run.id)
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = result_path.with_suffix(".tmp")
             tmp.write_text(run.result_text, encoding="utf-8", newline="")
-            os.replace(tmp, path)
-        super()._record_run(run)
+            os.replace(tmp, result_path)
+        runs_path = self._runs_file()
+        with self._run_write_lock:
+            os.makedirs(os.path.dirname(runs_path), exist_ok=True)
+            with open(runs_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(run.to_dict(), ensure_ascii=False) + "\n")
 
     def get_run_result(self, run_id: str) -> str | None:
         if not re.fullmatch(r"[a-f0-9]{32}", run_id):
@@ -134,11 +205,113 @@ class TaskScheduler(SchedulerDomainBase):
         except FileNotFoundError:
             return None
 
-    def _new_runtime(self) -> BackgroundScheduler:
-        return BackgroundScheduler(timezone=self._tz) if self._tz else BackgroundScheduler()
+    # ── lifecycle ────────────────────────────────────────────────
+    def panel_status(self) -> dict[str, int | bool]:
+        """Return read-only scheduler state without touching APScheduler jobs."""
+        with self._lock:
+            return {
+                "running": self._sched.running and not self._stop_event.is_set(),
+                "total": len(self.schedules),
+                "enabled": sum(1 for item in self.schedules.values() if item.enabled),
+            }
 
+    def start(self) -> None:
+        if self._watchers.stopping:
+            self._watchers.reset()
+        if not self._sched.running:
+            self._sched.start()
+        for s in self.schedules.values():
+            self._install_job(s)
+
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        admission_stopped = True
+        admission_lock = getattr(self, "_admission_lock", None)
+        if admission_lock is not None:
+            admission_stopped = admission_lock.acquire(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+            if admission_stopped:
+                admission_lock.release()
+        watchers = getattr(self, "_watchers", None)
+        if watchers is not None and admission_stopped:
+            watchers.request_stop()
+        if getattr(self, "_owns_sched", True):
+            try:
+                scheduler = getattr(self, "_sched", None)
+                if scheduler is not None:
+                    scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+        if watchers is None:
+            watchers_stopped = True
+        elif admission_stopped:
+            watchers_stopped = watchers.shutdown(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+        else:
+            # An in-flight fire still owns admission and must be allowed to
+            # register its watcher after this timed-out shutdown returns.
+            # stop_event already asks that watcher to exit promptly.
+            watchers_stopped = False
+        stopped = admission_stopped and watchers_stopped
+        if stopped and type(self)._instance is self:
+            type(self)._instance = None
+        return stopped
+
+    # ── job management ───────────────────────────────────────────
+    def _job_id(self, sch_id: str) -> str:
+        return f"task_{sch_id}"
+
+    def _install_job(self, s: TaskSchedule) -> None:
+        jid = self._job_id(s.id)
+        try:
+            self._sched.remove_job(jid)
+        except Exception:
+            pass
+        if not s.enabled:
+            return
+        if s.type == "cron":
+            try:
+                trig = (
+                    CronTrigger.from_crontab(s.cron, timezone=self._tz)
+                    if self._tz
+                    else CronTrigger.from_crontab(s.cron)
+                )
+            except Exception as e:
+                log.warning("bad cron %r: %s", s.cron, e)
+                return
+            self._sched.add_job(
+                self._fire_scheduled,
+                trig,
+                id=jid,
+                args=[s.id],
+                replace_existing=True,
+                misfire_grace_time=MISFIRE_GRACE_SECONDS,
+                coalesce=True,
+            )
+        elif s.type == "interval":
+            self._sched.add_job(
+                self._fire_scheduled,
+                IntervalTrigger(minutes=max(1, int(s.interval_minutes))),
+                id=jid,
+                args=[s.id],
+                replace_existing=True,
+                misfire_grace_time=MISFIRE_GRACE_SECONDS,
+                coalesce=True,
+            )
+
+    # ── triggers ─────────────────────────────────────────────────
     def _fire_scheduled(self, schedule_id: str) -> dict:
         return self._fire(schedule_id, automatic=True)
+
+    def trigger_now(self, schedule_id: str) -> dict:
+        if schedule_id not in self.schedules:
+            raise KeyError(schedule_id)
+        return self._fire(schedule_id)
 
     def _fire(self, schedule_id: str, *, automatic: bool = False) -> dict:
         with self._admission_lock:
@@ -155,8 +328,6 @@ class TaskScheduler(SchedulerDomainBase):
                     return self._skip_or_reject(schedule, now, "already_running", automatic)
                 spec = schedule.execution
                 kind = spec.get("kind", "agent")
-                if self._stop_event.is_set():
-                    return {"error": "shutting_down"}
                 if kind == "agent":
                     try:
                         model = spec.get("llm_key")
@@ -168,18 +339,41 @@ class TaskScheduler(SchedulerDomainBase):
                         return self._record_rejection(schedule, now, "core_unavailable")
                     except ValueError as exc:
                         return self._record_rejection(schedule, now, str(exc))
-                    run = self._build_run(schedule, now, handle, schedule.prompt)
-                    run.llm_key = model or getattr(handle, "task_llm_key", None)
-                    event = self._fired_payload(schedule, run, handle, now)
+                    run = TaskRun(
+                        id=uuid.uuid4().hex,
+                        task_id=schedule.id,
+                        task_name=schedule.name,
+                        fired_at=now,
+                        stream_id=handle.stream_id,
+                        prompt_preview=schedule.prompt[:160],
+                        llm_key=model or getattr(handle, "task_llm_key", None),
+                    )
+                    event = {
+                        "task_id": schedule.id,
+                        "task_name": schedule.name,
+                        "run_id": run.id,
+                        "stream_id": handle.stream_id,
+                        "fired_at": now,
+                    }
                 elif kind == "action":
                     try:
                         entry, command = self.actions.resolve(spec["action_id"], spec.get("args", {}))
                     except (KeyError, ValueError) as exc:
                         return self._record_rejection(schedule, now, str(exc))
-                    run = TaskRun(uuid.uuid4().hex, schedule.id, schedule.name, now,
-                                  execution_kind="action")
-                    event = dict(task_id=schedule.id, task_name=schedule.name, run_id=run.id,
-                                 fired_at=now, execution_kind="action")
+                    run = TaskRun(
+                        uuid.uuid4().hex,
+                        schedule.id,
+                        schedule.name,
+                        now,
+                        execution_kind="action",
+                    )
+                    event = dict(
+                        task_id=schedule.id,
+                        task_name=schedule.name,
+                        run_id=run.id,
+                        fired_at=now,
+                        execution_kind="action",
+                    )
                 else:
                     return self._record_rejection(schedule, now, "unknown_execution_kind")
                 schedule.last_fired_at = now
@@ -198,17 +392,19 @@ class TaskScheduler(SchedulerDomainBase):
                         while not self._run_finished(handle):
                             if stop.wait(2):
                                 return
-                            if self._watch_deadline_reached(run):
+                            if time.time() > (run.fired_at + 60 * 60):
+                                run.status = "timeout"
+                                run.note = "watch_timeout"
                                 break
                         if not stop.is_set():
-                            self._finalize_run(schedule, run, handle)
+                            self._finalize_run(run, handle)
                 except Exception as exc:
                     log.exception("task watch failed for %s", run.id)
                     if kind == "action":
                         run.status, run.note = "error", "action execution failed; see server log"
                         self._finish_action(run)
                     else:
-                        self._on_watch_crash(schedule, run, stop, exc)
+                        self._on_watch_crash(run, stop, exc)
                 finally:
                     self._release_run(schedule_id, run.id)
 
@@ -243,15 +439,22 @@ class TaskScheduler(SchedulerDomainBase):
 
     def _record_rejection(self, schedule: TaskSchedule, now: int, reason: str, *, status: str = "error") -> dict:
         # APScheduler discards callback return values; retain durable diagnostics.
-        run = TaskRun(uuid.uuid4().hex, schedule.id, schedule.name, now,
-                      finished_at=int(time.time()), status=status, note=reason,
-                      execution_kind=schedule.execution.get("kind", "agent"),
-                      llm_key=schedule.execution.get("llm_key"))
+        run = TaskRun(
+            uuid.uuid4().hex,
+            schedule.id,
+            schedule.name,
+            now,
+            finished_at=int(time.time()),
+            status=status,
+            note=reason,
+            execution_kind=schedule.execution.get("kind", "agent"),
+            llm_key=schedule.execution.get("llm_key"),
+        )
         self._record_run(run)
         bus.publish(TASK_DONE if status == "skipped" else TASK_ERROR, run.to_dict())
         return {"error": reason}
 
-    def _run_action(self, run, entry, command, stop, shutdown):
+    def _run_action(self, run: TaskRun, entry: Any, command: list[str], stop: threading.Event, shutdown: threading.Event) -> None:
         if stop.is_set() or shutdown.is_set():
             run.status = "cancelled"
         else:
@@ -265,47 +468,11 @@ class TaskScheduler(SchedulerDomainBase):
         self._record_run(run)
         bus.publish(TASK_ERROR if run.status == "error" else TASK_DONE, run.to_dict())
 
-    def list_runs(self, limit: int = 100, task_id: str | None = None) -> list[dict]:
-        with self._lock:
-            active = [run.to_dict() for run in self._active.values()
-                      if run.status == "running" and (task_id is None or run.task_id == task_id)]
-        if task_id is None:
-            rows = super().list_runs(limit)
-        else:
-            try:
-                rows = read_jsonl_matching_tail(self._runs_file(), limit, lambda row: row.get("task_id") == task_id)
-            except OSError as exc:
-                log.warning("failed to read task runs: %s", exc)
-                rows = []
-        recorded = {row["id"] for row in rows}
-        return sorted(rows + [row for row in active if row["id"] not in recorded],
-                      key=lambda row: row["fired_at"], reverse=True)[:limit]
+    @staticmethod
+    def _run_finished(handle: Any) -> bool:
+        return bool(getattr(handle, "run_finished", handle.finished))
 
-    # ── fire hooks ───────────────────────────────────────────────
-    def _build_run(self, s: TaskSchedule, now: int, handle: Any, prompt: str) -> TaskRun:
-        return TaskRun(
-            id=uuid.uuid4().hex,
-            task_id=s.id,
-            task_name=s.name,
-            fired_at=now,
-            stream_id=handle.stream_id,
-            prompt_preview=prompt[:160],
-        )
-
-    def _fired_payload(self, s: TaskSchedule, run: TaskRun, handle: Any, now: int) -> dict:
-        return {
-            "task_id": s.id, "task_name": s.name, "run_id": run.id,
-            "stream_id": handle.stream_id, "fired_at": now,
-        }
-
-    def _watch_deadline_reached(self, run: TaskRun) -> bool:
-        if time.time() > (run.fired_at + 60 * 60):
-            run.status = "timeout"
-            run.note = "watch_timeout"
-            return True
-        return False
-
-    def _finalize_run(self, s: TaskSchedule, run: TaskRun, handle: Any) -> None:
+    def _finalize_run(self, run: TaskRun, handle: Any) -> None:
         run.finished_at = int(time.time())
         if self._run_finished(handle):
             outcome = getattr(handle, "run_outcome", "completed")
@@ -323,9 +490,7 @@ class TaskScheduler(SchedulerDomainBase):
 
         self._watchers.run_if_active(commit_done)
 
-    def _on_watch_crash(
-        self, s: TaskSchedule, run: TaskRun, stop_event: threading.Event, exc: Exception,
-    ) -> None:
+    def _on_watch_crash(self, run: TaskRun, stop_event: threading.Event, exc: Exception) -> None:
         if stop_event.is_set():
             return
         run.status = "error"
@@ -338,17 +503,92 @@ class TaskScheduler(SchedulerDomainBase):
 
         self._watchers.run_if_active(commit_error)
 
-    def _apply_upsert_defaults(self, base: dict) -> None:
-        spec = base.get("execution") or {"kind": "agent"}
-        if spec.get("kind") == "action":
-            self.actions.resolve(spec["action_id"], spec.get("args", {}))
-        elif not (base.get("prompt") or "").strip():
-            raise ValueError("agent task requires a nonempty prompt")
-        if base.get("type") == "interval" and base.get("interval_minutes", 60) < 1:
-            raise ValueError("interval_minutes must be at least 1")
-        base["execution"] = spec
-        if not base.get("cron"):
-            base["cron"] = "0 8 * * *"
+    # ── CRUD ─────────────────────────────────────────────────────
+    def list(self) -> list[dict]:
+        # Concurrent upsert/delete mutate self.schedules under _lock; an
+        # unlocked sorted(values()) can hit "dictionary changed size".
+        with self._lock:
+            return [s.to_dict() for s in sorted(self.schedules.values(), key=lambda s: s.id)]
+
+    def upsert(self, payload: dict) -> TaskSchedule:
+        sid = payload.get("id") or f"task_{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            existing = self.schedules.get(sid)
+            base = existing.to_dict() if existing else {}
+            base.update({k: v for k, v in payload.items() if v is not None})
+            base["id"] = sid
+            spec = base.get("execution") or {"kind": "agent"}
+            if spec.get("kind") == "action":
+                self.actions.resolve(spec["action_id"], spec.get("args", {}))
+            elif not (base.get("prompt") or "").strip():
+                raise ValueError("agent task requires a nonempty prompt")
+            if base.get("type") == "interval" and base.get("interval_minutes", 60) < 1:
+                raise ValueError("interval_minutes must be at least 1")
+            base["execution"] = spec
+            if not base.get("cron"):
+                base["cron"] = "0 8 * * *"
+            allowed = {f.name for f in TaskSchedule.__dataclass_fields__.values()}
+            clean = {k: v for k, v in base.items() if k in allowed}
+            sch = TaskSchedule(**clean)
+            if sch.enabled and sch.type == "cron":
+                # Validate BEFORE persisting: a silently uninstalled cron job
+                # used to answer 200 and then never fire.
+                try:
+                    (
+                        CronTrigger.from_crontab(sch.cron, timezone=self._tz)
+                        if self._tz
+                        else CronTrigger.from_crontab(sch.cron)
+                    )
+                except Exception as exc:
+                    raise ValueError(f"invalid cron expression {sch.cron!r}: {exc}") from exc
+            self.schedules[sid] = sch
+            self._persist()
+            self._install_job(sch)
+        bus.publish(TASK_UPSERT, sch.to_dict())
+        return sch
+
+    def delete(self, sid: str) -> bool:
+        with self._lock:
+            if sid not in self.schedules:
+                return False
+            try:
+                self._sched.remove_job(self._job_id(sid))
+            except Exception:
+                pass
+            del self.schedules[sid]
+            self._persist()
+        bus.publish(TASK_DELETE, {"id": sid})
+        return True
+
+    def list_runs(self, limit: int = 100, task_id: str | None = None) -> list[dict]:
+        with self._lock:
+            active = [
+                run.to_dict()
+                for run in self._active.values()
+                if run.status == "running" and (task_id is None or run.task_id == task_id)
+            ]
+        runs_path = self._runs_file()
+        if not os.path.isfile(runs_path):
+            rows: list[dict] = []
+        elif task_id is None:
+            try:
+                rows = read_jsonl_tail(runs_path, limit)
+            except Exception as exc:
+                log.warning("failed to read runs: %s", exc)
+                rows = []
+        else:
+            try:
+                rows = read_jsonl_matching_tail(runs_path, limit, lambda row: row.get("task_id") == task_id)
+            except OSError as exc:
+                log.warning("failed to read task runs: %s", exc)
+                rows = []
+        recorded = {row["id"] for row in rows}
+        return sorted(
+            rows + [row for row in active if row["id"] not in recorded],
+            key=lambda row: row["fired_at"],
+            reverse=True,
+        )[:limit]
+
 
 _FINAL_MARKER_RE = re.compile(
     r"^[ \t]*(?:(?P<fence>`{3,5})[ \t]*\r?\n)?"
@@ -356,249 +596,77 @@ _FINAL_MARKER_RE = re.compile(
     r"(?(fence)\r?\n[ \t]*(?P=fence)[ \t]*)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
-_TURN_MARKER_RE = re.compile(
-    r"^[ \t]*(?:\*\*)?(?:LLM Running \(Turn \d+\)|Turn \d+) \.\.\.(?:\*\*)?[ \t]*\r?$",
+_SHORT_TURN_RE = re.compile(
+    r"^[ \t]*(?:\*\*)?Turn \d+ \.\.\.(?:\*\*)?[ \t]*(?:\r?\n|$)",
     re.IGNORECASE | re.MULTILINE,
 )
-_META_TAG_RE = re.compile(r"<(summary|thinking|think|analysis)>", re.IGNORECASE)
-_TOOL_HEADER_RE = re.compile(r"🛠️?\s*Tool\s*[:：]\s*`([\w.-]+)`(?:[ \t]*📥[ \t]*args:)?", re.IGNORECASE)
-_COMPACT_TOOL_RE = re.compile(r"🛠️?\s*([\w.-]+)\s*\(")
-_FENCE_EDGE_RE = re.compile(r"[ \t]*(?:(`{3,})([^`\r\n]*)|(~{3,})([^\r\n]*))(?:\r?\n|$)")
 _STATUS_LINE_RE = re.compile(
     r"^[ \t]*\[(?:Info|Warn|Error|Status|Stdout|Stderr|系统)\][^\r\n]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-_THINKING_BLOCK_RE = re.compile(
-    r"<(thinking|think|analysis)>[\s\S]*?(?:</\1>|$)",
-    re.IGNORECASE,
-)
-_SUMMARY_BLOCK_RE = re.compile(
-    r"<summary>[\s\S]*?</summary>",
-    re.IGNORECASE,
-)
-_OPEN_SUMMARY_RE = re.compile(r"<summary>[\s\S]*$", re.IGNORECASE)
+_INLINE_BACKTICK_FENCE_RE = re.compile(r"^[ \t]*`{3,}[^`\r\n]*`[^\r\n]*(?:\r?\n|$)")
 
 
-def _balanced_call_end(source: str, start: int) -> int | None:
-    depth = 1
-    quoted = False
-    escaped = False
-    for idx in range(start, len(source)):
-        ch = source[idx]
-        if escaped:
-            escaped = False
+def _scan_task_nodes(source: str) -> list[dict[str, Any]]:
+    """Run ``scan_transcript``, correcting CommonMark inline-code lines misread as fences."""
+    out: list[dict[str, Any]] = []
+    for node in scan_transcript(source):
+        if node["kind"] == "code" and (m := _INLINE_BACKTICK_FENCE_RE.match(node["raw"])):
+            out.append({"kind": "text", "raw": node["raw"][: m.end()]})
+            rest = node["raw"][m.end() :]
+            if rest:
+                out.extend(_scan_task_nodes(rest))
             continue
-        if quoted and ch == "\\":
-            escaped = True
-            continue
-        if ch == '"':
-            quoted = not quoted
-            continue
-        if quoted:
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return idx + 1
-    return None
-
-
-def _fence_end(source: str, start: int) -> int:
-    open_match = _FENCE_EDGE_RE.match(source, start)
-    if not open_match:
-        return start
-    fence = open_match.group(1) or open_match.group(3)
-    char = fence[0]
-    size = len(fence)
-    close_re = re.compile(rf"^[ \t]*{re.escape(char)}{{{size},}}[ \t]*$")
-    glued_re = re.compile(rf"(?<!`){'`' * size}[ \t]*$") if char == "`" else None
-    pos = open_match.end()
-    n = len(source)
-    while pos < n:
-        nl = source.find("\n", pos)
-        end = n if nl < 0 else nl + 1
-        line = source[pos:end].rstrip("\r\n")
-        if close_re.match(line):
-            return end
-        if glued_re and (glued := glued_re.search(line)) and glued.start() > 0:
-            return end
-        pos = end
-    return n
-
-
-def _skip_tool_fences(source: str, pos: int) -> int:
-    n = len(source)
-    while pos < n:
-        ws = pos
-        while ws < n and source[ws].isspace():
-            ws += 1
-        edge = _FENCE_EDGE_RE.match(source, ws)
-        if edge and edge.group(1) and len(edge.group(1)) >= 4:
-            pos = _fence_end(source, ws)
-            continue
-        if ws < n and re.fullmatch(r"`{1,3}", source[ws:]):
-            return n
-        break
-    return pos
-
-
-def _split_top_level_turns(source: str) -> list[str]:
-    turns: list[str] = []
-    cur_start = 0
-    pos = 0
-    n = len(source)
-    while pos < n:
-        line_start = pos == 0 or source[pos - 1] == "\n"
-        if line_start and _FENCE_EDGE_RE.match(source, pos):
-            pos = _fence_end(source, pos)
-            continue
-        m_turn = _TURN_MARKER_RE.match(source, pos)
-        if m_turn:
-            seg = source[cur_start:pos].strip()
-            if seg:
-                turns.append(seg)
-            pos = m_turn.end()
-            cur_start = pos
-            continue
-        m_meta = _META_TAG_RE.match(source, pos)
-        if m_meta:
-            tag = m_meta.group(1)
-            close = re.search(rf"</{re.escape(tag)}>", source[m_meta.end():], re.IGNORECASE)
-            pos = m_meta.end() + close.end() if close else n
-            continue
-        pos += 1
-    # An empty final turn must not resurrect the previous turn’s progress.
-    turns.append(source[cur_start:].strip())
-    return turns
-
-
-def _clean_conclusion_prose(text: str) -> str:
-    def clean(prose: str) -> str:
-        prose = _STATUS_LINE_RE.sub("", prose)
-        prose = _THINKING_BLOCK_RE.sub("", prose)
-        prose = _SUMMARY_BLOCK_RE.sub("", prose)
-        return _OPEN_SUMMARY_RE.sub("", prose)
-
-    parts: list[str] = []
-    start = pos = 0
-    while pos < len(text):
-        if _FENCE_EDGE_RE.match(text, pos):
-            parts.append(clean(text[start:pos]))
-            end = _fence_end(text, pos)
-            parts.append(text[pos:end])
-            start = pos = end
-        else:
-            newline = text.find("\n", pos)
-            pos = len(text) if newline < 0 else newline + 1
-    parts.append(clean(text[start:]))
-    return "".join(parts)
-
-
-def _extract_turn_conclusion(turn_text: str) -> tuple[str, list[str]]:
-    """Return ``(conclusion_after_last_tool, summaries)`` for one turn."""
-    summaries: list[str] = []
-    prose_after_tool: list[str] = []
-    last_tool_seen = False
-    pos = 0
-    n = len(turn_text)
-    while pos < n:
-        line_start = pos == 0 or turn_text[pos - 1] == "\n"
-        m_meta = _META_TAG_RE.match(turn_text, pos)
-        if m_meta:
-            tag = m_meta.group(1).lower()
-            inner_start = m_meta.end()
-            close = re.search(rf"</{re.escape(tag)}>", turn_text[inner_start:], re.IGNORECASE)
-            if close:
-                if tag == "summary":
-                    collapsed = " · ".join(
-                        line.strip()
-                        for line in turn_text[inner_start:inner_start + close.start()].splitlines()
-                        if line.strip()
-                    )
-                    if collapsed:
-                        summaries.append(collapsed)
-                pos = inner_start + close.end()
-            else:
-                pos = n
-            continue
-
-        tool_header = _TOOL_HEADER_RE.match(turn_text, pos)
-        if tool_header:
-            suffix = turn_text[tool_header.end():].lstrip(" \t")
-            if suffix and not (
-                suffix.startswith(("📥", "`", "\n", "\r"))
-                or "📥 args:".startswith(suffix)
-            ):
-                tool_header = None
-        compact = (
-            _COMPACT_TOOL_RE.match(turn_text, pos)
-            if (tool_header is None and line_start)
-            else None
-        )
-        if tool_header or compact:
-            if tool_header:
-                end = tool_header.end()
-                complete = True
-            else:
-                assert compact is not None
-                balanced = _balanced_call_end(turn_text, compact.end())
-                end = balanced if balanced is not None else n
-                complete = balanced is not None
-            if complete:
-                end = _skip_tool_fences(turn_text, end)
-            last_tool_seen = True
-            prose_after_tool.clear()
-            pos = end
-            continue
-
-        if line_start and _FENCE_EDGE_RE.match(turn_text, pos):
-            end = _fence_end(turn_text, pos)
-            # Standalone 4+-backtick fenced blocks when preceded by no prose are
-            # typically orphaned tool outputs; treat normal >=3 fences after text
-            # as part of the conclusion prose.
-            prose_after_tool.append(turn_text[pos:end])
-            pos = end
-            continue
-
-        next_special = n
-        for token in ("<", "🛠️", "`", "~"):
-            found = turn_text.find(token, pos + 1)
-            if 0 <= found < next_special:
-                next_special = found
-        nl = turn_text.find("\n", pos + 1)
-        if 0 <= nl < next_special:
-            next_special = nl + 1
-        prose_after_tool.append(turn_text[pos:next_special])
-        pos = next_special
-
-    raw_conclusion = _clean_conclusion_prose("".join(prose_after_tool)).strip()
-    if last_tool_seen and not raw_conclusion:
-        return "", summaries
-    return raw_conclusion, summaries
+        out.append(node)
+    return out
 
 
 def extract_task_result(raw: str) -> str:
     """Identify final answer prose, not earlier turns, tool output or progress summaries."""
-    raw = (raw or "").strip()
-    # Inspect markers only at top-level line boundaries. Match the legacy
-    # bare-fence wrapper before treating that line as a Markdown fence.
-    pos = 0
-    while pos < len(raw):
-        if _FINAL_MARKER_RE.match(raw, pos):
-            raw = raw[:pos].rstrip()
-            break
-        if _FENCE_EDGE_RE.match(raw, pos):
-            pos = _fence_end(raw, pos)
-        else:
-            newline = raw.find("\n", pos)
-            if newline < 0:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    # Truncate at the first top-level legacy final-response marker (bare fence or
+    # standalone line), preserving identical text inside user fenced code blocks.
+    turn_nodes: list[dict[str, Any]] = []
+    for node in _scan_task_nodes(text):
+        kind = node["kind"]
+        chunk = node["raw"]
+        if kind == "code":
+            if _FINAL_MARKER_RE.fullmatch(chunk.strip()):
                 break
-            pos = newline + 1
-    text = raw
-    turns = _split_top_level_turns(text)
-    # The caller already verified successful logical completion. The legacy
-    # marker is optional; it is not emitted by current engines.
-    conclusion, _ = _extract_turn_conclusion(turns[-1] if turns else text)
-    return conclusion
+            turn_nodes.append(node)
+        elif kind == "turn":
+            turn_nodes.clear()
+        elif kind == "text":
+            if m_final := _FINAL_MARKER_RE.search(chunk):
+                chunk = chunk[: m_final.start()]
+                if chunk:
+                    matches = list(_SHORT_TURN_RE.finditer(chunk))
+                    if matches:
+                        turn_nodes.clear()
+                        chunk = chunk[matches[-1].end() :]
+                    if chunk:
+                        turn_nodes.append({"kind": "text", "raw": chunk})
+                break
+            matches = list(_SHORT_TURN_RE.finditer(chunk))
+            if matches:
+                turn_nodes.clear()
+                chunk = chunk[matches[-1].end() :]
+            if chunk:
+                turn_nodes.append({"kind": "text", "raw": chunk})
+        else:
+            turn_nodes.append(node)
+
+    # Keep only prose/code emitted after the last tool call in the final turn.
+    last_tool = -1
+    for idx, node in enumerate(turn_nodes):
+        if node["kind"] == "tool":
+            last_tool = idx
+    tail = turn_nodes[last_tool + 1 :]
+    parts = [
+        _STATUS_LINE_RE.sub("", node["raw"]) if node["kind"] == "text" else node["raw"]
+        for node in tail
+        if node["kind"] in ("text", "code")
+    ]
+    return "".join(parts).strip()

@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:  # pragma: no cover - runtime imports stay minimal
     from .app_services import AppServices
     from .nova_service import NovaService
-    from .scheduler_domain_base import SchedulerDomainBase
     from .session_lifecycle import SessionLifecycle
 
 
@@ -221,21 +220,15 @@ class ServiceRegistry:
             "anti", "Agy ACP", "stopped", "按需启动，当前未运行", "/anti",
         )
 
-    def _scheduler_service(self, domain: str) -> "SchedulerDomainBase | None":
-        """Return the app-owned scheduler domain without constructing it."""
+    def _tasks(self) -> ServicePanelItem:
+        from .task_scheduler import TaskScheduler
         services = self._owned_services()
         host = services.scheduler_host if services is not None else None
-        return host.service_of(domain) if host is not None else None
-
-    @staticmethod
-    def _scheduler_panel(
-        service_id: str,
-        name: str,
-        href: str,
-        svc: "SchedulerDomainBase | None",
-    ) -> ServicePanelItem:
+        svc: TaskScheduler | None = (
+            host.service_of("tasks") if host is not None else None
+        ) or TaskScheduler.peek_instance()
         if svc is None:
-            return ServicePanelItem(service_id, name, "stopped", "调度器尚未初始化", href)
+            return ServicePanelItem("task_scheduler", "定时任务", "stopped", "调度器尚未初始化", "/tasks")
         status = svc.panel_status()
         running = status["running"]
         total = status["total"]
@@ -243,18 +236,13 @@ class ServiceRegistry:
         expected = enabled > 0
         needs_attention = expected and not running
         return ServicePanelItem(
-            service_id, name, "running" if running else "stopped",
+            "task_scheduler", "定时任务", "running" if running else "stopped",
             ("调度器运行中" if running else
              "已启用计划，但调度器已停止" if needs_attention else "当前没有运行计划"),
-            href, {"计划": total, "启用": enabled},
+            "/tasks", {"计划": total, "启用": enabled},
             health="attention" if needs_attention else "healthy",
             expected_running=expected,
         )
-
-    def _tasks(self) -> ServicePanelItem:
-        from .task_scheduler import TaskScheduler
-        svc = self._scheduler_service("tasks") or TaskScheduler.peek_instance()
-        return self._scheduler_panel("task_scheduler", "定时任务", "/tasks", svc)
 
 
 registry = ServiceRegistry()
