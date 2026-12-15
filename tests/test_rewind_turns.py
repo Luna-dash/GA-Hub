@@ -459,6 +459,56 @@ class RewindAdapterSharedPlanningTests(unittest.TestCase):
             },
         )
 
+    def test_apply_durable_skips_phantom_control_nodes_on_legacy_store(self):
+        class LegacyStore:
+            def linear_path(self):
+                return ["origin", "n_err0", "n1", "n_mid", "n2", "n_cont"]
+
+            def first_user_message(self, node_id):
+                return {
+                    "origin": None,
+                    "n_err0": {"text": "[ERROR] Incomplete response. Regenerate and tooluse.\n\n[DANGER] Turn 13"},
+                    "n1": {"text": "Q1"},
+                    "n_mid": {"text": "[GA_CONTINUE] Continue from the interruption. Do not repeat completed work."},
+                    "n2": {"text": "Q2"},
+                    "n_cont": {"text": "[GA_CONTINUE] Continue from the interruption. Do not repeat completed work."},
+                }[node_id]
+
+            def _msg_user_text(self, message):
+                return message["text"]
+
+        recorded_counts: list[int] = []
+
+        def fake_apply_durable(_agent, *, store, turn_count, checkpoint_lock):
+            recorded_counts.append(turn_count)
+            return {
+                "kept": 5 - turn_count,
+                "history_lines": 2,
+                "removed_history_entries": 4,
+            }
+
+        fake_bridge = types.SimpleNamespace(
+            sync_store=lambda *_a, **_kw: None,
+            apply_durable=fake_apply_durable,
+        )
+        adapter, _ = self._adapter()
+        adapter.store = LegacyStore()
+        rewind_adapter_mod = sys.modules[type(adapter).__module__]
+
+        with mock.patch.object(rewind_adapter_mod, "ga_rewind", fake_bridge):
+            res1 = adapter.apply_durable(adapter.store, 1)
+            res2 = adapter.apply_durable(adapter.store, 2)
+            res0 = adapter.apply_durable(adapter.store, 0)
+            with self.assertRaisesRegex(ValueError, "0\\.\\.2"):
+                adapter.apply_durable(adapter.store, 3)
+
+        # real nodes are [n1, n2]: cutting 1 logical turn must drop n2 + n_cont (2 nodes), kept=1;
+        # cutting 2 logical turns must drop n1 + n_mid + n2 + n_cont (4 nodes), kept=0.
+        self.assertEqual(recorded_counts, [2, 4, 0])
+        self.assertEqual(res1["kept"], 1)
+        self.assertEqual(res2["kept"], 0)
+        self.assertEqual(res0["kept"], 2)
+
 
 class RewindWithRealProjectionTests(unittest.TestCase):
     """Regression: the rewind flow must work against the real
@@ -648,6 +698,111 @@ class RealNativeArchiveSmoke(unittest.TestCase):
             self.assertEqual(
                 continue_cmd.parse_native_log(log_path, allow_empty=True),
                 history[:2],
+            )
+
+    def test_real_rewind_of_error_retried_turn_removes_turn_from_archive_projection(self):
+        import importlib
+        import os
+        from server import _paths
+        from server.services import archive_messages
+        from server.services.chat_stream_projection import ChatSnapshot, ChatStreamProjection
+
+        rewind_adapter_mod = importlib.import_module("server.services.rewind_adapter")
+
+        if _paths.GA_ROOT is None:
+            self.skipTest("requires configured GA_ROOT")
+
+        ga_frontends = os.path.join(
+            os.environ.get("GA_ROOT", r"D:\study\GA"), "frontends"
+        )
+        placeholder = sys.modules.get("frontends")
+        real_pkg = types.ModuleType("frontends")
+        real_pkg.__path__ = [ga_frontends]
+        sys.modules["frontends"] = real_pkg
+        try:
+            continue_cmd = importlib.import_module("frontends.continue_cmd")
+            worldline = importlib.import_module("frontends.worldline")
+            bridge = importlib.import_module("frontends.gahub.bridge.rewind")
+            importlib.import_module("frontends.gahub.bridge.archive")
+            importlib.import_module("frontends.gahub.bridge.session")
+        finally:
+            if placeholder is not None:
+                sys.modules["frontends"] = placeholder
+
+        with TemporaryDirectory() as td:
+            log_path = os.path.join(td, "model_responses_retry_rewind.txt")
+            history = [
+                _make_user_msg("Q1"),
+                _make_assistant("A1"),
+                _make_user_msg("Q2"),
+                _make_assistant("!!!Error: HTTP 500"),
+                _make_user_msg("[GA_CONTINUE] Continue from the interruption. Do not repeat completed work."),
+                _make_assistant("!!!Error: HTTP 422"),
+            ]
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(worldline.render_native_history(history))
+
+            archive_messages._build_archive_index.cache_clear()
+            before_page = archive_messages.read_archive_messages(log_path, include_outline=True)
+            self.assertEqual(
+                [item["content"] for item in before_page["items"] if item["role"] == "user"],
+                ["Q1", "Q2"],
+            )
+
+            store = worldline.RewindStore.for_log(
+                os.path.normpath(td), log_path, os.path.normpath(td)
+            )
+            backend_history = list(history)
+            agent = types.SimpleNamespace(
+                is_running=False,
+                log_path=log_path,
+                llmclient=types.SimpleNamespace(
+                    backend=types.SimpleNamespace(history=backend_history)
+                ),
+                handler=types.SimpleNamespace(history_info=[], working={}),
+                history=[],
+            )
+            lock = threading.RLock()
+            projection = ChatStreamProjection()
+            projection.add(ChatSnapshot(
+                stream_id="s1", source="webui", query="Q1", started_at=1.0,
+                done=True, run_id="run-1", logical_id="s1",
+            ))
+            projection.add(ChatSnapshot(
+                stream_id="s2", source="webui", query="Q2", started_at=2.0,
+                done=True, run_id="run-2", logical_id="s2",
+            ))
+            projection.add(ChatSnapshot(
+                stream_id="s3", source="chat_error_retry", query="", started_at=3.0,
+                done=True, run_id="run-2", logical_id="s2", retry_of="s2",
+            ))
+
+            adapter = rewind_adapter_mod.RewindAdapter(
+                agent=agent,
+                session_id="s-retry-smoke",
+                snapshots=projection,
+                lock=lock,
+                checkpoint_lock=lock,
+                event_bus=mock.MagicMock(),
+            )
+            adapter.store = store
+
+            with mock.patch.object(rewind_adapter_mod, "ga_rewind", bridge):
+                bridge.sync_store(agent, store=store, checkpoint_lock=lock)
+                result = adapter.rewind_session_turns(sid="s3")
+
+            self.assertEqual(result["removed_sids"], ["s2", "s3"])
+            self.assertEqual(result["kept"], 1)
+            self.assertEqual(backend_history, history[:2])
+            self.assertEqual(
+                continue_cmd.parse_native_log(log_path, allow_empty=True),
+                history[:2],
+            )
+            archive_messages._build_archive_index.cache_clear()
+            after_page = archive_messages.read_archive_messages(log_path, include_outline=True)
+            self.assertEqual(
+                [(item["role"], item["content"]) for item in after_page["items"]],
+                [("user", "Q1"), ("assistant", "\n\n**LLM Running (Turn 1) ...**\n\nA1")],
             )
 
 

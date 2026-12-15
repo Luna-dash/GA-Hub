@@ -23,7 +23,7 @@ from .. import _paths
 log = logging.getLogger(__name__)
 
 # Version index semantics independently so old counts are rebuilt without evicting summaries.
-_INDEX_SCHEMA_VERSION = 4
+_INDEX_SCHEMA_VERSION = 5
 _GROUP_SUMMARY_SCHEMA_VERSION = 3
 _MAX_INDEX_ROWS = 256
 _MAX_GROUP_ROWS = 20_000

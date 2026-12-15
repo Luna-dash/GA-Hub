@@ -114,38 +114,12 @@ def _archive_bridge():
     return archive
 
 
-_CONTROL_PROMPTS = frozenset((
-    "[GA_CONTINUE] Continue from the interruption. Do not repeat completed work.",
-    "[ERROR] Blank response, regenerate and tooluse",
-    "[ERROR] Incomplete response. Regenerate and tooluse.",
-    "[ERROR] max_tokens limit reached. Use multi small steps to do it.",
-    "继续上一条回复，从中断处继续，不要重复已经完成的内容。",
-))
-_LEGACY_ERROR_RETRY_RE = re.compile(
-    r"上一条回复因可恢复的传输/网络错误（[^（）\r\n]+）中断。"
-    r"请自动重试并从中断处继续，不要重复已经完成的内容。"
+from .control_prompts import (
+    CONTROL_PROMPTS as _CONTROL_PROMPTS,
+    LEGACY_ERROR_RETRY_RE as _LEGACY_ERROR_RETRY_RE,
+    is_control_prompt as _is_control_prompt,
+    is_tool_runtime_context as _is_tool_runtime_context,
 )
-
-
-def _is_control_prompt(content: str) -> bool:
-    """Recognize complete emitted templates, not arbitrary user prefixes.
-
-    Old archives do not encode provenance: an exact user quotation of an
-    emitted template remains indistinguishable from the original injection.
-    Similar prefixes or templates followed by a user question are preserved.
-    GA archives the injection together with its runtime context (a leading
-    ``cwd = ...`` line or the ``---\\n[PROJECT MODE ...]`` wrapper), so also
-    accept the template as the first line when every following line is that
-    machine context.
-    """
-    text = content.strip()
-    if text in _CONTROL_PROMPTS or _LEGACY_ERROR_RETRY_RE.fullmatch(text) is not None:
-        return True
-    head, _, rest = text.partition("\n")
-    head = head.strip()
-    if head not in _CONTROL_PROMPTS and _LEGACY_ERROR_RETRY_RE.fullmatch(head) is None:
-        return False
-    return rest.lstrip().startswith(("cwd = ", "---"))
 
 
 def _normalize_projected_messages(
@@ -187,9 +161,7 @@ def _prepare_projection_text(content: str) -> str:
             isinstance(block, dict) and block.get("type") == "text"
             and (_is_control_prompt(str(block.get("text") or ""))
                  or (any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
-                     and (str(block.get("text") or "").strip().startswith("<global_memory>")
-                          or (str(block.get("text") or "").strip().startswith("cwd =")
-                              and "[Memory]" in str(block.get("text") or "")))))
+                     and _is_tool_runtime_context(str(block.get("text") or ""))))
         )]
         # GA's formatter selects only the first eligible text block. Ask its
         # public projection which blocks are eligible, then coalesce only
@@ -381,8 +353,7 @@ def _prompt_user_items(data: mmap.mmap, start: int, end: int) -> list[dict[str, 
             if not isinstance(block, dict) or block.get("type") != "text":
                 continue
             text = str(block.get("text") or "").strip()
-            if ((text.startswith("<global_memory>") and "[Memory]" in text)
-                    or (text.startswith("cwd = ") and "\n[Memory]" in text)):
+            if _is_tool_runtime_context(text):
                 continue
             blocks.append(block)
         if not blocks:

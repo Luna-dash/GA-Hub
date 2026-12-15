@@ -24,6 +24,7 @@ else:
 
     ga_rewind = _UnavailableRewindBridge()  # type: ignore[assignment]
 from .chat_stream_projection import ChatStreamProjection
+from .control_prompts import is_non_user_prompt
 from .event_bus import bus
 from ..event_topics import CHAT_REWOUND
 
@@ -99,15 +100,59 @@ class RewindAdapter:
         """Keep GA working memory aligned with restored LLM history."""
         ga_rewind.sync_working_memory(self.agent, result)
 
+    def _resolve_durable_turn_count(
+        self, store: Any, logical_turn_count: int
+    ) -> tuple[int, int | None]:
+        """Map UI logical turns to raw worldline turn nodes when phantom control nodes exist."""
+        linear_path = getattr(store, "linear_path", None)
+        first_user_message = getattr(store, "first_user_message", None)
+        msg_user_text = getattr(store, "_msg_user_text", None)
+        if not (
+            callable(linear_path)
+            and callable(first_user_message)
+            and callable(msg_user_text)
+        ):
+            return logical_turn_count, None
+
+        wl_nodes: list[tuple[str, str]] = []
+        for node_id in linear_path():
+            message = first_user_message(node_id)
+            if message is None:
+                continue
+            text = str(msg_user_text(message) or "").strip()
+            if text:
+                wl_nodes.append((node_id, text))
+
+        real_indices = [
+            idx for idx, (_nid, text) in enumerate(wl_nodes) if not is_non_user_prompt(text)
+        ]
+        if len(real_indices) == len(wl_nodes):
+            return logical_turn_count, None
+
+        if logical_turn_count < 0 or logical_turn_count > len(real_indices):
+            raise ValueError(f"n out of range 0..{len(real_indices)}")
+        if logical_turn_count == 0:
+            return 0, len(real_indices)
+        target_idx = real_indices[-logical_turn_count]
+        effective_turn_count = len(wl_nodes) - target_idx
+        expected_kept = len(real_indices) - logical_turn_count
+        return effective_turn_count, expected_kept
+
     def apply_durable(self, store: Any, turn_count: int) -> dict:
         """Rewrite archive/worldline and return durable rewind metrics."""
         self.sync_store(strict=True)
-        return ga_rewind.apply_durable(
+        effective_turn_count, expected_kept = self._resolve_durable_turn_count(
+            store, turn_count
+        )
+        result = ga_rewind.apply_durable(
             self.agent,
             store=store,
-            turn_count=turn_count,
+            turn_count=effective_turn_count,
             checkpoint_lock=self._checkpoint_lock,
         )
+        if expected_kept is not None:
+            result = {**result, "kept": expected_kept}
+        return result
 
     def _removed_sids_after(
         self,

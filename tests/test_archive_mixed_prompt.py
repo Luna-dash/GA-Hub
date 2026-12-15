@@ -61,6 +61,8 @@ def test_mixed_reply_keeps_human_round_tools_paging_and_timestamps(tmp_path):
     "", "\n", "cwd = D:/study\n[Memory] injected", "<global_memory>injected</global_memory>",
     "### [WORKING MEMORY]\n<history>injected</history>",
     "[GA_CONTINUE] Continue from the interruption. Do not repeat completed work.",
+    "\n\n\n\n[TIPS] 必须在回复文本中包含<summary>！\n\n",
+    "\n[TIPS] Working checkpoint updated. Do not call update_working_checkpoint again.",
 ])
 def test_tool_runtime_context_does_not_start_human_round(tmp_path, injected):
     content = _round([_text("human")], [_text("first")], 0)
@@ -70,3 +72,36 @@ def test_tool_runtime_context_does_not_start_human_round(tmp_path, injected):
     items = read_archive_messages(path)["items"]
     assert [item["role"] for item in items] == ["user", "assistant"]
     assert len(items[1]["turn_segs"]) == 2
+
+
+def test_control_error_prompts_fold_while_user_error_question_survives(tmp_path):
+    content = _round([_text("first question")], [_text("first part")], 0)
+    content += _round(
+        [_text("[ERROR] Tool call format invalid; no tool was called. Regenerate using proper tool calls.")],
+        [_text("second part")],
+        1,
+    )
+    content += _round(
+        [_text("[ERROR] Incomplete response. Regenerate and tooluse.\n\n[DANGER] Turn 13. Call update_working_checkpoint")],
+        [_text("third part")],
+        2,
+    )
+    content += _round(
+        [_text("[ERROR] Connection refused, please debug")],
+        [_text("debugging answer")],
+        3,
+    )
+    path = tmp_path / "control_prompts.txt"
+    path.write_text(content, encoding="utf-8")
+    full = read_archive_messages(path, include_outline=True)
+    items = full["items"]
+    assert [(item["role"], item["content"]) for item in items if item["role"] == "user"] == [
+        ("user", "first question"),
+        ("user", "[ERROR] Connection refused, please debug"),
+    ]
+    assert len(items) == 4
+    assert len(items[1]["turn_segs"]) == 3
+    assert [entry["label"] for entry in full["outline"]] == [
+        "first question",
+        "[ERROR] Connection refused, please debug",
+    ]
