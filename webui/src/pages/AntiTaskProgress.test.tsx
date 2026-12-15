@@ -772,7 +772,7 @@ describe('AntiTaskProgress SSE stability', () => {
     })
   })
 
-  it('wires compressed and bilingual translation into completed English thought steps via SSE', async () => {
+  it('wires compressed translation into completed English thought steps via SSE', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input.toString()
       if (url.includes('/api/anti/thoughts/translate/stream')) {

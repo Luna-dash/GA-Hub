@@ -7267,7 +7267,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AntiThoughtTranslateJsonReq"
+                "$ref": "#/components/schemas/AntiThoughtTranslateReq"
               }
             }
           },
@@ -12274,32 +12274,6 @@
         ],
         "title": "AntiTaskStep"
       },
-      "AntiThoughtTranslateJsonReq": {
-        "properties": {
-          "text": {
-            "type": "string",
-            "maxLength": 48000,
-            "minLength": 1,
-            "title": "Text"
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "summary",
-              "ticker",
-              "progress"
-            ],
-            "title": "Mode",
-            "default": "summary"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "text"
-        ],
-        "title": "AntiThoughtTranslateJsonReq"
-      },
       "AntiThoughtTranslateReq": {
         "properties": {
           "text": {
@@ -12312,7 +12286,6 @@
             "type": "string",
             "enum": [
               "summary",
-              "bilingual",
               "ticker",
               "progress"
             ],

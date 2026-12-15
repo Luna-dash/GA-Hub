@@ -3,21 +3,18 @@ import { antiApi, type AntiThoughtTranslateMode, type AntiThoughtTranslateStream
 import { storageKeys } from '@/config/storageKeys'
 import { syncUiSetting, UI_SETTINGS_HYDRATED_EVENT } from '@/stores/uiSettingsStore'
 
-export type ThoughtDisplayMode = 'summary' | 'bilingual' | 'original'
+export type ThoughtDisplayMode = 'summary' | 'original'
 
 export interface ThoughtTranslationEntry {
   status: 'streaming' | 'done' | 'error'
   summaryText: string
-  paragraphs: string[]
   errorMessage: string | null
 }
 
-const VALID_MODES = new Set<ThoughtDisplayMode>(['summary', 'bilingual', 'original'])
+const VALID_MODES = new Set<ThoughtDisplayMode>(['summary', 'original'])
 const DEFAULT_MODE: ThoughtDisplayMode = 'summary'
 const MAX_CACHE_ENTRIES = 200
-const MAX_PERSISTED_ENTRIES = 120
 const MAX_PROGRESS_CACHE_ENTRIES = 300
-const MAX_PROGRESS_PERSISTED_ENTRIES = 200
 const PROGRESS_BATCH_LIMIT = 40
 const PROGRESS_FAILURE_COOLDOWN_MS = 60_000
 const TICKER_MAX_RECENT_STEPS = 3
@@ -129,124 +126,24 @@ function writeStoredMode(mode: ThoughtDisplayMode): void {
   }
 }
 
-function readStoredEntries(): { entries: Record<string, ThoughtTranslationEntry>; order: string[] } {
-  try {
-    const raw = window.localStorage.getItem(storageKeys.agyThoughtTranslations)
-    if (!raw) return { entries: {}, order: [] }
-    const parsed = JSON.parse(raw) as {
-      order?: unknown
-      entries?: Record<string, { summaryText?: unknown; paragraphs?: unknown }>
-    } | null
-    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
-      return { entries: {}, order: [] }
-    }
-    const entries: Record<string, ThoughtTranslationEntry> = {}
-    const rawOrder = Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.entries)
-    const order: string[] = []
-    for (const key of rawOrder) {
-      if (typeof key !== 'string' || key.startsWith('ticker:') || Object.hasOwn(entries, key)) continue
-      const item = parsed.entries[key]
-      if (!item || typeof item !== 'object') continue
-      const summaryText = typeof item.summaryText === 'string' ? item.summaryText : ''
-      const paragraphs = Array.isArray(item.paragraphs)
-        ? item.paragraphs.filter((p): p is string => typeof p === 'string')
-        : []
-      if (!summaryText.trim() && !paragraphs.some((p) => p.trim())) continue
-      entries[key] = { status: 'done', summaryText, paragraphs, errorMessage: null }
-      order.push(key)
-    }
-    while (order.length > MAX_PERSISTED_ENTRIES) {
-      const evicted = order.shift()
-      if (evicted) delete entries[evicted]
-    }
-    return { entries, order }
-  } catch {
-    return { entries: {}, order: [] }
+function upsertLruRecords<T>(
+  prevMap: Record<string, T>,
+  prevOrder: string[],
+  updates: ReadonlyArray<readonly [string, T]>,
+  maxEntries: number,
+): { map: Record<string, T>; order: string[] } {
+  const updateKeys = new Set(updates.map(([key]) => key))
+  const order = prevOrder.filter((key) => !updateKeys.has(key))
+  const map = { ...prevMap }
+  for (const [key, value] of updates) {
+    map[key] = value
+    order.push(key)
   }
-}
-
-function writeStoredEntries(entries: Record<string, ThoughtTranslationEntry>, order: string[]): void {
-  try {
-    const persistedOrder: string[] = []
-    const persistedEntries: Record<string, { summaryText?: string; paragraphs?: string[] }> = {}
-    for (const key of order) {
-      if (key.startsWith('ticker:')) continue
-      const item = entries[key]
-      if (!item || item.status !== 'done') continue
-      const hasSummary = Boolean(item.summaryText.trim())
-      const hasParas = item.paragraphs.some((p) => p.trim())
-      if (!hasSummary && !hasParas) continue
-      persistedOrder.push(key)
-      persistedEntries[key] = hasParas
-        ? { paragraphs: item.paragraphs }
-        : { summaryText: item.summaryText }
-    }
-    while (persistedOrder.length > MAX_PERSISTED_ENTRIES) {
-      const evicted = persistedOrder.shift()
-      if (evicted) delete persistedEntries[evicted]
-    }
-    window.localStorage.setItem(
-      storageKeys.agyThoughtTranslations,
-      JSON.stringify({ order: persistedOrder, entries: persistedEntries }),
-    )
-  } catch {
-    // Ignore storage quota or privacy-mode failures.
+  while (order.length > maxEntries) {
+    const evicted = order.shift()
+    if (evicted) delete map[evicted]
   }
-}
-
-function readStoredProgressTranslations(): { entries: Record<string, string>; order: string[] } {
-  try {
-    const raw = window.localStorage.getItem(storageKeys.agyProgressTranslations)
-    if (!raw) return { entries: {}, order: [] }
-    const parsed = JSON.parse(raw) as {
-      order?: unknown
-      entries?: Record<string, unknown>
-    } | null
-    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
-      return { entries: {}, order: [] }
-    }
-    const entries: Record<string, string> = {}
-    const rawOrder = Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.entries)
-    const order: string[] = []
-    for (const key of rawOrder) {
-      if (typeof key !== 'string' || !key.startsWith('progress:') || Object.hasOwn(entries, key)) continue
-      const val = parsed.entries[key]
-      if (typeof val !== 'string' || !val.trim()) continue
-      entries[key] = val.trim()
-      order.push(key)
-    }
-    while (order.length > MAX_PROGRESS_PERSISTED_ENTRIES) {
-      const evicted = order.shift()
-      if (evicted) delete entries[evicted]
-    }
-    return { entries, order }
-  } catch {
-    return { entries: {}, order: [] }
-  }
-}
-
-function writeStoredProgressTranslations(entries: Record<string, string>, order: string[]): void {
-  try {
-    const persistedOrder: string[] = []
-    const persistedEntries: Record<string, string> = {}
-    for (const key of order) {
-      if (!key.startsWith('progress:')) continue
-      const val = entries[key]
-      if (typeof val !== 'string' || !val.trim()) continue
-      persistedOrder.push(key)
-      persistedEntries[key] = val.trim()
-    }
-    while (persistedOrder.length > MAX_PROGRESS_PERSISTED_ENTRIES) {
-      const evicted = persistedOrder.shift()
-      if (evicted) delete persistedEntries[evicted]
-    }
-    window.localStorage.setItem(
-      storageKeys.agyProgressTranslations,
-      JSON.stringify({ order: persistedOrder, entries: persistedEntries }),
-    )
-  } catch {
-    // Ignore storage quota or privacy-mode failures.
-  }
+  return { map, order }
 }
 
 function hashText(text: string): string {
@@ -294,21 +191,23 @@ interface ThoughtTranslationStoreState {
   progressOrder: string[]
   setMode: (next: ThoughtDisplayMode) => void
   syncModeFromStorage: () => void
-  ensureTranslation: (text: string, mode: AntiThoughtTranslateMode, forceRetry?: boolean) => void
+  ensureTranslation: (
+    text: string,
+    mode: AntiThoughtTranslateMode,
+    forceRetry?: boolean,
+    signal?: AbortSignal,
+  ) => void
   enqueueTickerTranslation: (text: string, signal?: AbortSignal) => void
   ensureProgressTranslations: (texts: ReadonlyArray<string>) => Promise<void>
   resetCacheForTests: () => void
 }
 
-export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((set, get) => {
-  const initialStored = readStoredEntries()
-  const initialProgress = readStoredProgressTranslations()
-  return {
+export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((set, get) => ({
   mode: readStoredMode(),
-  entries: initialStored.entries,
-  order: initialStored.order,
-  progressTranslations: initialProgress.entries,
-  progressOrder: initialProgress.order,
+  entries: {},
+  order: [],
+  progressTranslations: {},
+  progressOrder: [],
   setMode: (next) => {
     if (!VALID_MODES.has(next)) return
     writeStoredMode(next)
@@ -321,7 +220,7 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
       set({ mode: stored })
     }
   },
-  ensureTranslation: (rawText, mode, forceRetry = false) => {
+  ensureTranslation: (rawText, mode, forceRetry = false, signal) => {
     const text = rawText.trim()
     if (!text || !needsThoughtTranslation(text)) return
     const key = translationCacheKey(mode, text)
@@ -334,30 +233,22 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
     const upsert = (updater: (prev: ThoughtTranslationEntry | undefined) => ThoughtTranslationEntry) => {
       set((state) => {
         const nextEntry = updater(state.entries[key])
-        const nextOrder = state.order.filter((k) => k !== key)
-        nextOrder.push(key)
-        const nextEntries = { ...state.entries, [key]: nextEntry }
-        while (nextOrder.length > MAX_CACHE_ENTRIES) {
-          const evicted = nextOrder.shift()
-          if (evicted) delete nextEntries[evicted]
-        }
-        if (nextEntry.status === 'done' && !key.startsWith('ticker:')) {
-          writeStoredEntries(nextEntries, nextOrder)
-        }
-        return { entries: nextEntries, order: nextOrder }
+        const { map, order } = upsertLruRecords(state.entries, state.order, [[key, nextEntry]], MAX_CACHE_ENTRIES)
+        return { entries: map, order }
       })
     }
 
-    const initialParagraphs = mode === 'bilingual'
-      ? splitThoughtParagraphs(text).map(() => '')
-      : []
+    const removeEmptyStreamingEntry = () => {
+      set((state) => {
+        const cur = state.entries[key]
+        if (!cur || cur.status !== 'streaming' || cur.summaryText.trim()) return state
+        const nextEntries = { ...state.entries }
+        delete nextEntries[key]
+        return { entries: nextEntries, order: state.order.filter((k) => k !== key) }
+      })
+    }
 
-    upsert(() => ({
-      status: 'streaming',
-      summaryText: '',
-      paragraphs: initialParagraphs,
-      errorMessage: null,
-    }))
+    upsert(() => ({ status: 'streaming', summaryText: '', errorMessage: null }))
 
     const run = (async () => {
       let finished = false
@@ -367,58 +258,17 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
           upsert((prev) => ({
             status: 'streaming',
             summaryText: (prev?.summaryText ?? '') + event.delta,
-            paragraphs: prev?.paragraphs ?? [],
             errorMessage: null,
           }))
           return
         }
-        if (event.type === 'paragraph_delta') {
-          upsert((prev) => {
-            const nextParagraphs = [...(prev?.paragraphs ?? initialParagraphs)]
-            while (nextParagraphs.length <= event.index) nextParagraphs.push('')
-            nextParagraphs[event.index] = (nextParagraphs[event.index] ?? '') + event.delta
-            return {
-              status: 'streaming',
-              summaryText: prev?.summaryText ?? '',
-              paragraphs: nextParagraphs,
-              errorMessage: null,
-            }
-          })
-          return
-        }
-        if (event.type === 'paragraph_done') {
-          upsert((prev) => {
-            const nextParagraphs = [...(prev?.paragraphs ?? initialParagraphs)]
-            while (nextParagraphs.length <= event.index) nextParagraphs.push('')
-            nextParagraphs[event.index] = event.translation
-            return {
-              status: 'streaming',
-              summaryText: prev?.summaryText ?? '',
-              paragraphs: nextParagraphs,
-              errorMessage: null,
-            }
-          })
-          return
-        }
         if (event.type === 'done') {
           finished = true
-          if (event.mode === 'bilingual') {
-            const paragraphs = event.paragraphs
-            upsert(() => ({
-              status: 'done',
-              summaryText: '',
-              paragraphs,
-              errorMessage: null,
-            }))
-          } else {
-            const translated = event.translation
-            upsert(() => ({
-              status: 'done',
-              summaryText: translated,
-              paragraphs: [],
-              errorMessage: null,
-            }))
-          }
+          upsert(() => ({
+            status: 'done',
+            summaryText: event.translation,
+            errorMessage: null,
+          }))
           return
         }
         if (event.type === 'error') {
@@ -427,43 +277,32 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
       }
 
       try {
-        await antiApi.translateThoughtStream({ text, mode }, { onEvent: handleEvent })
+        await antiApi.translateThoughtStream({ text, mode }, { signal, onEvent: handleEvent })
         if (receivedError) {
           upsert((prev) => ({
             status: 'error',
             summaryText: prev?.summaryText ?? '',
-            paragraphs: prev?.paragraphs ?? initialParagraphs,
             errorMessage: receivedError,
           }))
           return
         }
         if (!finished) {
           upsert((prev) => {
-            const hasContent = mode !== 'bilingual'
-              ? Boolean(prev?.summaryText.trim())
-              : Boolean(prev?.paragraphs.some((p) => p.trim()))
-            if (hasContent) {
-              return {
-                status: 'done',
-                summaryText: prev?.summaryText ?? '',
-                paragraphs: prev?.paragraphs ?? initialParagraphs,
-                errorMessage: null,
-              }
+            if (prev?.summaryText.trim()) {
+              return { status: 'done', summaryText: prev.summaryText, errorMessage: null }
             }
-            return {
-              status: 'error',
-              summaryText: '',
-              paragraphs: initialParagraphs,
-              errorMessage: '翻译服务未返回内容',
-            }
+            return { status: 'error', summaryText: '', errorMessage: '翻译服务未返回内容' }
           })
         }
       } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          removeEmptyStreamingEntry()
+          return
+        }
         const msg = err instanceof Error ? err.message : '思考翻译请求失败'
         upsert((prev) => ({
           status: 'error',
           summaryText: prev?.summaryText ?? '',
-          paragraphs: prev?.paragraphs ?? initialParagraphs,
           errorMessage: msg,
         }))
       } finally {
@@ -487,7 +326,7 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         if (signal?.aborted) return
         const latest = get().entries[key]
         if (latest && latest.status === 'done') return
-        get().ensureTranslation(text, 'ticker')
+        get().ensureTranslation(text, 'ticker', false, signal)
         const activePromise = inFlightRequests.get(key)
         if (activePromise) await activePromise
       })
@@ -524,32 +363,27 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
         const translations = res && typeof res === 'object' && res.translations && typeof res.translations === 'object'
           ? res.translations
           : {}
-        const resolved: Array<{ key: string; value: string }> = []
+        const resolved: Array<readonly [string, string]> = []
         const failedAt = Date.now() + PROGRESS_FAILURE_COOLDOWN_MS
         for (const item of chunk) {
           const rawZh = translations[item.text]
           const zh = typeof rawZh === 'string' ? rawZh.trim() : ''
           if (zh) {
             progressCooldownUntil.delete(item.key)
-            resolved.push({ key: item.key, value: zh })
+            resolved.push([item.key, zh])
           } else {
             progressCooldownUntil.set(item.key, failedAt)
           }
         }
         if (resolved.length > 0) {
           set((state) => {
-            const nextMap = { ...state.progressTranslations }
-            let nextOrder = state.progressOrder.filter((k) => !resolved.some((r) => r.key === k))
-            for (const { key, value } of resolved) {
-              nextMap[key] = value
-              nextOrder.push(key)
-            }
-            while (nextOrder.length > MAX_PROGRESS_CACHE_ENTRIES) {
-              const evicted = nextOrder.shift()
-              if (evicted) delete nextMap[evicted]
-            }
-            writeStoredProgressTranslations(nextMap, nextOrder)
-            return { progressTranslations: nextMap, progressOrder: nextOrder }
+            const { map, order } = upsertLruRecords(
+              state.progressTranslations,
+              state.progressOrder,
+              resolved,
+              MAX_PROGRESS_CACHE_ENTRIES,
+            )
+            return { progressTranslations: map, progressOrder: order }
           })
         }
       } catch {
@@ -569,15 +403,9 @@ export const useThoughtTranslationStore = create<ThoughtTranslationStoreState>((
     inFlightProgressKeys.clear()
     progressCooldownUntil.clear()
     tickerQueueTail = Promise.resolve()
-    try {
-      window.localStorage.removeItem(storageKeys.agyThoughtTranslations)
-      window.localStorage.removeItem(storageKeys.agyProgressTranslations)
-    } catch {
-      // Ignore storage cleanup failures.
-    }
     set({ entries: {}, order: [], progressTranslations: {}, progressOrder: [], mode: readStoredMode() })
   },
-}})
+}))
 
 if (typeof window !== 'undefined') {
   window.addEventListener(UI_SETTINGS_HYDRATED_EVENT, () => {

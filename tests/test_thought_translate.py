@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from fastapi import FastAPI
@@ -87,54 +88,19 @@ def test_thought_translator_summary_streaming_and_cache():
         thought_translate._TRANSLATOR = orig
 
 
-def test_thought_translator_bilingual_paragraph_alignment():
-    calls: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        prompt = body["messages"][0]["content"]
-        calls.append(prompt)
-        reply = "第一段中文译文。" if "First step" in prompt else "第二段中文译文。"
-        sse = (
-            f'data: {json.dumps({"choices": [{"delta": {"content": reply}}]}, ensure_ascii=False)}\n\n'
-            "data: [DONE]\n\n"
-        ).encode("utf-8")
-        return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
-
-    translator = thought_translate.ThoughtTranslator(
-        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
-    )
-    app = FastAPI()
-    app.include_router(anti.router)
-    client = TestClient(app)
-
-    orig = thought_translate._TRANSLATOR
-    thought_translate._TRANSLATOR = translator
-    try:
-        text = "First step is reading the route file.\n\nSecond step is adding tests."
-        resp = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "bilingual"})
-        assert resp.status_code == 200
-        events = _parse_sse_events(resp.text)
-        assert len(calls) == 2
-        assert events[-1] == {
-            "type": "done",
-            "mode": "bilingual",
-            "paragraphs": ["第一段中文译文。", "第二段中文译文。"],
-            "cached": False,
-        }
-    finally:
-        thought_translate._TRANSLATOR = orig
-
-
 def test_preferences_allows_agy_thought_translation_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences, "_STORE", UiPreferencesStore(tmp_path / "ui_preferences.json"))
     app = FastAPI()
     app.include_router(preferences.router)
     client = TestClient(app)
 
-    res = client.put("/api/preferences/ui", json={"settings": {"gahub.agyThoughtTranslationMode.v1": "bilingual"}})
+    res = client.put("/api/preferences/ui", json={"settings": {"gahub.agyThoughtTranslationMode.v1": "original"}})
     assert res.status_code == 200
-    assert res.json()["settings"]["gahub.agyThoughtTranslationMode.v1"] == "bilingual"
+    assert res.json()["settings"]["gahub.agyThoughtTranslationMode.v1"] == "original"
+
+    res2 = client.put("/api/preferences/ui", json={"settings": {"gahub.agyThoughtTranslationMode.v1": "summary"}})
+    assert res2.status_code == 200
+    assert res2.json()["settings"]["gahub.agyThoughtTranslationMode.v1"] == "summary"
 
 
 def test_thought_translator_ticker_mode():
@@ -184,11 +150,14 @@ def test_thought_translator_ticker_mode():
             "translation": "正在检查 AntiChat.tsx 状态流。",
             "cached": True,
         }
-        bad_mode = client.post(
-            "/api/anti/thoughts/translate",
-            json={"text": "Some English prose to translate cleanly.", "mode": "bilingual"},
-        )
-        assert bad_mode.status_code == 422
+
+        # Retired bilingual mode is rejected on both endpoints.
+        for path in ("/api/anti/thoughts/translate", "/api/anti/thoughts/translate/stream"):
+            bad_mode = client.post(
+                path,
+                json={"text": "Some English prose to translate cleanly.", "mode": "bilingual"},
+            )
+            assert bad_mode.status_code == 422
     finally:
         thought_translate._TRANSLATOR = orig
 
@@ -199,9 +168,11 @@ def test_thought_translator_persists_across_restarts_in_sqlite(tmp_path):
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        upstream_calls.append(body["messages"][0]["content"])
+        prompt = body["messages"][0]["content"]
+        upstream_calls.append(prompt)
+        reply = "正在验证缓存落盘。" if "1句简短凝练" in prompt else "持久化思考摘要译文。"
         sse = (
-            'data: {"choices":[{"delta":{"content":"持久化思考摘要译文。"}}]}\n\n'
+            f'data: {json.dumps({"choices": [{"delta": {"content": reply}}]}, ensure_ascii=False)}\n\n'
             "data: [DONE]\n\n"
         ).encode("utf-8")
         return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
@@ -222,9 +193,16 @@ def test_thought_translator_persists_across_restarts_in_sqlite(tmp_path):
         assert r1.status_code == 200
         assert r1.json() == {"mode": "summary", "translation": "持久化思考摘要译文。", "cached": False}
 
-        r_bi = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "bilingual"})
-        assert r_bi.status_code == 200
-        assert len(upstream_calls) == 3  # 1 summary + 2 bilingual paragraphs
+        r_tick = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "ticker"})
+        assert r_tick.status_code == 200
+        assert _parse_sse_events(r_tick.text)[-1] == {
+            "type": "done",
+            "mode": "ticker",
+            "translation": "正在验证缓存落盘。",
+            "cached": False,
+        }
+        assert len(upstream_calls) == 2
+        assert cache_db in t1._initialized_dbs
 
         # Simulate process restart with a brand new ThoughtTranslator pointing at the same SQLite file.
         def fail_handler(_request: httpx.Request) -> httpx.Response:
@@ -240,20 +218,56 @@ def test_thought_translator_persists_across_restarts_in_sqlite(tmp_path):
         assert r2.status_code == 200
         assert r2.json() == {"mode": "summary", "translation": "持久化思考摘要译文。", "cached": True}
 
-        r2_bi = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "bilingual"})
-        assert r2_bi.status_code == 200
-        events_bi = _parse_sse_events(r2_bi.text)
-        assert events_bi == [
+        r2_tick = client.post("/api/anti/thoughts/translate/stream", json={"text": text, "mode": "ticker"})
+        assert r2_tick.status_code == 200
+        assert _parse_sse_events(r2_tick.text) == [
             {
                 "type": "done",
-                "mode": "bilingual",
-                "paragraphs": ["持久化思考摘要译文。", "持久化思考摘要译文。"],
+                "mode": "ticker",
+                "translation": "正在验证缓存落盘。",
                 "cached": True,
             }
         ]
+        assert cache_db in t2._initialized_dbs
         assert t2.get_cached_map("summary", [text]) == {text: "持久化思考摘要译文。"}
     finally:
         thought_translate._TRANSLATOR = orig
+
+
+def test_thought_translator_deduplicates_concurrent_inflight_across_json_and_sse():
+    upstream_calls = 0
+
+    class SlowAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal upstream_calls
+            upstream_calls += 1
+            await asyncio.sleep(0.05)
+            sse = (
+                'data: {"choices":[{"delta":{"content":"并发去重后的译文。"}}]}\n\n'
+                "data: [DONE]\n\n"
+            ).encode("utf-8")
+            return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+
+    translator = thought_translate.ThoughtTranslator(
+        client_factory=lambda: httpx.AsyncClient(transport=SlowAsyncTransport()),
+    )
+
+    async def consume_sse(text: str) -> list[dict]:
+        raw_chunks = [chunk async for chunk in translator.stream_sse(text, "ticker")]
+        return _parse_sse_events("".join(raw_chunks))
+
+    async def run_concurrent():
+        text = "Inspecting concurrent requests to ensure upstream is only called once."
+        return await asyncio.gather(
+            translator.translate_text(text, "ticker"),
+            consume_sse(text),
+        )
+
+    json_res, sse_events = asyncio.run(run_concurrent())
+    assert upstream_calls == 1
+    assert json_res[0] == "并发去重后的译文。"
+    assert sse_events[-1]["translation"] == "并发去重后的译文。"
+    assert {json_res[1], sse_events[-1]["cached"]} == {False, True}
 
 
 def test_needs_progress_translation_handles_short_english_and_mixed_chinese():

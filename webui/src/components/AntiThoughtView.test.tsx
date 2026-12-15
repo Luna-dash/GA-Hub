@@ -37,20 +37,14 @@ describe('AntiThoughtView', () => {
     host.remove()
   })
 
-  it('defaults to summary mode, allows toggling raw English original, and switches to bilingual mode', async () => {
+  it('defaults to summary mode via SSE, omits bilingual mode, toggles raw original, and falls back legacy bilingual preference', async () => {
     mockTranslateStream.mockImplementation(
       async (
-        body: { text: string; mode: 'summary' | 'bilingual' },
+        _body: { text: string; mode: 'summary' | 'ticker' },
         options: { onEvent: (event: Record<string, unknown>) => void },
       ) => {
-        if (body.mode === 'summary') {
-          options.onEvent({ type: 'delta', delta: '总结：检查 ' })
-          options.onEvent({ type: 'done', mode: 'summary', translation: '总结：检查 AntiChat 与 AntiTaskProgress。' })
-        } else {
-          options.onEvent({ type: 'paragraph_done', index: 0, translation: '先看第一段。' })
-          options.onEvent({ type: 'paragraph_done', index: 1, translation: '再看第二段。' })
-          options.onEvent({ type: 'done', mode: 'bilingual', paragraphs: ['先看第一段。', '再看第二段。'] })
-        }
+        options.onEvent({ type: 'delta', delta: '总结：检查 ' })
+        options.onEvent({ type: 'done', mode: 'summary', translation: '总结：检查 AntiChat 与 AntiTaskProgress。' })
       },
     )
 
@@ -67,6 +61,7 @@ describe('AntiThoughtView', () => {
     await vi.waitFor(() => {
       expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('总结：检查 AntiChat 与 AntiTaskProgress。')
     })
+    expect(host.querySelector('[data-thought-mode="bilingual"]')).toBeNull()
     expect(host.querySelector('[data-thought-original-panel]')).toBeNull()
 
     // Expand raw English original
@@ -76,24 +71,21 @@ describe('AntiThoughtView', () => {
     })
     expect(host.querySelector('[data-thought-original-panel]')?.textContent).toContain('First let me inspect AntiChat.tsx')
 
-    // Switch to bilingual mode and verify paragraph pairing + persisted choice
-    const bilingualBtn = host.querySelector<HTMLButtonElement>('[data-thought-mode="bilingual"]')!
-    await act(async () => {
-      bilingualBtn.click()
-    })
-    await vi.waitFor(() => {
-      expect(host.querySelector('[data-thought-bilingual-zh="0"]')?.textContent).toBe('先看第一段。')
-      expect(host.querySelector('[data-thought-bilingual-zh="1"]')?.textContent).toBe('再看第二段。')
-    })
-    expect(window.localStorage.getItem(storageKeys.agyThoughtTranslationMode)).toBe('bilingual')
-
-    // Switch to original mode (no additional network call beyond existing two)
+    // Switch to original mode (no additional network call)
     const originalBtn = host.querySelector<HTMLButtonElement>('[data-thought-mode="original"]')!
     act(() => {
       originalBtn.click()
     })
     expect(host.querySelector('[data-step-description]')?.textContent).toContain('First let me inspect AntiChat.tsx')
-    expect(mockTranslateStream).toHaveBeenCalledTimes(2)
+    expect(window.localStorage.getItem(storageKeys.agyThoughtTranslationMode)).toBe('original')
+    expect(mockTranslateStream).toHaveBeenCalledTimes(1)
+
+    // Legacy 'bilingual' value in storage safely falls back to 'summary'
+    window.localStorage.setItem(storageKeys.agyThoughtTranslationMode, 'bilingual')
+    act(() => {
+      useThoughtTranslationStore.getState().syncModeFromStorage()
+    })
+    expect(useThoughtTranslationStore.getState().mode).toBe('summary')
   })
 
   it('defers translation while thought step is still ACTIVE', async () => {
@@ -118,6 +110,21 @@ describe('AntiThoughtView', () => {
       expect(host.querySelector('[data-thought-error]')?.textContent).toContain('network down')
     })
     expect(host.querySelector('[data-step-description]')?.textContent).toContain(english)
+
+    mockTranslateStream.mockImplementationOnce(
+      async (
+        _body: { text: string; mode: string },
+        options: { onEvent: (event: Record<string, unknown>) => void },
+      ) => {
+        options.onEvent({ type: 'done', mode: 'summary', translation: '重译成功：排查侧边栏图标状态。' })
+      },
+    )
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-thought-retry]')!.click()
+    })
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('重译成功：排查侧边栏图标状态。')
+    })
   })
 
   it('splits sealed segments during active streaming and renders scrolling bottom ticker until done', async () => {
@@ -200,8 +207,31 @@ describe('AntiThoughtView', () => {
     expect(host.querySelector('[data-anti-live-thought-ticker]')).toBeNull()
   })
 
-  it('uses pre-synced summary prop without calling stream API and persists fetched summaries across localStorage', async () => {
-    const english = 'Inspect synced history summary and localStorage persistence cleanly.'
+  it('reuses backend-pushed step.thought_ticker without firing redundant client translation requests', async () => {
+    await act(async () => {
+      root.render(
+        <AntiLiveThoughtTicker
+          steps={[
+            {
+              index: 1,
+              kind: 'thought',
+              state: 'ACTIVE',
+              description: 'First paragraph checking backend routes.\n\nStill typing tail',
+              thought_ticker: ['后端直推：检查路由配置。'],
+            },
+          ]}
+          active
+        />,
+      )
+    })
+
+    const scrollBox = host.querySelector('[data-anti-live-thought-scroll]')
+    expect(scrollBox?.textContent).toContain('后端直推：检查路由配置。')
+    expect(mockTranslateStream).not.toHaveBeenCalled()
+  })
+
+  it('uses pre-synced summary prop without calling stream API and caches fetched summaries in memory only', async () => {
+    const english = 'Inspect synced history summary cleanly.'
     await act(async () => {
       root.render(
         <AntiThoughtView
@@ -219,16 +249,25 @@ describe('AntiThoughtView', () => {
         _body: { text: string; mode: string },
         options: { onEvent: (event: Record<string, unknown>) => void },
       ) => {
-        options.onEvent({ type: 'done', mode: 'summary', translation: '首轮翻译并保存到本地。' })
+        options.onEvent({ type: 'done', mode: 'summary', translation: '首轮翻译并缓存在内存。' })
       },
     )
-    const english2 = 'Second English thought that should persist cleanly in browser localStorage.'
+    const english2 = 'Second English thought that should cache cleanly in memory only.'
     await act(async () => {
       root.render(<AntiThoughtView description={english2} active={false} />)
     })
     await vi.waitFor(() => {
-      expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('首轮翻译并保存到本地。')
+      expect(host.querySelector('[data-thought-view="summary"]')?.textContent).toContain('首轮翻译并缓存在内存。')
     })
-    expect(window.localStorage.getItem(storageKeys.agyThoughtTranslations)).toContain('首轮翻译并保存到本地。')
+    expect(window.localStorage.length).toBe(0)
+
+    // Re-mounting the same text reuses memory cache without another request.
+    await act(async () => {
+      root.render(<AntiThoughtView description={english} active={false} summary="已持久化思考摘要：直接命中缓存展示。" />)
+    })
+    await act(async () => {
+      root.render(<AntiThoughtView description={english2} active={false} />)
+    })
+    expect(mockTranslateStream).toHaveBeenCalledTimes(1)
   })
 })

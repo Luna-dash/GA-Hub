@@ -4250,17 +4250,6 @@ export interface components {
              */
             status: "pending" | "in_progress" | "done" | "skipped" | "failed";
         };
-        /** AntiThoughtTranslateJsonReq */
-        AntiThoughtTranslateJsonReq: {
-            /** Text */
-            text: string;
-            /**
-             * Mode
-             * @default summary
-             * @enum {string}
-             */
-            mode: "summary" | "ticker" | "progress";
-        };
         /** AntiThoughtTranslateReq */
         AntiThoughtTranslateReq: {
             /** Text */
@@ -4270,7 +4259,7 @@ export interface components {
              * @default summary
              * @enum {string}
              */
-            mode: "summary" | "bilingual" | "ticker" | "progress";
+            mode: "summary" | "ticker" | "progress";
         };
         /** AntiThoughtTranslateResp */
         AntiThoughtTranslateResp: {
@@ -12206,7 +12195,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AntiThoughtTranslateJsonReq"];
+                "application/json": components["schemas"]["AntiThoughtTranslateReq"];
             };
         };
         responses: {

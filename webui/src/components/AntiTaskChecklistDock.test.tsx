@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { AntiTaskChecklistDock } from './AntiTaskChecklistDock'
-import { storageKeys } from '@/config/storageKeys'
 import { useThoughtTranslationStore } from '@/stores/thoughtTranslationStore'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -91,10 +90,10 @@ describe('AntiTaskChecklistDock auto-translation', () => {
       expect(host.querySelector('[data-anti-checklist-focus]')?.textContent).toContain('当前焦点：构建进度清单栏')
     })
 
-    // Hover tooltip retains English original
+    // Hover tooltip retains English original; cache stays in memory (no localStorage translation writes)
     const firstItemText = host.querySelector('[data-anti-checklist-item="in_progress"] span[title]')
     expect(firstItemText?.getAttribute('title')).toBe('原文：Inspect codebase')
-    expect(window.localStorage.getItem(storageKeys.agyProgressTranslations)).toContain('检查代码库')
+    expect(window.localStorage.length).toBe(0)
 
     // User can toggle back to English original and back to Chinese translation
     const langToggle = host.querySelector<HTMLButtonElement>('[data-anti-checklist-lang-toggle]')!

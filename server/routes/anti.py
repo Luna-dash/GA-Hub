@@ -1485,14 +1485,8 @@ class AntiThoughtTranslateReq(BaseModel):
     mode: thought_translate.ThoughtTranslateMode = "summary"
 
 
-class AntiThoughtTranslateJsonReq(BaseModel):
-    model_config = {"extra": "forbid"}
-    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48000)]
-    mode: Literal["summary", "ticker", "progress"] = "summary"
-
-
 class AntiThoughtTranslateResp(BaseModel):
-    mode: Literal["summary", "ticker", "progress"]
+    mode: thought_translate.ThoughtTranslateMode
     translation: str
     cached: bool = False
 
@@ -1517,7 +1511,7 @@ async def translate_progress(body: AntiProgressTranslateReq):
 
 
 @router.post("/thoughts/translate", response_model=AntiThoughtTranslateResp)
-async def translate_thought(body: AntiThoughtTranslateJsonReq):
+async def translate_thought(body: AntiThoughtTranslateReq):
     translator = thought_translate.get_thought_translator()
     try:
         translation, cached = await translator.translate_text(body.text, body.mode)

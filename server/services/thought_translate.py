@@ -20,7 +20,7 @@ from .. import _paths, constants
 
 log = logging.getLogger(__name__)
 
-ThoughtTranslateMode = Literal["summary", "bilingual", "ticker", "progress"]
+ThoughtTranslateMode = Literal["summary", "ticker", "progress"]
 
 DEFAULT_TRANSLATE_BASE_URL = "https://index-translate.bilibili.com/v1"
 DEFAULT_TRANSLATE_MODEL = "index-mt-9b"
@@ -89,30 +89,6 @@ def needs_progress_translation(text: str) -> bool:
     return any(_LOWERCASE_ASCII_RE.search(word) for word in prose_words)
 
 
-def _build_summary_prompt(text: str) -> str:
-    return (
-        "把下面这段英文思考过程用精简凝练的简体中文翻译并总结"
-        "（去除口语犹豫和重复过渡，保留关键文件名、函数名、符号和结论）：\n"
-        f"{text}"
-    )
-
-
-def _build_ticker_prompt(text: str) -> str:
-    return (
-        "把下面这段英文思考压缩提炼成1句简短凝练的简体中文进度播报"
-        "（保留关键文件名和符号，去掉客套和废话，不超过50字）：\n"
-        f"{text}"
-    )
-
-
-def _build_progress_prompt(text: str) -> str:
-    return (
-        "把下面这条英文任务进度或步骤标题准确翻译成简短自然的简体中文"
-        "（只输出译文，保留关键文件名、命令名、函数名和代码符号，不要添加解释或多余引号）：\n"
-        f"{text}"
-    )
-
-
 def _normalize_progress_translation(raw: str, source: str) -> str:
     collapsed = " ".join(raw.split()).strip()
     if not collapsed:
@@ -134,19 +110,27 @@ def _normalize_progress_translation(raw: str, source: str) -> str:
     return collapsed
 
 
-def _build_bilingual_prompt(paragraph: str) -> str:
-    return f"把下面这段话翻译成简体中文：\n{paragraph}"
-
-
-def _build_text_prompt(mode: Literal["summary", "ticker", "progress"], text: str) -> str:
+def _build_text_prompt(mode: ThoughtTranslateMode, text: str) -> str:
     if mode == "ticker":
-        return _build_ticker_prompt(text)
+        return (
+            "把下面这段英文思考压缩提炼成1句简短凝练的简体中文进度播报"
+            "（保留关键文件名和符号，去掉客套和废话，不超过50字）：\n"
+            f"{text}"
+        )
     if mode == "progress":
-        return _build_progress_prompt(text)
-    return _build_summary_prompt(text)
+        return (
+            "把下面这条英文任务进度或步骤标题准确翻译成简短自然的简体中文"
+            "（只输出译文，保留关键文件名、命令名、函数名和代码符号，不要添加解释或多余引号）：\n"
+            f"{text}"
+        )
+    return (
+        "把下面这段英文思考过程用精简凝练的简体中文翻译并总结"
+        "（去除口语犹豫和重复过渡，保留关键文件名、函数名、符号和结论）：\n"
+        f"{text}"
+    )
 
 
-def _finalize_text_translation(mode: Literal["summary", "ticker", "progress"], raw: str, source: str) -> str:
+def _finalize_text_translation(mode: ThoughtTranslateMode, raw: str, source: str) -> str:
     trimmed = raw.strip()
     return _normalize_progress_translation(trimmed, source) if mode == "progress" else trimmed
 
@@ -194,7 +178,7 @@ def _format_sse(payload: dict[str, Any]) -> str:
 
 @dataclass
 class ThoughtTranslator:
-    """Streams compressed or paragraph-aligned Chinese translations with LRU caching."""
+    """Streams compressed Chinese translations with LRU, SQLite, and shared inflight dedup."""
 
     base_url: str = field(
         default_factory=lambda: (
@@ -209,7 +193,7 @@ class ThoughtTranslator:
     )
     client_factory: Callable[[], httpx.AsyncClient] | None = None
     cache_db: Path | bool | None = False
-    _cache: OrderedDict[tuple[ThoughtTranslateMode, str], str | list[str]] = field(
+    _cache: OrderedDict[tuple[ThoughtTranslateMode, str], str] = field(
         default_factory=OrderedDict,
         init=False,
         repr=False,
@@ -217,6 +201,7 @@ class ThoughtTranslator:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _db_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _db_writes: int = field(default=0, init=False, repr=False)
+    _initialized_dbs: set[Path] = field(default_factory=set, init=False, repr=False)
     _inflight: dict[tuple[ThoughtTranslateMode, str], threading.Event] = field(
         default_factory=dict,
         init=False,
@@ -235,59 +220,50 @@ class ThoughtTranslator:
         if db_file is None:
             return None
         try:
-            db_file.parent.mkdir(parents=True, exist_ok=True)
+            needs_init = db_file not in self._initialized_dbs or not db_file.exists()
+            if needs_init:
+                db_file.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(db_file), timeout=1.5)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS thought_translations (
-                    mode TEXT NOT NULL,
-                    text_hash TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY (mode, text_hash)
+            if needs_init:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS thought_translations (
+                        mode TEXT NOT NULL,
+                        text_hash TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (mode, text_hash)
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_thought_translations_updated "
-                "ON thought_translations(updated_at DESC)"
-            )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_thought_translations_updated "
+                    "ON thought_translations(updated_at DESC)"
+                )
+                self._initialized_dbs.add(db_file)
+            conn.execute("PRAGMA synchronous=NORMAL")
             return conn
         except (OSError, sqlite3.Error) as exc:
             log.debug("thought_translate_cache unavailable: %s", exc)
             return None
 
     @staticmethod
-    def _decode_payload(mode: ThoughtTranslateMode, raw: str) -> str | list[str] | None:
+    def _decode_payload(raw: str) -> str | None:
         try:
             value = json.loads(raw)
         except (ValueError, TypeError):
             return None
-        if mode == "bilingual":
-            if isinstance(value, list) and all(isinstance(item, str) for item in value):
-                return value
-            return None
-        if isinstance(value, str) and value.strip():
-            return value
-        return None
+        return value if isinstance(value, str) and value.strip() else None
 
-    def _get_mem_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
-        with self._lock:
-            value = self._cache.get(key)
-            if value is not None:
-                self._cache.move_to_end(key)
-            return value
-
-    def _set_mem_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+    def _set_mem_cached(self, key: tuple[ThoughtTranslateMode, str], value: str) -> None:
         with self._lock:
             self._cache[key] = value
             self._cache.move_to_end(key)
             while len(self._cache) > MAX_CACHE_ENTRIES:
                 self._cache.popitem(last=False)
 
-    def _read_disk_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
+    def _read_disk_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | None:
         if self._resolve_db_path() is None:
             return None
         mode, digest = key
@@ -302,14 +278,14 @@ class ThoughtTranslator:
                 ).fetchone()
                 if row is None:
                     return None
-                return self._decode_payload(mode, str(row[0]))
+                return self._decode_payload(str(row[0]))
             except sqlite3.Error as exc:
                 log.debug("thought_translate_cache read failed: %s", exc)
                 return None
             finally:
                 conn.close()
 
-    def _write_disk_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+    def _write_disk_cached(self, key: tuple[ThoughtTranslateMode, str], value: str) -> None:
         if self._resolve_db_path() is None:
             return
         mode, digest = key
@@ -341,16 +317,7 @@ class ThoughtTranslator:
             finally:
                 conn.close()
 
-    def _get_cached(self, key: tuple[ThoughtTranslateMode, str]) -> str | list[str] | None:
-        value = self._get_mem_cached(key)
-        if value is not None:
-            return value
-        disk_val = self._read_disk_cached(key)
-        if disk_val is not None:
-            self._set_mem_cached(key, disk_val)
-        return disk_val
-
-    def _set_cached(self, key: tuple[ThoughtTranslateMode, str], value: str | list[str]) -> None:
+    def _set_cached(self, key: tuple[ThoughtTranslateMode, str], value: str) -> None:
         self._set_mem_cached(key, value)
         self._write_disk_cached(key, value)
 
@@ -358,7 +325,7 @@ class ThoughtTranslator:
         self,
         mode: ThoughtTranslateMode,
         texts: Iterable[str],
-    ) -> dict[str, str | list[str]]:
+    ) -> dict[str, str]:
         """Batch-fetch cached translations (memory + SQLite) keyed by stripped input text."""
         cleaned_to_hash: dict[str, str] = {}
         for raw in texts:
@@ -370,7 +337,7 @@ class ThoughtTranslator:
         if not cleaned_to_hash:
             return {}
 
-        results: dict[str, str | list[str]] = {}
+        results: dict[str, str] = {}
         missing_hashes: dict[str, list[str]] = {}
         with self._lock:
             for cleaned, digest in cleaned_to_hash.items():
@@ -386,7 +353,7 @@ class ThoughtTranslator:
             return results
 
         digest_list = list(missing_hashes)
-        disk_hits: dict[str, str | list[str]] = {}
+        disk_hits: dict[str, str] = {}
         with self._db_lock:
             conn = self._connect_db()
             if conn is None:
@@ -401,7 +368,7 @@ class ThoughtTranslator:
                         (mode, *chunk),
                     ).fetchall()
                     for row_hash, payload_json in rows:
-                        decoded = self._decode_payload(mode, str(payload_json))
+                        decoded = self._decode_payload(str(payload_json))
                         if decoded is not None:
                             disk_hits[str(row_hash)] = decoded
             except sqlite3.Error as exc:
@@ -461,31 +428,65 @@ class ThoughtTranslator:
                 if isinstance(content, str) and content:
                     yield content
 
+    async def _stream_text_chunks(
+        self,
+        client: httpx.AsyncClient,
+        mode: ThoughtTranslateMode,
+        cleaned: str,
+    ) -> AsyncIterator[str]:
+        chunks = [cleaned] if mode == "progress" else _chunk_text_by_paragraphs(cleaned)
+        for idx, chunk_text in enumerate(chunks):
+            if idx > 0:
+                yield "\n\n"
+            async for piece in self._stream_completion(client, _build_text_prompt(mode, chunk_text)):
+                yield piece
+
     async def _collect_text_completion(
         self,
         client: httpx.AsyncClient,
-        mode: Literal["summary", "ticker", "progress"],
+        mode: ThoughtTranslateMode,
         cleaned: str,
     ) -> str:
-        chunks = [cleaned] if mode == "progress" else _chunk_text_by_paragraphs(cleaned)
-        parts: list[str] = []
-        for idx, chunk_text in enumerate(chunks):
-            if idx > 0:
-                parts.append("\n\n")
-            async for piece in self._stream_completion(client, _build_text_prompt(mode, chunk_text)):
-                parts.append(piece)
+        parts = [piece async for piece in self._stream_text_chunks(client, mode, cleaned)]
         return _finalize_text_translation(mode, "".join(parts), cleaned)
+
+    async def _acquire_inflight_or_cached(
+        self,
+        key: tuple[ThoughtTranslateMode, str],
+    ) -> tuple[str | None, threading.Event | None]:
+        import asyncio
+
+        while True:
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    return cached, None
+                wait_ev = self._inflight.get(key)
+                if wait_ev is None:
+                    wait_ev = threading.Event()
+                    self._inflight[key] = wait_ev
+                    return None, wait_ev
+            await asyncio.to_thread(wait_ev.wait, 65.0)
+
+    def _release_inflight(
+        self,
+        key: tuple[ThoughtTranslateMode, str],
+        wait_ev: threading.Event,
+    ) -> None:
+        with self._lock:
+            if self._inflight.get(key) is wait_ev:
+                self._inflight.pop(key, None)
+        wait_ev.set()
 
     async def translate_text(
         self,
         text: str,
-        mode: Literal["summary", "ticker", "progress"],
+        mode: ThoughtTranslateMode,
         *,
         client: httpx.AsyncClient | None = None,
     ) -> tuple[str, bool]:
         """Translate a thought block or progress item, reusing memory/SQLite cache and inflight dedup."""
-        import asyncio
-
         cleaned = text.strip()
         if not cleaned:
             raise ValueError("思考内容为空")
@@ -493,26 +494,14 @@ class ThoughtTranslator:
             raise ValueError(f"Unsupported mode for text translation: {mode}")
 
         key = _cache_key(mode, cleaned)
-        while True:
-            with self._lock:
-                cached = self._cache.get(key)
-                if cached is not None and isinstance(cached, str):
-                    self._cache.move_to_end(key)
-                    return cached, True
-                wait_ev = self._inflight.get(key)
-                if wait_ev is None:
-                    wait_ev = threading.Event()
-                    self._inflight[key] = wait_ev
-                    leader = True
-                else:
-                    leader = False
-            if leader:
-                break
-            await asyncio.to_thread(wait_ev.wait, 65.0)
+        cached, wait_ev = await self._acquire_inflight_or_cached(key)
+        if cached is not None:
+            return cached, True
+        assert wait_ev is not None
 
         try:
             disk_cached = self._read_disk_cached(key)
-            if disk_cached is not None and isinstance(disk_cached, str):
+            if disk_cached is not None:
                 self._set_mem_cached(key, disk_cached)
                 return disk_cached, True
             if client is not None:
@@ -525,10 +514,7 @@ class ThoughtTranslator:
             self._set_cached(key, full_translation)
             return full_translation, False
         finally:
-            with self._lock:
-                if self._inflight.get(key) is wait_ev:
-                    self._inflight.pop(key, None)
-            wait_ev.set()
+            self._release_inflight(key, wait_ev)
 
     async def translate_progress_batch(
         self,
@@ -556,7 +542,7 @@ class ThoughtTranslator:
         results: dict[str, str] = {
             text: val
             for text, val in cached_map.items()
-            if isinstance(val, str) and val.strip()
+            if val.strip()
         }
         missing = [text for text in unique_texts if text not in results]
         if not missing:
@@ -585,69 +571,48 @@ class ThoughtTranslator:
         return results
 
     async def stream_sse(self, text: str, mode: ThoughtTranslateMode) -> AsyncIterator[str]:
-        """Yield SSE events translating a thought block in summary, ticker, progress, or bilingual mode."""
+        """Yield SSE events translating a thought block in summary, ticker, or progress mode."""
         cleaned = text.strip()
         if not cleaned:
             yield _format_sse({"type": "error", "message": "思考内容为空"})
             return
+        if mode not in ("summary", "ticker", "progress"):
+            yield _format_sse({"type": "error", "message": f"Unsupported mode for text translation: {mode}"})
+            return
 
         key = _cache_key(mode, cleaned)
-        cached = self._get_cached(key)
+        cached, wait_ev = await self._acquire_inflight_or_cached(key)
         if cached is not None:
-            if mode in ("summary", "ticker", "progress") and isinstance(cached, str):
-                yield _format_sse({"type": "done", "mode": mode, "translation": cached, "cached": True})
-                return
-            if mode == "bilingual" and isinstance(cached, list):
-                yield _format_sse({"type": "done", "mode": "bilingual", "paragraphs": cached, "cached": True})
-                return
+            yield _format_sse({"type": "done", "mode": mode, "translation": cached, "cached": True})
+            return
+        assert wait_ev is not None
 
         try:
-            async with self._make_client() as client:
-                if mode in ("summary", "ticker", "progress"):
-                    chunks = [cleaned] if mode == "progress" else _chunk_text_by_paragraphs(cleaned)
-                    parts: list[str] = []
-                    for idx, chunk_text in enumerate(chunks):
-                        if idx > 0:
-                            parts.append("\n\n")
-                            yield _format_sse({"type": "delta", "delta": "\n\n"})
-                        async for piece in self._stream_completion(client, _build_text_prompt(mode, chunk_text)):
-                            parts.append(piece)
-                            yield _format_sse({"type": "delta", "delta": piece})
-                    full_translation = _finalize_text_translation(mode, "".join(parts), cleaned)
-                    if not full_translation:
-                        raise RuntimeError("翻译服务未返回有效内容")
-                    self._set_cached(key, full_translation)
-                    yield _format_sse({
-                        "type": "done",
-                        "mode": mode,
-                        "translation": full_translation,
-                        "cached": False,
-                    })
-                    return
+            disk_cached = self._read_disk_cached(key)
+            if disk_cached is not None:
+                self._set_mem_cached(key, disk_cached)
+                yield _format_sse({"type": "done", "mode": mode, "translation": disk_cached, "cached": True})
+                return
 
-                paragraphs = split_thought_paragraphs(cleaned)
-                translated_paragraphs: list[str] = []
-                for idx, paragraph in enumerate(paragraphs):
-                    if not needs_translation(paragraph):
-                        translated_paragraphs.append("")
-                        yield _format_sse({"type": "paragraph_done", "index": idx, "translation": ""})
-                        continue
-                    para_parts: list[str] = []
-                    async for piece in self._stream_completion(client, _build_bilingual_prompt(paragraph)):
-                        para_parts.append(piece)
-                        yield _format_sse({"type": "paragraph_delta", "index": idx, "delta": piece})
-                    para_translation = "".join(para_parts).strip()
-                    translated_paragraphs.append(para_translation)
-                    yield _format_sse({"type": "paragraph_done", "index": idx, "translation": para_translation})
-                self._set_cached(key, translated_paragraphs)
+            async with self._make_client() as client:
+                parts: list[str] = []
+                async for piece in self._stream_text_chunks(client, mode, cleaned):
+                    parts.append(piece)
+                    yield _format_sse({"type": "delta", "delta": piece})
+                full_translation = _finalize_text_translation(mode, "".join(parts), cleaned)
+                if not full_translation:
+                    raise RuntimeError("翻译服务未返回有效内容")
+                self._set_cached(key, full_translation)
                 yield _format_sse({
                     "type": "done",
-                    "mode": "bilingual",
-                    "paragraphs": translated_paragraphs,
+                    "mode": mode,
+                    "translation": full_translation,
                     "cached": False,
                 })
         except Exception as exc:
             yield _format_sse({"type": "error", "message": str(exc) or "思考翻译请求失败"})
+        finally:
+            self._release_inflight(key, wait_ev)
 
 
 _TRANSLATOR = ThoughtTranslator(cache_db=True)
