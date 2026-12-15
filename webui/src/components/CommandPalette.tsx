@@ -4,7 +4,6 @@
 //   • Page jumps              (Chat, Memory, LLM, …)
 //   • LLM switching            (every entry from /api/llms)
 //   • Agent control            (新对话 / 停止 / 恢复历史)
-//   • Autonomous schedules     (立即触发 *)
 //   • SOPs / memory            (open in the memory viewer)
 //   • Conversations            (jump to detail)
 //
@@ -139,12 +138,6 @@ export function CommandPalette() {
     enabled: open && Boolean(sessionId),
     staleTime: 30_000,
   })
-  const { data: schedules } = useQuery({
-    queryKey: queryKeys.schedules,
-    queryFn: api.schedules,
-    enabled: open,
-    staleTime: 30_000,
-  })
   const { data: sops } = useQuery({
     queryKey: queryKeys.memory.sops,
     queryFn: api.sops,
@@ -235,24 +228,6 @@ export function CommandPalette() {
       })
     }
 
-    // Trigger autonomous schedule
-    for (const s of schedules?.schedules ?? []) {
-      if (!s.enabled) continue
-      acts.push({
-        id: `sch:${s.id}`, group: '触发自主任务', icon: '🌀',
-        label: `立即触发：${s.name || s.id}`,
-        hint: s.type,
-        run: async () => {
-          if (pathnameRef.current !== '/autonomous' && !(await confirmLeaveIfDirty())) return
-          const ok = await dialog.confirm('立即触发？', s.name || s.id, { confirmText: '触发' })
-          if (!ok) return
-          await api.triggerSchedule(s.id)
-          qc.invalidateQueries({ queryKey: queryKeys.autonomous.runs })
-          nav('/autonomous')
-        },
-      })
-    }
-
     // SOPs
     for (const s of (sops?.sops ?? []).slice(0, 50)) {
       acts.push({
@@ -274,7 +249,7 @@ export function CommandPalette() {
     }
 
     return acts
-  }, [llms, sessionsData, schedules, sops, convs, nav, guardedNav, qc, sessionId, pushSystem, captureSelection])
+  }, [llms, sessionsData, sops, convs, nav, guardedNav, qc, sessionId, pushSystem, captureSelection])
 
   const filtered = useMemo(() => {
     if (!q.trim()) return actions

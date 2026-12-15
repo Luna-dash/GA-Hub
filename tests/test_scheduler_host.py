@@ -51,12 +51,12 @@ class FailingStartService(Service):
 def test_host_shares_runtime_and_stops_domains_in_reverse() -> None:
     runtime = Runtime()
     first = Service("scheduled", {"one": object()})
-    second = Service("autonomous")
+    second = Service("mykey_sync")
     third = Service("tasks")
     host = SchedulerHost(lambda: runtime)
 
     host.register("scheduled", lambda: first)
-    host.register("autonomous", lambda: second)
+    host.register("mykey_sync", lambda: second)
     host.register("tasks", lambda: third)
     host.start_all()
 
@@ -65,7 +65,7 @@ def test_host_shares_runtime_and_stops_domains_in_reverse() -> None:
     assert host.status() == {
         "runtime": {"running": True},
         "scheduled": {"state": "running", "schedule_count": 1, "error": None},
-        "autonomous": {"state": "running", "schedule_count": 0, "error": None},
+        "mykey_sync": {"state": "running", "schedule_count": 0, "error": None},
         "tasks": {"state": "running", "schedule_count": 0, "error": None},
     }
 

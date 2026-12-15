@@ -9,7 +9,6 @@ export type NavIconName =
   | 'mykey'
   | 'themeTasks'
   | 'tasks'
-  | 'autonomous'
   | 'tokens'
   | 'settings'
 
@@ -104,15 +103,6 @@ export const APP_PAGES: readonly AppPageMeta[] = [
     inNav: true,
     palette: { label: '定时任务 / Tasks', icon: '☑' },
     loader: () => import('@/pages/Tasks'),
-  },
-  {
-    id: 'autonomous',
-    to: '/autonomous',
-    label: '自主进化',
-    navIcon: 'autonomous',
-    inNav: true,
-    palette: { label: '自主进化 / Autonomous', icon: '🌀' },
-    loader: () => import('@/pages/Autonomous'),
   },
   {
     id: 'tokens',

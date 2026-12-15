@@ -11,7 +11,6 @@ import pytest
 
 from server import _paths
 from server.services.agent_service import AgentService
-from server.services.autonomous_scheduler import AutonomousScheduler
 from server.services.task_scheduler import TaskScheduler
 
 
@@ -149,51 +148,6 @@ def test_task_scheduler_shutdown_releases_singleton_for_clean_restart() -> None:
     first_sched.shutdown.assert_called_once_with(wait=False)
 
 
-def test_autonomous_shutdown_wakes_idle_thread_and_releases_singleton() -> None:
-    first_sched = mock.Mock()
-    second_sched = mock.Mock()
-    first_sched.running = False
-    second_sched.running = False
-    service = SimpleNamespace(agent=SimpleNamespace(last_reply_time=0, is_running=False))
-
-    with mock.patch.object(AutonomousScheduler, "_load"), mock.patch(
-        "server.services.autonomous_scheduler.BackgroundScheduler",
-        side_effect=[first_sched, second_sched],
-    ):
-        AutonomousScheduler._instance = None
-        try:
-            first = AutonomousScheduler.instance(service)
-            first.start()
-            thread = first._idle_thread
-            assert thread is not None and thread.is_alive()
-            first.shutdown(timeout=1.0)
-            second = AutonomousScheduler.instance(service)
-        finally:
-            AutonomousScheduler._instance = None
-
-    assert not thread.is_alive()
-    assert first._idle_thread is None
-    assert second is not first
-    first_sched.shutdown.assert_called_once_with(wait=False)
-
-
-def test_autonomous_shutdown_timeout_keeps_live_singleton() -> None:
-    service = object.__new__(AutonomousScheduler)
-    service._stop_event = mock.Mock()
-    service._idle_wakeup = threading.Event()
-    service._idle_thread = mock.Mock()
-    service._idle_thread.is_alive.return_value = True
-    service._sched = mock.Mock()
-    AutonomousScheduler._instance = service
-    try:
-        service.shutdown(timeout=0)
-        assert AutonomousScheduler._instance is service
-        assert service._idle_wakeup.is_set()
-        service._idle_thread.join.assert_called_once_with(timeout=0.0)
-    finally:
-        AutonomousScheduler._instance = None
-
-
 def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
     from fastapi.testclient import TestClient
     from server import _paths, main
@@ -206,7 +160,6 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
     scheduler_status = {
         "runtime": {"running": True},
         "scheduled_chats": {"state": "running", "schedule_count": 0, "error": None},
-        "autonomous": {"state": "running", "schedule_count": 2, "error": None},
         "tasks": {"state": "running", "schedule_count": 3, "error": None},
     }
     scheduler_host = mock.Mock()
@@ -217,7 +170,6 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
         mock.patch.object(_paths, "GA_ROOT", _paths.GA_ROOT),
         mock.patch("server.services.agent_service.AgentService.instance", agent_factory),
         mock.patch("server.services.scheduler_host.SchedulerHost", return_value=scheduler_host),
-        mock.patch("server.services.autonomous_scheduler.AutonomousScheduler.instance", side_effect=AssertionError("status constructed autonomous")) as autonomous_factory,
         mock.patch("server.services.task_scheduler.TaskScheduler.instance", side_effect=AssertionError("status constructed tasks")) as task_factory,
         mock.patch.object(core_contract, "probe_core_contract", return_value=SimpleNamespace(ok=True, core_commit="test", errors=[])),
         mock.patch.object(SessionLifecycle, "stop_runtimes"),
@@ -229,10 +181,8 @@ def test_app_status_and_shutdown_reuse_only_startup_owned_services() -> None:
             assert client.get("/api/sessions").status_code == 200
 
     assert response.status_code == 200
-    assert response.json()["autonomous"] == {"schedule_count": 2}
     assert response.json()["tasks"] == {"schedule_count": 3}
     agent_factory.assert_not_called()
-    autonomous_factory.assert_not_called()
     task_factory.assert_not_called()
     scheduler_host.shutdown_all.assert_called_once_with()
     assert app.state.session_lifecycle.admission_open is True

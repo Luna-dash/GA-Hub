@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from server.routes import agent, autonomous, conversations, memory, mykey, sessions, tasks, upload
+from server.routes import agent, conversations, memory, mykey, sessions, tasks, upload
 from server.schemas import ChatRetryConfigReq, MemoryWriteReq, RewindReq
 from server.services import mykey_service
 
@@ -63,13 +63,6 @@ def _domain(store=None, coordinator=None):
     if coordinator is not None:
         domain.attach_coordinator(coordinator)
     return domain
-
-
-def test_autonomous_schedule_list_runs_in_worker_thread() -> None:
-    service = SimpleNamespace(list=lambda: _slow_result([{"id": "s1"}]))
-    with mock.patch.object(autonomous, "svc", return_value=service):
-        result = asyncio.run(_run_with_probe(autonomous.list_schedules(_domain())))
-    assert result == {"schedules": [{"id": "s1"}]}
 
 
 def test_task_schedule_list_runs_in_worker_thread() -> None:

@@ -1,10 +1,8 @@
-// CronPreview — shared by Autonomous and Tasks (was duplicated verbatim in
-// both pages and had already drifted in markup).
+// CronPreview — cron schedule preview used by Tasks.
 //
 // Shows a human-readable description + next 3 fire times beneath the cron
 // input, or a red-tinted error if the expression is unparseable. Uses local
-// timezone (matches the backend's interpretation; see
-// services/autonomous_scheduler.py).
+// timezone (matches the backend's interpretation in task_scheduler.py).
 import { useMemo } from 'react'
 import cronstrue from 'cronstrue'
 import 'cronstrue/locales/zh_CN'

@@ -14,7 +14,7 @@ import { queryKeys } from '@/queries/queryKeys'
 import type { SessionListData } from '@/queries/sessions'
 
 const api = vi.hoisted(() => ({
-  llms: vi.fn(), schedules: vi.fn(), sops: vi.fn(), conversations: vi.fn(),
+  llms: vi.fn(), sops: vi.fn(), conversations: vi.fn(),
   sessions: vi.fn(), createSession: vi.fn(), updateSessionModel: vi.fn(), switchLLM: vi.fn(),
   agentNew: vi.fn(), // regression tripwire for the removed legacy endpoint
 }))
@@ -56,7 +56,6 @@ describe('command palette new conversation', () => {
       { key: 'global-model', index: 0, name: 'Global', current: true },
       { key: 'session-model', index: 1, name: 'Session', current: false },
     ] })
-    api.schedules.mockResolvedValue({ schedules: [] })
     api.sops.mockResolvedValue({ sops: [] })
     api.conversations.mockResolvedValue({ items: [] })
     api.sessions.mockResolvedValue({ total: 1, items: [row('old')] })

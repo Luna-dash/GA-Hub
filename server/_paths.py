@@ -18,8 +18,6 @@ table — keep the two lists in sync):
 
     config.json                 → discovered ga_root, port, etc.
     conversations_v2/           → conversation archive (index + per-session JSON)
-    autonomous_schedules.json   → admin-managed self-evolution schedules
-    autonomous_runs.jsonl       → self-evolution trigger history
     tasks_schedules.json        → task-scheduler schedules
     tasks_runs.jsonl            → task-scheduler trigger history
     scheduled_chats.json        → scheduled chat triggers (per-session)
@@ -612,14 +610,6 @@ def admin_uploads_dir() -> Path:
     return p
 
 
-def schedules_file() -> Path:
-    return ADMIN_DATA / "autonomous_schedules.json"
-
-
-def runs_file() -> Path:
-    return ADMIN_DATA / "autonomous_runs.jsonl"
-
-
 def tasks_schedules_file() -> Path:
     return ADMIN_DATA / "tasks_schedules.json"
 
@@ -636,8 +626,3 @@ def child_processes_file() -> Path:
     behind. Lives with the other hub-owned state, never in the GA repo.
     """
     return ADMIN_DATA / "child_processes.json"
-
-
-def reports_dir() -> Path:
-    """GenericAgent's autonomous reports directory (under GA's temp/)."""
-    return temp_dir() / "autonomous_reports"

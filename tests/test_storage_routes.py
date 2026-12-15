@@ -16,20 +16,7 @@ from server.services.anti_engine import AntiSessions
 
 def test_storage_summary_and_cleanup(tmp_path: Path, monkeypatch) -> None:
     admin_data = tmp_path / "admin-data"
-    temp_dir = tmp_path / "temp"
     admin_data.mkdir()
-    temp_dir.mkdir()
-
-    # Legacy pre-sentinel _MEI directory
-    legacy_mei = temp_dir / "_MEI99901"
-    (legacy_mei / "server").mkdir(parents=True)
-    (legacy_mei / "webui").mkdir(parents=True)
-    (legacy_mei / "server" / "payload.bin").write_bytes(b"x" * 2048)
-
-    # Unrelated _MEI directory must NEVER be matched or deleted
-    other_mei = temp_dir / "_MEI88888"
-    other_mei.mkdir()
-    (other_mei / "unrelated.txt").write_text("keep", encoding="utf-8")
 
     # Agy toolchain cache & tiered .gemini workspace
     cargo_cache = admin_data / "agy-profiles" / "workspace" / "home" / ".cargo"
@@ -61,7 +48,6 @@ def test_storage_summary_and_cleanup(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(storage_route._paths, "ADMIN_DATA", admin_data)
     monkeypatch.setattr(agy_storage_gc._paths, "ADMIN_DATA", admin_data)
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", admin_data)
-    monkeypatch.setattr(storage_route.tempfile, "gettempdir", lambda: str(temp_dir))
 
     app = FastAPI()
     app.include_router(storage_route.router)
@@ -71,9 +57,7 @@ def test_storage_summary_and_cleanup(tmp_path: Path, monkeypatch) -> None:
     assert resp.status_code == 200
     body = resp.json()
     by_id = {cat["id"]: cat for cat in body["categories"]}
-    assert by_id["mei_temp"]["bytes"] == 2048
-    assert by_id["mei_temp"]["cleanable"] is True
-    assert by_id["mei_temp"]["caution"] is False
+    assert "mei_temp" not in by_id
     assert by_id["agy_toolchain_cache"]["bytes"] == 4096
     assert by_id["agy_gc_l0"]["bytes"] == 1024
     assert by_id["agy_gc_l0"]["cleanable"] is True
@@ -84,16 +68,14 @@ def test_storage_summary_and_cleanup(tmp_path: Path, monkeypatch) -> None:
     if "webview_cache" in by_id:
         assert by_id["webview_cache"]["cleanable"] is False
 
-    # Cleaning safe categories + L0 must NOT touch active_core, oauth, or unrelated _MEI dirs
+    # Cleaning safe categories + L0 must NOT touch active_core or oauth
     clean = client.post(
         "/api/storage/cleanup",
-        json={"categories": ["mei_temp", "agy_toolchain_cache", "agy_gc_l0", "webview_cache"]},
+        json={"categories": ["agy_toolchain_cache", "agy_gc_l0", "webview_cache"]},
     )
     assert clean.status_code == 200
     clean_body = clean.json()
-    assert clean_body["reclaimed_bytes"] >= 2048 + 4096 + 1024
-    assert not legacy_mei.exists()
-    assert other_mei.exists()
+    assert clean_body["reclaimed_bytes"] >= 4096 + 1024
     assert not cargo_cache.exists()
     assert not orphan_db.exists()
     assert active_db.exists()

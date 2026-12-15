@@ -79,7 +79,7 @@ def test_failed_core_keeps_diagnostics_and_rejects_work(monkeypatch, tmp_path, f
             # Background producers use the same gate before metadata writes.
             with mock.patch.object(lifecycle.store, "ensure") as ensure:
                 with pytest.raises(CoreRuntimeUnavailable):
-                    lifecycle.system_channels().channel("autonomous").submit("blocked", source="autonomous")
+                    lifecycle.system_channels().channel("scheduled_task").submit("blocked", source="scheduled_task")
                 ensure.assert_not_called()
             with pytest.raises(CoreRuntimeUnavailable):
                 lifecycle.runtime_factory()

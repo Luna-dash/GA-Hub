@@ -4,8 +4,6 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -123,44 +121,6 @@ def _dir_stats(paths: list[Path]) -> tuple[int, int]:
     return total_bytes, total_files
 
 
-def _is_gahub_mei_dir(path: Path) -> bool:
-    if not path.is_dir() or not path.name.startswith("_MEI"):
-        return False
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        try:
-            if path.resolve() == Path(meipass).resolve():
-                return False
-        except OSError:
-            return False
-    try:
-        names = {entry.name for entry in path.iterdir()}
-    except OSError:
-        return False
-    if "gahub_sidecar_bundle.json" in names or "generic_agent_admin.egg-info" in names:
-        return True
-    if any(n.startswith("generic_agent_admin-") and n.endswith(".dist-info") for n in names):
-        return True
-    # Legacy pre-sentinel GA-Hub sidecar bundles carry server/ alongside webui/ or assets/remote_access/.
-    if "server" in names and ("webui" in names or (path / "assets" / "remote_access").is_dir()):
-        return True
-    return False
-
-
-def _mei_targets() -> list[Path]:
-    temp_root = Path(tempfile.gettempdir())
-    if not temp_root.is_dir():
-        return []
-    out: list[Path] = []
-    try:
-        for entry in temp_root.iterdir():
-            if _is_gahub_mei_dir(entry):
-                out.append(entry)
-    except OSError:
-        pass
-    return out
-
-
 def _agy_profiles_root() -> Path:
     return _paths.ADMIN_DATA / "agy-profiles"
 
@@ -208,7 +168,6 @@ def _webview_cache_dir() -> Path | None:
 
 def _build_categories() -> list[tuple[StorageCategoryResp, list[Path]]]:
     admin = _paths.ADMIN_DATA
-    mei_paths = _mei_targets()
     toolchain_paths = _agy_toolchain_targets()
     runtime_tmp_paths = _agy_runtime_tmp_targets()
     uploads_paths = [admin / "uploads"] if (admin / "uploads").is_dir() else []
@@ -220,15 +179,6 @@ def _build_categories() -> list[tuple[StorageCategoryResp, list[Path]]]:
     policy = agy_scan.policy
 
     path_specs: list[tuple[str, str, str, list[Path], bool, bool, str]] = [
-        (
-            "mei_temp",
-            "历史解包临时目录 (_MEI*)",
-            "旧版单文件 Sidecar 遗留在系统临时目录的解包残留，清理完全安全。",
-            mei_paths,
-            True,
-            False,
-            tempfile.gettempdir(),
-        ),
         (
             "agy_toolchain_cache",
             "Agy 隔离目录重复工具链缓存",
@@ -394,7 +344,7 @@ def _build_categories() -> list[tuple[StorageCategoryResp, list[Path]]]:
 
 _SUMMARY_CACHE_LOCK = threading.Lock()
 _SUMMARY_CACHE_TTL = 15.0
-_SUMMARY_CACHE: tuple[tuple[str, str], float, StorageSummaryResp] | None = None
+_SUMMARY_CACHE: tuple[str, float, StorageSummaryResp] | None = None
 
 
 def invalidate_summary_cache() -> None:
@@ -403,8 +353,8 @@ def invalidate_summary_cache() -> None:
         _SUMMARY_CACHE = None
 
 
-def _summary_cache_key() -> tuple[str, str]:
-    return (str(_paths.ADMIN_DATA), tempfile.gettempdir())
+def _summary_cache_key() -> str:
+    return str(_paths.ADMIN_DATA)
 
 
 def _collect_summary(*, use_cache: bool = True) -> StorageSummaryResp:
@@ -429,8 +379,6 @@ def _resolve_non_agy_cleanup_targets(wanted: set[str]) -> list[tuple[str, list[P
     """Resolve only requested cleanable non-Agy paths without running a full storage summary scan."""
     admin = _paths.ADMIN_DATA
     targets: list[tuple[str, list[Path], bool]] = []
-    if "mei_temp" in wanted:
-        targets.append(("mei_temp", _mei_targets(), True))
     if "agy_toolchain_cache" in wanted:
         targets.append(("agy_toolchain_cache", _agy_toolchain_targets(), True))
     if "agy_runtime_tmp" in wanted:

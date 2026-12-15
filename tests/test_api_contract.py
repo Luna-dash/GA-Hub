@@ -108,6 +108,21 @@ class GeneratedApiContractTests(unittest.TestCase):
             self.assertNotIn(path, paths, path)
             self.assertNotIn(path, route_paths, path)
 
+    def test_batch2_removed_autonomous_endpoints_are_absent(self) -> None:
+        paths = set(app.openapi()["paths"])
+        route_paths = {getattr(route, "path", "") for route in app.routes}
+        removed_paths = (
+            "/api/autonomous/schedules",
+            "/api/autonomous/schedules/{sid}",
+            "/api/autonomous/schedules/{sid}/trigger",
+            "/api/autonomous/runs",
+            "/api/autonomous/reports",
+            "/api/autonomous/reports/{name}",
+        )
+        for path in removed_paths:
+            self.assertNotIn(path, paths, path)
+            self.assertNotIn(path, route_paths, path)
+
     def test_generated_typescript_contract_is_fresh(self) -> None:
         """schema.d.ts must match docs/api/openapi.json (webui checker)."""
         webui = ROOT / "webui"

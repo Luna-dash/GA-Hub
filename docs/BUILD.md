@@ -89,7 +89,7 @@ build_all.bat
     `5` = 产物守卫失败。
   - 守卫**多重校验**语义一致（主 exe / sidecar 中间产物 / sidecar 交付副本，Windows 另含独立更新助手 `ga-hub-update.exe`）：
     缺失、为空、**未被本次构建重写** → 失败。没有合法的增量复用——前端每次重写
-    `webui/dist`（并同步重编 `message-presentation-worker.cjs` 与 `remote.js`）使 cargo 必然重链，sidecar 与更新助手均先 unlink 再打包。
+    `webui/dist`（并同步重编 `message-presentation-worker.cjs`）使 cargo 必然重链，sidecar 与更新助手均先 unlink 再打包。
   - `3`（阶段失败）时守卫覆盖不到，脚本退出前会补一次**产物体检**：逐件报告
     本次已重写 / 仍是构建前的版本 / 不存在，出现「只刷新了一部分」会警告不要把
     这几件当交付物；退出码保持 `3`（与 `5` 是两条排查方向）。
@@ -101,8 +101,7 @@ build_all.bat
     但产物启动即 `ImportError`。所以「刷新成功」不代表「能跑」。
     自检失败优先查 conda `Library\bin` 是否在 PATH（缺它时漏收
     `ffi/liblzma/LIBBZ2/libexpat/sqlite3`）；正常 sidecar ≈51.9MB。
-  - **资源入包白名单**：桌面仅暂存 `assets/nova/connector.py` 及
-    `assets/remote_access/{gateway,artifacts,remote_progress}.py`，缺少任一文件即中止。
+  - **资源入包白名单**：桌面仅暂存 `assets/nova/{connector,gateway,artifacts,remote_progress}.py`，缺少任一文件即中止。
     独立连接器的启动/安装脚本、测试、文档、构建脚本和缓存留在源码或独立交付中。
     `server` 仅收集模块，并显式加入 `message-presentation-worker.cjs` 等运行数据，
     不再将整棵 Python 源码作为数据重复打包。

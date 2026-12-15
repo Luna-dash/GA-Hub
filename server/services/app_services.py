@@ -36,10 +36,9 @@ class AppServices:
         if self.scheduler_host is not None:
             scheduler_status = self.scheduler_host.status()
             out["schedulers"] = scheduler_status
-            for source in ("autonomous", "tasks"):
-                count = scheduler_status.get(source, {}).get("schedule_count")
-                if count is not None:
-                    out[source] = {"schedule_count": count}
+            count = scheduler_status.get("tasks", {}).get("schedule_count")
+            if count is not None:
+                out["tasks"] = {"schedule_count": count}
         return out
 
     def shutdown_all(self) -> None:

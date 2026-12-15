@@ -13,18 +13,12 @@ export const queryKeys = {
   servicePanel: ['service-panel'] as const,
   tokenStats: ['token-stats'] as const,
   llms: ['llms'] as const,
-  schedules: ['schedules'] as const,
   sessions: ['sessions'] as const,
   antiSessions: ['anti-sessions'] as const,
   projects: ['projects'] as const,
   runtimes: ['session.runtimes'] as const,
   scheduledChats: (sessionId: string | undefined) =>
     ['session.scheduledChats', sessionId] as const,
-  autonomous: {
-    runs: ['auto.runs'] as const,
-    reports: ['auto.reports'] as const,
-    report: (id: string | number | null | undefined) => ['auto.report', id] as const,
-  },
   tasks: {
     schedules: ['tasks.schedules'] as const,
     runs: ['tasks.runs'] as const,

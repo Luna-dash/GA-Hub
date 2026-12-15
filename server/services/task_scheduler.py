@@ -155,7 +155,6 @@ class TaskScheduler(SchedulerDomainBase):
                     return self._skip_or_reject(schedule, now, "already_running", automatic)
                 spec = schedule.execution
                 kind = spec.get("kind", "agent")
-                context = self._before_submit()
                 if self._stop_event.is_set():
                     return {"error": "shutting_down"}
                 if kind == "agent":
@@ -202,7 +201,7 @@ class TaskScheduler(SchedulerDomainBase):
                             if self._watch_deadline_reached(run):
                                 break
                         if not stop.is_set():
-                            self._finalize_run(schedule, run, handle, context)
+                            self._finalize_run(schedule, run, handle)
                 except Exception as exc:
                     log.exception("task watch failed for %s", run.id)
                     if kind == "action":
@@ -300,14 +299,13 @@ class TaskScheduler(SchedulerDomainBase):
         }
 
     def _watch_deadline_reached(self, run: TaskRun) -> bool:
-        # The one-hour watch deadline mirrors the autonomous domain.
         if time.time() > (run.fired_at + 60 * 60):
             run.status = "timeout"
             run.note = "watch_timeout"
             return True
         return False
 
-    def _finalize_run(self, s: TaskSchedule, run: TaskRun, handle: Any, context: Any) -> None:
+    def _finalize_run(self, s: TaskSchedule, run: TaskRun, handle: Any) -> None:
         run.finished_at = int(time.time())
         if self._run_finished(handle):
             outcome = getattr(handle, "run_outcome", "completed")

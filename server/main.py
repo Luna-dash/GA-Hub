@@ -124,7 +124,7 @@ WEBUI_DIST = _paths.ADMIN_ROOT / "webui" / "dist"
 SPA_ROUTES = frozenset({
     "chat", "dashboard", "theme-tasks", "conversations",
     "memory", "mykey", "tasks",
-    "autonomous", "tokens", "settings", "anti",
+    "tokens", "settings", "anti",
 })
 
 
@@ -234,12 +234,12 @@ def _mount_static(app: FastAPI) -> None:
 def _normal_routers() -> tuple[APIRouter, ...]:
     """Load the runtime routes atomically; diagnostics have no GA dependency."""
     from .routes import (
-        agent, conversations, memory, autonomous, upload,
+        agent, conversations, memory, upload,
         mykey, services, sessions, preferences,
         tokens, anti, file_transfer,
     )
     return tuple(module.router for module in (
-        agent, conversations, memory, autonomous, upload,
+        agent, conversations, memory, upload,
         mykey, services, sessions, preferences,
         tokens, anti, file_transfer,
     ))
@@ -411,7 +411,6 @@ def create_app() -> FastAPI:
             return
 
         # Core-dependent services require a compatible core.
-        from .services.autonomous_scheduler import AutonomousScheduler
         from .routes.tokens import initialize_usage_tracking
 
         lifecycle.prepare()
@@ -422,15 +421,6 @@ def create_app() -> FastAPI:
         scheduler_host.register(
             "scheduled_chats",
             lambda: lifecycle.scheduled_chats(),
-        )
-        # Background producers run on system sessions through the SAME
-        # SessionCoordinator admission gate as web sessions (chat-chain merge).
-        channels = lifecycle.system_channels()
-        scheduler_host.register(
-            "autonomous",
-            lambda: AutonomousScheduler.instance(
-                channels.channel("autonomous"), scheduler_runtime=scheduler_host.runtime
-            ),
         )
         from .services.mykey_auto_sync import MykeyAutoSync
 

@@ -20,7 +20,6 @@
 - 🧠 **记忆 & SOP**：可视化编辑 GA 的 `global_mem.txt` / `*_sop.md`
 - 🌳 **技能库浏览**：查看 `memory/skill_search/`
 - ⚡ **LLM 切换**：可视化切换链路
-- 🌀 **自主进化增强**：自定义 idle/cron/interval 触发计划，浏览历史报告
 
 ## 一键安装与启动
 
@@ -74,8 +73,6 @@ cd GA-Hub
 |---|---|---|
 | `~/.genericagent-admin/config.json` | 已配置的 GA 路径 | ❌ |
 | `~/.genericagent-admin/conversations_v2/` | 会话归档（index.json + 各会话 JSON） | ❌ |
-| `~/.genericagent-admin/autonomous_schedules.json` | 自主进化定时计划 | ❌ |
-| `~/.genericagent-admin/autonomous_runs.jsonl` | 自主进化触发历史 | ❌ |
 | `~/.genericagent-admin/tasks_schedules.json` | 定时任务计划 | ❌ |
 | `~/.genericagent-admin/task_actions.json` | 管理员维护的[定时任务动作登记](docs/architecture/scheduled-tasks.md) | ❌ |
 | `~/.genericagent-admin/tasks_runs.jsonl` | 定时任务触发历史 | ❌ |
@@ -88,10 +85,9 @@ cd GA-Hub
 | `~/.genericagent-admin/memory-backups/` | Memory 每次实际写入前的原始字节备份 | ❌ |
 | `~/.genericagent-admin/uploads/` | 前端粘贴/拖放的文件 | ❌ |
 | `<GA>/memory/` | 用户通过“记忆 & SOP”页面授权编辑的 Memory 文件 | ✅ |
-| `<GA>/temp/autonomous_reports/` | Agent 自主任务的产出报告（沿用 SOP 约定） | ✅ |
 
 > `<GA>/memory/` 可能包含 Git 跟踪文件，保存后应像普通源码改动一样审阅、提交或暂存。
-> `<GA>/temp/` 下两类运行时数据通常由 GA 的 `.gitignore` 忽略。
+> `<GA>/temp/` 下运行时数据通常由 GA 的 `.gitignore` 忽略。
 
 ## 常见问题
 

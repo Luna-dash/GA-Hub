@@ -59,7 +59,7 @@ class ServiceRegistry:
         self._sessions = sessions
         self._nova_component = nova
         self._readers: list[Callable[[], ServicePanelItem | None]] = [
-            self._agent, self._anti, self._autonomous, self._tasks,
+            self._agent, self._anti, self._tasks,
         ]
         if nova is not None:
             self._readers.append(self._nova)
@@ -250,11 +250,6 @@ class ServiceRegistry:
             health="attention" if needs_attention else "healthy",
             expected_running=expected,
         )
-
-    def _autonomous(self) -> ServicePanelItem:
-        from .autonomous_scheduler import AutonomousScheduler
-        svc = self._scheduler_service("autonomous") or AutonomousScheduler.peek_instance()
-        return self._scheduler_panel("autonomous", "自主进化", "/autonomous", svc)
 
     def _tasks(self) -> ServicePanelItem:
         from .task_scheduler import TaskScheduler

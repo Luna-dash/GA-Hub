@@ -57,7 +57,6 @@ def test_session_list_hides_system_channels_unless_asked(tmp_path: Path, monkeyp
         assert visible["kind"] == "user"
         # The rows SystemChannels.ensure() materializes for background producers.
         store.ensure("system-scheduled_task", title="定时任务", kind="system")
-        store.ensure("system-autonomous", title="自主模式", kind="system")
 
         default_list = client.get("/api/sessions").json()
         assert [row["id"] for row in default_list["items"]] == [visible["id"]]
@@ -67,13 +66,12 @@ def test_session_list_hides_system_channels_unless_asked(tmp_path: Path, monkeyp
         assert {row["id"] for row in everything["items"]} == {
             visible["id"],
             "system-scheduled_task",
-            "system-autonomous",
         }
-        assert everything["total"] == 3
+        assert everything["total"] == 2
         system_rows = [
             row for row in everything["items"] if row["kind"] == "system"
         ]
-        assert {row["title"] for row in system_rows} == {"定时任务", "自主模式"}
+        assert {row["title"] for row in system_rows} == {"定时任务"}
 
 
 def test_session_metadata_crud_is_message_free(tmp_path: Path, monkeypatch) -> None:

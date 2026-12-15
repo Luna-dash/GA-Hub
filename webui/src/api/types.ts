@@ -85,17 +85,6 @@ export type SkillListResponse = ApiSchemas['SkillListResp']
 export type SkillDetailResponse = ApiSchemas['SkillDetailResp']
 export type SOPDetailResponse = ApiSchemas['SOPDetailResp']
 
-// ── Autonomous ────────────────────────────────────────────
-export type ScheduleType = 'idle' | 'cron' | 'interval'
-
-export type Schedule = ApiSchemas['AutonomousScheduleResp']
-export type ScheduleListResponse = ApiSchemas['AutonomousScheduleListResp']
-export type ScheduleMutationResponse = ApiSchemas['AutonomousMutationResp']
-export type ScheduleTriggerResponse = ApiSchemas['AutonomousTriggerResp']
-export type AutonomousRunListResponse = ApiSchemas['AutonomousRunListResp']
-export type AutonomousReportListResponse = ApiSchemas['AutonomousReportListResp']
-export type AutonomousReportDetailResponse = ApiSchemas['AutonomousReportDetailResp']
-
 // ── Scheduled Tasks ───────────────────────────────────────
 export type TaskScheduleType = 'cron' | 'interval'
 

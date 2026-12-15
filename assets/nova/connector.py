@@ -28,7 +28,8 @@ except ImportError:
     win32timezone = None
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent / 'remote_access'))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import gateway
 
 STATE = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'GAHubNova'
@@ -454,7 +455,7 @@ def _public_profile(row):
 
 class LocalGateway(gateway.Gateway):
     def __init__(self):
-        # Intentionally bypass legacy gateway password/CredRead and reuse only its
+        # Intentionally bypass Gateway.__init__ and reuse only its
         # allowlisted API implementation, attachments and compact rendering.
         self.signing = secrets.token_bytes(32)
         self.failures = gateway.defaultdict(gateway.deque)

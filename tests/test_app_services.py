@@ -26,7 +26,7 @@ class _SchedulerHost:
         self.shutdown_calls = 0
 
     def status(self) -> dict:
-        return {"autonomous": {"schedule_count": 2}, "tasks": {"schedule_count": 3}}
+        return {"tasks": {"schedule_count": 3}}
 
     def shutdown_all(self) -> bool:
         self.shutdown_calls += 1
@@ -41,9 +41,8 @@ def test_status_snapshot_reads_only_owned_services() -> None:
 
     owned = AppServices(scheduler_host=_SchedulerHost())
     snap = owned.status_snapshot()
-    assert snap["autonomous"] == {"schedule_count": 2}
     assert snap["tasks"] == {"schedule_count": 3}
-    assert snap["schedulers"]["autonomous"]["schedule_count"] == 2
+    assert snap["schedulers"]["tasks"]["schedule_count"] == 3
 
 
 def test_shutdown_all_follows_dependency_order() -> None:

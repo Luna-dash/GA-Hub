@@ -1,7 +1,7 @@
 """Unified lifecycle host for scheduler domain services.
 
 The host owns the process scheduler runtime and startup/shutdown ordering.  It
-deliberately does not merge the scheduled-chat, autonomous, and task domain
+deliberately does not merge the scheduled-chat and task domain
 models or their persistence formats.
 """
 from __future__ import annotations

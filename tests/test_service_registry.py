@@ -94,11 +94,11 @@ def test_session_panel_reports_abort_timeout_as_needing_attention(session_domain
         assert coordinator.shutdown(timeout=2)
 
 
-def test_autonomous_panel_uses_public_status_and_reports_running() -> None:
+def test_tasks_panel_uses_public_status_and_reports_running() -> None:
     service = SimpleNamespace(panel_status=mock.Mock(return_value={"running": True, "total": 1, "enabled": 1}))
 
-    with mock.patch("server.services.autonomous_scheduler.AutonomousScheduler._instance", service):
-        item = ServiceRegistry()._autonomous()
+    with mock.patch("server.services.task_scheduler.TaskScheduler._instance", service):
+        item = ServiceRegistry()._tasks()
 
     assert item.state == "running"
     assert item.activity == "active"
@@ -178,21 +178,21 @@ def test_scheduler_domain_reader_prefers_the_host_registration() -> None:
     bound = ServiceRegistry(AppServices(scheduler_host=host))
 
     with mock.patch(
-        "server.services.autonomous_scheduler.AutonomousScheduler._instance", singleton_service
+        "server.services.task_scheduler.TaskScheduler._instance", singleton_service
     ):
-        item = bound._autonomous()
+        item = bound._tasks()
 
     assert item.state == "running"
     assert item.metrics == {"计划": 1, "启用": 1}
 
-    host.service_of.assert_called_once_with("autonomous")
+    host.service_of.assert_called_once_with("tasks")
 
     # Without an owner, the singleton fallback keeps the legacy behavior.
     unbound = ServiceRegistry()
     with mock.patch(
-        "server.services.autonomous_scheduler.AutonomousScheduler._instance", singleton_service
+        "server.services.task_scheduler.TaskScheduler._instance", singleton_service
     ):
-        item = unbound._autonomous()
+        item = unbound._tasks()
     assert item.state == "stopped"
 
 
@@ -201,7 +201,7 @@ def test_cleared_app_services_do_not_degrade_to_stale_owned_references() -> None
     singleton probes (which report 'not initialized') instead of observing
     a torn-down instance."""
     from server.services.app_services import AppServices
-    from server.services.autonomous_scheduler import AutonomousScheduler
+    from server.services.task_scheduler import TaskScheduler
 
     host = SimpleNamespace(service_of=mock.Mock(return_value=SimpleNamespace(
         panel_status=lambda: {"running": True, "total": 1, "enabled": 1},
@@ -211,10 +211,10 @@ def test_cleared_app_services_do_not_degrade_to_stale_owned_references() -> None
     services.clear()
 
     with (
-        mock.patch.object(AutonomousScheduler, "_instance", None),
-        mock.patch.object(AutonomousScheduler, "instance", mock.Mock(side_effect=AssertionError("must not construct"))),
+        mock.patch.object(TaskScheduler, "_instance", None),
+        mock.patch.object(TaskScheduler, "instance", mock.Mock(side_effect=AssertionError("must not construct"))),
     ):
-        item = bound._autonomous()
+        item = bound._tasks()
 
     assert (item.state, item.summary) == ("stopped", "调度器尚未初始化")
 
@@ -260,16 +260,16 @@ def test_scheduler_host_service_of_returns_registered_service() -> None:
 
     host = SchedulerHost(runtime_factory=mock.Mock())
     svc = SimpleNamespace(panel_status=lambda: {"running": True, "total": 1, "enabled": 1})
-    host.register("autonomous", lambda: svc, starter="start", stopper="shutdown")
-    assert host.service_of("autonomous") is None
+    host.register("tasks", lambda: svc, starter="start", stopper="shutdown")
+    assert host.service_of("tasks") is None
 
     svc.start = mock.Mock()
     svc.shutdown = mock.Mock()
     host.start_all()
-    assert host.service_of("autonomous") is svc
+    assert host.service_of("tasks") is svc
     assert host.service_of("missing") is None
 
-    item = ServiceRegistry(AppServices(scheduler_host=host))._autonomous()
+    item = ServiceRegistry(AppServices(scheduler_host=host))._tasks()
     assert (item.state, item.metrics) == ("running", {"计划": 1, "启用": 1})
 
 
@@ -277,7 +277,7 @@ def test_scheduler_panel_waits_for_schedule_updates() -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, Lock
 
-    from server.services.autonomous_scheduler import AutonomousScheduler
+    from server.services.task_scheduler import TaskScheduler
 
     lock = Lock()
     reading = Event()
@@ -290,13 +290,13 @@ def test_scheduler_panel_waits_for_schedule_updates() -> None:
         def __exit__(self, *exc):
             return lock.__exit__(*exc)
 
-    scheduler = object.__new__(AutonomousScheduler)
+    scheduler = object.__new__(TaskScheduler)
     scheduler._lock = ObservedLock()
     scheduler._sched = SimpleNamespace(running=True)
     scheduler._stop_event = Event()
     scheduler.schedules = {"disabled": SimpleNamespace(enabled=False)}
     registry = ServiceRegistry()
-    registry._readers = (registry._autonomous,)
+    registry._readers = (registry._tasks,)
 
     def read_panel():
         try:
@@ -305,7 +305,7 @@ def test_scheduler_panel_waits_for_schedule_updates() -> None:
             # Also signal if a reader bypasses the lock and completes early.
             reading.set()
 
-    with mock.patch.object(AutonomousScheduler, "_instance", scheduler), ThreadPoolExecutor() as pool:
+    with mock.patch.object(TaskScheduler, "_instance", scheduler), ThreadPoolExecutor() as pool:
         with lock:
             future = pool.submit(read_panel)
             assert reading.wait(5), "panel reader did not run"
@@ -320,7 +320,6 @@ def test_scheduler_panel_waits_for_schedule_updates() -> None:
 def test_scheduler_panel_status_and_peek_instance_never_construct() -> None:
     from threading import Lock
 
-    from server.services.autonomous_scheduler import AutonomousScheduler
     from server.services.task_scheduler import TaskScheduler
 
     sched = SimpleNamespace(
@@ -332,7 +331,7 @@ def test_scheduler_panel_status_and_peek_instance_never_construct() -> None:
             "b": SimpleNamespace(enabled=False),
         },
     )
-    assert AutonomousScheduler.panel_status(sched) == {"running": True, "total": 2, "enabled": 1}
+    assert TaskScheduler.panel_status(sched) == {"running": True, "total": 2, "enabled": 1}
 
     stopped_sched = SimpleNamespace(
         _lock=Lock(),
@@ -343,14 +342,10 @@ def test_scheduler_panel_status_and_peek_instance_never_construct() -> None:
     assert TaskScheduler.panel_status(stopped_sched) == {"running": False, "total": 1, "enabled": 1}
 
     with (
-        mock.patch.object(AutonomousScheduler, "_instance", None),
         mock.patch.object(TaskScheduler, "_instance", None),
-        mock.patch.object(AutonomousScheduler, "instance", side_effect=AssertionError("must not construct")),
         mock.patch.object(TaskScheduler, "instance", side_effect=AssertionError("must not construct")),
     ):
-        assert AutonomousScheduler.peek_instance() is None
         assert TaskScheduler.peek_instance() is None
-        assert ServiceRegistry()._autonomous().state == "stopped"
         assert ServiceRegistry()._tasks().state == "stopped"
 
 

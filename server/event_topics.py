@@ -44,12 +44,6 @@ TASK_DELETE = "task:delete"
 TASK_DONE = "task:done"
 TASK_ERROR = "task:error"
 
-# ── autonomous domain ───────────────────────────────────────────
-AUTONOMOUS_FIRED = "autonomous:fired"
-AUTONOMOUS_UPSERT = "autonomous:upsert"
-AUTONOMOUS_DELETE = "autonomous:delete"
-AUTONOMOUS_REPORT_SAVED = "autonomous:report_saved"
-
 # ── dynamic sub-topic families ──────────────────────────────────
 # Registered prefix families for f-string topics resolved at publish time.
 # Currently empty; the scan test accepts any f-string topic under a listed prefix.

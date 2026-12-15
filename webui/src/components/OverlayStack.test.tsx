@@ -19,7 +19,6 @@ import { api } from '@/api/client'
 vi.mock('@/api/client', () => ({
   api: {
     llms: vi.fn(),
-    schedules: vi.fn(),
     sops: vi.fn(),
     conversations: vi.fn(),
   },
@@ -41,7 +40,6 @@ describe('Overlay stack arbitration across ModalOverlay, CommandPalette, and Dia
     })
     useChatStore.setState({ sessionId: null, msgs: [] })
     vi.mocked(api.llms).mockResolvedValue({ llms: [] } as never)
-    vi.mocked(api.schedules).mockResolvedValue({ schedules: [] } as never)
     vi.mocked(api.sops).mockResolvedValue({ sops: [] } as never)
     vi.mocked(api.conversations).mockResolvedValue({ items: [] } as never)
     Element.prototype.scrollIntoView = vi.fn()

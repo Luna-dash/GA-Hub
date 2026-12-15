@@ -86,16 +86,6 @@ function NavIcon({ name }: { name: NavIconName }) {
           <path {...common} d="M12 7.2V12l3.2 2.2" />
         </>
       )}
-      {name === 'autonomous' && (
-        <>
-          {/* 自主进化：循环 + 实心聚点 */}
-          <path {...common} d="M19.5 11a7.6 7.6 0 0 0-13-4.8L4.8 7.9" />
-          <path {...common} d="M5 3.6v4.3h4.3" />
-          <path {...common} d="M4.5 13a7.6 7.6 0 0 0 13 4.8l1.7-1.7" />
-          <path {...common} d="M19 20.4v-4.3h-4.3" />
-          <circle {...filledDot} cx="12" cy="12" r="1.15" />
-        </>
-      )}
       {name === 'tokens' && (
         <>
           {/* 用量统计：柱状 */}

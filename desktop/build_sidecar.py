@@ -24,8 +24,7 @@ from desktop.sidecar_archive import EXCLUDED_MODULES, verify_sidecar_archive
 # Desktop Nova only needs the shared gateway core. Standalone deployment/UI,
 # tests, build scripts, docs and caches remain in the source/connector package.
 RUNTIME_ASSETS = {
-    "nova": ("connector.py",),
-    "remote_access": ("gateway.py", "artifacts.py", "remote_progress.py"),
+    "nova": ("connector.py", "gateway.py", "artifacts.py", "remote_progress.py"),
 }
 MEI_BUNDLE_SENTINEL = "gahub_sidecar_bundle.json"
 

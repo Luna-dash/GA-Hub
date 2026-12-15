@@ -86,7 +86,6 @@ class AppStatusResp(BaseModel):
     resolved_python: str | None
     resolved_python_source: str | None
     mode: Literal["setup"] | None = None
-    autonomous: SchedulerDomainCount | None = None
     tasks: SchedulerDomainCount | None = None
     schedulers: dict[str, SchedulerRuntimeStatus | SchedulerDomainStatus] | None = None
 
@@ -298,72 +297,6 @@ class SkillListResp(BaseModel):
 
 class SkillDetailResp(BaseModel):
     path: str
-    content: str
-
-
-# ── autonomous ───────────────────────────────────────────────────
-class ScheduleUpsert(BaseModel):
-    id: str | None = None
-    type: Literal["idle", "cron", "interval"]
-    name: str = ""
-    enabled: bool = True
-    prompt: str | None = None
-    idle_minutes: int | None = None
-    cron: str | None = None
-    interval_minutes: int | None = None
-
-
-class AutonomousScheduleResp(BaseModel):
-    id: str
-    type: str
-    enabled: bool
-    prompt: str
-    idle_minutes: int
-    cron: str
-    interval_minutes: int
-    last_fired_at: int
-    fire_count: int
-    name: str
-
-
-class AutonomousScheduleListResp(BaseModel):
-    schedules: list[AutonomousScheduleResp]
-
-
-class AutonomousMutationResp(BaseModel):
-    ok: bool
-
-
-class AutonomousTriggerResp(BaseModel):
-    run_id: str
-    stream_id: str
-
-
-class AutonomousRunResp(BaseModel):
-    id: str
-    schedule_id: str
-    fired_at: int
-    prompt_preview: str
-    report_paths: list[str] = Field(default_factory=list)
-    note: str = ""
-
-
-class AutonomousRunListResp(BaseModel):
-    runs: list[AutonomousRunResp]
-
-
-class AutonomousReportItem(BaseModel):
-    name: str
-    size: int
-    mtime: int
-
-
-class AutonomousReportListResp(BaseModel):
-    reports: list[AutonomousReportItem]
-
-
-class AutonomousReportDetailResp(BaseModel):
-    name: str
     content: str
 
 

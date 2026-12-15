@@ -2,9 +2,6 @@
 // relative same-origin paths; packaged Tauri injects the owned sidecar's
 // random loopback origins before this module is evaluated.
 import type {
-  AutonomousReportDetailResponse,
-  AutonomousReportListResponse,
-  AutonomousRunListResponse,
   BtwResp,
   ChatRetryConfig,
   TokenStatsResponse,
@@ -34,11 +31,6 @@ import type {
   ProjectItem,
   RevealFileResponse,
   ResolveFileResponse,
-  Schedule,
-  ScheduleListResponse,
-  ScheduleMutationResponse,
-  ScheduleTriggerResponse,
-  ScheduleType,
   ScheduledChat,
   ScheduledChatListResponse,
   SessionMessagesResponse,
@@ -333,16 +325,6 @@ export const api = {
 
   skills: (limit = 200) => http<SkillListResponse>('GET', `/api/memory/skills?limit=${limit}`),
   skill: (path: string) => http<SkillDetailResponse>('GET', `/api/memory/skills/read?path=${encodeURIComponent(path)}`),
-
-  // ── autonomous ───────────────────────────────────────
-  schedules: () => http<ScheduleListResponse>('GET', '/api/autonomous/schedules'),
-  upsertSchedule: (s: Partial<Schedule> & { type: ScheduleType }) =>
-    http<Schedule>('POST', '/api/autonomous/schedules', s),
-  deleteSchedule: (id: string) => http<ScheduleMutationResponse>('DELETE', `/api/autonomous/schedules/${id}`),
-  triggerSchedule: (id: string) => http<ScheduleTriggerResponse>('POST', `/api/autonomous/schedules/${id}/trigger`),
-  runs: (limit = 100) => http<AutonomousRunListResponse>('GET', `/api/autonomous/runs?limit=${limit}`),
-  reports: () => http<AutonomousReportListResponse>('GET', '/api/autonomous/reports'),
-  report: (name: string) => http<AutonomousReportDetailResponse>('GET', `/api/autonomous/reports/${encodeURIComponent(name)}`),
 
   // ── scheduled tasks ──────────────────────────────────
   coreContractHealth: () => http<{ ok: boolean; status?: string }>('GET', '/api/health/core-contract'),

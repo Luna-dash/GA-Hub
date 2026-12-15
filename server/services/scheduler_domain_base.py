@@ -1,10 +1,8 @@
-"""Shared skeleton for the APScheduler-backed schedule domains.
+"""Shared skeleton for the APScheduler-backed schedule domain.
 
-``AutonomousScheduler`` and ``TaskScheduler`` grew as clones: identical
-singleton/lifecycle/persistence/CRUD machinery with only the naming, the
-persistence paths and the fire/watch specifics differing.  This base owns the
-skeleton as template methods; subclasses supply the ``schedule_cls``/naming
-class attributes plus a handful of fire hooks.
+The base owns the singleton/lifecycle/persistence/CRUD skeleton and watcher
+management; concrete schedule domains supply ``schedule_cls``, storage
+paths, and fire hooks.
 
 Two namespace rules keep the existing test seams intact:
 
@@ -29,7 +27,6 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from .event_bus import bus
 from .file_tail import read_jsonl_tail
-from .session_coordinator import AgentBusyError
 from .system_channels import SystemChannel
 from .watcher_registry import WatcherRegistry
 
@@ -113,28 +110,6 @@ class SchedulerDomainBase:
     def _runs_file(self) -> str:
         raise NotImplementedError
 
-    def _seed_defaults(self) -> None:
-        """Hook: rebuild factory defaults when the store is missing/corrupt."""
-
-    def _check_restart_allowed(self) -> None:
-        """Hook: subclass veto on restarting while a domain thread drains."""
-
-    def _start_idle(self) -> None:
-        """Hook: subclass-owned polling thread (autonomous idle ticker)."""
-
-    def _on_schedules_changed(self) -> None:
-        """Hook: notified after a schedule is upserted or deleted."""
-
-    def _on_stop_requested(self) -> None:
-        """Hook: notified immediately when shutdown sets _stop_event."""
-
-    def _before_submit(self) -> Any:
-        """Hook: context captured before submit (reports snapshot)."""
-        return None
-
-    def _fire_prompt(self, s: Any) -> str:
-        return s.prompt
-
     def _build_run(self, s: Any, now: int, handle: Any, prompt: str) -> Any:
         raise NotImplementedError
 
@@ -147,7 +122,7 @@ class SchedulerDomainBase:
     def _watch_deadline_reached(self, run: Any) -> bool:
         raise NotImplementedError
 
-    def _finalize_run(self, s: Any, run: Any, handle: Any, context: Any) -> None:
+    def _finalize_run(self, s: Any, run: Any, handle: Any) -> None:
         raise NotImplementedError
 
     def _on_watch_crash(
@@ -157,10 +132,6 @@ class SchedulerDomainBase:
 
     def _apply_upsert_defaults(self, base: dict) -> None:
         """Hook: subclass backfills legacy defaults before materialization."""
-
-    def _join_background_workers(self, deadline: float) -> bool:
-        """Hook: join domain-owned background threads; True when drained."""
-        return True
 
     @classmethod
     def peek_instance(cls: type[_SelfT]) -> _SelfT | None:
@@ -188,7 +159,6 @@ class SchedulerDomainBase:
     def _load(self) -> None:
         path = self._sched_file()
         if not os.path.isfile(path):
-            self._seed_defaults()
             return
         try:
             with open(path, encoding="utf-8") as fh:
@@ -201,7 +171,6 @@ class SchedulerDomainBase:
                 self.schedules[sch.id] = sch
         except Exception as e:
             log.exception("failed to load schedules: %s", e)
-            self._seed_defaults()
 
     def _persist(self) -> None:
         path = self._sched_file()
@@ -231,21 +200,18 @@ class SchedulerDomainBase:
 
     def start(self) -> None:
         if self._watchers.stopping:
-            self._check_restart_allowed()
             self._watchers.reset()
         if not self._sched.running:
             self._sched.start()
         # rebuild jobs from schedules
         for s in self.schedules.values():
             self._install_job(s)
-        self._start_idle()
 
     def shutdown(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
         stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None:
             stop_event.set()
-        self._on_stop_requested()
         admission_stopped = True
         admission_lock = getattr(self, "_admission_lock", None)
         if admission_lock is not None:
@@ -264,7 +230,6 @@ class SchedulerDomainBase:
                     scheduler.shutdown(wait=False)
             except Exception:
                 pass
-        idle_stopped = self._join_background_workers(deadline)
         if watchers is None:
             watchers_stopped = True
         elif admission_stopped:
@@ -276,11 +241,7 @@ class SchedulerDomainBase:
             # register its watcher after this timed-out shutdown returns.
             # stop_event already asks that watcher to exit promptly.
             watchers_stopped = False
-        stopped = (
-            admission_stopped
-            and idle_stopped
-            and watchers_stopped
-        )
+        stopped = admission_stopped and watchers_stopped
         if stopped and type(self)._instance is self:
             type(self)._instance = None
         return stopped
@@ -314,7 +275,6 @@ class SchedulerDomainBase:
                 id=jid, args=[s.id], replace_existing=True,
                 misfire_grace_time=MISFIRE_GRACE_SECONDS, coalesce=True,
             )
-        # other trigger types (autonomous idle) never reach APScheduler
 
     # ── triggers ─────────────────────────────────────────────────
     def _fire_scheduled(self, schedule_id: str) -> dict:
@@ -326,51 +286,7 @@ class SchedulerDomainBase:
         return self._fire(schedule_id)
 
     def _fire(self, schedule_id: str) -> dict:
-        with self._admission_lock:
-            with self._lock:
-                if self._stop_event.is_set():
-                    return {"error": "shutting_down"}
-                s = self.schedules.get(schedule_id)
-                if s is None:
-                    return {"error": "not_found"}
-                now = int(time.time())
-                context = self._before_submit()
-                if self._stop_event.is_set():
-                    return {"error": "shutting_down"}
-                prompt = self._fire_prompt(s)
-                try:
-                    handle = self.channel.submit(prompt, source=self.source)
-                except AgentBusyError as exc:
-                    # Admission refused: leave last_fired_at/fire_count alone so
-                    # the next tick can retry instead of this trigger being
-                    # silently consumed (2026-09 review P0).
-                    log.warning("%s fire refused for %s: %s", self.source, s.id, exc)
-                    return {"error": exc.reason}
-                s.last_fired_at = now
-                s.fire_count += 1
-                self._persist()
-                run = self._build_run(s, now, handle, prompt)
-
-            bus.publish(self.topic_fired, self._fired_payload(s, run, handle, now))
-
-            # Register before releasing admission so shutdown cannot miss it.
-            def _watch(stop_event: threading.Event) -> None:
-                try:
-                    while not self._run_finished(handle):
-                        if stop_event.wait(2):
-                            return
-                        if self._watch_deadline_reached(run):
-                            break
-                    if stop_event.is_set():
-                        return
-                    self._finalize_run(s, run, handle, context)
-                except Exception as e:
-                    log.exception("%s watch crash: %s", self.source, e)
-                    self._on_watch_crash(s, run, stop_event, e)
-
-            if not self._watchers.start(_watch, name=f"{self.watch_prefix}-watch-{run.id[:8]}"):
-                return {"error": "shutting_down"}
-            return {"run_id": run.id, "stream_id": handle.stream_id}
+        raise NotImplementedError
 
     # ── CRUD ─────────────────────────────────────────────────────
     def list(self) -> list[dict]:
@@ -400,7 +316,6 @@ class SchedulerDomainBase:
             self.schedules[sid] = sch
             self._persist()
             self._install_job(sch)
-        self._on_schedules_changed()
         bus.publish(self.topic_upsert, sch.to_dict())
         return sch
 
@@ -414,7 +329,6 @@ class SchedulerDomainBase:
                 pass
             del self.schedules[sid]
             self._persist()
-        self._on_schedules_changed()
         bus.publish(self.topic_delete, {"id": sid})
         return True
 

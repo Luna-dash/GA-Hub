@@ -182,16 +182,12 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import make_mocked_request
 
         connector_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'nova')
-        remote_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'remote_access')
         sys.path.insert(0, connector_dir)
-        sys.path.insert(0, remote_dir)
         try:
             import connector
         finally:
             if connector_dir in sys.path:
                 sys.path.remove(connector_dir)
-            if remote_dir in sys.path:
-                sys.path.remove(remote_dir)
 
         gw = connector.LocalGateway()
         calls = []
@@ -318,16 +314,12 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import make_mocked_request
 
         connector_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'nova')
-        remote_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'remote_access')
         sys.path.insert(0, connector_dir)
-        sys.path.insert(0, remote_dir)
         try:
             import connector
         finally:
             if connector_dir in sys.path:
                 sys.path.remove(connector_dir)
-            if remote_dir in sys.path:
-                sys.path.remove(remote_dir)
 
         gw = connector.LocalGateway()
         calls = []
@@ -557,20 +549,16 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         from aiohttp.test_utils import make_mocked_request
 
         connector_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'nova')
-        remote_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'remote_access')
         sys.path.insert(0, connector_dir)
-        sys.path.insert(0, remote_dir)
         try:
             import connector
         finally:
             if connector_dir in sys.path:
                 sys.path.remove(connector_dir)
-            if remote_dir in sys.path:
-                sys.path.remove(remote_dir)
 
         gw = connector.LocalGateway()
         gw.fixed_backend = 'http://127.0.0.1:18765'
-        cookie_val = gw.token()
+        cookie_val = 'a' * 64
         common_headers = {
             'Host': connector.gateway.PUBLIC,
             'Origin': 'https://' + connector.gateway.PUBLIC,

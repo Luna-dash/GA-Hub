@@ -46,8 +46,6 @@ def _registered_names() -> set[str]:
         constants.ENV_SESSION_RUN_CAPACITY,
         constants.ENV_GAHUB_ALLOWED_HOSTS,
         constants.ENV_GAHUB_KEEP_CHILDREN_ON_EXIT,
-        constants.ENV_GAHUB_MEI_SWEEP_ALLOW_REAL_TEMP,
-        constants.ENV_GAHUB_MEI_SWEEP_DRY_RUN,
         constants.ENV_MYKEY_SYNC_URL,
         constants.ENV_MYKEY_SYNC_PASSPHRASE,
         constants.ENV_MYKEY_UPLOAD_TOKEN,

@@ -130,7 +130,6 @@ class BackendApiSmokeTests(unittest.TestCase):
                 "resolved_python",
                 "resolved_python_source",
                 "mode",
-                "autonomous",
                 "tasks",
                 "schedulers",
             },

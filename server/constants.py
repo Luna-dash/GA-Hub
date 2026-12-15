@@ -60,10 +60,6 @@ ENV_GAHUB_ALLOWED_HOSTS = "GAHUB_ALLOWED_HOSTS"
 # registry — so they outlive GA-Hub on purpose. Unset (the default) means
 # GA-Hub's exit takes its children with it, however it dies.
 ENV_GAHUB_KEEP_CHILDREN_ON_EXIT = "GAHUB_KEEP_CHILDREN_ON_EXIT"
-# MEI cleanup test gates (src-tauri/src/mei_cleanup.rs): explicit opt-ins for
-# the ignored real-%TEMP% dry-run; these never enable cleanup by default.
-ENV_GAHUB_MEI_SWEEP_ALLOW_REAL_TEMP = "GAHUB_MEI_SWEEP_ALLOW_REAL_TEMP"
-ENV_GAHUB_MEI_SWEEP_DRY_RUN = "GAHUB_MEI_SWEEP_DRY_RUN"
 # mykey sync (routes/mykey.py): sync-site root URL and the credential env
 # entries the sync subprocess consumes; the probe strips both secrets from
 # the child environment.

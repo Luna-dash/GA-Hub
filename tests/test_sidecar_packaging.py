@@ -194,7 +194,7 @@ class WindowsDependencyTests(unittest.TestCase):
             self.assertTrue(set(WINDOWS_IMPORTS).issubset(sidecar.selftest_modules()))
         sources = '\n'.join((ROOT / relative).read_text(encoding='utf-8') for relative in (
             'assets/nova/connector.py',
-            'assets/remote_access/artifacts.py',
+            'assets/nova/artifacts.py',
             'server/services/file_manager.py',
         ))
         for name in WINDOWS_IMPORTS:

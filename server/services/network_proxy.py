@@ -1,7 +1,7 @@
 """Centralized outbound network & proxy governance for GA-Hub (Gyra).
 
 Policy tiers:
-1. Loopback (Sidecar <-> Conductor <-> LocalGateway): always direct (never proxied).
+1. Loopback (Sidecar <-> LocalGateway): always direct (never proxied).
 2. Direct-by-default services (MyKey EdgeOne sync, Nova remote access, domestic
    npmmirror font CDN): direct (`trust_env=False`), with optional opt-in proxy for
    MyKey sync / Nova and automatic proxy fallback for overseas font mirrors.

@@ -317,16 +317,13 @@ def test_storage_cleanup_avoids_double_scan_and_caches_summary(tmp_path: Path, m
     from server.services import agy_profile, agy_storage_gc
 
     admin_data = tmp_path / "admin"
-    temp_dir = tmp_path / "tmp"
     logs_dir = admin_data / "logs"
     logs_dir.mkdir(parents=True)
-    temp_dir.mkdir(parents=True)
     (logs_dir / "old.log").write_bytes(b"x" * 128)
 
     monkeypatch.setattr(storage_route._paths, "ADMIN_DATA", admin_data)
     monkeypatch.setattr(agy_storage_gc._paths, "ADMIN_DATA", admin_data)
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", admin_data)
-    monkeypatch.setattr(storage_route.tempfile, "gettempdir", lambda: str(temp_dir))
     storage_route.invalidate_summary_cache()
 
     calls = 0
@@ -359,37 +356,3 @@ def test_agy_rpc_executors_are_bounded_and_isolated() -> None:
     assert io_exec is not perm_exec
     assert io_exec._max_workers == agy_runtime._RPC_IO_MAX_WORKERS
     assert perm_exec._max_workers == agy_runtime._RPC_APPROVAL_MAX_WORKERS
-
-
-def test_autonomous_scheduler_idle_loop_wakes_on_upsert_and_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from server.services import autonomous_scheduler
-    from server.services.autonomous_scheduler import AutonomousScheduler
-
-    monkeypatch.setattr(autonomous_scheduler._paths, "schedules_file", lambda: tmp_path / "sched.json")
-    monkeypatch.setattr(autonomous_scheduler._paths, "runs_file", lambda: tmp_path / "runs.jsonl")
-    monkeypatch.setattr(autonomous_scheduler._paths, "reports_dir", lambda: tmp_path / "reports")
-
-    class _FakeSched:
-        running = False
-        def start(self): self.running = True
-        def shutdown(self, wait=False): self.running = False
-        def remove_job(self, jid): pass
-        def add_job(self, *args, **kwargs): pass
-
-    sched = AutonomousScheduler(object(), scheduler_runtime=_FakeSched())
-    try:
-        sched.start()
-        # Default schedule is disabled, so idle thread sleeps event-driven
-        assert sched._idle_thread is not None and sched._idle_thread.is_alive()
-        assert not sched._has_enabled_idle_schedules()
-
-        # Enabling via upsert triggers _idle_wakeup
-        sched.upsert({"id": "default_idle_30m", "type": "idle", "enabled": True, "idle_minutes": 30})
-        assert sched._has_enabled_idle_schedules()
-
-        # Shutdown wakes and exits promptly without waiting 30s
-        t0 = time.monotonic()
-        assert sched.shutdown(timeout=2.0) is True
-        assert (time.monotonic() - t0) < 1.5
-    finally:
-        sched.shutdown(timeout=1.0)

@@ -9,7 +9,6 @@ from unittest import mock
 
 import pytest
 
-from server.services.autonomous_scheduler import AutonomousScheduler, Schedule
 from server.services.session_coordinator import AgentBusyError
 from server.services.task_scheduler import TaskRun, TaskSchedule, TaskScheduler
 from server.services.watcher_registry import WatcherRegistry
@@ -29,16 +28,8 @@ class _AgentService:
         self.agent = SimpleNamespace(last_reply_time=0, is_running=False)
 
     def submit(self, _prompt: str, *, source: str) -> _Handle:
-        assert source in {"autonomous", "scheduled_task"}
+        assert source == "scheduled_task"
         return self.handle
-
-
-def _autonomous_scheduler(handle: _Handle) -> AutonomousScheduler:
-    runtime = SimpleNamespace(running=True)
-    with mock.patch.object(AutonomousScheduler, "_load"):
-        service = AutonomousScheduler(_AgentService(handle), scheduler_runtime=runtime)
-    service.schedules["auto-1"] = Schedule(id="auto-1", type="interval")
-    return service
 
 
 def _task_scheduler(handle: _Handle) -> TaskScheduler:
@@ -104,25 +95,6 @@ def test_registry_can_restart_only_after_shutdown_completed() -> None:
     assert registry.shutdown(timeout=1) is True
 
 
-def test_autonomous_shutdown_cancels_pending_watcher_without_side_effects() -> None:
-    service = _autonomous_scheduler(_Handle())
-
-    with (
-        mock.patch.object(service, "_persist"),
-        mock.patch.object(service, "_snapshot_reports", return_value=set()),
-        mock.patch.object(service, "_record_run") as record_run,
-        mock.patch("server.services.autonomous_scheduler.bus.publish") as publish,
-    ):
-        result = service.trigger_now("auto-1")
-        assert result["stream_id"] == "stream-1"
-        assert service._watchers.active_count == 1
-        assert service.shutdown(timeout=1) is True
-
-    record_run.assert_not_called()
-    assert [call.args[0] for call in publish.call_args_list] == ["autonomous:fired"]
-    assert service._watchers.active_count == 0
-
-
 def test_task_shutdown_cancels_pending_watcher_without_side_effects() -> None:
     service = _task_scheduler(_Handle())
 
@@ -141,23 +113,8 @@ def test_task_shutdown_cancels_pending_watcher_without_side_effects() -> None:
     assert service._watchers.active_count == 0
 
 
-@pytest.mark.parametrize(
-    ("scheduler_type", "service_factory", "instance_attr"),
-    [
-        ("task", _task_scheduler, TaskScheduler),
-        ("autonomous", _autonomous_scheduler, AutonomousScheduler),
-    ],
-)
-def test_shutdown_timeout_barriers_fire_before_releasing_singleton(
-    scheduler_type: str,
-    service_factory,
-    instance_attr,
-) -> None:
-    if scheduler_type == "autonomous":
-        from server import _paths
-        if _paths.GA_ROOT is None:
-            pytest.skip("requires configured GA_ROOT")
-    service = service_factory(_Handle())
+def test_shutdown_timeout_barriers_fire_before_releasing_singleton() -> None:
+    service = _task_scheduler(_Handle())
     entered = threading.Event()
     release = threading.Event()
     submitted = mock.Mock(wraps=service.channel.submit)
@@ -175,19 +132,19 @@ def test_shutdown_timeout_barriers_fire_before_releasing_singleton(
 
     service.channel.submit = submitted
     submitted.side_effect = blocked_submit
-    instance_attr._instance = service
+    TaskScheduler._instance = service
     result: dict[str, object] = {}
     try:
         with mock.patch.object(service, "_persist"), \
-             mock.patch(f"server.services.{'task_scheduler' if scheduler_type == 'task' else 'autonomous_scheduler'}.bus.publish"):
+             mock.patch("server.services.task_scheduler.bus.publish"):
             thread = threading.Thread(
-                target=lambda: result.update(service.trigger_now("task-1" if scheduler_type == "task" else "auto-1")),
+                target=lambda: result.update(service.trigger_now("task-1")),
                 daemon=True,
             )
             thread.start()
             assert entered.wait(1)
             assert service.shutdown(timeout=0) is False
-            assert instance_attr._instance is service
+            assert TaskScheduler._instance is service
             release.set()
             thread.join(1)
         # The submit went out before shutdown was observed, so the trigger
@@ -195,34 +152,23 @@ def test_shutdown_timeout_barriers_fire_before_releasing_singleton(
         assert result.get("run_id") or result.get("stream_id")
         submitted.assert_called_once()
         assert service.shutdown(timeout=1) is True
-        assert instance_attr._instance is None
+        assert TaskScheduler._instance is None
     finally:
         release.set()
-        instance_attr._instance = None
+        TaskScheduler._instance = None
 
 
-@pytest.mark.parametrize(
-    ("scheduler_type", "service_factory"),
-    [
-        ("task", _task_scheduler),
-        ("autonomous", _autonomous_scheduler),
-    ],
-)
-def test_fire_refuses_without_counting_when_already_stopped(
-    scheduler_type: str,
-    service_factory,
-) -> None:
+def test_fire_refuses_without_counting_when_already_stopped() -> None:
     """The entry stop-check refuses a fire after shutdown; submit is never
     reached and the trigger is not counted."""
-    service = service_factory(_Handle())
-    schedule_id = "task-1" if scheduler_type == "task" else "auto-1"
+    service = _task_scheduler(_Handle())
     submitted = mock.Mock(wraps=service.channel.submit)
     service.channel.submit = submitted
     service._stop_event.set()
     try:
-        assert service.trigger_now(schedule_id) == {"error": "shutting_down"}
+        assert service.trigger_now("task-1") == {"error": "shutting_down"}
         submitted.assert_not_called()
-        schedule = service.schedules[schedule_id]
+        schedule = service.schedules["task-1"]
         assert schedule.fire_count == 0
     finally:
         service._stop_event.clear()
@@ -268,24 +214,14 @@ def test_completed_task_watcher_records_and_reaps_itself() -> None:
     assert service._watchers.active_count == 0
 
 
-@pytest.mark.parametrize(
-    ("factory", "schedule_id"),
-    [(_autonomous_scheduler, "auto-1"), (_task_scheduler, "task-1")],
-)
-def test_timed_out_shutdown_keeps_inflight_fire_admissible(
-    factory, schedule_id: str,
-) -> None:
-    if factory is _autonomous_scheduler:
-        from server import _paths
-        if _paths.GA_ROOT is None:
-            pytest.skip("requires configured GA_ROOT")
-    service = factory(_Handle())
+def test_timed_out_shutdown_keeps_inflight_fire_admissible() -> None:
+    service = _task_scheduler(_Handle())
     entered = threading.Event()
     release = threading.Event()
     result: list[dict] = []
 
     def blocked_submit(_prompt: str, *, source: str) -> _Handle:
-        assert source in {"autonomous", "scheduled_task"}
+        assert source == "scheduled_task"
         entered.set()
         release.wait()
         return service.channel.handle
@@ -293,11 +229,10 @@ def test_timed_out_shutdown_keeps_inflight_fire_admissible(
     service.channel.submit = blocked_submit
     with (
         mock.patch.object(service, "_persist"),
-        mock.patch("server.services.autonomous_scheduler.bus.publish"),
         mock.patch("server.services.task_scheduler.bus.publish"),
     ):
         fire_thread = threading.Thread(
-            target=lambda: result.append(service.trigger_now(schedule_id)),
+            target=lambda: result.append(service.trigger_now("task-1")),
             daemon=True,
         )
         fire_thread.start()

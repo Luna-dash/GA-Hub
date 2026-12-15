@@ -19,7 +19,6 @@ NAV = [
     {"id": "memory", "visible": True},
     {"id": "mykey", "visible": True},
     {"id": "tasks", "visible": True},
-    {"id": "autonomous", "visible": True},
 ]
 
 

@@ -49,7 +49,7 @@ const SETTINGS_TABS = [
   { id: 'navigation', label: '侧栏导航', description: '勾选要显示的页面入口并调整排序', icon: PanelLeft },
   { id: 'chat', label: '自动重试', description: '配置实时会话与定时任务的网络异常重试策略', icon: MessagesSquare },
   { id: 'remote', label: '远程连接', description: '关联 Nova 账号与查看本机设备码', icon: Globe },
-  { id: 'updates', label: '程序更新', description: '检查版本、校验安装包，并可配置 GitHub 更新下载代理', icon: Download },
+  { id: 'updates', label: '程序更新', description: '检查版本、下载并校验桌面端更新安装包', icon: Download },
   { id: 'network', label: '网络与代理', description: '管理 Agy 强制代理检测、下载代理及直连/系统策略', icon: Network },
   { id: 'storage', label: '存储与缓存', description: '查看本机缓存占用并按需手动清理临时文件', icon: HardDrive },
   { id: 'sync', label: '密钥同步', description: '管理同步域名、只读密钥、高级上传口令、自动同步及设备接入码', icon: KeyRound },

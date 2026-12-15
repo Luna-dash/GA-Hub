@@ -21,8 +21,7 @@ _LOCK = threading.RLock()
 _STORE = UiPreferencesStore()
 _ALLOWED_NAV_IDS = {
     "dashboard", "chat", "anti", "theme-tasks", "conversations",
-    "memory", "mykey", "tasks",
-    "autonomous", "tokens",
+    "memory", "mykey", "tasks", "tokens",
 }
 _ALLOWED_SETTING_KEYS = {
     "gahub.sidebar.collapsed",
