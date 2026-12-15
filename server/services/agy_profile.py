@@ -13,7 +13,6 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -224,10 +223,6 @@ def workspace_runtime_temp_root() -> Path:
 
 def _workspace_active_marker() -> Path:
     return _root() / WORKSPACE_LOCK_ID / ".active-profile"
-
-
-def _workspace_migrated_marker() -> Path:
-    return _root() / WORKSPACE_LOCK_ID / ".migrated_v1"
 
 
 def _default_host_import_disabled() -> Path:
@@ -1098,97 +1093,6 @@ def sync_user_customizations(profile_id: str) -> None:
     sync_user_customizations_to(profile_vault_gemini_dir(profile_id))
 
 
-def _copy_sqlite_safe(src: Path, dst: Path) -> None:
-    if not src.is_file() or src.is_symlink() or src.resolve() != src:
-        return
-    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stage: Path | None = None
-    try:
-        with NamedTemporaryFile(mode="wb", dir=dst.parent, delete=False) as fp:
-            stage = Path(fp.name)
-        try:
-            src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-            try:
-                dst_conn = sqlite3.connect(stage)
-                try:
-                    src_conn.backup(dst_conn)
-                finally:
-                    dst_conn.close()
-            finally:
-                src_conn.close()
-        except sqlite3.Error:
-            shutil.copy2(src, stage)
-        for attempt in range(6):
-            try:
-                stage.replace(dst)
-                break
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 5:
-                    raise
-                time.sleep(0.01 * (2 ** attempt))
-        try:
-            os.chmod(dst, 0o600)
-        except OSError:
-            pass
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
-
-
-def _legacy_conversation_roots() -> list[Path]:
-    roots: list[Path] = []
-    try:
-        active, profiles, _ = _load_raw()
-        ordered = [active, *(p.id for p in profiles if p.id != active)]
-    except AgyProfileError:
-        ordered = [DEFAULT]
-    for pid in ordered:
-        cand = profile_vault_app_data_dir(pid)
-        if cand not in roots:
-            roots.append(cand)
-    host_app = _host_default_gemini_dir() / APP_DATA_DIR_NAME
-    if host_app not in roots:
-        roots.append(host_app)
-    return roots
-
-
-def rescue_conversation_files(conv_id: str, extra_roots: list[Path] | None = None) -> bool:
-    """Ensure `conversations/{conv_id}.db` and `brain/{conv_id}/` live in workspace on demand."""
-    clean_id = (conv_id or "").strip()
-    if not clean_id or "/" in clean_id or "\\" in clean_id or clean_id in {".", ".."}:
-        return False
-    ws_app = workspace_app_data_dir()
-    dst_db = ws_app / "conversations" / f"{clean_id}.db"
-    dst_brain = ws_app / "brain" / clean_id
-    has_db = dst_db.is_file()
-    has_brain = dst_brain.is_dir()
-    if has_db and has_brain:
-        return True
-    roots = list(extra_roots) if extra_roots is not None else _legacy_conversation_roots()
-    for root in roots:
-        if root == ws_app:
-            continue
-        if not has_db:
-            src_db = root / "conversations" / f"{clean_id}.db"
-            if src_db.is_file() and not src_db.is_symlink():
-                try:
-                    _copy_sqlite_safe(src_db, dst_db)
-                    has_db = True
-                except OSError:
-                    log.debug("Failed to rescue conversation DB %s", src_db, exc_info=True)
-        if not has_brain:
-            src_brain = root / "brain" / clean_id
-            if src_brain.is_dir() and not src_brain.is_symlink() and not dst_brain.exists():
-                try:
-                    shutil.copytree(src_brain, dst_brain, dirs_exist_ok=True)
-                    has_brain = True
-                except OSError:
-                    log.debug("Failed to rescue brain dir %s", src_brain, exc_info=True)
-        if has_db and has_brain:
-            break
-    return has_db or has_brain
-
-
 def _read_settings_dict(path: Path) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink():
         return {}
@@ -1199,73 +1103,8 @@ def _read_settings_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _migrate_legacy_workspace_locked() -> None:
-    ws_app = workspace_app_data_dir()
-    try:
-        active, profiles, _ = _load_raw()
-        ordered = [active, *(p.id for p in profiles if p.id != active)]
-    except AgyProfileError:
-        active = DEFAULT
-        ordered = [DEFAULT]
-
-    legacy_dirs: list[Path] = []
-    for pid in ordered:
-        app_dir = profile_vault_app_data_dir(pid)
-        if app_dir.is_dir() and not app_dir.is_symlink():
-            legacy_dirs.append(app_dir)
-
-    for src_app in legacy_dirs:
-        conv_dir = src_app / "conversations"
-        if conv_dir.is_dir() and not conv_dir.is_symlink():
-            for db_file in conv_dir.glob("*.db"):
-                dst_db = ws_app / "conversations" / db_file.name
-                if not dst_db.exists():
-                    try:
-                        _copy_sqlite_safe(db_file, dst_db)
-                    except OSError:
-                        log.debug("Failed migrating conversation %s", db_file, exc_info=True)
-        brain_dir = src_app / "brain"
-        if brain_dir.is_dir() and not brain_dir.is_symlink():
-            for entry in brain_dir.iterdir():
-                if entry.is_dir() and not entry.is_symlink():
-                    dst_brain = ws_app / "brain" / entry.name
-                    if not dst_brain.exists():
-                        try:
-                            shutil.copytree(entry, dst_brain, dirs_exist_ok=True)
-                        except OSError:
-                            log.debug("Failed migrating brain %s", entry, exc_info=True)
-
-    active_legacy_app = profile_vault_app_data_dir(active)
-    sum_dst = ws_app / "conversation_summaries.db"
-    if not sum_dst.exists():
-        for src_app in (active_legacy_app, *legacy_dirs):
-            sum_src = src_app / "conversation_summaries.db"
-            if sum_src.is_file() and not sum_src.is_symlink():
-                try:
-                    _copy_sqlite_safe(sum_src, sum_dst)
-                    break
-                except OSError:
-                    pass
-
-    ws_settings_path = ws_app / "settings.json"
-    ws_settings = _read_settings_dict(ws_settings_path)
-    if "orchestrator" not in ws_settings:
-        orch_sources = [active_legacy_app / "settings.json"]
-        if active == DEFAULT:
-            orch_sources.append(_host_default_gemini_dir() / APP_DATA_DIR_NAME / "settings.json")
-        orch_sources.extend(src / "settings.json" for src in legacy_dirs)
-        for src_settings in orch_sources:
-            parsed = _read_settings_dict(src_settings)
-            if isinstance(parsed.get("orchestrator"), dict) and parsed["orchestrator"]:
-                ws_settings["orchestrator"] = dict(parsed["orchestrator"])
-                if "auth" not in ws_settings:
-                    ws_settings["auth"] = {"type": "oauth-personal"}
-                _atomic_write_json(ws_settings_path, ws_settings, mode=0o600, indent=2)
-                break
-
-
 def ensure_workspace_ready() -> Path:
-    """Create the single shared GEMINI_HOME workspace and migrate legacy isolated state once."""
+    """Create the single shared GEMINI_HOME workspace."""
     with _profile_metadata_lock:
         home = workspace_home()
         gemini_dir = workspace_gemini_dir()
@@ -1280,11 +1119,6 @@ def ensure_workspace_ready() -> Path:
             if not settings_path.exists():
                 _atomic_write_json(settings_path, {"auth": {"type": "oauth-personal"}}, mode=0o600, indent=2)
             sync_user_customizations_to(gemini_dir)
-            marker = _workspace_migrated_marker()
-            if not marker.exists():
-                _migrate_legacy_workspace_locked()
-                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                marker.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
             retire_runtime_temp_dirs(workspace_runtime_temp_root())
         except OSError as exc:
             raise AgyProfileError(503, "无法准备 Agy 运行工作区") from exc
@@ -1563,7 +1397,6 @@ from .agy_acp_config import (  # noqa: E402, F401
     _saved_compact_idle_minutes,
     _saved_compact_idle_model,
     _supports_steering,
-    _supports_usage_subcommand,
     agy_executable,
     agy_executable_or_none,
     discover_agy_candidates,

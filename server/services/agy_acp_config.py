@@ -58,16 +58,6 @@ def _supports_steering(version: str | None) -> bool | None:
     return parts >= (1, 5, 0) if len(parts) == 3 else None
 
 
-def _supports_usage_subcommand(version: str | None) -> bool | None:
-    if not version:
-        return None
-    try:
-        parts = tuple(int(p) for p in version.split(".")[:3])
-    except ValueError:
-        return None
-    return parts >= (1, 5, 22) if len(parts) == 3 else None
-
-
 def _saved_agy_path() -> str | None:
     raw = _paths.load_config().get("agy_path")
     if isinstance(raw, str) and raw.strip():

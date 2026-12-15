@@ -40,46 +40,6 @@ def _rt():
 class _AgyRuntimeModelsAndProfilesMixin:
     """Model catalog discovery and profile/code-login flows mixed into `AgyRuntimeManager`."""
 
-    @staticmethod
-    def _parse_models_output(stdout: str) -> list[dict[str, Any]]:
-        stripped = (stdout or "").strip()
-        if not stripped:
-            return []
-        if stripped.startswith("["):
-            upstream = json.loads(stripped)
-            if not isinstance(upstream, list):
-                raise AgyProfileError(502, "Agy 返回了无效的模型目录")
-            rows: list[tuple[str, str]] = []
-            for row in upstream:
-                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
-                    rows.append((row["id"], str(row.get("display_name") or row["id"])))
-        else:
-            rows = []
-            for raw_line in stripped.splitlines():
-                line = raw_line.strip()
-                if not line or line.lower().startswith("fetching available models"):
-                    continue
-                if "\t" in line:
-                    mid, _, label = line.partition("\t")
-                else:
-                    parts = line.split(None, 1)
-                    mid = parts[0]
-                    label = parts[1] if len(parts) > 1 else mid
-                mid = mid.strip()
-                label = label.strip() or mid
-                if mid:
-                    rows.append((mid, label))
-        items: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for mid, label in rows:
-            if mid not in seen:
-                seen.add(mid)
-                entry: dict[str, Any] = {"id": mid, "display_name": label}
-                if agy_models.is_orchestrator_model(mid):
-                    entry["is_orchestrator"] = True
-                items.append(entry)
-        return items
-
     def _fetch_acp_models(self, pid: str) -> list[dict[str, Any]]:
         """Probe official `agy acp` `session/new` for the curated runtime model catalog."""
         executable = agy_profile.agy_executable()
@@ -249,43 +209,6 @@ class _AgyRuntimeModelsAndProfilesMixin:
             raise AgyProfileError(502, "Agy ACP 未返回模型目录")
         return items
 
-    def _fetch_cli_models(self, pid: str) -> list[dict[str, Any]]:
-        executable = agy_profile.agy_executable()
-        agy_profile.require_agy_proxy()
-        if pid == agy_profile.DEFAULT:
-            agy_profile._seed_default_vault_if_empty()
-        agy_profile.prepare_profile(pid)
-        temp_dir = agy_profile.make_runtime_temp_dir(pid)
-        agy_profile.register_runtime_temp_dir(temp_dir)
-        try:
-            env = agy_profile.clean_agy_env(pid, temp_dir=temp_dir, vault_only=True)
-            result = subprocess.run(
-                [executable, "models"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=24,
-                check=False,
-                **hidden_process_kwargs(),
-                env=env,
-            )
-            if result.returncode != 0:
-                combined = f"{result.stdout or ''}\n{getattr(result, 'stderr', '') or ''}"
-                if re.search(r"please sign in|not logged in|login required|authentication required", combined, re.I):
-                    raise AgyProfileError(409, "Agy 账号尚未登录，请先完成官方登录后重试")
-                raise AgyProfileError(503, "读取 Agy 模型目录失败，请检查 agy 安装和登录状态")
-            items = self._parse_models_output(result.stdout)
-        except AgyProfileError:
-            raise
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            raise AgyProfileError(503, "读取 Agy 模型目录失败，请检查 agy 安装和登录状态") from exc
-        finally:
-            agy_profile.retire_runtime_temp_dir(temp_dir)
-        if not items:
-            raise AgyProfileError(502, "Agy 返回了空的模型目录")
-        return items
-
     def models(
         self,
         profile_id: str | None = None,
@@ -324,38 +247,16 @@ class _AgyRuntimeModelsAndProfilesMixin:
             filtered, _ = agy_models.filter_legacy_catalog_items(saved)
             return filtered
 
-        cli_items: list[dict[str, Any]] = []
-        cli_error: AgyProfileError | None = None
-        try:
-            cli_items = self._fetch_cli_models(pid)
-        except AgyProfileError as exc:
-            cli_error = exc
-
-        if cli_items:
+        if acp_error is not None:
             try:
-                saved = agy_models.save_profile_catalog(pid, cli_items, source="cli", prune_missing=True)
-            except OSError:
-                saved = list(cli_items)
-            with self._lock:
-                self._cached_models[pid] = list(saved)
-            filtered, _ = agy_models.filter_legacy_catalog_items(saved)
-            return filtered
-
-        chosen_error = (
-            acp_error
-            if (acp_error is not None and acp_error.status == 409)
-            else (cli_error or acp_error)
-        )
-        if chosen_error is not None:
-            try:
-                agy_models.record_sync_error(str(chosen_error))
+                agy_models.record_sync_error(str(acp_error))
             except OSError:
                 pass
             if not force_refresh and disk_items:
                 with self._lock:
                     self._cached_models[pid] = list(agy_models.profile_catalog(pid, apply_legacy_filter=False)[0])
                 return list(disk_items)
-            raise chosen_error
+            raise acp_error
         raise AgyProfileError(502, "Agy 返回了空的模型目录")
 
     def models_catalog_info(

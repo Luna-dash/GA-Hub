@@ -1616,46 +1616,41 @@ def _inspect_child_waiting_for_user(
     return None, last_activity_at
 
 
-def summarize_session_subagents_on_disk(
+def _collect_parent_subagent_state(
     app_data_dir: Path,
-    root_session_id: str,
+    parent_id: str,
     *,
+    initial_killed: set[str] | frozenset[str] | None = None,
+    initial_stop_step: int | None = None,
     extra_reported_senders: set[str] | frozenset[str] | None = None,
     extra_awakened_subagents: set[str] | frozenset[str] | None = None,
-    killed_subagents: set[str] | frozenset[str] | None = None,
-    stop_before_step: int | None = None,
-) -> SubagentDiskSummary:
-    """Inspect live subagents for `root_session_id`, classifying working, standby, and blocked states."""
-    if not _NATIVE_ID_RE.fullmatch(root_session_id):
-        return SubagentDiskSummary()
-    live_records = _iter_live_subagent_records(app_data_dir, root_session_id)
-    if not live_records:
-        return SubagentDiskSummary()
-
-    stop_step: int | None = stop_before_step
-    killed_cids: set[str] = set(killed_subagents) if killed_subagents else set()
+) -> tuple[int | None, set[str], set[str], set[str], set[str]]:
+    """Collect `(stop_step, reported, awakened, revived, killed)` for `parent_id` from inbox + transcript."""
+    stop_step: int | None = initial_stop_step
+    killed_cids: set[str] = set(initial_killed) if initial_killed else set()
     reported_senders: set[str] = set()
     awakened_cids: set[str] = set()
     revived_cids: set[str] = set()
-    parent_inbox = _read_inbox_messages(app_data_dir, root_session_id) or []
+
+    parent_inbox = _read_inbox_messages(app_data_dir, parent_id) or []
     for msg in parent_inbox:
         sender = msg.get("sender")
         if isinstance(sender, str) and sender:
             reported_senders.add(sender)
         m_text = str(msg.get("content") or msg.get("message") or "")
-        for idle_cid in _extract_idle_without_report_subagents(m_text, root_session_id):
-            reported_senders.add(idle_cid)
+        if m_text:
+            reported_senders.update(_extract_idle_without_report_subagents(m_text, parent_id))
 
     t_res = _resolve_managed_path(
         app_data_dir,
-        ("brain", root_session_id, ".system_generated", "logs", "transcript.jsonl"),
+        ("brain", parent_id, ".system_generated", "logs", "transcript.jsonl"),
         "file",
     )
     transcript_mtime_ns = 0
     if t_res is not None and t_res[1].st_size > 0:
         t_path, t_st = t_res
         transcript_mtime_ns, scanned_stop, scanned_reported, scanned_awakened, scanned_revived, scanned_killed = (
-            _scan_transcript_subagent_state(t_path, t_st, root_session_id)
+            _scan_transcript_subagent_state(t_path, t_st, parent_id)
         )
         if scanned_stop is not None and (stop_step is None or scanned_stop > stop_step):
             stop_step = scanned_stop
@@ -1665,10 +1660,9 @@ def summarize_session_subagents_on_disk(
         killed_cids.update(scanned_killed)
 
     if awakened_cids and transcript_mtime_ns > 0:
-        msg_dir = ("brain", root_session_id, ".system_generated", "messages")
         msg_rows = _iter_managed_dir_files(
             app_data_dir,
-            msg_dir,
+            ("brain", parent_id, ".system_generated", "messages"),
             suffix=".json",
             exclude_names={"read.json"},
             sort=True,
@@ -1678,8 +1672,7 @@ def summarize_session_subagents_on_disk(
         for _, m_path, m_st in msg_rows or ():
             if m_st.st_size > _MAX_STEP_BYTES:
                 continue
-            m_mtime = _stat_sig(m_st)[1]
-            if m_mtime <= transcript_mtime_ns:
+            if _stat_sig(m_st)[1] <= transcript_mtime_ns:
                 continue
             ok, m_data = _read_cached_managed_json(m_path, m_st)
             if not ok or not isinstance(m_data, dict):
@@ -1689,8 +1682,8 @@ def summarize_session_subagents_on_disk(
                 awakened_cids.discard(sender)
                 reported_senders.add(sender)
             m_text = str(m_data.get("content") or m_data.get("message") or "")
-            for idle_cid in _extract_idle_without_report_subagents(m_text, root_session_id):
-                if idle_cid in awakened_cids:
+            if m_text:
+                for idle_cid in _extract_idle_without_report_subagents(m_text, parent_id):
                     awakened_cids.discard(idle_cid)
                     reported_senders.add(idle_cid)
 
@@ -1703,51 +1696,29 @@ def summarize_session_subagents_on_disk(
                 awakened_cids.add(cid)
                 revived_cids.add(cid)
 
-    items: list[SubagentDiskItem] = []
-    for child_id, record in live_records:
-        if child_id in killed_cids:
-            continue
-        alive_after_stop = True
-        if stop_step is not None and child_id not in revived_cids:
-            spawn_step = record.get("spawnStepIndex")
-            alive_after_stop = isinstance(spawn_step, int) and not isinstance(spawn_step, bool) and spawn_step > stop_step
-        if not alive_after_stop:
-            continue
-        role, type_name = _extract_subagent_descriptor(record)
-        is_busy = child_id in awakened_cids or child_id not in reported_senders
-        blocked_reason, last_activity_at = _inspect_child_waiting_for_user(
-            app_data_dir,
-            child_id,
-            check_blocked=is_busy,
-        )
-        if is_busy and blocked_reason:
-            item_state: Literal["working", "standby", "blocked"] = "blocked"
-        elif is_busy:
-            item_state = "working"
-        else:
-            item_state = "standby"
-        items.append(
-            SubagentDiskItem(
-                conversation_id=child_id,
-                role=role,
-                type_name=type_name,
-                state=item_state,
-                blocked_reason=blocked_reason,
-                last_activity_at=last_activity_at,
-            )
-        )
+    return stop_step, reported_senders, awakened_cids, revived_cids, killed_cids
 
-    if not items:
-        return SubagentDiskSummary()
-    order = {"blocked": 0, "working": 1, "standby": 2}
-    items.sort(key=lambda it: (order.get(it.state, 9), it.conversation_id))
-    if any(it.state == "blocked" for it in items):
-        overall: Literal["none", "working", "standby", "blocked"] = "blocked"
-    elif any(it.state == "working" for it in items):
-        overall = "working"
-    else:
-        overall = "standby"
-    return SubagentDiskSummary(state=overall, items=tuple(items))
+
+def summarize_session_subagents_on_disk(
+    app_data_dir: Path,
+    root_session_id: str,
+    *,
+    extra_reported_senders: set[str] | frozenset[str] | None = None,
+    extra_awakened_subagents: set[str] | frozenset[str] | None = None,
+    killed_subagents: set[str] | frozenset[str] | None = None,
+    stop_before_step: int | None = None,
+) -> SubagentDiskSummary:
+    """Inspect live subagents (including descendants) for `root_session_id`."""
+    from .agy_subagent_tracker import summarize_descendant_subagents_on_disk
+
+    return summarize_descendant_subagents_on_disk(
+        app_data_dir,
+        root_session_id,
+        extra_reported_senders=extra_reported_senders,
+        extra_awakened_subagents=extra_awakened_subagents,
+        killed_subagents=killed_subagents,
+        stop_before_step=stop_before_step,
+    )
 
 
 def inspect_session_subagents_on_disk(

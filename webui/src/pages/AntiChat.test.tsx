@@ -1020,7 +1020,7 @@ it('supports Edit mode switching, permission policy selection, and interactive A
   }
 })
 
-it('wires slash commands, ACP session reset, run usage footer, quota calibration, interaction questions, and code login', async () => {
+it('wires slash commands, ACP session reset, run usage footer, interaction questions, and code login', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const session = {
     id: 'full-s1',
@@ -1042,7 +1042,6 @@ it('wires slash commands, ACP session reset, run usage footer, quota calibration
     usage: { input_tokens: 120, output_tokens: 30, cache_read_tokens: 60, thinking_tokens: 0 },
   }]
   const eventsCalled: string[] = []
-  let calibratedPct: number | null = null
   let codeSubmitted = ''
   let codeStatusCalls = 0
   let holdCodeStatus = false
@@ -1124,7 +1123,6 @@ it('wires slash commands, ACP session reset, run usage footer, quota calibration
         cooldown_remaining_seconds: 0,
         window_5h_pct: 40,
         window_7d_pct: 20,
-        calibrated_remaining_pct: calibratedPct,
         estimated_cost_7d_usd: 0.42,
       }])
     }
@@ -1132,17 +1130,6 @@ it('wires slash commands, ACP session reset, run usage footer, quota calibration
       return reply({
         window_hours: 24, total_runs: 2, success_runs: 2, failed_runs: 0,
         rate_limited_runs: 0, total_tokens: 150, cache_hit_ratio: 0.5, estimated_cost_usd: 0.12,
-      })
-    }
-    if (path === '/api/anti/quota/calibrate') {
-      const body = JSON.parse(String(init?.body))
-      calibratedPct = body.remaining_pct
-      return reply({
-        model_group: 'gemini-4',
-        display_name: 'Gemini 4',
-        status: 'normal',
-        cooldown_remaining_seconds: 0,
-        calibrated_remaining_pct: calibratedPct,
       })
     }
     if (path === '/api/anti/profiles/work/login/start') {

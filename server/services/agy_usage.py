@@ -1,10 +1,9 @@
 """Official Antigravity CLI quota probing & local SQLite usage ledger.
 
-Queries official quota via the Antigravity CLI (`agy usage --json` on CLI >= 1.5.22,
-falling back to `agy -p /usage --output-format json` on older builds; manual
-single-account invocation only — zero direct calls to internal CloudCode or
-OAuth HTTP endpoints) and maintains GA-Hub's local SQLite 5h/7d quota pool,
-circuit-breaker, calibration, and token/cost bookkeeping.
+Queries official quota via `agy usage --json` (manual single-account invocation
+only — zero direct calls to internal CloudCode or OAuth HTTP endpoints) and
+maintains GA-Hub's local SQLite 5h/7d quota pool, circuit-breaker, and
+token/cost bookkeeping.
 """
 from __future__ import annotations
 
@@ -27,24 +26,14 @@ from typing import Any
 from .. import _paths
 from ..process_utils import hidden_process_kwargs
 from . import agy_pricing, agy_profile, child_job
+from .agy_acp_proto import is_auth_error_text as _is_auth_error_text
 
 log = logging.getLogger(__name__)
 
 _ACTIVE_LEDGER_STATUSES = frozenset({"submitting", "queued", "running", "unknown"})
 CLI_REFRESH_TIMEOUT = 8.0
 CLI_USAGE_TIMEOUT = 32.0
-CLI_USAGE_PRINT_TIMEOUT = "28s"
 _SUMMARY_WINDOW_MINS = {"5h": 5 * 60, "weekly": 7 * 24 * 60}
-_AUTH_ERR_TOKENS = (
-    "authentication required",
-    "please visit the url to log in",
-    "waiting for authentication",
-    "invalid_grant",
-    "login required",
-    "please sign in",
-    "unauthenticated",
-    "token expired",
-)
 _NETWORK_ERR_TOKENS = (
     "tls handshake timeout",
     "context deadline exceeded",
@@ -55,13 +44,6 @@ _NETWORK_ERR_TOKENS = (
     "i/o timeout",
     "network is unreachable",
     "unexpected eof",
-)
-_UNSUPPORTED_SUBCMD_TOKENS = (
-    "unknown command",
-    "unrecognized command",
-    "invalid command",
-    "unknown flag",
-    "flag provided but not defined",
 )
 _usage_probe_lock = threading.Lock()
 _usage_probe_inflight: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
@@ -329,25 +311,11 @@ def refresh_profile_token(profile_id: str) -> str:
     return "transient_error"
 
 
-def _is_auth_error_text(text: str | None) -> bool:
-    if not text:
-        return False
-    lower = text.lower()
-    return any(tok in lower for tok in _AUTH_ERR_TOKENS)
-
-
 def _is_network_error_text(text: str | None) -> bool:
     if not text:
         return False
     lower = text.lower()
     return any(tok in lower for tok in _NETWORK_ERR_TOKENS)
-
-
-def _is_unsupported_subcommand_error(text: str | None) -> bool:
-    if not text:
-        return False
-    lower = text.lower()
-    return any(tok in lower for tok in _UNSUPPORTED_SUBCMD_TOKENS)
 
 
 def _sanitize_cli_log_snippet(text: str | None, limit: int = 240) -> str:
@@ -598,30 +566,6 @@ def _extract_json_envelope(raw_stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _legacy_usage_cli_command(executable: str) -> list[str]:
-    return [
-        executable,
-        "-p",
-        "/usage",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        CLI_USAGE_PRINT_TIMEOUT,
-    ]
-
-
-def _resolve_usage_cli_command(executable: str) -> tuple[list[str], bool]:
-    """Choose `agy usage --json` on CLI >= 1.5.22, else legacy `-p /usage --output-format json`."""
-    try:
-        probed = agy_profile.probe_agy_executable(executable)
-        version = probed.get("version") if isinstance(probed, dict) and probed.get("valid") else None
-    except Exception:
-        version = None
-    if agy_profile._supports_usage_subcommand(version):
-        return [executable, "usage", "--json"], True
-    return _legacy_usage_cli_command(executable), False
-
-
 def _exec_cli_usage_once(
     profile_id: str,
     executable: str,
@@ -719,7 +663,7 @@ def _run_cli_usage_command(
     *,
     timeout: float | None = None,
 ) -> tuple[str, int | None, str, str]:
-    """Execute official `agy usage --json` (or legacy `-p /usage`) inside the profile vault.
+    """Execute official `agy usage --json` inside the profile vault.
 
     Returns `(outcome, returncode, stdout, stderr)` where `outcome` is one of
     `"ok"`, `"auth_required"`, `"timeout"`, or `"unavailable"`.
@@ -728,32 +672,12 @@ def _run_cli_usage_command(
     if not executable:
         return "unavailable", None, "", ""
     eff_timeout = CLI_USAGE_TIMEOUT if timeout is None else float(timeout)
-    cmd, is_subcommand = _resolve_usage_cli_command(executable)
-    outcome, returncode, stdout_text, stderr_text = _exec_cli_usage_once(
+    return _exec_cli_usage_once(
         profile_id,
         executable,
-        cmd,
+        [executable, "usage", "--json"],
         timeout=eff_timeout,
     )
-    if (
-        is_subcommand
-        and outcome == "ok"
-        and returncode != 0
-        and _extract_json_envelope(stdout_text) is None
-        and _is_unsupported_subcommand_error(f"{stderr_text}\n{stdout_text}")
-    ):
-        log.info(
-            "agy usage subcommand unsupported (rc=%s), falling back to legacy -p /usage (profile=%s)",
-            returncode,
-            profile_id,
-        )
-        return _exec_cli_usage_once(
-            profile_id,
-            executable,
-            _legacy_usage_cli_command(executable),
-            timeout=eff_timeout,
-        )
-    return outcome, returncode, stdout_text, stderr_text
 
 
 def _probe_account_usage_once(profile_id: str) -> dict[str, Any]:
@@ -1525,13 +1449,13 @@ class AgyLedger:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> tuple[bool, str | None]:
-        """Guard account safety: fail fast if active profile+model pool is cooling down or calibrated to 0%."""
+        """Guard account safety: fail fast if active profile+model pool is cooling down."""
         pid = profile_id or agy_profile.DEFAULT
         group = _model_group(model)
         cfg = _QUOTA_GROUPS.get(group, {"display_name": group})
         display_name = str(cfg.get("display_name") or group)
         now = datetime.now(timezone.utc)
-        query = "SELECT cooldown_until, calibrated_remaining_pct FROM quota_state WHERE profile_id=? AND model_group=?"
+        query = "SELECT cooldown_until FROM quota_state WHERE profile_id=? AND model_group=?"
         if conn is not None:
             row = conn.execute(query, (pid, group)).fetchone()
         else:
@@ -1545,12 +1469,6 @@ class AgyLedger:
             return (
                 False,
                 f"当前账号的 {display_name} 配额处于风控冷却期（剩余 {rem} 秒），为保护账号安全请稍后重试、切换其他账号或手动重置熔断。",
-            )
-        cal = row["calibrated_remaining_pct"]
-        if cal is not None and float(cal) <= 0.0:
-            return (
-                False,
-                f"当前账号的 {display_name} 已手动校准为 0% 剩余额度，为防止触发超限风控已暂停发送，请重新校准额度或切换账号。",
             )
         return True, None
 
@@ -1614,7 +1532,6 @@ class AgyLedger:
                 "cooldown_remaining_seconds": cooldown_rem,
                 "window_5h_pct": pct_5h,
                 "window_7d_pct": pct_7d,
-                "calibrated_remaining_pct": st.get("calibrated_remaining_pct"),
                 "estimated_cost_7d_usd": round(cost_7d, 6),
             })
         return out
@@ -1629,37 +1546,6 @@ class AgyLedger:
                 )
             else:
                 db.execute("UPDATE quota_state SET cooldown_until=NULL WHERE profile_id=?", (pid,))
-
-    def calibrate_quota(
-        self,
-        model_group: str,
-        remaining_pct: float,
-        note: str | None = None,
-        profile_id: str = agy_profile.DEFAULT,
-    ) -> dict[str, Any]:
-        pid = profile_id or agy_profile.DEFAULT
-        now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as db, db:
-            db.execute(
-                """
-                INSERT INTO quota_state (profile_id, model_group, cooldown_until, calibrated_remaining_pct, calibrated_at, calibrated_note)
-                VALUES (?, ?, NULL, ?, ?, ?)
-                ON CONFLICT(profile_id, model_group) DO UPDATE SET
-                    cooldown_until=NULL,
-                    calibrated_remaining_pct=excluded.calibrated_remaining_pct,
-                    calibrated_at=excluded.calibrated_at,
-                    calibrated_note=excluded.calibrated_note
-                """,
-                (pid, model_group, float(remaining_pct), now, note or ""),
-            )
-        pools = {p["model_group"]: p for p in self.quota_pools(profile_id=pid)}
-        return pools.get(model_group) or {
-            "model_group": model_group,
-            "display_name": model_group,
-            "status": "normal",
-            "cooldown_remaining_seconds": 0,
-            "calibrated_remaining_pct": float(remaining_pct),
-        }
 
     def clear_quota_state(self, profile_id: str) -> None:
         if not profile_id:

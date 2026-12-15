@@ -107,7 +107,7 @@ _RATE_LIMIT_ERROR_RE = re.compile(
 _AUTH_ERROR_RE = re.compile(
     r"(?:\bauthentication\b|\bunauthenticated\b|\bunauthorized\b|\bnot\s+logged\s+in\b|\blogin\s+required\b"
     r"|\bsign[\s_-]?in\b|\blog[\s_-]?in\b|\bauth[\s_-]?required\b|\bauth[\s_-]?error\b|\bauth[\s_-]?failed\b"
-    r"|\binvalid\s+credentials?\b|\btoken\s+expired\b|\bcredentials?\s+expired\b|未登录|需要登录|登录已过期)",
+    r"|\binvalid_grant\b|\binvalid\s+credentials?\b|\btoken\s+expired\b|\bcredentials?\s+expired\b|未登录|需要登录|登录已过期)",
     re.I,
 )
 

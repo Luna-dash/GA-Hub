@@ -703,17 +703,6 @@ export const antiApi = {
       { model_group: modelGroup ?? null },
       { headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' } },
     ),
-  calibrateQuota: (modelGroup: string, remainingPct: number, note?: string, profileId?: string) =>
-    antiHttp<AntiQuotaPool>(
-      'POST',
-      profileId ? `/api/anti/quota/calibrate?profile_id=${encodeURIComponent(profileId)}` : '/api/anti/quota/calibrate',
-      {
-        model_group: modelGroup,
-        remaining_pct: remainingPct,
-        note: note ?? null,
-      },
-      { headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' } },
-    ),
   stats: (windowHours = 24, signal?: AbortSignal, profileId?: string, today = false) => {
     const query = new URLSearchParams()
     if (today) {

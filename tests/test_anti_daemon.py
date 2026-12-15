@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from server.routes import anti
 from server.services import agy_profile, agy_runtime, agy_usage
-from server.services import anti_engine, anti_profiles
+from server.services import anti_engine
 
 
 def make_client(monkeypatch):
@@ -203,13 +203,6 @@ def test_direct_usage_probe_and_builtin_sqlite_ledger(tmp_path, monkeypatch):
     g4 = next(p for p in pools if p["model_group"] == "gemini-4")
     assert g4["status"] == "cooling_down" and g4["cooldown_remaining_seconds"] > 0
 
-    cal = client.post(
-        "/api/anti/quota/calibrate",
-        json={"model_group": "gemini-4", "remaining_pct": 85},
-        headers={"X-GA-Hub-Action": "manage-anti-gateway"},
-    )
-    assert cal.status_code == 200 and cal.json()["calibrated_remaining_pct"] == 85
-
     assert client.post("/api/anti/breaker/reset", json={"model_group": "gemini-4"}, headers={"X-GA-Hub-Action": "manage-anti-gateway"}).status_code == 204
     stats = client.get("/api/anti/stats?window_hours=24").json()
     assert stats["total_runs"] == 1 and stats["total_tokens"] == 1500
@@ -259,7 +252,7 @@ def test_ledger_profile_isolation_migration_and_safety_guard(tmp_path, monkeypat
 
     ledger = agy_usage.AgyLedger(db)
     migrated = next(p for p in ledger.quota_pools(profile_id="default") if p["model_group"] == "gemini-4")
-    assert migrated["calibrated_remaining_pct"] == 77.0
+    assert migrated["status"] == "normal"
 
     # Cooling down default profile isolates and does NOT leak to work profile.
     work = agy_profile.add("Work")
@@ -268,11 +261,6 @@ def test_ledger_profile_isolation_migration_and_safety_guard(tmp_path, monkeypat
     ok_work, _ = ledger.check_run_allowed("gemini-4-hydrogen-high", profile_id=work.id)
     assert ok_def is False and "冷却期" in (reason_def or "")
     assert ok_work is True
-
-    # Manual 0% calibration also blocks runs on that account until re-calibrated.
-    ledger.calibrate_quota("gemini-4", 0.0, "empty", profile_id=work.id)
-    ok_work2, reason_work2 = ledger.check_run_allowed("gemini-4-hydrogen-high", profile_id=work.id)
-    assert ok_work2 is False and "0%" in (reason_work2 or "")
 
     client = make_client(monkeypatch)
     headers = {"X-GA-Hub-Action": "manage-agy-profiles"}
@@ -563,20 +551,14 @@ def test_detached_session_stays_reserved_until_child_actually_exits(runtime_mana
 
 
 def test_models_endpoint_works_even_when_runtime_manually_stopped(tmp_path, monkeypatch):
-    import json
-    from types import SimpleNamespace
-
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
-    monkeypatch.setattr(
-        agy_runtime.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(
-            returncode=0,
-            stdout=json.dumps([{"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"}]),
-        ),
-    )
     mgr = agy_runtime.AgyRuntimeManager()
+    monkeypatch.setattr(
+        mgr,
+        "_fetch_acp_models",
+        lambda pid: [{"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"}],
+    )
     monkeypatch.setattr(anti, "daemon", mgr)
     monkeypatch.setattr(anti, "AntiSessions", lambda: anti_engine.AntiSessions(tmp_path / "anti.sqlite", mgr))
     app = FastAPI()
@@ -588,9 +570,7 @@ def test_models_endpoint_works_even_when_runtime_manually_stopped(tmp_path, monk
     assert res.json()["items"][0]["id"] == "gemini-4-hydrogen-high"
 
 
-def test_models_parses_agy_tsv_without_json_flag_and_default_env_preserves_keyring(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_clean_agy_env_sets_workspace_and_vault_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
     monkeypatch.setattr(agy_profile, "_read_windows_keyring_safely", lambda: None)
@@ -603,31 +583,6 @@ def test_models_parses_agy_tsv_without_json_flag_and_default_env_preserves_keyri
 
     vault_env = agy_profile.clean_agy_env("default", {"PATH": "C:/bin"}, vault_only=True)
     assert vault_env["GEMINI_HOME"] == str(tmp_path / "agy-profiles" / "default" / "home" / ".gemini")
-
-    captured_cmd = []
-
-    def fake_run(cmd, *a, **kw):
-        captured_cmd.append(cmd)
-        assert kw["capture_output"] and kw["stdin"] == subprocess.DEVNULL
-        if sys.platform == "win32":
-            assert kw["creationflags"] & subprocess.CREATE_NO_WINDOW
-            assert not (kw["creationflags"] & subprocess.DETACHED_PROCESS)
-        else:
-            assert "creationflags" not in kw
-        return SimpleNamespace(
-            returncode=0,
-            stdout="gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
-            stderr="Fetching available models...\n",
-        )
-
-    monkeypatch.setattr(agy_runtime.subprocess, "run", fake_run)
-    mgr = agy_runtime.AgyRuntimeManager()
-    items = mgr.models("default")
-    assert captured_cmd == [["C:/fake/agy.exe", "models"]]
-    assert items == [
-        {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
-        {"id": "claude-opus-5-5-high", "display_name": "Claude Opus 5.5 (High)"},
-    ]
 
 
 def test_isolated_profile_lock_and_clear_credentials_temp_cleanup(tmp_path, monkeypatch):
@@ -711,7 +666,7 @@ def test_active_cooldown_by_profile_exposed_in_profiles_endpoint(tmp_path, monke
     from server.services.agy_usage import AgyLedger
 
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
-    monkeypatch.setattr(anti_routes, "anti_profiles", agy_profile)
+    monkeypatch.setattr(anti_routes, "agy_profile", agy_profile)
     p = agy_profile.add("cooldown-acc")
     ledger = AgyLedger(db=tmp_path / "anti_sessions.sqlite3")
     ledger.record_run("r1", "gemini-4-hydrogen-high", "rate_limited", profile_id=p.id, cooldown_seconds=90)
@@ -1855,17 +1810,13 @@ def test_models_sync_cloudcode_merge_and_orchestrator_settings_endpoints(tmp_pat
     monkeypatch.setattr(agy_profile.Path, "home", staticmethod(lambda: fake_home))
     monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
     monkeypatch.setattr(
-        agy_runtime.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(
-            returncode=0,
-            stdout=(
-                "gemini-4-neon-high\tGemini 4 Neon (High)\n"
-                "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
-                "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
-            ),
-            stderr="",
-        ),
+        agy_runtime.AgyRuntimeManager,
+        "_fetch_acp_models",
+        lambda self, pid: [
+            {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            {"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"},
+            {"id": "gemini-pro-orchestrator-neon", "display_name": "Orchestrator (Neon)", "is_orchestrator": True},
+        ],
     )
 
     client = make_client(monkeypatch)
@@ -2084,15 +2035,7 @@ def test_usage_probe_uses_official_cli_json_and_suppresses_untouched_reset(tmp_p
 
     def fake_spawn(cmd, **kwargs):
         spawned.append((cmd, kwargs))
-        assert cmd == [
-            "C:/fake/agy.exe",
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            agy_usage.CLI_USAGE_PRINT_TIMEOUT,
-        ]
+        assert cmd == ["C:/fake/agy.exe", "usage", "--json"]
         assert kwargs["stdin"] == subprocess.DEVNULL
         assert kwargs["env"]["GEMINI_HOME"] == str(agy_profile.profile_vault_gemini_dir(work.id))
         return SimpleNamespace(
@@ -2509,58 +2452,7 @@ def test_workspace_credential_sync_back_and_hot_swap(tmp_path, monkeypatch):
         mgr.shutdown()
 
 
-def test_workspace_lossless_migration_and_conversation_rescue(tmp_path, monkeypatch):
-    import json
-    import sqlite3
-
-    admin = tmp_path / "admin"
-    fake_home = tmp_path / "host"
-    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", admin)
-    monkeypatch.setattr(agy_profile.Path, "home", staticmethod(lambda: fake_home))
-
-    alpha = agy_profile.add("Alpha")
-    agy_profile.select(alpha.id)
-
-    def write_sqlite(path: Path, val: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path) as c, c:
-            c.execute("CREATE TABLE t (v TEXT)")
-            c.execute("INSERT INTO t VALUES (?)", (val,))
-
-    alpha_app = agy_profile.profile_vault_app_data_dir(alpha.id)
-    def_app = agy_profile.profile_vault_app_data_dir("default")
-    write_sqlite(alpha_app / "conversations" / "conv-alpha.db", "alpha-data")
-    write_sqlite(alpha_app / "conversation_summaries.db", "alpha-summary")
-    (alpha_app / "brain" / "conv-alpha").mkdir(parents=True, exist_ok=True)
-    (alpha_app / "brain" / "conv-alpha" / "notes.md").write_text("alpha brain", encoding="utf-8")
-    (alpha_app / "settings.json").write_text(
-        json.dumps({"auth": {"type": "oauth-personal"}, "orchestrator": {"planner": "gemini-4-neon-high"}}),
-        encoding="utf-8",
-    )
-    write_sqlite(def_app / "conversations" / "conv-def.db", "def-data")
-
-    agy_profile.ensure_workspace_ready()
-    ws_app = agy_profile.workspace_app_data_dir()
-    assert (ws_app / "conversations" / "conv-alpha.db").is_file()
-    assert (ws_app / "conversations" / "conv-def.db").is_file()
-    assert (ws_app / "brain" / "conv-alpha" / "notes.md").read_text(encoding="utf-8") == "alpha brain"
-    assert (ws_app / "conversation_summaries.db").is_file()
-    assert agy_profile.get_orchestrator_settings(alpha.id)["planner"] == "gemini-4-neon-high"
-    # Legacy originals remain untouched (non-destructive migration)
-    assert (alpha_app / "conversations" / "conv-alpha.db").is_file()
-
-    # On-demand rescue from host ~/.gemini/antigravity-cli for historical default-profile sessions
-    host_app = fake_home / ".gemini" / agy_profile.APP_DATA_DIR_NAME
-    write_sqlite(host_app / "conversations" / "conv-host.db", "host-data")
-    (host_app / "brain" / "conv-host").mkdir(parents=True, exist_ok=True)
-    (host_app / "brain" / "conv-host" / "artifact.txt").write_text("rescued", encoding="utf-8")
-    assert agy_profile.rescue_conversation_files("conv-host") is True
-    with sqlite3.connect(ws_app / "conversations" / "conv-host.db") as c:
-        assert c.execute("SELECT v FROM t").fetchone()[0] == "host-data"
-    assert (ws_app / "brain" / "conv-host" / "artifact.txt").read_text(encoding="utf-8") == "rescued"
-
-
-def test_quota_stats_breaker_calibrate_follow_profile_id_and_active_account(tmp_path, monkeypatch):
+def test_quota_stats_breaker_follow_profile_id_and_active_account(tmp_path, monkeypatch):
     monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
     monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "fake-agy")
@@ -2575,7 +2467,7 @@ def test_quota_stats_breaker_calibrate_follow_profile_id_and_active_account(tmp_
 
     mgr = agy_runtime.AgyRuntimeManager(idle_ttl=0)
     monkeypatch.setattr(anti, "daemon", mgr)
-    monkeypatch.setattr(anti, "anti_profiles", agy_profile)
+    monkeypatch.setattr(anti, "agy_profile", agy_profile)
     monkeypatch.setattr(anti, "AntiSessions", lambda: anti_engine.AntiSessions(db, mgr))
     app = FastAPI()
     app.include_router(anti.router)
@@ -2588,21 +2480,14 @@ def test_quota_stats_breaker_calibrate_follow_profile_id_and_active_account(tmp_
         alt_pools = client.get(f"/api/anti/quota?profile_id={alt.id}").json()
         assert next(p for p in alt_pools if p["model_group"] == "gemini-4")["status"] == "normal"
 
-        # Calibrate & breaker reset support explicit profile_id cleanly without touching other account
-        cal_alt = client.post(
-            f"/api/anti/quota/calibrate?profile_id={alt.id}",
-            json={"model_group": "gemini-4", "remaining_pct": 42},
-            headers={"X-GA-Hub-Action": "manage-anti-gateway"},
-        )
-        assert cal_alt.status_code == 200 and cal_alt.json()["calibrated_remaining_pct"] == 42
         def_pools = client.get("/api/anti/quota").json()
         def_g4 = next(p for p in def_pools if p["model_group"] == "gemini-4")
-        assert def_g4["status"] == "cooling_down" and def_g4["calibrated_remaining_pct"] is None
+        assert def_g4["status"] == "cooling_down"
 
         # Switch active account to alt -> default endpoints now target alt uniformly
         assert client.post(f"/api/anti/profiles/{alt.id}/switch", headers={"X-GA-Hub-Action": "manage-agy-profiles"}).status_code == 200
         assert client.get("/api/anti/stats?window_hours=24").json()["total_tokens"] == 600
-        assert next(p for p in client.get("/api/anti/quota").json() if p["model_group"] == "gemini-4")["calibrated_remaining_pct"] == 42
+        assert next(p for p in client.get("/api/anti/quota").json() if p["model_group"] == "gemini-4")["status"] == "normal"
 
         assert client.post(
             "/api/anti/breaker/reset?profile_id=default",
@@ -3828,11 +3713,6 @@ def test_models_sync_prunes_stale_prefers_acp_and_filters_legacy_safely(tmp_path
             {"id": "gemini-pro-orchestrator-neon", "display_name": "Orchestrator (Neon)", "is_orchestrator": True},
         ],
     )
-    monkeypatch.setattr(
-        mgr,
-        "_fetch_cli_models",
-        lambda pid: (_ for _ in ()).throw(AssertionError("CLI fallback should not run when ACP succeeds")),
-    )
 
     synced = mgr.sync_models("default")
     assert synced["source"] == "acp"
@@ -3866,7 +3746,7 @@ def test_models_sync_prunes_stale_prefers_acp_and_filters_legacy_safely(tmp_path
     protected_view = mgr.models_catalog_info("default", force_refresh=False)
     assert "gemini-3.8-flash" in [m["id"] for m in protected_view["items"]]
 
-    # Fallback to CLI when ACP probe fails still prunes stale entries and preserves efforts for surviving models.
+    # When ACP probe fails during non-forced read, fall back to cached disk catalog; forced sync raises.
     agy_models.patch_user_config(
         orchestrator_presets=[dict(p) for p in agy_models.DEFAULT_ORCHESTRATOR_PRESETS],
     )
@@ -3875,19 +3755,9 @@ def test_models_sync_prunes_stale_prefers_acp_and_filters_legacy_safely(tmp_path
         "_fetch_acp_models",
         lambda pid: (_ for _ in ()).throw(agy_runtime.AgyProfileError(503, "acp unavailable")),
     )
-    monkeypatch.setattr(
-        mgr,
-        "_fetch_cli_models",
-        lambda pid: [
-            {"id": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen"},
-            {"id": "claude-sonnet-4", "display_name": "Claude Sonnet 4"},
-        ],
-    )
-    cli_synced = mgr.sync_models("default")
-    assert cli_synced["source"] == "cli"
-    assert cli_synced["filtered_legacy_count"] == 1
-    assert [m["id"] for m in cli_synced["items"]] == ["gemini-4-hydrogen"]
-    assert cli_synced["items"][0]["efforts"] == ["low", "medium", "high"]
+    with pytest.raises(agy_runtime.AgyProfileError) as exc_info:
+        mgr.sync_models("default")
+    assert exc_info.value.status == 503
 
     # _record_models from an ACP session also replaces stale entries instead of merging forever.
     mgr._record_models("default", [{"id": "gemini-4-carbon", "display_name": "Gemini 4 Carbon"}])
@@ -7071,58 +6941,6 @@ def test_usage_probe_cli_version_dispatch_and_subcommand_fallback(tmp_path, monk
     assert rep_new["state"] == "authenticated"
     assert len(rep_new["rows"]) == 1
     assert seen_cmds == [["C:/fake/agy.exe", "usage", "--json"]]
-
-    # 2. CLI < 1.5.22 uses legacy `agy -p /usage --output-format json --print-timeout ...`.
-    seen_cmds.clear()
-    monkeypatch.setattr(
-        agy_profile,
-        "probe_agy_executable",
-        lambda path, **kw: {"valid": True, "version": "1.5.21"},
-    )
-    rep_old = agy_usage.probe_account_usage(prof.id)
-    assert rep_old["state"] == "authenticated"
-    assert seen_cmds == [[
-        "C:/fake/agy.exe",
-        "-p",
-        "/usage",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        agy_usage.CLI_USAGE_PRINT_TIMEOUT,
-    ]]
-
-    # 3. Unsupported subcommand error triggers transparent fallback to legacy `-p /usage`.
-    seen_cmds.clear()
-    monkeypatch.setattr(
-        agy_profile,
-        "probe_agy_executable",
-        lambda path, **kw: {"valid": True, "version": "1.5.22"},
-    )
-
-    def spawn_fallback(cmd, **kwargs):
-        seen_cmds.append(list(cmd))
-        if cmd[1] == "usage":
-            return SimpleNamespace(
-                pid=9102,
-                returncode=2,
-                stdout=io.StringIO(""),
-                stderr=io.StringIO('Error: unknown command "usage" for "agy"\n'),
-                wait=lambda timeout=None: 2,
-            )
-        return SimpleNamespace(
-            pid=9103,
-            returncode=0,
-            stdout=io.StringIO(ok_payload),
-            stderr=io.StringIO(""),
-            wait=lambda timeout=None: 0,
-        )
-
-    monkeypatch.setattr(agy_usage.child_job, "spawn", spawn_fallback)
-    rep_fb = agy_usage.probe_account_usage(prof.id)
-    assert rep_fb["state"] == "authenticated"
-    assert len(seen_cmds) == 2
-    assert seen_cmds[0] == ["C:/fake/agy.exe", "usage", "--json"]
-    assert seen_cmds[1][:3] == ["C:/fake/agy.exe", "-p", "/usage"]
 
 
 def test_usage_probe_singleflight_and_network_timeout_logging(tmp_path, monkeypatch, caplog):

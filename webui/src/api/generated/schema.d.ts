@@ -2107,23 +2107,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/anti/quota/calibrate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Calibrate Gateway Quota */
-        post: operations["calibrate_gateway_quota_api_anti_quota_calibrate_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/anti/stats": {
         parameters: {
             query?: never;
@@ -3689,17 +3672,6 @@ export interface components {
             /** Created At */
             created_at: string;
         };
-        /** AntiQuotaCalibrateReq */
-        AntiQuotaCalibrateReq: {
-            /** Model Group */
-            model_group: string;
-            /** Remaining Pct */
-            remaining_pct: number;
-            /** Note */
-            note?: string | null;
-            /** Profile Id */
-            profile_id?: string | null;
-        };
         /** AntiQuotaPool */
         AntiQuotaPool: {
             /** Model Group */
@@ -3717,8 +3689,6 @@ export interface components {
             window_5h_pct?: number | null;
             /** Window 7D Pct */
             window_7d_pct?: number | null;
-            /** Calibrated Remaining Pct */
-            calibrated_remaining_pct?: number | null;
             /** Estimated Cost 7D Usd */
             estimated_cost_7d_usd?: number | null;
         } & {
@@ -11005,41 +10975,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    calibrate_gateway_quota_api_anti_quota_calibrate_post: {
-        parameters: {
-            query?: {
-                profile_id?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AntiQuotaCalibrateReq"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AntiQuotaPool"];
-                };
             };
             /** @description Validation Error */
             422: {

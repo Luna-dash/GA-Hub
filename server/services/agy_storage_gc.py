@@ -28,7 +28,6 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
-from tempfile import NamedTemporaryFile
 import threading
 import time
 from typing import Any, Iterable
@@ -125,18 +124,7 @@ def _parse_iso(raw: str | None) -> datetime | None:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    stage: Path | None = None
-    try:
-        with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as fp:
-            stage = Path(fp.name)
-            fp.write(data)
-        stage.replace(path)
-        stage = None
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    agy_profile._atomic_write_json(path, payload, mode=0o644, indent=2)
 
 
 def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:

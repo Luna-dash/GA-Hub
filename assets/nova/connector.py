@@ -200,7 +200,7 @@ _APPROVAL_KEYS = (
 )
 _QUOTA_KEYS = (
     'model_group', 'display_name', 'status', 'cooldown_remaining_seconds',
-    'window_5h_pct', 'window_7d_pct', 'calibrated_remaining_pct', 'estimated_cost_7d_usd',
+    'window_5h_pct', 'window_7d_pct', 'estimated_cost_7d_usd',
 )
 _TASK_STEP_KEYS = ('title', 'status')
 _SUBAGENT_KEYS = (

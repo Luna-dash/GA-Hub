@@ -739,8 +739,6 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         ):
             raise AntiError(400, "无效的产物文件名")
         brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conv_id
-        if not brain_dir.is_dir():
-            agy_profile.rescue_conversation_files(conv_id)
         target = brain_dir / clean
         if not brain_dir.is_dir() or brain_dir.is_symlink() or target.is_symlink() or not target.is_file():
             raise AntiError(404, "产物文件不存在")
@@ -1533,11 +1531,6 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
             self._live_run_sids[(self._db_key, rid)] = sid
             self._terminal_states.pop((self._db_key, sid), None)
 
-        if isinstance(conversation, str) and conversation:
-            try:
-                agy_profile.rescue_conversation_files(conversation)
-            except Exception:
-                log.debug("Could not rescue conversation files for %s", conversation, exc_info=True)
         threading.Thread(
             target=self._run_background,
             kwargs={

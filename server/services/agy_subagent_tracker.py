@@ -5,7 +5,6 @@ continuation wakeups, background watch patrols, and idle/management guards.
 """
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time
@@ -17,21 +16,14 @@ from .agy_protocol import (
     SubagentDiskItem,
     SubagentDiskSummary,
     _MAX_MESSAGE_FILES,
-    _MAX_STEP_BYTES,
     _MAX_TRACKED_DESCENDANTS,
     _NATIVE_ID_RE,
-    _TRANSCRIPT_BYTE_CAP,
-    _apply_subagent_transcript_step,
-    _extract_idle_without_report_subagents,
+    _collect_parent_subagent_state,
     _extract_subagent_descriptor,
     _inspect_child_waiting_for_user,
     _iter_live_subagent_records,
     _iter_managed_dir_files,
-    _read_cached_managed_json,
-    _read_inbox_messages,
     _read_tail_transcript_step,
-    _resolve_managed_path,
-    _scan_transcript_subagent_state,
     _stat_sig,
 )
 
@@ -109,29 +101,6 @@ def _child_is_actively_running(app_data_dir: Path, child_id: str, last_step: dic
     return False
 
 
-def _latest_inbox_mtime_ns_from_sender(app_data_dir: Path, parent_id: str, sender_id: str) -> int:
-    msg_dir = ("brain", parent_id, ".system_generated", "messages")
-    rows = _iter_managed_dir_files(
-        app_data_dir,
-        msg_dir,
-        suffix=".json",
-        exclude_names={"read.json"},
-        limit=_MAX_MESSAGE_FILES,
-    )
-    if not rows:
-        return 0
-    latest_ns = 0
-    for _, m_path, m_st in rows:
-        ok, data = _read_cached_managed_json(m_path, m_st)
-        if not ok or not isinstance(data, dict):
-            continue
-        if data.get("sender") == sender_id:
-            ns = _stat_sig(m_st)[1]
-            if ns > latest_ns:
-                latest_ns = ns
-    return latest_ns
-
-
 def summarize_descendant_subagents_on_disk(
     app_data_dir: Path,
     root_session_id: str,
@@ -142,16 +111,7 @@ def summarize_descendant_subagents_on_disk(
     stop_before_step: int | None = None,
     max_depth: int = _MAX_DESCENDANT_DEPTH,
 ) -> SubagentDiskSummary:
-    """Recursively inspect live subagents (direct children + grandchildren) for `root_session_id`.
-
-    Fixes:
-    - Cross-turn amnesia: discovers all unreported live descendants regardless of which turn spawned them.
-    - Grandchild blindspot: traverses multi-level hierarchies (e.g. teamwork/DeepInvestigator -> workers)
-      so `WAITING_FOR_USER` stalls at depth >= 2 are surfaced immediately.
-    - Non-busy blocked checks: checks `WAITING_FOR_USER` on ALL live descendants, not only `is_busy`.
-    - Intermediate progress messages: if a child's own transcript is actively mid-step (RUNNING /
-      PLANNER_RESPONSE with tool_calls), it stays `working` instead of prematurely flipping to `standby`.
-    """
+    """Recursively inspect live subagents (direct children + grandchildren) for `root_session_id`."""
     if not _NATIVE_ID_RE.fullmatch(root_session_id):
         return SubagentDiskSummary()
 
@@ -159,74 +119,14 @@ def summarize_descendant_subagents_on_disk(
     if not direct_records:
         return SubagentDiskSummary()
 
-    stop_step: int | None = stop_before_step
-    killed_cids: set[str] = set(killed_subagents) if killed_subagents else set()
-    reported_senders: set[str] = set()
-    awakened_cids: set[str] = set()
-    revived_cids: set[str] = set()
-
-    parent_inbox = _read_inbox_messages(app_data_dir, root_session_id) or []
-    for msg in parent_inbox:
-        sender = msg.get("sender")
-        if isinstance(sender, str) and sender:
-            reported_senders.add(sender)
-        m_content = msg.get("content")
-        if isinstance(m_content, str) and m_content:
-            for idle_cid in _extract_idle_without_report_subagents(m_content, root_session_id):
-                reported_senders.add(idle_cid)
-
-    t_res = _resolve_managed_path(
+    stop_step, reported_senders, awakened_cids, revived_cids, killed_cids = _collect_parent_subagent_state(
         app_data_dir,
-        ("brain", root_session_id, ".system_generated", "logs", "transcript.jsonl"),
-        "file",
+        root_session_id,
+        initial_killed=killed_subagents,
+        initial_stop_step=stop_before_step,
+        extra_reported_senders=extra_reported_senders,
+        extra_awakened_subagents=extra_awakened_subagents,
     )
-    transcript_mtime_ns = 0
-    if t_res is not None and t_res[1].st_size > 0:
-        t_path, t_st = t_res
-        transcript_mtime_ns, scanned_stop, scanned_reported, scanned_awakened, scanned_revived, scanned_killed = (
-            _scan_transcript_subagent_state(t_path, t_st, root_session_id)
-        )
-        if scanned_stop is not None and (stop_step is None or scanned_stop > stop_step):
-            stop_step = scanned_stop
-        reported_senders.update(scanned_reported)
-        awakened_cids.update(scanned_awakened)
-        revived_cids.update(scanned_revived)
-        killed_cids.update(scanned_killed)
-
-    if awakened_cids and transcript_mtime_ns > 0:
-        msg_dir = ("brain", root_session_id, ".system_generated", "messages")
-        msg_rows = _iter_managed_dir_files(
-            app_data_dir,
-            msg_dir,
-            suffix=".json",
-            exclude_names={"read.json"},
-            limit=_MAX_MESSAGE_FILES,
-        )
-        for _, m_path, m_st in msg_rows or ():
-            m_mtime = _stat_sig(m_st)[1]
-            if m_mtime <= transcript_mtime_ns:
-                continue
-            ok, m_data = _read_cached_managed_json(m_path, m_st)
-            if not ok or not isinstance(m_data, dict):
-                continue
-            sender = m_data.get("sender")
-            if isinstance(sender, str) and sender in awakened_cids:
-                awakened_cids.discard(sender)
-                reported_senders.add(sender)
-            m_content = m_data.get("content")
-            if isinstance(m_content, str) and m_content:
-                for idle_cid in _extract_idle_without_report_subagents(m_content, root_session_id):
-                    awakened_cids.discard(idle_cid)
-                    reported_senders.add(idle_cid)
-
-    if extra_reported_senders:
-        reported_senders.update(extra_reported_senders)
-        awakened_cids.difference_update(extra_reported_senders)
-    if extra_awakened_subagents:
-        for cid in extra_awakened_subagents:
-            if cid not in killed_cids:
-                awakened_cids.add(cid)
-                revived_cids.add(cid)
 
     # BFS over direct children (depth 1) and grandchildren (depth 2..max_depth).
     items: list[SubagentDiskItem] = []
@@ -251,23 +151,10 @@ def summarize_descendant_subagents_on_disk(
     while queue and len(items) < _MAX_TRACKED_DESCENDANTS:
         parent_id, cid, record, depth = queue.popleft()
         role, type_name = _extract_subagent_descriptor(record)
-        p_reported = parent_reported_cache.get(parent_id)
-        if p_reported is None:
-            p_inbox = _read_inbox_messages(app_data_dir, parent_id) or []
-            p_reported = set()
-            for m in p_inbox:
-                s_val = m.get("sender")
-                if isinstance(s_val, str) and s_val:
-                    p_reported.add(s_val)
-                mc = m.get("content")
-                if isinstance(mc, str) and mc:
-                    p_reported.update(_extract_idle_without_report_subagents(mc, parent_id))
-            parent_reported_cache[parent_id] = p_reported
-        p_awakened = parent_awakened_cache.get(parent_id) or set()
+        p_reported = parent_reported_cache.get(parent_id, set())
+        p_awakened = parent_awakened_cache.get(parent_id, set())
 
-        is_busy = cid in p_awakened
-        if cid not in p_reported:
-            is_busy = True
+        is_busy = cid in p_awakened or cid not in p_reported
 
         last_step, last_tail_mtime = _read_tail_transcript_step(app_data_dir, cid)
         if not is_busy and _child_is_actively_running(app_data_dir, cid, last_step):
@@ -301,57 +188,15 @@ def summarize_descendant_subagents_on_disk(
             )
         )
 
-        # Recurse into grandchildren only when depth < max_depth and parent isn't killed.
+        # Recurse into grandchildren only when depth < max_depth.
         if depth < max_depth:
-            grand_killed: set[str] = set(killed_cids)
-            grand_revived: set[str] = set()
-            grand_reported: set[str] = set()
-            grand_awakened: set[str] = set()
-            grand_stop_step: int | None = None
-            c_inbox = _read_inbox_messages(app_data_dir, cid) or []
-            for m in c_inbox:
-                s_val = m.get("sender")
-                if isinstance(s_val, str) and s_val:
-                    grand_reported.add(s_val)
-                mc = m.get("content")
-                if isinstance(mc, str) and mc:
-                    grand_reported.update(_extract_idle_without_report_subagents(mc, cid))
-            pt_res = _resolve_managed_path(
-                app_data_dir,
-                ("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
-                "file",
-            )
-            pt_mtime_ns = 0
-            if pt_res is not None and pt_res[1].st_size > 0:
-                pt_path, pt_st = pt_res
-                pt_mtime_ns, grand_stop_step, g_reported, g_awakened, g_revived, g_killed = _scan_transcript_subagent_state(pt_path, pt_st, cid)
-                grand_reported.update(g_reported)
-                grand_awakened.update(g_awakened)
-                grand_revived.update(g_revived)
-                grand_killed.update(g_killed)
-            if grand_awakened and pt_mtime_ns > 0:
-                c_msg_rows = _iter_managed_dir_files(
+            grand_stop_step, grand_reported, grand_awakened, grand_revived, grand_killed = (
+                _collect_parent_subagent_state(
                     app_data_dir,
-                    ("brain", cid, ".system_generated", "messages"),
-                    suffix=".json",
-                    exclude_names={"read.json"},
-                    limit=_MAX_MESSAGE_FILES,
+                    cid,
+                    initial_killed=killed_cids,
                 )
-                for _, cm_path, cm_st in c_msg_rows or ():
-                    if _stat_sig(cm_st)[1] <= pt_mtime_ns:
-                        continue
-                    ok, cm_data = _read_cached_managed_json(cm_path, cm_st)
-                    if not ok or not isinstance(cm_data, dict):
-                        continue
-                    cm_sender = cm_data.get("sender")
-                    if isinstance(cm_sender, str) and cm_sender in grand_awakened:
-                        grand_awakened.discard(cm_sender)
-                        grand_reported.add(cm_sender)
-                    cm_content = cm_data.get("content")
-                    if isinstance(cm_content, str) and cm_content:
-                        for idle_gcid in _extract_idle_without_report_subagents(cm_content, cid):
-                            grand_awakened.discard(idle_gcid)
-                            grand_reported.add(idle_gcid)
+            )
             parent_reported_cache[cid] = grand_reported
             parent_awakened_cache[cid] = grand_awakened
             for grand_id, grand_rec in _iter_live_subagent_records(app_data_dir, cid, grand_killed):

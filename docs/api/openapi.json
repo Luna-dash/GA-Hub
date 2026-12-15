@@ -5348,65 +5348,6 @@
         }
       }
     },
-    "/api/anti/quota/calibrate": {
-      "post": {
-        "tags": [
-          "anti"
-        ],
-        "summary": "Calibrate Gateway Quota",
-        "operationId": "calibrate_gateway_quota_api_anti_quota_calibrate_post",
-        "parameters": [
-          {
-            "name": "profile_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Profile Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AntiQuotaCalibrateReq"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AntiQuotaPool"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/anti/stats": {
       "get": {
         "tags": [
@@ -10444,52 +10385,6 @@
         ],
         "title": "AntiQueuedPromptItem"
       },
-      "AntiQuotaCalibrateReq": {
-        "properties": {
-          "model_group": {
-            "type": "string",
-            "maxLength": 64,
-            "minLength": 1,
-            "title": "Model Group"
-          },
-          "remaining_pct": {
-            "type": "number",
-            "maximum": 100.0,
-            "minimum": 0.0,
-            "title": "Remaining Pct"
-          },
-          "note": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 200
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Note"
-          },
-          "profile_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Profile Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "model_group",
-          "remaining_pct"
-        ],
-        "title": "AntiQuotaCalibrateReq"
-      },
       "AntiQuotaPool": {
         "properties": {
           "model_group": {
@@ -10530,17 +10425,6 @@
               }
             ],
             "title": "Window 7D Pct"
-          },
-          "calibrated_remaining_pct": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Calibrated Remaining Pct"
           },
           "estimated_cost_7d_usd": {
             "anyOf": [

@@ -14,6 +14,8 @@ from urllib.parse import unquote, urlsplit
 
 from .agy_approvals import (
     PERMISSION_MODES,
+    _is_within_roots,
+    _resolve_permission_path,
     build_persistent_permission_rule,
     default_permission_mode,
     evaluate_permission,
@@ -107,32 +109,6 @@ def _bound_text(text: str, limit: int = _TOOL_TEXT_LIMIT, *, tail: bool = False)
     if tail:
         return _TOOL_TEXT_TRUNCATED + text[-limit:]
     return text[: limit - 3] + "..."
-
-
-def _is_within_roots(candidate: Path, roots: list[Path]) -> bool:
-    try:
-        real = Path(os.path.realpath(candidate))
-    except OSError:
-        return False
-    for root in roots:
-        try:
-            real_root = Path(os.path.realpath(root))
-            if real == real_root or real.is_relative_to(real_root):
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def _resolve_permission_path(raw: str, workspace: Path | None) -> Path | None:
-    text = raw.strip()
-    if not text:
-        return None
-    p = Path(text)
-    if p.is_absolute():
-        return p
-    return (workspace / p) if workspace is not None else None
-
 
 
 def _security_warning(option: dict[str, Any]) -> str | None:
