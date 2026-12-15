@@ -1,0 +1,412 @@
+import type { components } from '@/api/generated/schema'
+
+export type AgyStep = components['schemas']['AntiStep']
+export type AntiTaskStep = components['schemas']['AntiTaskStep']
+export type AntiTaskChecklistState = { steps: AntiTaskStep[]; focus: string | null }
+export type AntiContextWindowState = { used: number; size: number }
+
+export interface AntiCompactPhaseState {
+  phase: string
+  detail: string
+  state: string
+}
+
+export interface AntiTaskProgressMeta {
+  stepCount: number
+  loaded: boolean
+  isError: boolean
+  liveProgressCount: number
+}
+
+export type AntiEvent =
+  | (Omit<components['schemas']['AntiMessageDelta'], 'step'> & { step?: AgyStep | null })
+  | (Omit<components['schemas']['AntiStepUpdate'], 'step'> & { step: AgyStep })
+  | components['schemas']['AntiStepsUpdate']
+  | components['schemas']['AntiContextUpdate']
+
+export const WAIT_BANNER_TOOL_DELAY_MS = 60_000
+export const WAIT_BANNER_SLOW_START_DELAY_MS = 20_000
+
+export interface AntiLiveWaitState {
+  kind: 'schedule' | 'task' | 'tool' | 'queued' | 'subagent' | 'subagent_blocked'
+  title: string
+  detail: string
+  waitUntilMs: number | null
+  source: 'heartbeat' | 'tool' | 'run'
+  key?: string
+  promoteAfterMs?: number
+}
+
+export type TimelineStep = Omit<AgyStep, 'text_delta'> & { description: string; image_path?: string | null }
+
+const TOOL_LABELS = new Map([
+  ['view_file', '读取文件'], ['list_dir', '查看目录'], ['grep_search', '搜索内容'],
+  ['find_by_name', '查找文件'], ['run_command', '运行命令'],
+  ['replace_file_content', '修改文件'], ['multi_replace_file_content', '批量修改文件'],
+  ['write_to_file', '写入文件'], ['runtime_notice', '运行时提示'],
+  ['user_steer', '运行中插话纠偏'],
+  ['agy_wait', '后台等待'],
+  ['schedule', '定时调度'],
+  ['manage_task', '后台任务'],
+  ['invoke_subagent', '子智能体'],
+  ['start_subagent', '子智能体'],
+  ['send_message', '子智能体通信'],
+  ['command_status', '命令状态'],
+  ['compact', '上下文压缩'],
+])
+
+export function stepLabel(step: TimelineStep) {
+  if (step.tool) return TOOL_LABELS.get(step.tool) ?? step.tool
+  switch (step.kind) {
+    case 'thought': return '思考过程'
+    case 'planner_response': return '任务计划'
+    case 'agent_response': return '生成回复'
+    case 'tool_call': return '调用工具'
+    case 'user_steer': return '运行中插话纠偏'
+    default: return step.kind
+  }
+}
+
+export function stepStatus(state: string) {
+  switch (state) {
+    case 'ACTIVE': return '进行中'
+    case 'DONE': return '已完成'
+    case 'FAILED': case 'ERROR': return '失败'
+    case 'CANCELLED': case 'CANCELED': return '已取消'
+    default: return state
+  }
+}
+
+type ReplySegment = {
+  index: number
+  chunks: string[]
+  followedByActivity: boolean
+  joinedText?: string
+  dirty?: boolean
+}
+
+function resolveSegmentText(seg: ReplySegment): string {
+  if (!seg.dirty && seg.joinedText !== undefined) return seg.joinedText
+  const joined = seg.chunks.join('')
+  seg.joinedText = joined
+  seg.dirty = false
+  return joined
+}
+
+export type EventsAccumulator = {
+  count: number
+  firstEvent: AntiEvent | undefined
+  lastEvent: AntiEvent | undefined
+  steps: Map<number, TimelineStep>
+  replySegments: ReplySegment[]
+  replyByIndex: Map<number, ReplySegment>
+  checklist: AntiTaskChecklistState | null
+  contextWindow: AntiContextWindowState | null
+}
+
+export function createEventsAccumulator(): EventsAccumulator {
+  return {
+    count: 0,
+    firstEvent: undefined,
+    lastEvent: undefined,
+    steps: new Map<number, TimelineStep>(),
+    replySegments: [],
+    replyByIndex: new Map<number, ReplySegment>(),
+    checklist: null,
+    contextWindow: null,
+  }
+}
+
+function applyEventToAccumulator(acc: EventsAccumulator, event: AntiEvent) {
+  if (event.type === 'steps.update') {
+    acc.checklist = {
+      steps: Array.isArray(event.steps) ? event.steps : [],
+      focus: typeof event.focus === 'string' && event.focus.trim() ? event.focus.trim() : null,
+    }
+    return
+  }
+  if (event.type === 'context.update') {
+    if (typeof event.used === 'number' && typeof event.size === 'number' && event.size > 0) {
+      acc.contextWindow = { used: event.used, size: event.size }
+    }
+    return
+  }
+  if (event.type === 'message.delta') {
+    const segIdx = event.step?.index ?? Number.MAX_SAFE_INTEGER
+    let seg = acc.replyByIndex.get(segIdx)
+    if (!seg) {
+      for (const prev of acc.replySegments) {
+        if (!prev.followedByActivity && prev.index < segIdx) {
+          prev.followedByActivity = true
+        }
+      }
+      seg = { index: segIdx, chunks: [], followedByActivity: false }
+      acc.replyByIndex.set(segIdx, seg)
+      acc.replySegments.push(seg)
+    }
+    seg.chunks.push(event.text)
+    seg.dirty = true
+  }
+  if (!event.step) return
+  if (
+    event.step.kind === 'thought'
+    || (event.step.kind === 'tool_call' && event.step.tool !== 'agy_wait' && event.step.tool !== 'compact_phase')
+    || event.step.kind === 'user_steer'
+  ) {
+    for (const seg of acc.replySegments) {
+      if (!seg.followedByActivity && seg.index < event.step.index) {
+        seg.followedByActivity = true
+      }
+    }
+  }
+  const { text_delta, ...update } = event.step
+  const previous = acc.steps.get(update.index)
+  acc.steps.set(update.index, {
+    ...previous,
+    ...update,
+    description: (previous?.description ?? '') + (text_delta ?? ''),
+    command: update.command ?? previous?.command,
+    cwd: update.cwd ?? previous?.cwd,
+    output: update.output ?? previous?.output,
+    exit_code: update.exit_code ?? previous?.exit_code,
+    diff: update.diff ?? previous?.diff,
+    diff_omitted: update.diff_omitted ?? previous?.diff_omitted,
+    detail: update.detail ?? previous?.detail,
+    image_path: update.image_path ?? previous?.image_path,
+    thought_ticker: update.thought_ticker ?? previous?.thought_ticker,
+    thought_summary: update.thought_summary ?? previous?.thought_summary,
+  })
+}
+
+function snapshotAccumulator(acc: EventsAccumulator) {
+  const progressMessages: string[] = []
+  let partial = ''
+  for (const seg of acc.replySegments) {
+    const text = resolveSegmentText(seg)
+    if (seg.followedByActivity) {
+      const trimmed = text.trim()
+      if (trimmed) progressMessages.push(trimmed)
+    } else {
+      partial += text
+    }
+  }
+  return {
+    steps: [...acc.steps.values()],
+    partial,
+    progressMessages,
+    checklist: acc.checklist,
+    contextWindow: acc.contextWindow,
+  }
+}
+
+export function collectEventsIncremental(acc: EventsAccumulator, events: AntiEvent[] = []) {
+  const canAppend =
+    acc.count > 0
+    && events.length >= acc.count
+    && events[0] === acc.firstEvent
+    && events[acc.count - 1] === acc.lastEvent
+  let start = 0
+  if (canAppend) {
+    start = acc.count
+  } else {
+    acc.steps.clear()
+    acc.replySegments.length = 0
+    acc.replyByIndex.clear()
+    acc.checklist = null
+    acc.contextWindow = null
+  }
+  for (let i = start; i < events.length; i += 1) {
+    applyEventToAccumulator(acc, events[i])
+  }
+  acc.count = events.length
+  acc.firstEvent = events[0]
+  acc.lastEvent = events.length > 0 ? events[events.length - 1] : undefined
+  return snapshotAccumulator(acc)
+}
+
+function classifyWaitTool(step: TimelineStep): AntiLiveWaitState | null {
+  const tool = (step.tool || '').trim().toLowerCase()
+  const key = `tool:${step.index}`
+  if (tool.includes('schedule')) {
+    return {
+      kind: 'schedule',
+      title: '正在设置定时等待',
+      detail: step.detail?.trim() || '等待后台定时器唤醒…',
+      waitUntilMs: null,
+      source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
+    }
+  }
+  if (tool.includes('subagent')) {
+    return {
+      kind: 'task',
+      title: '等待子智能体返回',
+      detail: step.detail?.trim() || '子智能体正在执行后台任务…',
+      waitUntilMs: null,
+      source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
+    }
+  }
+  if (tool.includes('run_command') || tool.includes('command_status') || step.kind === 'execute' || Boolean(step.command)) {
+    return {
+      kind: 'tool',
+      title: '正在执行命令',
+      detail: step.command?.trim() || step.detail?.trim() || '等待命令执行完成…',
+      waitUntilMs: null,
+      source: 'tool',
+      key,
+      promoteAfterMs: WAIT_BANNER_TOOL_DELAY_MS,
+    }
+  }
+  return null
+}
+
+export function deriveLiveWaitState(steps: TimelineStep[]): AntiLiveWaitState | null {
+  // 1. Explicit active `agy_wait` heartbeat takes highest precedence; if closed (`DONE`) or superseded by newer live output, it disappears cleanly.
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool !== 'agy_wait') continue
+    if (step.state !== 'ACTIVE') break
+    const hasNewerStreaming = steps
+      .slice(i + 1)
+      .some(later => later.state === 'ACTIVE' && (later.kind === 'thought' || later.kind === 'agent_response'))
+    if (hasNewerStreaming) return null
+    const kind: AntiLiveWaitState['kind'] =
+      step.wait_kind === 'schedule' ? 'schedule'
+        : step.wait_kind === 'subagent_blocked' ? 'subagent_blocked'
+        : step.wait_kind === 'subagent' ? 'subagent'
+        : step.wait_kind === 'task' ? 'task'
+        : 'tool'
+    const title =
+      kind === 'schedule' ? '定时唤醒等待'
+        : kind === 'subagent_blocked' ? '子智能体疑似阻塞'
+        : kind === 'subagent' ? '子智能体运行中'
+        : kind === 'task' ? '后台任务等待'
+        : '后台工具等待'
+    const waitUntilMs =
+      typeof step.wait_until === 'number' && Number.isFinite(step.wait_until)
+        ? step.wait_until * 1000
+        : null
+    return {
+      kind,
+      title,
+      detail: step.detail?.trim() || '正在等待后台任务完成…',
+      waitUntilMs,
+      source: 'heartbeat',
+      key: `heartbeat:${step.index}`,
+      promoteAfterMs: 0,
+    }
+  }
+
+  // 2. Fallback: if a blocking wait/exec tool is currently ACTIVE and no newer thought/reply is streaming,
+  // keep scanning across parallel active tools (do not bail out on concurrent read/search calls).
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool === 'agy_wait' || step.tool === 'compact_phase') continue
+    if (step.state === 'ACTIVE' && (step.kind === 'thought' || step.kind === 'agent_response')) {
+      return null
+    }
+    if (step.state === 'ACTIVE') {
+      const classified = classifyWaitTool(step)
+      if (classified) return classified
+    }
+  }
+  return null
+}
+
+export function deriveCompactPhaseState(steps: TimelineStep[]): AntiCompactPhaseState | null {
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i]
+    if (step.tool !== 'compact_phase' && step.tool !== 'compact') continue
+    return {
+      phase: step.wait_kind || (step.tool === 'compact' ? 'compacting' : 'preparing'),
+      detail: step.detail?.trim() || '',
+      state: step.state || 'ACTIVE',
+    }
+  }
+  return null
+}
+
+export function splitDescriptionParagraphs(text: string): string[] {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .trim()
+    .split(/\n[ \t]*\n+/)
+    .map(paragraph => paragraph.trim())
+    .filter(Boolean)
+}
+
+export function isRedundantDetail(label: string, detail: string): boolean {
+  const normLabel = label.trim().replace(/\\/g, '/').replace(/[`'"]/g, ' ').toLowerCase()
+  const normDetail = detail.trim().replace(/\\/g, '/').toLowerCase()
+  if (!normLabel || !normDetail) return false
+  if (normLabel === normDetail || normLabel.includes(normDetail)) return true
+  if (normLabel.endsWith('...')) {
+    const prefix = normLabel.slice(0, -3).trim()
+    const lastSpace = prefix.lastIndexOf(' ')
+    const pathPart = lastSpace >= 0 ? prefix.slice(lastSpace + 1) : prefix
+    if (pathPart.length >= 6 && normDetail.startsWith(pathPart)) return true
+  }
+  const base = normDetail.split('/').filter(Boolean).pop() ?? ''
+  if (base.length >= 3 && (
+    normLabel === base
+    || normLabel.endsWith(`/${base}`)
+    || normLabel.endsWith(` ${base}`)
+    || normLabel.includes(`/${base}`)
+    || normLabel.includes(` ${base}`)
+    || (base.includes('.') && normLabel.includes(base))
+  )) {
+    return true
+  }
+  return false
+}
+
+export function sameContextWindow(a: AntiContextWindowState | null, b: AntiContextWindowState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.used === b.used && a.size === b.size
+}
+
+export function sameCompactPhase(a: AntiCompactPhaseState | null, b: AntiCompactPhaseState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.phase === b.phase && a.detail === b.detail && a.state === b.state
+}
+
+export function sameLiveWait(a: AntiLiveWaitState | null, b: AntiLiveWaitState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.kind === b.kind
+    && a.title === b.title
+    && a.detail === b.detail
+    && a.waitUntilMs === b.waitUntilMs
+    && a.source === b.source
+    && a.key === b.key
+    && a.promoteAfterMs === b.promoteAfterMs
+  )
+}
+
+export function sameChecklist(a: AntiTaskChecklistState | null, b: AntiTaskChecklistState | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.focus !== b.focus || a.steps.length !== b.steps.length) return false
+  for (let i = 0; i < a.steps.length; i += 1) {
+    if (a.steps[i].title !== b.steps[i].title || a.steps[i].status !== b.steps[i].status) {
+      return false
+    }
+  }
+  return true
+}
+
+export function sameProcessMeta(a: AntiTaskProgressMeta | null, b: AntiTaskProgressMeta): boolean {
+  if (!a) return false
+  return (
+    a.stepCount === b.stepCount
+    && a.loaded === b.loaded
+    && a.isError === b.isError
+    && a.liveProgressCount === b.liveProgressCount
+  )
+}

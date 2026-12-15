@@ -126,7 +126,7 @@ it('starts Anti on demand from the page header without leaving the chat', async 
     expect(host.querySelector('[role=img][aria-label="agy 已验证登录"]')).not.toBeNull()
     expect(usageRequests()).toHaveLength(0)
     expect(usageButton.closest('header')).not.toBeNull()
-    expect(host.querySelector('[role=group][aria-label="Anti 状态"]')?.contains(usageButton)).toBe(false)
+    expect(host.querySelector('[role=group][aria-label="Agy 状态"]')?.contains(usageButton)).toBe(false)
     await act(async () => usageButton.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })))
     expect(quotaDialog()?.textContent).toContain('点击刷新查询剩余额度。')
     expect(usageRequests()).toHaveLength(0)

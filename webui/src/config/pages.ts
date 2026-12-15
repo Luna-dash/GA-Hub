@@ -56,7 +56,7 @@ export const APP_PAGES: readonly AppPageMeta[] = [
     navIcon: 'anti',
     inNav: true,
     defaultVisible: false,
-    palette: { label: 'Agy 会话 / Anti Chat', icon: '✦' },
+    palette: { label: 'Agy 会话 / Agy Chat', icon: '✦' },
     loader: () => import('@/pages/AntiChat'),
   },
   {

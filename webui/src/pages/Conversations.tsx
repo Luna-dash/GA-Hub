@@ -1,29 +1,36 @@
 import { QueryLoadState } from '@/components/QueryLoadState'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useParams } from 'react-router-dom'
 import { useGuardedNavigate } from '@/hooks/useGuardedNavigate'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 import { readPageState, usePageState, writePageState } from '@/utils/pageState'
-import type {
-  ConversationMessage,
-  ConversationSource,
-  ConversationSummary,
-  HubSession,
-  MessageProcessTurn,
-  TranscriptOutlineItem,
-} from '@/api/types'
+import type { HubSession } from '@/api/types'
 import { PageShell } from '@/components/PageShell'
-import { MessageContent } from '@/components/MessageContent'
-import { TranscriptRecordContent } from '@/components/TranscriptRecordContent'
-import { ReplyActions } from '@/components/ReplyActions'
-import { bubbleTone } from '@/components/bubbleTone'
 import { ConversationIndexRail } from '@/components/ConversationIndexRail'
 import { TranscriptUtilityRail } from '@/components/ChatLayout'
 import { ConversationTurnMinimap } from '@/components/ConversationTurnMinimap'
 import { TranscriptNavDock } from '@/components/TranscriptNavDock'
-import { VirtualMessageList, type VirtualMessageListHandle } from '@/components/VirtualMessageList'
-import { parseAssistantTranscript, stripAssistantTranscriptTags } from '@/utils/assistantTranscript'
+import type { VirtualMessageListHandle } from '@/components/VirtualMessageList'
+import {
+  ConversationFlatView,
+  ConversationRoundView,
+  ConversationRow,
+} from '@/components/ConversationDetailViews'
+import {
+  buildRounds,
+  buildSparseRounds,
+  cleanArchiveUserText,
+  conversationDisplayTitle,
+  SOURCE_FILTERS,
+  sourceMeta,
+  trimDetailScrollPositions,
+  type ArchiveMessage,
+  type ConversationRound,
+  type ConversationSourceFilter,
+  type ConversationViewMode,
+  type NormalizedConversationDetail,
+} from '@/utils/conversationArchive'
 import { previewText } from '@/utils/foldTurns'
 import { formatRelativeTime } from '@/utils/timeFormat'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
@@ -39,11 +46,9 @@ import {
   removeConversationFromCache,
 } from '@/queries/conversations'
 import { queryKeys } from '@/queries/queryKeys'
-import { conversationCountsText, CONVERSATION_COUNTS_HELP } from '@/utils/conversationCounts'
 import {
   AlertTriangle,
   ArrowLeft,
-  ChevronDisclosureIcon,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -62,93 +67,6 @@ import {
 } from '@/components/ActionIcons'
 import { LoaderCircle, MessageSquare } from 'lucide-react'
 
-type ViewMode = 'round' | 'flat'
-type Msg = ConversationMessage & {
-  ordinal?: number
-  summary_mode?: boolean
-  stopped?: boolean | null
-  process_turns?: MessageProcessTurn[] | null
-  process_turn_count?: number
-}
-type SourceFilter = 'all' | ConversationSource
-type TurnSummary = {
-  turn: number
-  summary: string
-}
-type Round = {
-  index: number
-  user: Msg | null
-  assistants: Msg[]
-  others: Msg[]
-  turnSummaries: TurnSummary[]
-  conclusion: string
-  detail: string
-  preview: string
-  assistantOrdinal?: number
-  processTurnCount?: number
-  summaryMode?: boolean
-  loadingPlaceholder?: boolean
-}
-type NormalizedConversationDetail = {
-  id: string
-  title: string
-  bound_session_id?: string | null
-  source?: ConversationSource
-  revision?: string | null
-  total: number
-  has_more: boolean
-  next_before: number | null
-  outline: TranscriptOutlineItem[]
-  items: Msg[]
-}
-
-const CONV_PROCESS_CACHE_LIMIT = 200
-const convProcessCache = new Map<string, Promise<MessageProcessTurn[]>>()
-
-function loadConversationProcess(convId: string, ordinal: number): Promise<MessageProcessTurn[]> {
-  const key = `${convId}:${ordinal}`
-  const existing = convProcessCache.get(key)
-  if (existing) return existing
-  const fetcher = typeof api.conversationProcess === 'function'
-    ? api.conversationProcess(convId, ordinal).then((res) => res.turns ?? [])
-    : Promise.resolve([] as MessageProcessTurn[])
-  const wrapped = fetcher.catch((err) => {
-    convProcessCache.delete(key)
-    throw err
-  })
-  if (convProcessCache.size >= CONV_PROCESS_CACHE_LIMIT) {
-    const oldest = convProcessCache.keys().next().value
-    if (oldest !== undefined) convProcessCache.delete(oldest)
-  }
-  convProcessCache.set(key, wrapped)
-  return wrapped
-}
-
-// Source vocabulary, shared by the row badge and the filter chips. Only the
-// bound state carries a tone — it is the one that decides the row's action
-// ("打开该会话" vs "导入为会话"); the two unbound origins stay quiet neutrals
-// that differ by label alone.
-const SOURCE_META: Record<ConversationSource, { label: string; chipClass: string }> = {
-  session: {
-    label: '本机会话',
-    chipClass: 'border-status-info-line/80 bg-status-info-soft text-status-info',
-  },
-  im: { label: '外部接入', chipClass: 'border-line/70 bg-bg-soft/90 text-ink-muted' },
-  local: { label: '本地', chipClass: 'border-line/65 bg-bg-soft/80 text-ink-faint' },
-}
-
-const SOURCE_FILTERS: { value: SourceFilter; label: string }[] = [
-  { value: 'all', label: '全部' },
-  { value: 'session', label: '本机会话' },
-  { value: 'im', label: '外部接入' },
-  { value: 'local', label: '本地' },
-]
-
-/** A backend without `source` (mid-upgrade) reads as 本地, never a blank chip. */
-function sourceMeta(source: ConversationSummary['source'] | undefined) {
-  return (source && SOURCE_META[source]) || SOURCE_META.local
-}
-
 export default function Conversations() {
   const qc = useQueryClient()
   const nav = useGuardedNavigate()
@@ -161,8 +79,8 @@ export default function Conversations() {
   const [q, setQ] = usePageState('conversations.q', '')
   const [debouncedQ, setDebouncedQ] = useState('')
   const [page, setPage] = usePageState('conversations.page', 0)
-  const [viewMode, setViewMode] = usePageState<ViewMode>('conversations.viewMode', 'round')
-  const [sourceFilter, setSourceFilter] = usePageState<SourceFilter>('conversations.sourceFilter', 'all')
+  const [viewMode, setViewMode] = usePageState<ConversationViewMode>('conversations.viewMode', 'round')
+  const [sourceFilter, setSourceFilter] = usePageState<ConversationSourceFilter>('conversations.sourceFilter', 'all')
   const [openConclusion, setOpenConclusion] = usePageState<Record<string, boolean>>('conversations.openConclusion', {})
   const detailScrollRef = useRef<HTMLDivElement>(null)
   const limit = 50
@@ -238,7 +156,7 @@ export default function Conversations() {
           has_more: Boolean(res.has_more),
           next_before: res.next_before ?? null,
           outline: res.outline ?? [],
-          items: (res.items ?? []) as Msg[],
+          items: (res.items ?? []) as ArchiveMessage[],
         }
       }
       const legacy = await api.conversation(active!)
@@ -260,7 +178,7 @@ export default function Conversations() {
   })
   const detail = rawDetail
   const detailScope = detail ? `${detail.id}:${viewMode}:${detail.revision ?? ''}` : ''
-  const [extraWindowState, setExtraWindowState] = useState<{ scope: string; byOrdinal: Record<number, Msg> }>({
+  const [extraWindowState, setExtraWindowState] = useState<{ scope: string; byOrdinal: Record<number, ArchiveMessage> }>({
     scope: '',
     byOrdinal: {},
   })
@@ -273,7 +191,7 @@ export default function Conversations() {
   }, [detailScope])
 
   const loadedByOrdinal = useMemo(() => {
-    const map = new Map<number, Msg>()
+    const map = new Map<number, ArchiveMessage>()
     if (!detail) return map
     detail.items.forEach((m, idx) => {
       const ord = typeof m.ordinal === 'number' ? m.ordinal : idx
@@ -296,7 +214,7 @@ export default function Conversations() {
     [loadedMessages],
   )
 
-  const mergeFetchedItems = useCallback((scope: string, items: Msg[]) => {
+  const mergeFetchedItems = useCallback((scope: string, items: ArchiveMessage[]) => {
     setExtraWindowState((prev) => {
       const base = prev.scope === scope ? prev.byOrdinal : {}
       const next = { ...base }
@@ -362,7 +280,7 @@ export default function Conversations() {
   }, [])
 
   const rounds = useMemo(() => {
-    if (!detail) return [] as Round[]
+    if (!detail) return [] as ConversationRound[]
     if (detail.outline.length > 0) {
       return buildSparseRounds(detail.outline, loadedByOrdinal, detail.total)
     }
@@ -399,7 +317,7 @@ export default function Conversations() {
       turns: 40,
       includeOutline: false,
     }).then((res) => {
-      mergeFetchedItems(expectedScope, (res.items ?? []) as Msg[])
+      mergeFetchedItems(expectedScope, (res.items ?? []) as ArchiveMessage[])
     }).finally(() => {
       inFlightRangesRef.current.delete(reqKey)
     })
@@ -419,7 +337,7 @@ export default function Conversations() {
       includeOutline: false,
     }).then((res) => {
       if (opts.prepend) detailListRef.current?.prepareForPrepend()
-      mergeFetchedItems(expectedScope, (res.items ?? []) as Msg[])
+      mergeFetchedItems(expectedScope, (res.items ?? []) as ArchiveMessage[])
     }).finally(() => {
       inFlightRangesRef.current.delete(key)
     })
@@ -778,7 +696,7 @@ export default function Conversations() {
       actions={
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="ga-segmented text-xs" role="group" aria-label="视图模式">
-            {(['round', 'flat'] as ViewMode[]).map((m) => (
+            {(['round', 'flat'] as ConversationViewMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -856,7 +774,7 @@ export default function Conversations() {
               ))
             )}
             {visibleItems.map((c) => (
-              <ConvRow
+              <ConversationRow
                 key={c.id}
                 c={c}
                 active={active === c.id}
@@ -1062,7 +980,7 @@ export default function Conversations() {
                 <div data-chat-scope>
                   {viewMode === 'round'
                     ? (
-                      <RoundView
+                      <ConversationRoundView
                         key={`round:${detail.id}`}
                         convId={detail.id}
                         rounds={rounds}
@@ -1075,7 +993,7 @@ export default function Conversations() {
                       />
                     )
                     : (
-                      <FlatView
+                      <ConversationFlatView
                         key={`flat:${detail.id}`}
                         convId={detail.id}
                         messages={loadedMessages}
@@ -1116,651 +1034,4 @@ export default function Conversations() {
       </div>
     </PageShell>
   )
-}
-
-function cleanArchiveUserText(raw: string): string {
-  if (!raw) return ''
-  const cleaned = raw
-    .replace(/^\[?用户发送文件:[^\]\n]*\]?\s*$/gm, '')
-    .replace(/\[FILE:[^\]\n]+\]/g, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-  return cleaned || raw
-}
-
-function RoundView({
-  convId,
-  rounds,
-  scrollRef,
-  listRef,
-  openConclusion,
-  setOpenConclusion,
-  messageFontStyle,
-  onVisibleRangeChange,
-}: {
-  convId: string
-  rounds: Round[]
-  scrollRef: RefObject<HTMLDivElement>
-  listRef?: RefObject<VirtualMessageListHandle>
-  openConclusion: Record<string, boolean>
-  setOpenConclusion: React.Dispatch<React.SetStateAction<Record<string, boolean>>>
-  messageFontStyle?: CSSProperties
-  onVisibleRangeChange?: (range: { start: number; end: number }) => void
-}) {
-  const renderRound = useCallback((r: Round) => {
-    const roundKey = `${convId}:${r.index}`
-    const isProcessOpen = !!openConclusion[roundKey]
-    const summaryText = r.conclusion || r.turnSummaries[r.turnSummaries.length - 1]?.summary || '（无结论）'
-    const detailText = r.detail && r.detail !== '（暂无最终正文）' ? r.detail : summaryText
-    const processStepCount = Math.max(r.turnSummaries.length, r.processTurnCount ?? 0)
-    const hasProcessSection = processStepCount > 0 || (r.summaryMode && r.assistantOrdinal !== undefined && processStepCount > 0)
-
-    if (r.loadingPlaceholder) {
-      return (
-        <div className="pb-6">
-          <div className="mb-3.5 flex items-center gap-3">
-            <div className="h-px flex-1 bg-line/55" />
-            <span className="inline-flex items-center rounded-full border border-line/70 bg-bg-card/90 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-ink-muted shadow-[0_1px_2px_rgba(45,34,22,0.04)]">
-              第 {r.index} 轮
-            </span>
-            <div className="h-px flex-1 bg-line/55" />
-          </div>
-          <div className="space-y-3.5">
-            {r.preview && (
-              <div className="flex justify-start">
-                <div
-                  data-chat-box
-                  className={`max-w-[88%] rounded-lg px-3.5 py-2.5 leading-7 opacity-85 shadow-[0_2px_6px_rgba(45,34,22,0.12)] ${bubbleTone('user').surfaceClass}`}
-                  style={messageFontStyle}
-                >
-                  <MessageContent content={cleanArchiveUserText(r.preview)} format="text" />
-                </div>
-              </div>
-            )}
-            <div className="flex items-center gap-2 rounded-lg border border-dashed border-line/70 bg-bg-soft/60 px-4 py-3 text-xs text-ink-faint">
-              <LoaderCircle size={13} className="animate-spin text-accent" aria-hidden="true" />
-              <span>正在加载本轮回复…</span>
-            </div>
-          </div>
-        </div>
-      )
-    }
-
-    return (
-      <div className="pb-6">
-        <div className="mb-3.5 flex items-center gap-3">
-          <div className="h-px flex-1 bg-line/55" />
-          <span className="inline-flex items-center rounded-full border border-line/70 bg-bg-card/90 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-ink-muted shadow-[0_1px_2px_rgba(45,34,22,0.04)]">
-            第 {r.index} 轮
-          </span>
-          <div className="h-px flex-1 bg-line/55" />
-        </div>
-
-        <div className="space-y-3.5">
-          {r.user && (
-            <div className="flex justify-start">
-              <div
-                data-chat-box
-                className={`group/msg relative max-w-[88%] rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`}
-                style={messageFontStyle}
-              >
-                <MessageContent content={cleanArchiveUserText(r.user.content || '')} format="text" />
-              </div>
-            </div>
-          )}
-
-          <div className="flex justify-start">
-            <div
-              data-chat-box
-              className={`group/msg relative min-w-0 max-w-[92%] rounded-lg px-4 py-3 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.12)] ${bubbleTone('assistant').surfaceClass}`}
-              style={messageFontStyle}
-            >
-              <div data-chat-box-chrome className="mb-2 flex min-h-6 select-none items-center justify-between gap-3 text-[11px] font-medium text-ink-muted">
-                <span className="inline-flex shrink-0 items-center gap-2">
-                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-                  GA Agent
-                </span>
-                <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-                  <ReplyActions text={detailText} engine="chat" canSave={false} />
-                </div>
-              </div>
-
-              {hasProcessSection && (
-                <div className="mb-2.5 flex items-center gap-2">
-                  <button
-                    type="button"
-                    aria-expanded={isProcessOpen}
-                    onClick={() => setOpenConclusion((s) => ({ ...s, [roundKey]: !isProcessOpen }))}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line/70 bg-bg-soft/85 px-2 py-0.5 text-xs font-medium text-accent transition-colors hover:border-accent/45 hover:bg-accent-soft/50"
-                  >
-                    <ChevronDisclosureIcon open={isProcessOpen} size={12} />
-                    <span>{isProcessOpen ? '收起过程' : '展开过程'}</span>
-                  </button>
-                  <span className="text-[11px] tabular-nums text-ink-faint">
-                    {processStepCount} 步
-                  </span>
-                </div>
-              )}
-
-              {isProcessOpen && hasProcessSection && (
-                <RoundProcessPanel
-                  convId={convId}
-                  roundKey={roundKey}
-                  turnSummaries={r.turnSummaries}
-                  assistantOrdinal={r.summaryMode ? r.assistantOrdinal : undefined}
-                />
-              )}
-
-              {detailText && (
-                <div className={isProcessOpen && hasProcessSection ? 'border-t border-line/45 pt-3' : ''}>
-                  {isProcessOpen && hasProcessSection && (
-                    <div className="mb-2 text-xs font-medium text-ink-faint">最终回答</div>
-                  )}
-                  <MessageContent content={detailText} format="markdown" />
-                </div>
-              )}
-            </div>
-          </div>
-
-          {r.others.length > 0 && (
-            <div className="space-y-2">
-              {r.others.map((m, idx) => (
-                <MessageBlock
-                  key={`o-${idx}`}
-                  m={m}
-                  label={m.role || `message ${idx + 1}`}
-                  tone="other"
-                  messageFontStyle={messageFontStyle}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-    )
-  }, [convId, messageFontStyle, openConclusion, setOpenConclusion])
-
-  if (rounds.length === 0) {
-    return (
-      <div className="rounded-2xl border border-dashed border-line/75 bg-bg-card/55 py-10 text-center text-sm text-ink-faint">
-        该会话暂无消息
-      </div>
-    )
-  }
-
-  return (
-    <VirtualMessageList
-      ref={listRef}
-      items={rounds}
-      scrollRef={scrollRef}
-      cacheScope={convId ? `conv:round:${convId}` : undefined}
-      virtualizationThreshold={12}
-      overscanPx={700}
-      itemKey={roundItemKey}
-      estimateSize={estimateRoundSize}
-      renderItem={renderRound}
-      onVisibleRangeChange={onVisibleRangeChange}
-    />
-  )
-}
-
-function RoundProcessPanel({
-  convId,
-  roundKey,
-  turnSummaries,
-  assistantOrdinal,
-}: {
-  convId: string
-  roundKey: string
-  turnSummaries: TurnSummary[]
-  assistantOrdinal?: number
-}) {
-  const [loadedTurns, setLoadedTurns] = useState<MessageProcessTurn[] | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  const fetchTurns = useCallback(() => {
-    if (assistantOrdinal === undefined) return
-    setLoading(true)
-    setError(null)
-    void loadConversationProcess(convId, assistantOrdinal)
-      .then((turns) => {
-        setLoadedTurns(turns)
-        setLoading(false)
-      })
-      .catch((err: unknown) => {
-        setError(errorMessageFromError(err))
-        setLoading(false)
-      })
-  }, [convId, assistantOrdinal])
-
-  useEffect(() => {
-    if (assistantOrdinal !== undefined && loadedTurns === null && !loading && !error) {
-      fetchTurns()
-    }
-  }, [assistantOrdinal, loadedTurns, loading, error, fetchTurns])
-
-  const displayTurns: { turn: number; summary: string; detail?: string }[] = loadedTurns && loadedTurns.length > 0
-    ? loadedTurns.map((t) => ({
-        turn: t.turn,
-        summary: t.summary || `Turn ${t.turn}`,
-        detail: (t.rawContent ?? t.content ?? '').trim() || undefined,
-      }))
-    : turnSummaries.map((ts) => ({ turn: ts.turn, summary: ts.summary }))
-
-  return (
-    <div className="mb-3.5 rounded-lg border border-line/60 bg-bg-soft/75 px-3 py-2.5">
-      <div className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-ink-faint">
-        <span>过程详情</span>
-        {loading && (
-          <span className="inline-flex items-center gap-1 text-[11px]">
-            <LoaderCircle size={11} className="animate-spin text-accent" aria-hidden="true" />
-            <span>加载中…</span>
-          </span>
-        )}
-      </div>
-      {error && (
-        <div className="mb-2 flex items-center gap-2 text-xs text-status-danger">
-          <span>过程详情加载失败：{error}</span>
-          <button type="button" className="ga-btn px-2 py-0.5 text-[11px]" onClick={fetchTurns}>重试</button>
-        </div>
-      )}
-      <div className="space-y-2 border-l-2 border-accent/25 pl-3">
-        {displayTurns.map((ts, idx) => (
-          ts.detail ? (
-            <details key={`${roundKey}-ts-${idx}`} className="text-sm leading-relaxed text-ink">
-              <summary className="cursor-pointer list-none select-none py-0.5 hover:text-accent [&::-webkit-details-marker]:hidden">
-                <span className="mr-2 inline-block rounded bg-bg-card px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted ring-1 ring-line/60">
-                  Turn {ts.turn}
-                </span>
-                <span className="whitespace-pre-wrap">{ts.summary}</span>
-              </summary>
-              <div className="mt-1.5 rounded-md border border-line/50 bg-bg-card/60 p-2.5">
-                <TranscriptRecordContent content={ts.detail} />
-              </div>
-            </details>
-          ) : (
-            <div key={`${roundKey}-ts-${idx}`} className="text-sm leading-relaxed text-ink">
-              <span className="mr-2 inline-block rounded bg-bg-card px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-muted ring-1 ring-line/60">
-                Turn {ts.turn}
-              </span>
-              <span className="whitespace-pre-wrap">{ts.summary}</span>
-            </div>
-          )
-        ))}
-      </div>
-    </div>
-  )
-}
-
-function FlatView({
-  convId,
-  messages,
-  scrollRef,
-  listRef,
-  messageFontStyle,
-  onVisibleRangeChange,
-}: {
-  convId?: string
-  messages: Msg[]
-  scrollRef: RefObject<HTMLDivElement>
-  listRef?: RefObject<VirtualMessageListHandle>
-  messageFontStyle?: CSSProperties
-  onVisibleRangeChange?: (range: { start: number; end: number }) => void
-}) {
-  const renderFlatMessage = useCallback((m: Msg, i: number) => {
-    const isUser = m.role === 'user'
-    const isAssistant = m.role === 'assistant'
-    const label = isUser ? '你' : isAssistant ? 'GA Agent' : (m.role || `消息 ${i + 1}`)
-    return (
-      <div className="pb-3">
-        <div className="flex justify-start">
-          <div className="w-fit max-w-[90%]">
-            <MessageBlock
-              m={m}
-              label={label}
-              tone={isUser ? 'user' : isAssistant ? 'assistant' : 'other'}
-              messageFontStyle={messageFontStyle}
-            />
-          </div>
-        </div>
-      </div>
-    )
-  }, [messageFontStyle])
-
-  if (messages.length === 0) {
-    return (
-      <div className="rounded-2xl border border-dashed border-line/75 bg-bg-card/55 py-10 text-center text-sm text-ink-faint">
-        该会话暂无消息
-      </div>
-    )
-  }
-
-  return (
-    <VirtualMessageList
-      ref={listRef}
-      items={messages}
-      scrollRef={scrollRef}
-      cacheScope={convId ? `conv:flat:${convId}` : undefined}
-      virtualizationThreshold={12}
-      overscanPx={700}
-      itemKey={flatMessageKey}
-      estimateSize={estimateFlatMessageSize}
-      renderItem={renderFlatMessage}
-      onVisibleRangeChange={onVisibleRangeChange}
-    />
-  )
-}
-
-function MessageBlock({
-  m,
-  label,
-  tone,
-  messageFontStyle,
-}: {
-  m: Msg
-  label: string
-  tone: 'user' | 'assistant' | 'other'
-  messageFontStyle?: CSSProperties
-}) {
-  const isUser = tone === 'user'
-  const isAssistant = tone === 'assistant'
-  const displayText = isUser ? cleanArchiveUserText(m.content || '') : (m.content || '')
-  return (
-    <div
-      data-chat-box
-      className={`group/msg rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.13)] ${bubbleTone(tone).surfaceClass}`}
-      style={messageFontStyle}
-    >
-      {isAssistant && (
-        <div data-chat-box-chrome className="mb-1.5 flex min-h-6 select-none items-center justify-between gap-3 text-[11px] font-medium text-ink-muted">
-          <span className="inline-flex shrink-0 items-center gap-2">
-            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent" />
-            {label}
-          </span>
-          <div className="pointer-events-none flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 group-focus-within/msg:pointer-events-auto group-focus-within/msg:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
-            <ReplyActions text={displayText} engine="chat" canSave={false} />
-          </div>
-        </div>
-      )}
-      {tone === 'other' && (
-        <div data-chat-box-chrome className="mb-1 select-none text-[11px] font-medium text-ink-faint">{label}</div>
-      )}
-      {/* User prompts are literal input everywhere (live chat, round view);
-          the flat view previously markdown-rendered them — converge on text. */}
-      <MessageContent
-        content={displayText}
-        format={isUser ? 'text' : 'markdown'}
-      />
-    </div>
-  )
-}
-
-function boundedContentFingerprint(content: string): string {
-  const source = `${content.length}|${content.slice(0, 96)}|${content.slice(-96)}`
-  let hash = 2_166_136_261
-  for (let index = 0; index < source.length; index += 1) {
-    hash ^= source.charCodeAt(index)
-    hash = Math.imul(hash, 16_777_619)
-  }
-  return (hash >>> 0).toString(36)
-}
-
-function roundItemKey(round: Round): string {
-  if (round.loadingPlaceholder) return `round:${round.index}:placeholder`
-  return `round:${round.index}:${boundedContentFingerprint(round.user?.content || '')}:${boundedContentFingerprint(round.detail)}`
-}
-
-function flatMessageKey(message: Msg, index: number): string {
-  const ord = typeof message.ordinal === 'number' ? message.ordinal : index
-  return `${ord}:${message.role || 'message'}:${boundedContentFingerprint(message.content || '')}`
-}
-
-function estimatedLines(content: string, columns = 90): number {
-  if (!content) return 0
-  const wrapped = Math.ceil(content.length / columns)
-  if (wrapped >= 48) return 48
-  let lineBreaks = 0
-  for (let index = 0; index < content.length && lineBreaks < 48; index += 1) {
-    if (content.charCodeAt(index) === 10) lineBreaks += 1
-  }
-  return Math.min(48, wrapped + lineBreaks)
-}
-
-function estimateRoundSize(round: Round): number {
-  const userLines = estimatedLines(round.user?.content || '', 72)
-  const detailLines = estimatedLines(round.detail || round.conclusion, 90)
-  const otherLines = round.others.reduce(
-    (total, message) => total + estimatedLines(message.content || '', 90),
-    0,
-  )
-  return Math.min(1_600, 190 + userLines * 24 + detailLines * 22 + otherLines * 22)
-}
-
-function estimateFlatMessageSize(message: Msg): number {
-  return Math.min(1_400, 92 + estimatedLines(message.content || '', 90) * 22)
-}
-
-function appendAssistantMessageToRound(box: Round, m: Msg) {
-  box.assistants.push(m)
-  if (m.summary_mode) {
-    box.summaryMode = true
-    if (typeof m.ordinal === 'number') box.assistantOrdinal = m.ordinal
-    const pt = (m.process_turns ?? []).filter((t) => t.summary).map((t) => ({ turn: t.turn, summary: t.summary }))
-    if (pt.length > 0) {
-      const summariesByTurn = new Map(box.turnSummaries.map((item) => [item.turn, item]))
-      for (const s of pt) summariesByTurn.set(s.turn, s)
-      box.turnSummaries = [...summariesByTurn.values()].sort((a, b) => a.turn - b.turn)
-    }
-    box.processTurnCount = (box.processTurnCount ?? 0) + (m.process_turn_count ?? pt.length)
-    const detail = (m.content || '').trim()
-    if (detail) {
-      box.detail = detail
-      box.conclusion = detail
-    } else if (box.turnSummaries.length > 0) {
-      box.conclusion = box.turnSummaries[box.turnSummaries.length - 1].summary
-    }
-    box.preview = previewText(box.user?.content || box.conclusion || box.detail || '', 240) || '（空）'
-    return
-  }
-
-  const transcript = parseAssistantTranscript(m.content || '', false, m.turn_segs)
-  const turnSummaries = transcript.turns
-    .filter((turn) => turn.summary)
-    .map(({ turn, summary }) => ({ turn, summary }))
-  const detail = transcript.finalBody
-  if (detail && detail !== '（暂无最终正文）') box.detail = detail
-  if (turnSummaries.length) {
-    // Archived conversations can contain more than one assistant snapshot of
-    // the same transcript. Keep one row per turn; later snapshots contain
-    // the most complete summary for that turn.
-    const summariesByTurn = new Map(box.turnSummaries.map((item) => [item.turn, item]))
-    for (const summary of turnSummaries) summariesByTurn.set(summary.turn, summary)
-    box.turnSummaries = [...summariesByTurn.values()].sort((a, b) => a.turn - b.turn)
-    const lastSummary = box.turnSummaries[box.turnSummaries.length - 1].summary
-    box.conclusion = lastSummary
-  } else {
-    const fallback = previewText(
-      detail || stripAssistantTranscriptTags(m.content || ''),
-      180,
-    )
-    if (fallback && fallback !== '（暂无结论）') {
-      box.turnSummaries.push({ turn: box.turnSummaries.length + 1, summary: fallback })
-      box.conclusion = fallback
-    }
-    if (!box.detail || box.detail === '（暂无最终正文）') box.detail = fallback || box.detail
-  }
-  box.preview = previewText(box.user?.content || box.conclusion || box.detail || '', 240) || '（空）'
-}
-
-function buildSparseRounds(
-  outline: TranscriptOutlineItem[],
-  loadedByOrdinal: Map<number, Msg>,
-  totalCount: number,
-): Round[] {
-  return outline.map((item, idx) => {
-    const startOrd = item.ordinal
-    const endOrd = idx + 1 < outline.length ? outline[idx + 1].ordinal - 1 : Math.max(startOrd, totalCount - 1)
-    const user = loadedByOrdinal.get(startOrd)
-    if (!user) {
-      const label = previewText(cleanArchiveUserText(item.label || ''), 240) || `第 ${idx + 1} 轮`
-      return {
-        index: idx + 1,
-        user: null,
-        assistants: [],
-        others: [],
-        turnSummaries: [],
-        conclusion: '',
-        detail: '',
-        preview: label,
-        loadingPlaceholder: true,
-      }
-    }
-    const round: Round = {
-      index: idx + 1,
-      user,
-      assistants: [],
-      others: [],
-      turnSummaries: [],
-      conclusion: '（该 round 暂无 Agent 结论）',
-      detail: '（暂无最终正文）',
-      preview: previewText(stripAssistantTranscriptTags(user.content || ''), 240) || previewText(item.label || '', 240) || '（空）',
-    }
-    for (let ord = startOrd + 1; ord <= endOrd; ord += 1) {
-      const msg = loadedByOrdinal.get(ord)
-      if (!msg) continue
-      const role = String(msg.role || '').toLowerCase()
-      if (role === 'assistant') appendAssistantMessageToRound(round, msg)
-      else round.others.push(msg)
-    }
-    return round
-  })
-}
-
-function buildRounds(messages: Msg[]): Round[] {
-  const rounds: Round[] = []
-  let current: Round | null = null
-
-  const ensureCurrent = () => {
-    if (!current) {
-      current = {
-        index: rounds.length + 1,
-        user: null,
-        assistants: [],
-        others: [],
-        turnSummaries: [],
-        conclusion: '（暂无结论）',
-        detail: '（暂无最终正文）',
-        preview: '（无用户输入）',
-      }
-      rounds.push(current)
-    }
-    return current
-  }
-
-  for (const m of messages) {
-    const role = String(m.role || '').toLowerCase()
-    if (role === 'user') {
-      current = {
-        index: rounds.length + 1,
-        user: m,
-        assistants: [],
-        others: [],
-        turnSummaries: [],
-        conclusion: '（该 round 暂无 Agent 结论）',
-        detail: '（暂无最终正文）',
-        preview: previewText(stripAssistantTranscriptTags(m.content || ''), 240) || '（空）',
-      }
-      rounds.push(current)
-      continue
-    }
-
-    const box = ensureCurrent()
-    if (role === 'assistant') {
-      appendAssistantMessageToRound(box, m)
-    } else {
-      box.others.push(m)
-    }
-  }
-
-  return rounds
-}
-
-function conversationDisplayTitle(detail: { title?: string; messages?: Msg[] }): string {
-  const customTitle = detail.title?.trim()
-  if (customTitle) return customTitle
-  const originalQuestion = detail.messages?.find((message) => message.role === 'user')?.content
-  return previewText(originalQuestion || '') || '未命名会话'
-}
-
-function summaryDisplayTitle(conversation: ConversationSummary): string {
-  return conversation.title.trim()
-    || previewText(cleanArchiveUserText(conversation.original_user_preview || ''))
-    || '未命名会话'
-}
-
-function ConvRow({ c, active, titleStyle, onClick }: {
-  c: ConversationSummary
-  active: boolean
-  titleStyle?: CSSProperties
-  onClick: () => void
-}) {
-  const title = summaryDisplayTitle(c)
-  const meta = sourceMeta(c.source)
-  const lastActive = formatRelativeTime(c.mtime)
-  const countsText = conversationCountsText(c)
-
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-current={active ? 'page' : undefined}
-      className={`group/row relative block w-full rounded-xl px-3 py-2.5 text-left transition-colors ${
-        active
-          ? 'bg-accent-soft/55 shadow-[0_1px_3px_rgba(45,34,22,0.08)] ring-1 ring-accent/35'
-          : 'hover:bg-bg-soft/75'
-      }`}
-    >
-      {active && (
-        <span aria-hidden="true" className="absolute top-2 bottom-2 left-0 w-[3px] rounded-r-full bg-accent" />
-      )}
-      <div className="flex items-start justify-between gap-2">
-        <div
-          className={`min-w-0 flex-1 line-clamp-2 break-words text-[13px] leading-snug ${active ? 'font-semibold text-ink' : 'font-medium text-ink/90'}`}
-          style={titleStyle}
-          title={title}
-        >
-          {title}
-        </div>
-        <span
-          className={`mt-0.5 shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${meta.chipClass}`}
-          title={`来源：${meta.label}`}
-        >
-          {meta.label}
-        </span>
-      </div>
-      <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-ink-faint">
-        {countsText && (
-          <span className="truncate" title={CONVERSATION_COUNTS_HELP}>
-            {countsText}
-          </span>
-        )}
-        {lastActive && (
-          <span className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
-            <Clock size={10} strokeWidth={1.85} aria-hidden="true" className="opacity-75" />
-            <span>{lastActive}</span>
-          </span>
-        )}
-      </div>
-    </button>
-  )
-}
-
-function trimDetailScrollPositions(
-  positions: Record<string, number>,
-  limit = 60,
-): Record<string, number> {
-  const entries = Object.entries(positions)
-  if (entries.length <= limit) return positions
-  return Object.fromEntries(entries.slice(entries.length - limit))
 }

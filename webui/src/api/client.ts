@@ -610,7 +610,7 @@ async function antiHttp<T>(method: string, path: string, body?: unknown, init?: 
     if (error instanceof HttpError) {
       const detail = typeof error.body?.detail === 'string'
         ? error.body.detail
-        : `Anti 请求失败 (${error.status})`
+        : `Agy 请求失败 (${error.status})`
       throw new HttpError(error.status, error.body, detail)
     }
     throw error

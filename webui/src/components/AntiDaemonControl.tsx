@@ -42,7 +42,7 @@ export function useAntiDaemonStatus() {
       setForceConflict(null)
       cache.setQueryData(key, data)
     },
-    onError: error => { toast.error(extractErrorMessage(error, '启动 Anti 网关失败')) },
+    onError: error => { toast.error(extractErrorMessage(error, '启动 Agy 网关失败')) },
   })
   const stop = useMutation({
     mutationFn: (force?: boolean | void) => antiApi.daemonStop(Boolean(force)),
@@ -58,7 +58,7 @@ export function useAntiDaemonStatus() {
       if (!force && error instanceof HttpError && error.status === 409) {
         setForceConflict('stop')
       }
-      toast.error(extractErrorMessage(error, '停止 Anti 网关失败'))
+      toast.error(extractErrorMessage(error, '停止 Agy 网关失败'))
     },
   })
   const restart = useMutation({
@@ -75,7 +75,7 @@ export function useAntiDaemonStatus() {
       if (!force && error instanceof HttpError && error.status === 409) {
         setForceConflict('restart')
       }
-      toast.error(extractErrorMessage(error, '重启 Anti 网关失败'))
+      toast.error(extractErrorMessage(error, '重启 Agy 网关失败'))
     },
   })
   const state = status.isError ? 'unavailable' : status.data?.state
@@ -280,7 +280,7 @@ export function AntiDaemonControl({
   const diagError = daemonError ?? resetWorker.error
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5" aria-label="Anti 状态" role="group">
+    <div className="flex shrink-0 items-center gap-1.5" aria-label="Agy 状态" role="group">
       <span className="inline-flex" title={gatewayTitle}>
         <button
           ref={badgeRef}
