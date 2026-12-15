@@ -156,6 +156,7 @@ class SessionMetadataStore:
         llm_index: int | None = None,
         kind: str = "user",
         session_id: str | None = None,
+        theme_task: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             data = self._read()
@@ -177,6 +178,8 @@ class SessionMetadataStore:
                 "created_at": timestamp,
                 "updated_at": timestamp,
             }
+            if theme_task is not None:
+                row["theme_task"] = theme_task
             data["sessions"].append(row)
             self._write(data)
             return dict(row)

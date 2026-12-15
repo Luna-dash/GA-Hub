@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .services.session_runtime_status import STATUS_IDLE
 
@@ -302,14 +302,31 @@ class SkillDetailResp(BaseModel):
 
 # ── sessions / projects / scheduled chats / runtimes ────────────
 
-class SessionCreate(BaseModel):
-    title: str = Field(default="", max_length=200)
-    llm_key: str | None = Field(default=None, min_length=1, max_length=200)
-    llm_index: int | None = Field(default=None, ge=0)
+class ThemeTaskSchedule(BaseModel):
+    enabled: bool = False
+    type: Literal["cron", "interval"] = "cron"
+    cron: str = Field(default="0 8 * * *", max_length=120)
+    interval_minutes: int = Field(default=60, ge=1, le=43200)
+
 
 class ThemeTaskConfig(BaseModel):
     instruction: str = Field(min_length=1, max_length=20000)
     description: str = Field(default="", max_length=1000)
+    schedule: ThemeTaskSchedule | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("schedule") is None:
+            data.pop("schedule", None)
+        return data
+
+
+class SessionCreate(BaseModel):
+    title: str = Field(default="", max_length=200)
+    llm_key: str | None = Field(default=None, min_length=1, max_length=200)
+    llm_index: int | None = Field(default=None, ge=0)
+    theme_task: ThemeTaskConfig | None = None
 
 
 class ThemeRunResp(BaseModel):

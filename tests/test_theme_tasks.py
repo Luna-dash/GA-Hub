@@ -157,3 +157,97 @@ def test_corrupt_theme_runs_quarantined_and_finished_rows_capped(tmp_path, monke
     assert len(saved) == 501
     assert 's-000' not in saved
     assert 's-509' in saved
+
+
+def test_direct_create_theme_task_and_schedule_lifecycle(tmp_path):
+    from types import SimpleNamespace
+    from unittest import mock
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from server.services.app_services import AppServices
+    from server.services.scheduler_host import SchedulerHost
+    from server.services.session_coordinator import AgentBusyError
+    from server.services.theme_scheduler import ThemeScheduleService
+
+    store = SessionMetadataStore(tmp_path)
+    lifecycle = SessionLifecycle(store=store)
+    sched_runtime = BackgroundScheduler()
+    host = SchedulerHost(lambda: sched_runtime)
+    host.register('theme_tasks', lambda: ThemeScheduleService(lifecycle, scheduler_runtime=host.runtime))
+    # Initialize service without starting background thread.
+    svc = ThemeScheduleService(lifecycle, scheduler_runtime=sched_runtime)
+    svc.start()
+    host._registrations[0].service = svc
+
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(sessions.router)
+    app.state.session_lifecycle = lifecycle
+    app.state.services = AppServices(scheduler_host=host)
+
+    with TestClient(app) as c:
+        # Invalid cron is rejected with 422 before creating a session.
+        bad = c.post('/api/sessions', json={
+            'title': 'bad cron',
+            'llm_key': 'model',
+            'theme_task': {
+                'instruction': 'hello',
+                'schedule': {'enabled': True, 'type': 'cron', 'cron': 'not-a-cron'},
+            },
+        })
+        assert bad.status_code == 422
+        assert store.list() == []
+
+        # Direct creation persists theme_task + registers APScheduler job with 6h grace + coalesce.
+        created = c.post('/api/sessions', json={
+            'title': '每日摘要',
+            'llm_key': 'model-a',
+            'theme_task': {
+                'instruction': '总结今日重点',
+                'description': '自动汇总',
+                'schedule': {'enabled': True, 'type': 'cron', 'cron': '0 9 * * *', 'interval_minutes': 60},
+            },
+        })
+        assert created.status_code == 201
+        sid = created.json()['id']
+        job = sched_runtime.get_job(f'theme_{sid}')
+        assert job is not None
+        assert job.misfire_grace_time == 6 * 3600
+        assert job.coalesce is True
+
+        # Firing submits directly into the session via coordinator.
+        fake_coord = SimpleNamespace(submit=mock.Mock())
+        with mock.patch.object(lifecycle, 'coordinator', return_value=fake_coord):
+            assert svc._fire(sid) is True
+            fake_coord.submit.assert_called_once_with(
+                '总结今日重点',
+                session_id=sid,
+                source='theme_schedule',
+                llm_key='model-a',
+            )
+            # Busy session skips cleanly without crashing.
+            fake_coord.submit.side_effect = AgentBusyError(sid, 'r1', reason='session_active')
+            assert svc._fire(sid) is False
+
+        # Disabling schedule or moving back removes the APScheduler job.
+        disabled = c.patch(f'/api/sessions/{sid}', json={
+            'theme_task': {
+                'instruction': '总结今日重点',
+                'description': '自动汇总',
+                'schedule': {'enabled': False, 'type': 'cron', 'cron': '0 9 * * *', 'interval_minutes': 60},
+            },
+        })
+        assert disabled.status_code == 200
+        assert sched_runtime.get_job(f'theme_{sid}') is None
+
+        # Re-enable with interval, then delete session -> job removed.
+        reenabled = c.patch(f'/api/sessions/{sid}', json={
+            'theme_task': {
+                'instruction': '总结今日重点',
+                'schedule': {'enabled': True, 'type': 'interval', 'interval_minutes': 30},
+            },
+        })
+        assert reenabled.status_code == 200
+        assert sched_runtime.get_job(f'theme_{sid}') is not None
+        assert c.delete(f'/api/sessions/{sid}').status_code == 204
+        assert sched_runtime.get_job(f'theme_{sid}') is None
+        assert svc.shutdown() is True

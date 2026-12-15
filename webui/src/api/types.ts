@@ -29,6 +29,7 @@ export type MemoryTextResponse = ApiSchemas['MemoryTextResp']
 export type MemoryWriteRequest = ApiSchemas['MemoryWriteReq']
 export type MemoryWriteResponse = ApiSchemas['MemoryWriteResp']
 
+export type ThemeTaskSchedule = ApiSchemas['ThemeTaskSchedule']
 export type ThemeTaskConfig = ApiSchemas['ThemeTaskConfig']
 // ThemeRunResp allows extra keys (index signature); Omit<> would collapse the
 // known fields to `unknown`, so alias it directly.

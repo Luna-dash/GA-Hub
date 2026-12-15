@@ -16710,6 +16710,16 @@
               }
             ],
             "title": "Llm Index"
+          },
+          "theme_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThemeTaskConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -18067,6 +18077,16 @@
             "maxLength": 1000,
             "title": "Description",
             "default": ""
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThemeTaskSchedule"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -18074,6 +18094,39 @@
           "instruction"
         ],
         "title": "ThemeTaskConfig"
+      },
+      "ThemeTaskSchedule": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "cron",
+              "interval"
+            ],
+            "title": "Type",
+            "default": "cron"
+          },
+          "cron": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Cron",
+            "default": "0 8 * * *"
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "maximum": 43200.0,
+            "minimum": 1.0,
+            "title": "Interval Minutes",
+            "default": 60
+          }
+        },
+        "type": "object",
+        "title": "ThemeTaskSchedule"
       },
       "TokenChannelStatsResp": {
         "properties": {

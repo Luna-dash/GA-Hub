@@ -422,6 +422,12 @@ def create_app() -> FastAPI:
             "scheduled_chats",
             lambda: lifecycle.scheduled_chats(),
         )
+        from .services.theme_scheduler import ThemeScheduleService
+
+        scheduler_host.register(
+            "theme_tasks",
+            lambda: ThemeScheduleService(lifecycle, scheduler_runtime=scheduler_host.runtime),
+        )
         from .services.mykey_auto_sync import MykeyAutoSync
 
         def create_mykey_sync():

@@ -249,11 +249,49 @@ async def list_sessions(
     return SessionListResp(total=len(rows), items=rows)
 
 
+def _normalize_theme_task(raw: dict | None) -> dict | None:
+    if raw is None:
+        return None
+    from ..services.theme_scheduler import validate_theme_schedule
+    data = dict(raw)
+    schedule = data.get("schedule")
+    if schedule is None:
+        data.pop("schedule", None)
+    else:
+        try:
+            validate_theme_schedule(schedule)
+        except ValueError as exc:
+            raise _api_error(422, "invalid_theme_schedule", str(exc)) from exc
+    return data
+
+
+def _sync_theme_schedule(request: Request, session_id: str, row: dict | None) -> None:
+    services = getattr(request.app.state, "services", None)
+    host = getattr(services, "scheduler_host", None)
+    svc = host.service_of("theme_tasks") if host is not None else None
+    if svc is None:
+        return
+    if row is None:
+        svc.remove_session(session_id)
+    else:
+        svc.sync_session(session_id, row)
+
+
 @router.post("/api/sessions", status_code=status.HTTP_201_CREATED)
-async def create_session(lifecycle: SessionDomain, req: SessionCreate) -> HubSession:
-    return await asyncio.to_thread(
-        lifecycle.store.create, title=req.title, llm_key=req.llm_key, llm_index=req.llm_index
+async def create_session(request: Request, lifecycle: SessionDomain, req: SessionCreate) -> HubSession:
+    theme_task = _normalize_theme_task(
+        req.theme_task.model_dump(exclude_none=True) if req.theme_task is not None else None
     )
+    row = await asyncio.to_thread(
+        lifecycle.store.create,
+        title=req.title,
+        llm_key=req.llm_key,
+        llm_index=req.llm_index,
+        theme_task=theme_task,
+    )
+    if theme_task is not None:
+        await asyncio.to_thread(_sync_theme_schedule, request, row["id"], row)
+    return row
 
 
 @router.get("/api/sessions/{session_id}")
@@ -383,16 +421,20 @@ async def get_session_message_process(
 
 @router.patch("/api/sessions/{session_id}")
 async def update_session(
-    lifecycle: SessionDomain, session_id: str, req: SessionUpdate
+    request: Request, lifecycle: SessionDomain, session_id: str, req: SessionUpdate
 ) -> HubSession:
     changes = req.model_dump(exclude_unset=True)
     if changes.get("title") is None:
         changes.pop("title", None)
+    if "theme_task" in changes:
+        changes["theme_task"] = _normalize_theme_task(changes["theme_task"])
     try:
         row = await asyncio.to_thread(lifecycle.store.update, session_id, changes)
-        if "theme_task" in changes and changes["theme_task"] is None:
-            from ..services import theme_task_runs
-            await asyncio.to_thread(theme_task_runs.discard, session_id)
+        if "theme_task" in changes:
+            if changes["theme_task"] is None:
+                from ..services import theme_task_runs
+                await asyncio.to_thread(theme_task_runs.discard, session_id)
+            await asyncio.to_thread(_sync_theme_schedule, request, session_id, row)
         return row
     except SessionNotFoundError:
         raise _not_found()
@@ -901,7 +943,7 @@ async def session_events(ws: WebSocket, session_id: str):
 
 
 @router.delete("/api/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_session(lifecycle: SessionDomain, session_id: str):
+async def delete_session(request: Request, lifecycle: SessionDomain, session_id: str):
     # Existence check only: get() raises SessionNotFoundError -> 404.
     try:
         await asyncio.to_thread(lifecycle.store.get, session_id)
@@ -913,6 +955,7 @@ async def delete_session(lifecycle: SessionDomain, session_id: str):
         lifecycle.scheduled_chats().cancel_for_session(session_id)
         from ..services import theme_task_runs
         theme_task_runs.discard(session_id)
+        _sync_theme_schedule(request, session_id, None)
 
     if lifecycle.peek_coordinator() is None:
         await asyncio.to_thread(_delete)

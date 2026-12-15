@@ -15,6 +15,7 @@ import { writeRecentInstructions, readRecentInstructions } from '@/utils/themeTa
 vi.mock('@/utils/clipboard', () => ({ writeClipboard: vi.fn() }))
 vi.mock('@/api/client', () => ({ api: {
   getSessionMessages: vi.fn(),
+  createSession: vi.fn(async () => ({ id: 'created' })),
   startThemeRun: vi.fn(async () => ({})),
   abortSession: vi.fn(async () => ({})),
   themeConfig: vi.fn(async () => ({})),
@@ -63,6 +64,7 @@ it('expands only with the explicit control and keeps details within the page', (
   const card = host.querySelector('[aria-label="主题任务卡片：签到"]') as HTMLElement
   const expand = host.querySelector('[aria-label="打开主题任务：签到"]') as HTMLButtonElement
   expect(card.textContent).toContain('执行模型')
+  expect(host.querySelector('[aria-label="上次结论摘要：签到"]')?.textContent).toContain('最终：签到成功。')
   expect(host.querySelector('[role="dialog"]')).toBeNull()
   act(() => card.click())
   expect(host.querySelector('[aria-label="主题任务详情：签到"]')).toBeNull()
@@ -179,13 +181,13 @@ it('reuses recent instructions without starting a run and supports removal and c
   writeRecentInstructions('one', ['仅检查', '执行签到'])
   root = createRoot(host)
   await act(async () => { root.render(<QueryClientProvider client={client}><MemoryRouter><ThemeTasks /></MemoryRouter></QueryClientProvider>) })
-  await wait(60); await click('打开主题任务：签到'); await click('本次调整')
+  await wait(60); await click('打开主题任务：签到'); await click('编辑本次提示词：签到')
   const recent = host.querySelector('section[aria-label="最近指令"]')!
   expect(recent).not.toBeNull()
   expect(recent.closest('details')).toBeNull()
   expect(recent.querySelectorAll('button[title]').length).toBe(2)
   await click('仅检查')
-  expect((host.querySelector('[aria-label="本次执行指令"]') as HTMLTextAreaElement).value).toBe('仅检查')
+  expect((host.querySelector('[aria-label="编辑本次启动提示词"]') as HTMLTextAreaElement).value).toBe('仅检查')
   expect(api.startThemeRun).not.toHaveBeenCalled()
   await click('删除最近指令1'); expect(readRecentInstructions('one')).toEqual(['执行签到'])
   await click('清空记录'); expect(readRecentInstructions('one')).toEqual([])
@@ -629,4 +631,57 @@ it('shows conditional clear button in picking search and resets search on clear 
   expect(host.textContent).toContain('Alpha 会话')
   expect(host.textContent).toContain('Beta 会话')
   expect(host.textContent).not.toContain('暂无可转入的普通会话')
+})
+
+it('creates a theme task directly with an optional schedule and supports in-place follow-up', async () => {
+  await wait(60)
+  await click('新建主题任务')
+  const dlg = host.querySelector('[role="dialog"]')!
+  expect(dlg.querySelector('h2')?.textContent).toBe('新建主题任务')
+  const titleInput = dlg.querySelector<HTMLInputElement>('input')!
+  const modelSelect = dlg.querySelector<HTMLSelectElement>('select')!
+  const instructionArea = dlg.querySelector<HTMLTextAreaElement>('[aria-label="默认执行指令"]')!
+  const schedToggle = dlg.querySelector<HTMLInputElement>('[aria-label="启用定时自动运行"]')!
+
+  const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  const setTextarea = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+  act(() => {
+    setInput.call(titleInput, '每日早报')
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }))
+    modelSelect.value = 'model'
+    modelSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    setTextarea.call(instructionArea, '汇总今天重点')
+    instructionArea.dispatchEvent(new Event('input', { bubbles: true }))
+    schedToggle.click()
+  })
+  const cronInput = dlg.querySelector<HTMLInputElement>('[aria-label="定时 Cron 表达式"]')!
+  expect(cronInput).not.toBeNull()
+  act(() => {
+    setInput.call(cronInput, '30 8 * * *')
+    cronInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('保存')
+  expect(api.createSession).toHaveBeenCalledWith({
+    title: '每日早报',
+    llm_key: 'model',
+    theme_task: {
+      instruction: '汇总今天重点',
+      description: '',
+      schedule: { enabled: true, type: 'cron', cron: '30 8 * * *', interval_minutes: 60 },
+    },
+  })
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+
+  // In-place follow-up sends straight to the theme session without overwriting the card draft.
+  await click('打开主题任务：签到')
+  const followUpInput = host.querySelector<HTMLTextAreaElement>('[aria-label="追问或回复内容"]')!
+  expect(followUpInput).not.toBeNull()
+  act(() => {
+    setTextarea.call(followUpInput, '请按时间列出详情')
+    followUpInput.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送')
+  expect(api.startThemeRun).toHaveBeenLastCalledWith('one', '请按时间列出详情')
+  expect(followUpInput.value).toBe('')
+  expect(host.querySelector('[aria-label="本次启动提示词：签到"]')?.textContent).toBe('检查签到')
 })

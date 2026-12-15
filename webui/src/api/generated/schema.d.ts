@@ -6076,6 +6076,7 @@ export interface components {
             llm_key?: string | null;
             /** Llm Index */
             llm_index?: number | null;
+            theme_task?: components["schemas"]["ThemeTaskConfig"] | null;
         };
         /** SessionListResp */
         SessionListResp: {
@@ -6527,6 +6528,31 @@ export interface components {
              * @default
              */
             description: string;
+            schedule?: components["schemas"]["ThemeTaskSchedule"] | null;
+        };
+        /** ThemeTaskSchedule */
+        ThemeTaskSchedule: {
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Type
+             * @default cron
+             * @enum {string}
+             */
+            type: "cron" | "interval";
+            /**
+             * Cron
+             * @default 0 8 * * *
+             */
+            cron: string;
+            /**
+             * Interval Minutes
+             * @default 60
+             */
+            interval_minutes: number;
         };
         /** TokenChannelStatsResp */
         TokenChannelStatsResp: {
