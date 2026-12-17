@@ -6,18 +6,11 @@ import time
 from typing import Any
 
 from .agy_acp_tools import (
-    _BG_NO_RUNNING_TASKS_RE,
-    _BG_TASK_DONE_TEXT_RE,
-    _BG_TASK_FINISH_MSG_RE,
-    _BG_TASK_ID_ONLY_RE,
-    _BG_TASK_RUNNING_STATUS_RE,
-    _BG_TASK_START_RE,
-    _BG_TASK_STATUS_HEADER_RE,
-    _BG_TASK_TERMINAL_STATUS_RE,
     _DEFAULT_CRON_WAIT_WINDOW_SECONDS,
     _MAX_SCHEDULE_WAIT_WINDOW_SECONDS,
     _MAX_TERMINAL_OUTPUT_BYTES,
     _NATIVE_ID_RE,
+    _READ_KINDS,
     _SCHEDULE_WAIT_GRACE_SECONDS,
     _TERMINAL_EMIT_INTERVAL,
     _TOOL_TEXT_LIMIT,
@@ -51,6 +44,13 @@ from .agy_acp_tools import (
     normalize_usage_payload,
     read_pre_edit_file,
     sanitize_tool_payload,
+)
+from .agy_task_lifecycle import (
+    parse_background_start_envelope,
+    parse_manage_task_list_envelope,
+    parse_manage_task_status_envelope,
+    parse_task_ref,
+    parse_task_terminal_envelope,
 )
 
 PROMPT_ACTIVITY_UPDATES = frozenset({
@@ -377,66 +377,79 @@ class SessionUpdateNormalizer:
             self.clear_scheduled_waits(kind="schedule")
             self._record_wire_task_event((tid, "clear_timers"), "clear_timers", {})
             action = str(_unquote_transcript_arg(raw_input.get("Action") or raw_input.get("action") or "") or "").strip().lower()
-            if action == "list" and mapped_status == "DONE" and out_str and _BG_NO_RUNNING_TASKS_RE.search(out_str):
-                self.clear_scheduled_waits()
-                self._record_wire_task_event(
-                    (tid, "clear_all"),
-                    "clear_all",
-                    {"seen_task_ids": frozenset(self._wire_started_task_ids)},
-                )
-            elif action == "kill" and mapped_status != "FAILED":
+            if action == "list" and mapped_status == "DONE" and out_str:
+                list_sig = parse_manage_task_list_envelope(out_str)
+                if list_sig is not None and list_sig.authoritative:
+                    if not list_sig.running_task_ids:
+                        self.clear_scheduled_waits()
+                        self._record_wire_task_event(
+                            (tid, "clear_all"),
+                            "clear_all",
+                            {"seen_task_ids": frozenset(self._wire_started_task_ids)},
+                        )
+                    else:
+                        payload_snap: dict[str, Any] = {
+                            "running_task_ids": list_sig.running_task_ids,
+                            "authoritative": True,
+                            "seen_task_ids": frozenset(self._wire_started_task_ids),
+                        }
+                        if list_sig.session_id:
+                            payload_snap["session_id"] = list_sig.session_id
+                        self._record_wire_task_event((tid, "list_snapshot"), "list_snapshot", payload_snap)
+            elif action == "kill" and mapped_status != "ACTIVE":
                 raw_tid = str(_unquote_transcript_arg(raw_input.get("TaskId") or raw_input.get("taskId") or "") or "").strip()
-                if "/" in raw_tid:
-                    raw_tid = raw_tid.rsplit("/", 1)[-1]
-                tid_match = _BG_TASK_ID_ONLY_RE.search(raw_tid) or (_BG_TASK_ID_ONLY_RE.search(out_str) if out_str else None)
-                if tid_match:
-                    task_id = tid_match.group(1)
-                    self._record_wire_task_event((tid, f"finish:{task_id}"), "finish", {"task_id": task_id})
+                term_sig = parse_task_terminal_envelope(out_str) if out_str else None
+                if term_sig is not None:
+                    self._record_wire_task_event(
+                        (tid, f"finish:{term_sig.task_id}"),
+                        "finish",
+                        {"session_id": term_sig.session_id, "task_id": term_sig.task_id},
+                    )
+                elif mapped_status == "DONE":
+                    fb_sid, fb_tid = parse_task_ref(raw_tid)
+                    if fb_tid:
+                        fin_payload: dict[str, Any] = {"task_id": fb_tid}
+                        if fb_sid:
+                            fin_payload["session_id"] = fb_sid
+                        self._record_wire_task_event((tid, f"finish:{fb_tid}"), "finish", fin_payload)
             elif action == "status" and mapped_status != "ACTIVE" and out_str:
                 raw_tid = str(_unquote_transcript_arg(raw_input.get("TaskId") or raw_input.get("taskId") or "") or "").strip()
-                header_match = _BG_TASK_STATUS_HEADER_RE.search(out_str)
-                task_sid = header_match.group(1) if header_match else ""
-                if not task_sid and "/" in raw_tid:
-                    cand_sid, _, _ = raw_tid.rpartition("/")
-                    if _NATIVE_ID_RE.fullmatch(cand_sid):
-                        task_sid = cand_sid
-                if _BG_TASK_RUNNING_STATUS_RE.search(out_str):
-                    tid_short = raw_tid.rsplit("/", 1)[-1] if "/" in raw_tid else raw_tid
-                    tid_match = _BG_TASK_ID_ONLY_RE.search(tid_short) or (header_match and _BG_TASK_ID_ONLY_RE.search(header_match.group(2)))
-                    if tid_match:
-                        task_id = tid_match.group(1)
-                        payload: dict[str, Any] = {"task_id": task_id}
-                        if task_sid:
-                            payload["session_id"] = task_sid
-                        self._record_wire_task_event((tid, f"running:{task_id}"), "running", payload)
-                    return
-                if _BG_TASK_TERMINAL_STATUS_RE.search(out_str):
-                    if "/" in raw_tid:
-                        raw_tid = raw_tid.rsplit("/", 1)[-1]
-                    tid_match = _BG_TASK_ID_ONLY_RE.search(raw_tid) or _BG_TASK_ID_ONLY_RE.search(out_str)
-                    if tid_match:
-                        task_id = tid_match.group(1)
-                        self._record_wire_task_event((tid, f"finish:{task_id}"), "finish", {"task_id": task_id})
-            if mapped_status != "ACTIVE" and out_str:
-                for pat in (_BG_TASK_FINISH_MSG_RE, _BG_TASK_DONE_TEXT_RE):
-                    for m in pat.finditer(out_str):
-                        task_id = m.group(2)
-                        self._record_wire_task_event(
-                            (tid, f"finish:{task_id}"),
-                            "finish",
-                            {"session_id": m.group(1), "task_id": task_id},
-                        )
+                status_sig = parse_manage_task_status_envelope(out_str, fallback_task_ref=raw_tid)
+                if status_sig is not None:
+                    st_payload: dict[str, Any] = {"task_id": status_sig.task_id}
+                    if status_sig.session_id:
+                        st_payload["session_id"] = status_sig.session_id
+                    if status_sig.state == "running":
+                        self._record_wire_task_event((tid, f"running:{status_sig.task_id}"), "running", st_payload)
+                    else:
+                        self._record_wire_task_event((tid, f"finish:{status_sig.task_id}"), "finish", st_payload)
+            elif mapped_status != "ACTIVE" and out_str:
+                term_sig = parse_task_terminal_envelope(out_str)
+                if term_sig is not None:
+                    self._record_wire_task_event(
+                        (tid, f"finish:{term_sig.task_id}"),
+                        "finish",
+                        {"session_id": term_sig.session_id, "task_id": term_sig.task_id},
+                    )
             return
         if _is_schedule_tool(merged):
             is_daemon = _is_truthy_arg(raw_input.get("IsDaemon") or raw_input.get("isDaemon"))
             out_low = out_str.lower()
-            start_match = _BG_TASK_START_RE.search(out_str) if out_str else None
-            if is_daemon and start_match:
+            start_env = parse_background_start_envelope(out_str) if out_str else None
+            if is_daemon and start_env is not None:
                 self._record_wire_task_event(
-                    (tid, f"daemon:{start_match.group(2)}"),
+                    (tid, f"daemon:{start_env.task_id}"),
                     "daemon",
-                    {"session_id": start_match.group(1), "task_id": start_match.group(2)},
+                    {"session_id": start_env.session_id, "task_id": start_env.task_id},
                 )
+            if mapped_status != "ACTIVE" and out_str:
+                term_sig = parse_task_terminal_envelope(out_str)
+                if term_sig is not None:
+                    self._record_wire_task_event(
+                        (tid, f"finish:{term_sig.task_id}"),
+                        "finish",
+                        {"session_id": term_sig.session_id, "task_id": term_sig.task_id},
+                    )
             if (
                 is_daemon
                 or mapped_status == "FAILED"
@@ -467,15 +480,14 @@ class SessionUpdateNormalizer:
                     "timer_condition": timer_cond,
                     "armed_in_prompt": armed_in_prompt,
                 }
-                if start_match:
-                    task_sid, task_id = start_match.group(1), start_match.group(2)
-                    self._wire_started_task_ids.add(task_id)
+                if start_env is not None:
+                    self._wire_started_task_ids.add(start_env.task_id)
                     self._record_wire_task_event(
-                        (tid, f"timer:{task_id}"),
+                        (tid, f"timer:{start_env.task_id}"),
                         "timer",
                         {
-                            "session_id": task_sid,
-                            "task_id": task_id,
+                            "session_id": start_env.session_id,
+                            "task_id": start_env.task_id,
                             "duration": window,
                             "cancel_on_wake": cancel_on_wake,
                             "timer_condition": timer_cond,
@@ -485,21 +497,25 @@ class SessionUpdateNormalizer:
             elif mapped_status != "ACTIVE":
                 self._scheduled_waits.pop(tid, None)
             return
-        start_match = _BG_TASK_START_RE.search(out_str) if out_str else None
-        if start_match:
-            task_sid, task_id = start_match.group(1), start_match.group(2)
+        tool_kind = str(merged.get("kind") or "").strip().lower()
+        start_env = (
+            parse_background_start_envelope(out_str)
+            if out_str and tool_kind not in _READ_KINDS
+            else None
+        )
+        if start_env is not None:
             if _is_truthy_arg(raw_input.get("IsDaemon") or raw_input.get("isDaemon")):
                 self._record_wire_task_event(
-                    (tid, f"daemon:{task_id}"),
+                    (tid, f"daemon:{start_env.task_id}"),
                     "daemon",
-                    {"session_id": task_sid, "task_id": task_id},
+                    {"session_id": start_env.session_id, "task_id": start_env.task_id},
                 )
             else:
-                self._wire_started_task_ids.add(task_id)
+                self._wire_started_task_ids.add(start_env.task_id)
                 self._record_wire_task_event(
-                    (tid, f"start:{task_id}"),
+                    (tid, f"start:{start_env.task_id}"),
                     "start",
-                    {"session_id": task_sid, "task_id": task_id},
+                    {"session_id": start_env.session_id, "task_id": start_env.task_id},
                 )
         cmd_key = f"cmd:{tid}"
         if mapped_status == "ACTIVE":

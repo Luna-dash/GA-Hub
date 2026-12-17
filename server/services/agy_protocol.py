@@ -76,17 +76,9 @@ from .agy_acp_models import (  # noqa: F401
 from .agy_acp_tools import (  # noqa: F401
     ReadRepair,
     _BACKGROUND_TOOL_MARKERS,
-    _BG_NO_RUNNING_TASKS_RE,
-    _BG_SENDER_RE,
-    _BG_TASK_DONE_TEXT_RE,
     _BG_TASK_FINISH_MSG_RE,
     _BG_TASK_ID_ONLY_RE,
-    _BG_TASK_RUNNING_STATUS_RE,
-    _BG_TASK_START_RE,
-    _BG_TASK_STATUS_HEADER_RE,
     _BG_TASK_STILL_RUNNING_PREFIX_RE,
-    _BG_TASK_TERMINAL_STATUS_RE,
-    _BG_TIMER_DESC_RE,
     _CLIENT_FILE_MAX_BYTES,
     _CLIENT_READ_TITLES,
     _DEFAULT_CRON_WAIT_WINDOW_SECONDS,
@@ -96,7 +88,6 @@ from .agy_acp_tools import (  # noqa: F401
     _MUTATION_KINDS,
     _NATIVE_ID_RE,
     _PRE_EDIT_FILE_LIMIT,
-    _READ_FILE_OUTPUT_RE,
     _READ_KINDS,
     _SCHEDULE_WAIT_GRACE_SECONDS,
     _SECURITY_WARNING_META_KEY,
@@ -156,6 +147,16 @@ from .agy_acp_tools import (  # noqa: F401
 from .agy_acp_normalizer import (  # noqa: F401
     PROMPT_ACTIVITY_UPDATES,
     SessionUpdateNormalizer,
+)
+from .agy_task_lifecycle import (  # noqa: F401
+    TERMINAL_DB_TASK_STEP_STATUSES,
+    TaskLifecycleStore,
+    is_still_running_heartbeat_content,
+    parse_background_start_envelope,
+    parse_generic_done_signal,
+    parse_inbox_task_signal,
+    parse_task_ref,
+    parse_task_step_index,
 )
 from .agy_acp_proto import (  # noqa: F401
     _API_ERROR_RE,
@@ -1740,7 +1741,7 @@ _SERVER_RESTART_STOPPED_MARKER = "All your subagents and background tasks have b
 
 def _is_bg_task_still_running_content(text: str) -> bool:
     """Return True when a task message body is a non-terminal 'still running' heartbeat."""
-    return bool(text and _BG_TASK_STILL_RUNNING_PREFIX_RE.search(text))
+    return is_still_running_heartbeat_content(text)
 
 
 def _parse_system_message_entries(content: str) -> list[tuple[str | None, bool, str]]:
@@ -1803,6 +1804,7 @@ class DiskActivitySnapshot:
     awakened_subagents: frozenset[str] = frozenset()
     turn_reported_subagents: frozenset[str] = frozenset()
     has_running_command_tasks: bool = False
+    running_task_ids: tuple[str, ...] = ()
 
 
 def _parse_iso_epoch(raw: Any) -> float | None:
@@ -1832,23 +1834,16 @@ class DiskTaskActivityTracker:
         self._file_sigs: dict[str, tuple[int, int]] = {}
         self._transcript_offset = 0
         self._partial_line = b""
-        self._tasks: dict[str, dict[str, Any]] = {}
+        self._task_store = TaskLifecycleStore(session_id, wall_clock=self._wall_clock)
         self._descendants: list[str] = []
         self._last_descendant_scan = -1e9
         self._terminal_reply_observed = False
         self._last_terminal_reply_step: int | None = None
         self._last_terminal_reply_text: str | None = None
+        self._last_terminal_reply_ts: float | None = None
         self._last_terminal_reply_truncated = False
         self._saw_system_wake = False
         self._terminal_reply_after_wake = False
-        self._timer_clear_seq = 0
-        self._daemon_task_ids: set[str] = set()
-        self._finished_task_ids: set[str] = set()
-        self._task_terminal_ts: dict[str, float] = {}
-        self._pending_daemon_commands: list[tuple[str, str]] = []
-        self._pending_schedules: list[dict[str, Any]] = []
-        self._wire_timer_hints: dict[str, dict[str, Any]] = {}
-        self._prompt_settled: bool = False
         self._reported_subagents: set[str] = set()
         self._turn_reported_subagents: set[str] = set()
         self._awakened_subagents: set[str] = set()
@@ -1856,13 +1851,17 @@ class DiskTaskActivityTracker:
         self._subagent_stop_step: int | None = None
         self._last_root_transcript_sig: tuple[int, int] | None = None
 
-    def reset_terminal_reply(self) -> None:
+    def _clear_terminal_reply_state(self) -> None:
         self._terminal_reply_observed = False
         self._last_terminal_reply_step = None
         self._last_terminal_reply_text = None
+        self._last_terminal_reply_ts = None
         self._last_terminal_reply_truncated = False
-        self._saw_system_wake = False
         self._terminal_reply_after_wake = False
+
+    def reset_terminal_reply(self) -> None:
+        self._clear_terminal_reply_state()
+        self._saw_system_wake = False
 
     @property
     def saw_system_wake(self) -> bool:
@@ -1931,25 +1930,12 @@ class DiskTaskActivityTracker:
     def prepare(self) -> None:
         self._baseline_ready = False
         self._file_sigs.clear()
-        self._tasks.clear()
+        self._task_store.reset()
         self._partial_line = b""
         self._transcript_offset = 0
         self._descendants = []
         self._last_descendant_scan = -1e9
-        self._terminal_reply_observed = False
-        self._last_terminal_reply_step = None
-        self._last_terminal_reply_text = None
-        self._last_terminal_reply_truncated = False
-        self._saw_system_wake = False
-        self._terminal_reply_after_wake = False
-        self._timer_clear_seq = 0
-        self._daemon_task_ids.clear()
-        self._finished_task_ids.clear()
-        self._task_terminal_ts.clear()
-        self._pending_daemon_commands.clear()
-        self._pending_schedules.clear()
-        self._wire_timer_hints.clear()
-        self._prompt_settled = False
+        self.reset_terminal_reply()
         self._reported_subagents.clear()
         self._turn_reported_subagents.clear()
         self._awakened_subagents.clear()
@@ -1993,46 +1979,83 @@ class DiskTaskActivityTracker:
             out[f"{prefix}/{name}"] = _stat_sig(st)
 
     def mark_prompt_settled(self) -> None:
-        self._prompt_settled = True
+        self._task_store.prompt_settled = True
 
     def mark_prompt_unsettled(self) -> None:
-        self._prompt_settled = False
+        self._task_store.prompt_settled = False
 
-    def _pop_task(self, task_id: str, *, terminal_ts: float | None = None) -> None:
-        info = self._tasks.pop(task_id, None)
-        self._wire_timer_hints.pop(task_id, None)
-        self._finished_task_ids.add(task_id)
-        ts = float(self._wall_clock()) if terminal_ts is None else float(terminal_ts)
-        prev = self._task_terminal_ts.get(task_id)
-        if prev is None or ts > prev:
-            self._task_terminal_ts[task_id] = ts
-        if info is not None and info.get("kind") == "timer":
-            self._timer_clear_seq += 1
+    def clear_timers_after_prompt_wake(self, *, only_cancel_on_wake: bool = True) -> bool:
+        return self._task_store.clear_timers_after_prompt_wake(only_cancel_on_wake=only_cancel_on_wake)
 
-    def _ensure_command_task_running(self, task_id: str, event_ts: float) -> bool:
-        """Keep or restore a live background command task when a non-terminal heartbeat/status arrives."""
-        if not task_id or task_id in self._daemon_task_ids:
-            return False
-        if task_id in self._finished_task_ids:
-            term_ts = self._task_terminal_ts.get(task_id)
-            if term_ts is not None and event_ts <= term_ts:
-                return False
-            self._finished_task_ids.discard(task_id)
-        if task_id not in self._tasks:
-            self._tasks[task_id] = {"kind": "command", "created_ts": float(event_ts)}
-            return True
-        return False
+    def reconcile_wire_events(self, events: list[tuple[int, str, dict[str, Any]]]) -> bool:
+        """Apply authoritative wire-side task lifecycle events into the monotonic task store."""
+        return self._task_store.reconcile_wire_events(events, now_wall=float(self._wall_clock()))
 
-    def _pop_tasks_from_text(self, text: str, *, terminal_ts: float | None = None) -> bool:
-        if not text:
-            return False
-        popped = False
-        for pat in (_BG_TASK_FINISH_MSG_RE, _BG_TASK_DONE_TEXT_RE):
-            for m in pat.finditer(text):
-                if m.group(1) == self.session_id:
-                    self._pop_task(m.group(2), terminal_ts=terminal_ts)
-                    popped = True
-        return popped
+    def reconcile_terminal_tasks_from_db(self) -> list[str]:
+        """Reconcile tracked tasks already marked terminal in `conversations/<sid>.db`.
+
+        Safety invariant: only reconciles a tracked task when (1) the conversation DB
+        authoritatively records a terminal `steps.status` for that task's `step_index`,
+        AND (2) the model has already produced a terminal `PLANNER_RESPONSE` at or after
+        that task's latest log modification (so an un-woken task that finished after an
+        interim reply is never mistaken for a completed turn).
+        """
+        if (
+            not self._valid_session
+            or not self._terminal_reply_observed
+            or self._last_terminal_reply_ts is None
+            or not self._task_store.tasks
+        ):
+            return []
+        idx_to_tid: dict[int, str] = {}
+        for tid in list(self._task_store.tasks):
+            step_idx = parse_task_step_index(tid)
+            if step_idx is not None:
+                idx_to_tid[step_idx] = tid
+        if not idx_to_tid:
+            return []
+        db_res = _resolve_managed_path(self.app_data_dir, ("conversations", f"{self.session_id}.db"), "file")
+        if db_res is None:
+            return []
+        db_path = db_res[0]
+        indices = sorted(idx_to_tid)
+        placeholders = ",".join("?" for _ in indices)
+
+        def _query(conn: sqlite3.Connection) -> list[tuple[int, int]]:
+            rows = conn.execute(
+                f"SELECT idx, status FROM steps WHERE idx IN ({placeholders}) AND task_details IS NOT NULL",
+                indices,
+            ).fetchall()
+            return [(int(r[0]), int(r[1])) for r in rows if r and r[0] is not None and r[1] is not None]
+
+        db_rows = _read_steps_readonly(db_path, _query)
+        if not db_rows:
+            return []
+        reply_ts = self._last_terminal_reply_ts
+        now_wall = float(self._wall_clock())
+        reconciled: list[str] = []
+        for step_idx, db_status in db_rows:
+            if db_status not in TERMINAL_DB_TASK_STEP_STATUSES:
+                continue
+            tid = idx_to_tid.get(step_idx)
+            if not tid:
+                continue
+            info = self._task_store.tasks.get(tid)
+            if info is None:
+                continue
+            log_res = _resolve_managed_path(
+                self.app_data_dir,
+                ("brain", self.session_id, ".system_generated", "tasks", f"{tid}.log"),
+                "file",
+            )
+            if log_res is not None:
+                if float(log_res[1].st_mtime) > reply_ts + 2.0:
+                    continue
+            elif float(info.get("created_ts", 0.0)) > reply_ts + 2.0:
+                continue
+            if self._task_store.mark_finished(tid, terminal_ts=now_wall):
+                reconciled.append(tid)
+        return reconciled
 
     def _process_inbox_message(
         self,
@@ -2046,266 +2069,28 @@ class DiskTaskActivityTracker:
 
         Returns True when this message is a non-heartbeat high-priority or timer-expired signal.
         """
-        is_still_running = _is_bg_task_still_running_content(msg_content)
-        if isinstance(sender, str) and "/" in sender:
-            s_sid, _, s_tid = sender.partition("/")
-            if s_sid == self.session_id and _BG_TASK_ID_ONLY_RE.fullmatch(s_tid):
-                if is_still_running:
-                    self._ensure_command_task_running(s_tid, msg_ts)
-                else:
-                    self._pop_task(s_tid, terminal_ts=msg_ts)
-        if not is_still_running and msg_content:
-            self._pop_tasks_from_text(msg_content, terminal_ts=msg_ts)
+        signal = parse_inbox_task_signal(sender, msg_content, session_id=self.session_id)
+        if signal is not None:
+            if signal.kind == "still_running":
+                self._task_store.ensure_command_running(signal.task_id, msg_ts)
+            else:
+                self._task_store.mark_finished(signal.task_id, terminal_ts=msg_ts)
 
+        is_still_running = is_still_running_heartbeat_content(msg_content)
         is_expired = "timer has expired" in msg_content.lower()
         if is_still_running:
             # Progress heartbeats carry MESSAGE_PRIORITY_HIGH in agy, but must only cancel timers
             # whose TimerCondition explicitly matches this sender (or "any"), never "never" timers.
             if isinstance(sender, str) and sender and sender != self.session_id:
-                self._clear_timers_for_sender(sender, msg_ts, is_high_priority=False)
+                self._task_store.clear_timers_for_sender(sender, msg_ts, is_high_priority=False)
             return False
 
         is_high_or_expired = bool(is_high_priority or is_expired)
         if isinstance(sender, str) and sender and sender != self.session_id:
-            self._clear_timers_for_sender(sender, msg_ts, is_high_priority=is_high_or_expired)
+            self._task_store.clear_timers_for_sender(sender, msg_ts, is_high_priority=is_high_or_expired)
         elif is_high_or_expired:
-            cleared = False
-            for tid, info in list(self._tasks.items()):
-                if info.get("kind") == "timer" and float(info.get("created_ts", 0.0)) <= msg_ts:
-                    self._tasks.pop(tid, None)
-                    self._finished_task_ids.add(tid)
-                    self._task_terminal_ts[tid] = msg_ts
-                    cleared = True
-            if cleared:
-                self._timer_clear_seq += 1
+            self._task_store.clear_timers_before(msg_ts)
         return is_high_or_expired
-
-    def _clear_all_tasks(
-        self,
-        *,
-        exclude_ids: set[str] | frozenset[str] = frozenset(),
-        terminal_ts: float | None = None,
-    ) -> bool:
-        cleared_any = False
-        cleared_timer = False
-        ts = float(self._wall_clock()) if terminal_ts is None else float(terminal_ts)
-        for tid, info in list(self._tasks.items()):
-            if tid in exclude_ids:
-                continue
-            self._tasks.pop(tid, None)
-            self._wire_timer_hints.pop(tid, None)
-            self._finished_task_ids.add(tid)
-            prev = self._task_terminal_ts.get(tid)
-            if prev is None or ts > prev:
-                self._task_terminal_ts[tid] = ts
-            cleared_any = True
-            if info.get("kind") == "timer":
-                cleared_timer = True
-        for tid in list(self._wire_timer_hints):
-            if tid not in exclude_ids:
-                self._wire_timer_hints.pop(tid, None)
-                self._finished_task_ids.add(tid)
-                prev = self._task_terminal_ts.get(tid)
-                if prev is None or ts > prev:
-                    self._task_terminal_ts[tid] = ts
-        if cleared_timer:
-            self._timer_clear_seq += 1
-        return cleared_any
-
-    def _clear_all_timers(self) -> None:
-        cleared = False
-        for tid, info in list(self._tasks.items()):
-            if info.get("kind") == "timer":
-                self._tasks.pop(tid, None)
-                self._finished_task_ids.add(tid)
-                cleared = True
-        if cleared:
-            self._timer_clear_seq += 1
-
-    def _clear_timers_for_sender(self, sender: str, msg_ts: float, *, is_high_priority: bool = False) -> bool:
-        sender_low = sender.strip().lower()
-        cleared = False
-        for tid, info in list(self._tasks.items()):
-            if info.get("kind") != "timer":
-                continue
-            created = float(info.get("created_ts", 0.0))
-            if created > msg_ts:
-                continue
-            cond = str(info.get("timer_condition") or "").strip().lower()
-            matched_cond = bool(
-                sender_low
-                and sender_low != "system"
-                and (cond == "any" or (cond and cond != "never" and cond == sender_low))
-            )
-            if is_high_priority or matched_cond:
-                self._tasks.pop(tid, None)
-                self._finished_task_ids.add(tid)
-                cleared = True
-        if cleared:
-            self._timer_clear_seq += 1
-        return cleared
-
-    def clear_timers_after_prompt_wake(self, *, only_cancel_on_wake: bool = True) -> bool:
-        cleared = False
-        for tid, info in list(self._tasks.items()):
-            if info.get("kind") != "timer":
-                continue
-            if not info.get("armed_in_prompt", True):
-                continue
-            if only_cancel_on_wake and not info.get("cancel_on_wake", False):
-                continue
-            self._tasks.pop(tid, None)
-            self._finished_task_ids.add(tid)
-            cleared = True
-        if cleared:
-            self._timer_clear_seq += 1
-        return cleared
-
-    def reconcile_wire_events(self, events: list[tuple[int, str, dict[str, Any]]]) -> bool:
-        """Apply authoritative wire-side task lifecycle events into the disk tracker."""
-        if not events:
-            return False
-        changed = False
-        now_wall = float(self._wall_clock())
-        for idx, (seq, kind, payload) in enumerate(events):
-            ev_sid = payload.get("session_id")
-            if isinstance(ev_sid, str) and ev_sid and ev_sid != self.session_id:
-                continue
-            if kind == "daemon":
-                task_id = str(payload.get("task_id") or "")
-                if task_id:
-                    self._daemon_task_ids.add(task_id)
-                    self._wire_timer_hints.pop(task_id, None)
-                    if self._tasks.pop(task_id, None) is not None:
-                        changed = True
-            elif kind == "timer":
-                task_id = str(payload.get("task_id") or "")
-                if not task_id or task_id in self._daemon_task_ids or task_id in self._finished_task_ids:
-                    continue
-                dur = float(payload.get("duration") or _DEFAULT_CRON_WAIT_WINDOW_SECONDS)
-                window = min(max(0.0, dur), _MAX_SCHEDULE_WAIT_WINDOW_SECONDS)
-                cancel_on_wake = bool(payload.get("cancel_on_wake", False))
-                timer_cond = str(payload.get("timer_condition") or "").strip().lower()
-                armed_in_prompt = bool(payload.get("armed_in_prompt", not self._prompt_settled))
-                existing = self._tasks.get(task_id)
-                if existing is not None:
-                    created_ts = float(existing.get("created_ts", now_wall))
-                    self._tasks[task_id] = {
-                        "kind": "timer",
-                        "created_ts": created_ts,
-                        "deadline_wall": created_ts + window,
-                        "duration": window,
-                        "cancel_on_wake": cancel_on_wake,
-                        "timer_condition": timer_cond,
-                        "armed_in_prompt": armed_in_prompt,
-                    }
-                    changed = True
-                else:
-                    self._wire_timer_hints[task_id] = {
-                        "duration": window,
-                        "cancel_on_wake": cancel_on_wake,
-                        "timer_condition": timer_cond,
-                        "armed_in_prompt": armed_in_prompt,
-                    }
-            elif kind == "running":
-                task_id = str(payload.get("task_id") or "")
-                if task_id and self._ensure_command_task_running(task_id, now_wall):
-                    changed = True
-            elif kind == "finish":
-                task_id = str(payload.get("task_id") or "")
-                if task_id:
-                    had = task_id in self._tasks
-                    self._pop_task(task_id, terminal_ts=now_wall)
-                    if had:
-                        changed = True
-            elif kind == "clear_timers":
-                protected_timers: set[str] = set()
-                for later_seq, later_kind, later_payload in events[idx + 1 :]:
-                    if later_seq > seq and later_kind == "timer":
-                        l_sid = later_payload.get("session_id")
-                        if isinstance(l_sid, str) and l_sid and l_sid != self.session_id:
-                            continue
-                        l_tid = str(later_payload.get("task_id") or "")
-                        if l_tid:
-                            protected_timers.add(l_tid)
-                cleared_timer = False
-                for t_id, info in list(self._tasks.items()):
-                    if info.get("kind") == "timer" and t_id not in protected_timers:
-                        self._tasks.pop(t_id, None)
-                        self._finished_task_ids.add(t_id)
-                        cleared_timer = True
-                for t_id in list(self._wire_timer_hints):
-                    if t_id not in protected_timers:
-                        self._wire_timer_hints.pop(t_id, None)
-                        self._finished_task_ids.add(t_id)
-                if cleared_timer:
-                    self._timer_clear_seq += 1
-                    changed = True
-            elif kind == "clear_all":
-                protected: set[str] = set()
-                for later_seq, later_kind, later_payload in events[idx + 1 :]:
-                    if later_seq > seq and later_kind in ("start", "timer", "running"):
-                        l_sid = later_payload.get("session_id")
-                        if isinstance(l_sid, str) and l_sid and l_sid != self.session_id:
-                            continue
-                        l_tid = str(later_payload.get("task_id") or "")
-                        if l_tid:
-                            protected.add(l_tid)
-                if self._clear_all_tasks(exclude_ids=protected, terminal_ts=now_wall):
-                    changed = True
-                seen = payload.get("seen_task_ids")
-                if isinstance(seen, (set, frozenset)):
-                    for seen_tid in seen:
-                        if isinstance(seen_tid, str) and seen_tid and seen_tid not in protected:
-                            self._finished_task_ids.add(seen_tid)
-                            prev = self._task_terminal_ts.get(seen_tid)
-                            if prev is None or now_wall > prev:
-                                self._task_terminal_ts[seen_tid] = now_wall
-        return changed
-
-    def _match_pending_schedule(self, content: str) -> dict[str, Any] | None:
-        if not self._pending_schedules:
-            return None
-        desc_idx = content.find("Task Description:")
-        if desc_idx >= 0:
-            desc_text = content[desc_idx + len("Task Description:") :].strip()
-            desc_low = desc_text.lower()
-            for idx, entry in enumerate(self._pending_schedules):
-                cron = str(entry.get("cron") or "")
-                prompt = str(entry.get("prompt") or "")
-                if (
-                    desc_low.startswith(("timer:", "cron:", "schedule:"))
-                    or "timer" in desc_low
-                    or "cron" in desc_low
-                    or (cron and cron in desc_text)
-                    or (prompt and prompt[:40] in desc_text)
-                ):
-                    return self._pending_schedules.pop(idx)
-            return None
-        # No Task Description line (e.g. concise schedule background ack): only claim when unambiguous.
-        for idx, entry in enumerate(self._pending_schedules):
-            if not entry.get("had_concurrent_cmd", False):
-                return self._pending_schedules.pop(idx)
-        return None
-
-    def _match_pending_daemon(self, content: str) -> bool:
-        if not self._pending_daemon_commands:
-            return False
-        desc_idx = content.find("Task Description:")
-        desc_text = content[desc_idx + len("Task Description:") :] if desc_idx >= 0 else content
-        is_timer_entry = bool(_BG_TIMER_DESC_RE.search(content))
-        for idx, (kind_hint, pattern) in enumerate(self._pending_daemon_commands):
-            if kind_hint == "schedule":
-                if is_timer_entry:
-                    continue
-                if not pattern or pattern in desc_text or "cron" in desc_text.lower() or "daemon" in desc_text.lower():
-                    self._pending_daemon_commands.pop(idx)
-                    return True
-            else:
-                if not pattern or pattern in desc_text:
-                    self._pending_daemon_commands.pop(idx)
-                    return True
-        return False
 
     def _ingest_transcript_line(self, line: str, now_wall: float) -> None:
         try:
@@ -2322,85 +2107,19 @@ class DiskTaskActivityTracker:
         step_idx = raw_step_idx if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) else None
 
         if step_type == "USER_INPUT":
-            self._terminal_reply_observed = False
-            self._last_terminal_reply_step = None
-            self._last_terminal_reply_text = None
-            self._last_terminal_reply_truncated = False
-            self._terminal_reply_after_wake = False
+            self._clear_terminal_reply_state()
             return
 
         if step_type == "GENERIC" and status == "RUNNING":
-            match = _BG_TASK_START_RE.search(content)
-            if match and match.group(1) == self.session_id:
-                task_id = match.group(2)
-                if task_id in self._daemon_task_ids or task_id in self._finished_task_ids:
-                    return
-                if self._match_pending_daemon(content):
-                    self._daemon_task_ids.add(task_id)
-                    return
-                self._terminal_reply_observed = False
-                self._last_terminal_reply_step = None
-                self._last_terminal_reply_text = None
-                self._last_terminal_reply_truncated = False
-                self._terminal_reply_after_wake = False
-                wire_hint = self._wire_timer_hints.pop(task_id, None)
-                if wire_hint is not None:
-                    window = float(wire_hint["duration"])
-                    self._tasks[task_id] = {
-                        "kind": "timer",
-                        "created_ts": created_ts,
-                        "deadline_wall": created_ts + window,
-                        "duration": window,
-                        "cancel_on_wake": bool(wire_hint.get("cancel_on_wake", False)),
-                        "timer_condition": str(wire_hint.get("timer_condition") or ""),
-                        "armed_in_prompt": bool(wire_hint.get("armed_in_prompt", not self._prompt_settled)),
-                    }
-                    return
-                timer_match = _BG_TIMER_DESC_RE.search(content)
-                if timer_match:
-                    dur = _parse_positive_float(timer_match.group(1))
-                    if dur is not None:
-                        sched_hint = self._match_pending_schedule(content)
-                        window = min(dur, _MAX_SCHEDULE_WAIT_WINDOW_SECONDS)
-                        self._tasks[task_id] = {
-                            "kind": "timer",
-                            "created_ts": created_ts,
-                            "deadline_wall": created_ts + window,
-                            "duration": window,
-                            "cancel_on_wake": bool(sched_hint.get("cancel_on_wake", False)) if sched_hint else False,
-                            "timer_condition": str(sched_hint.get("timer_condition") or "") if sched_hint else "",
-                            "armed_in_prompt": not self._prompt_settled,
-                        }
-                        return
-                sched_hint = self._match_pending_schedule(content)
-                if sched_hint is not None:
-                    window = float(sched_hint["duration"])
-                    self._tasks[task_id] = {
-                        "kind": "timer",
-                        "created_ts": created_ts,
-                        "deadline_wall": created_ts + window,
-                        "duration": window,
-                        "cancel_on_wake": bool(sched_hint.get("cancel_on_wake", False)),
-                        "timer_condition": str(sched_hint.get("timer_condition") or ""),
-                        "armed_in_prompt": not self._prompt_settled,
-                    }
-                else:
-                    self._tasks[task_id] = {"kind": "command", "created_ts": created_ts}
+            start_env = parse_background_start_envelope(content)
+            if start_env is not None and start_env.session_id == self.session_id:
+                if self._task_store.register_start(start_env, created_ts=created_ts):
+                    self._clear_terminal_reply_state()
             return
 
         if step_type == "GENERIC" and status in ("DONE", "ERROR", "INVALID"):
-            status_hdr = _BG_TASK_STATUS_HEADER_RE.search(content)
-            if status_hdr and status_hdr.group(1) == self.session_id:
-                s_tid = status_hdr.group(2)
-                if _BG_TASK_RUNNING_STATUS_RE.search(content):
-                    self._ensure_command_task_running(s_tid, created_ts)
-                    return
-                if _BG_TASK_TERMINAL_STATUS_RE.search(content):
-                    self._pop_task(s_tid, terminal_ts=created_ts)
-            if not _READ_FILE_OUTPUT_RE.match(content):
-                self._pop_tasks_from_text(content, terminal_ts=created_ts)
-                if status == "DONE" and _BG_NO_RUNNING_TASKS_RE.search(content):
-                    self._clear_all_tasks(terminal_ts=created_ts)
+            sig = parse_generic_done_signal(obj, session_id=self.session_id)
+            self._task_store.apply_generic_done_signal(sig, created_ts=created_ts)
             return
 
         if step_type == "SYSTEM_MESSAGE":
@@ -2414,14 +2133,9 @@ class DiskTaskActivityTracker:
                 stop_step=self._subagent_stop_step,
             )
             if restart_stopped:
-                for tid in list(self._tasks):
-                    self._finished_task_ids.add(tid)
-                    self._task_terminal_ts[tid] = created_ts
-                self._tasks.clear()
-                self._wire_timer_hints.clear()
-                self._timer_clear_seq += 1
+                self._task_store.clear_on_server_restart(terminal_ts=created_ts)
                 return
-            seq_before = self._timer_clear_seq
+            seq_before = self._task_store.timer_clear_seq
             any_high_wake = False
             for entry_sender, entry_high, entry_body in _parse_system_message_entries(content):
                 if self._process_inbox_message(
@@ -2431,15 +2145,11 @@ class DiskTaskActivityTracker:
                     msg_ts=created_ts,
                 ):
                     any_high_wake = True
-            if any_high_wake and self._timer_clear_seq == seq_before:
-                self._timer_clear_seq += 1
+            if any_high_wake and self._task_store.timer_clear_seq == seq_before:
+                self._task_store.timer_clear_seq += 1
             if _is_wake_system_message(obj):
-                self._terminal_reply_observed = False
+                self._clear_terminal_reply_state()
                 self._saw_system_wake = True
-                self._last_terminal_reply_step = None
-                self._last_terminal_reply_text = None
-                self._last_terminal_reply_truncated = False
-                self._terminal_reply_after_wake = False
             return
 
         if step_type == "PLANNER_RESPONSE":
@@ -2450,14 +2160,12 @@ class DiskTaskActivityTracker:
             if is_terminal:
                 self._last_terminal_reply_step = step_idx
                 self._last_terminal_reply_text = content
+                self._last_terminal_reply_ts = created_ts
                 raw_trunc = obj.get("truncated_fields")
                 self._last_terminal_reply_truncated = isinstance(raw_trunc, list) and "content" in raw_trunc
                 self._terminal_reply_after_wake = self._saw_system_wake
             else:
-                self._last_terminal_reply_step = None
-                self._last_terminal_reply_text = None
-                self._last_terminal_reply_truncated = False
-                self._terminal_reply_after_wake = False
+                self._clear_terminal_reply_state()
             self._subagent_stop_step, _ = _apply_subagent_transcript_step(
                 obj,
                 self.session_id,
@@ -2483,56 +2191,45 @@ class DiskTaskActivityTracker:
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}
                 if name == "run_command" and _is_truthy_arg(args.get("IsDaemon") or args.get("isDaemon")):
                     cmd = str(_unquote_transcript_arg(args.get("CommandLine") or args.get("commandLine") or "") or "").strip()
-                    self._pending_daemon_commands.append(("command", cmd))
-                    if len(self._pending_daemon_commands) > 16:
-                        self._pending_daemon_commands = self._pending_daemon_commands[-16:]
+                    self._task_store.note_pending_daemon("command", cmd)
                 elif name == "schedule" and _is_truthy_arg(args.get("IsDaemon") or args.get("isDaemon")):
                     cron = str(_unquote_transcript_arg(args.get("CronExpression") or args.get("cronExpression") or "") or "").strip()
-                    self._pending_daemon_commands.append(("schedule", cron))
-                    if len(self._pending_daemon_commands) > 16:
-                        self._pending_daemon_commands = self._pending_daemon_commands[-16:]
+                    self._task_store.note_pending_daemon("schedule", cron)
                 elif name == "schedule":
                     dur = _parse_positive_float(_unquote_transcript_arg(args.get("DurationSeconds") or args.get("durationSeconds")))
                     cron = str(_unquote_transcript_arg(args.get("CronExpression") or args.get("cronExpression") or "") or "").strip()
                     prompt_hint = str(_unquote_transcript_arg(args.get("Prompt") or args.get("prompt") or "") or "").strip()
                     timer_cond = str(_unquote_transcript_arg(args.get("TimerCondition") or args.get("timerCondition") or "") or "").strip().lower()
                     window = min(dur, _MAX_SCHEDULE_WAIT_WINDOW_SECONDS) if dur is not None else _DEFAULT_CRON_WAIT_WINDOW_SECONDS
-                    self._pending_schedules.append({
-                        "duration": window,
-                        "cron": cron,
-                        "prompt": prompt_hint,
-                        "timer_condition": timer_cond,
-                        "cancel_on_wake": bool(timer_cond and timer_cond != "never"),
-                        "had_concurrent_cmd": has_non_daemon_cmd,
-                    })
-                    if len(self._pending_schedules) > 16:
-                        self._pending_schedules = self._pending_schedules[-16:]
+                    self._task_store.note_pending_schedule(
+                        duration=window,
+                        cron=cron,
+                        prompt=prompt_hint,
+                        timer_condition=timer_cond,
+                        had_concurrent_cmd=has_non_daemon_cmd,
+                    )
                 elif name == "manage_task":
-                    self._clear_all_timers()
-                    action = str(_unquote_transcript_arg(args.get("Action") or args.get("action") or "") or "").strip().lower()
-                    if action == "kill":
-                        raw_tid = str(_unquote_transcript_arg(args.get("TaskId") or args.get("taskId") or "") or "").strip()
-                        if "/" in raw_tid:
-                            raw_tid = raw_tid.rsplit("/", 1)[-1]
-                        tid_match = _BG_TASK_ID_ONLY_RE.search(raw_tid)
-                        if tid_match:
-                            self._pop_task(tid_match.group(1))
+                    # Do not mark `kill` targets finished during PLANNER_RESPONSE: the tool call
+                    # may still be awaiting approval or be rejected by the user. Terminal transition
+                    # happens only upon an executed GENERIC result or non-ACTIVE wire completion.
+                    self._task_store.clear_all_timers()
 
-    def _poll_transcript(self, now_wall: float) -> None:
+    def _poll_transcript(self, now_wall: float) -> tuple[int, int] | None:
         t_res = _resolve_managed_path(
             self.app_data_dir,
             ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
             "file",
         )
         if t_res is None:
-            return
+            return None
         path, st = t_res
+        sig = _stat_sig(st)
         size = int(st.st_size)
         if size < self._transcript_offset:
             self._transcript_offset = 0
             self._partial_line = b""
         if size == self._transcript_offset:
-            return
+            return sig
         max_bytes_per_poll = _TRANSCRIPT_BYTE_CAP * 16
         chunks: list[bytes] = []
         total_read = 0
@@ -2548,9 +2245,9 @@ class DiskTaskActivityTracker:
                     total_read += len(part)
                 self._transcript_offset += total_read
         except OSError:
-            return
+            return sig
         if not chunks:
-            return
+            return sig
         chunk = b"".join(chunks)
         buf = self._partial_line + chunk
         lines = buf.splitlines(keepends=True)
@@ -2562,25 +2259,22 @@ class DiskTaskActivityTracker:
             text = raw_line.decode("utf-8", errors="replace").strip()
             if text:
                 self._ingest_transcript_line(text, now_wall)
+        return sig
 
     def poll(self) -> DiskActivitySnapshot:
         if not self._valid_session:
             return DiskActivitySnapshot(progressed=False, has_running_tasks=False)
         now_wall = float(self._wall_clock())
-        self._poll_transcript(now_wall)
+        cur_root_sig = self._poll_transcript(now_wall)
 
         # Prune expired timer markers after grace window so stale entries cannot hold indefinitely.
-        expired_timers = False
-        for tid, info in list(self._tasks.items()):
-            if info.get("kind") == "timer" and now_wall > float(info["deadline_wall"]) + _SCHEDULE_WAIT_GRACE_SECONDS:
-                self._tasks.pop(tid, None)
-                self._finished_task_ids.add(tid)
-                expired_timers = True
-        if expired_timers:
-            self._timer_clear_seq += 1
+        self._task_store.prune_expired_timers(now_wall, grace_seconds=_SCHEDULE_WAIT_GRACE_SECONDS)
 
-        ignored_task_logs = {f"{tid}.log" for tid in (self._daemon_task_ids | self._finished_task_ids)}
-        active_task_logs = {f"{tid}.log" for tid in self._tasks}
+        ignored_task_logs = {
+            f"{tid}.log"
+            for tid in (self._task_store.daemon_task_ids | self._task_store.finished_task_ids)
+        }
+        active_task_logs = {f"{tid}.log" for tid in self._task_store.tasks}
         cur_sigs: dict[str, tuple[int, int]] = {}
         self._collect_dir_sigs(
             ("brain", self.session_id, ".system_generated", "tasks"),
@@ -2595,18 +2289,7 @@ class DiskTaskActivityTracker:
             cur_sigs,
             exclude_names={"read.json"},
         )
-        root_t = _resolve_managed_path(
-            self.app_data_dir,
-            ("brain", self.session_id, ".system_generated", "logs", "transcript.jsonl"),
-            "file",
-        )
-        cur_root_sig: tuple[int, int] | None = None
-        if root_t is not None:
-            _, st = root_t
-            cur_root_sig = (
-                int(st.st_size),
-                int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
-            )
+        if cur_root_sig is not None:
             cur_sigs["root/transcript.jsonl"] = cur_root_sig
 
         if self._last_descendant_scan <= 0.0 or (now_wall - self._last_descendant_scan) >= 5.0:
@@ -2704,34 +2387,25 @@ class DiskTaskActivityTracker:
         self._last_root_transcript_sig = cur_root_sig
         self._baseline_ready = True
 
-        wait_rem: float | None = None
-        wait_dur: float | None = None
-        has_cmd_tasks = False
-        for info in self._tasks.values():
-            if info.get("kind") == "timer":
-                rem = float(info["deadline_wall"]) - now_wall
-                if wait_rem is None or rem > wait_rem:
-                    wait_rem = rem
-                dur = info.get("duration")
-                if isinstance(dur, (int, float)) and (wait_dur is None or float(dur) > wait_dur):
-                    wait_dur = float(dur)
-            else:
-                has_cmd_tasks = True
+        has_running_tasks, running_count, has_cmd_tasks, wait_rem, wait_dur, running_task_ids = (
+            self._task_store.summarize(now_wall)
+        )
 
         return DiskActivitySnapshot(
             progressed=progressed,
-            has_running_tasks=bool(self._tasks),
+            has_running_tasks=has_running_tasks,
             wait_remaining_seconds=wait_rem,
-            running_task_count=len(self._tasks),
+            running_task_count=running_count,
             wait_duration_seconds=wait_dur,
             terminal_reply_observed=self._terminal_reply_observed,
             root_transcript_progressed=root_transcript_progressed,
-            timer_clear_seq=self._timer_clear_seq,
+            timer_clear_seq=self._task_store.timer_clear_seq,
             reported_subagents=frozenset(self._reported_subagents),
             killed_subagents=frozenset(self._killed_subagents),
             subagent_stop_step=self._subagent_stop_step,
             awakened_subagents=frozenset(self._awakened_subagents),
             turn_reported_subagents=frozenset(self._turn_reported_subagents),
             has_running_command_tasks=has_cmd_tasks,
+            running_task_ids=running_task_ids,
         )
 

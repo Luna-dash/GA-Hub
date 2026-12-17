@@ -1976,13 +1976,24 @@ def test_disk_tracker_daemons_kill_read_json_and_terminal_reply(tmp_path):
             "status": "DONE",
             "tool_calls": [{"name": "manage_task", "args": {"Action": "\"kill\"", "TaskId": f"\"{root}/task-2\""}}],
         }) + "\n")
+    # While manage_task(kill) is requested in PLANNER_RESPONSE (e.g. awaiting approval), task-2 stays active.
+    snap5_pending = tracker.poll()
+    assert snap5_pending.has_running_tasks is True
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": f'Killed task "{root}/task-2".',
+        }) + "\n")
     snap5 = tracker.poll()
     assert snap5.has_running_tasks is False
 
     # 4. Restart stopped broadcast clears pending tasks & records subagent_stop_step while bumping timer_clear_seq.
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({
-            "step_index": 7,
+            "step_index": 8,
             "type": "GENERIC",
             "status": "RUNNING",
             "content": f"Tool is running as a background task with task id: {root}/task-3\nTask Description: Timer: 120s",
@@ -1993,14 +2004,14 @@ def test_disk_tracker_daemons_kill_read_json_and_terminal_reply(tmp_path):
 
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({
-            "step_index": 8,
+            "step_index": 9,
             "type": "SYSTEM_MESSAGE",
             "content": "[Message] sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
         }) + "\n")
     snap7 = tracker.poll()
     assert snap7.has_running_tasks is False
     assert snap7.timer_clear_seq > prev_seq
-    assert snap7.subagent_stop_step == 8
+    assert snap7.subagent_stop_step == 9
 
 
 def test_collect_send_message_and_awakened_subagents_at_work(tmp_path):

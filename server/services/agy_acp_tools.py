@@ -46,35 +46,14 @@ _CLIENT_READ_TITLES = frozenset({"Running client_view_file", "Run client_view_fi
 _SECURITY_WARNING_META_KEY = "agy.security.warning"
 _NATIVE_ID_RE = re.compile(r"^[\w-]+$")
 
-_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*([\w-]+)/(task-\d+)")
-_BG_TIMER_DESC_RE = re.compile(r"Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)s\b")
 _BG_TASK_FINISH_MSG_RE = re.compile(
     r'Task id\s+"([\w-]+)/(task-\d+)"\s+(?:finished|was canceled|was cancelled|completed|failed|killed|terminated|stopped|exited)',
     re.IGNORECASE,
 )
-_BG_TASK_DONE_TEXT_RE = re.compile(
-    r'Task(?:\s+id|:|\s+")\s*"?([\w-]+)/(task-\d+)"?\s+(?:was\s+)?(?:completed|canceled|cancelled|finished|failed|killed|terminated|stopped|exited)',
-    re.IGNORECASE,
-)
-_BG_NO_RUNNING_TASKS_RE = re.compile(
-    r"^\s*(?:No background tasks are currently running|No running background tasks)\.?\s*$",
-    re.MULTILINE | re.IGNORECASE,
-)
-_BG_TASK_RUNNING_STATUS_RE = re.compile(r"^\s*Status\s*:\s*RUNNING\b", re.MULTILINE | re.IGNORECASE)
-_BG_TASK_TERMINAL_STATUS_RE = re.compile(
-    r"(?:^\s*Status\s*:\s*(?:DONE|COMPLETED|FINISHED|EXITED|FAILED|CANCELED|CANCELLED|KILLED|STOPPED|ERROR)\b"
-    r"|^\s*(?:Error\s*:\s*)?(?:Task\b[^\n]*not found|No such task\b))",
-    re.MULTILINE | re.IGNORECASE,
-)
-_BG_TASK_STATUS_HEADER_RE = re.compile(r"^\s*Task\s*:\s*([\w-]+)/(task-\d+)\b", re.MULTILINE)
 _BG_TASK_STILL_RUNNING_PREFIX_RE = re.compile(
     r"^\s*(?:Background\s+)?(?:command|task)\s+is\s+still\s+running\b",
     re.IGNORECASE,
 )
-_READ_FILE_OUTPUT_RE = re.compile(
-    r"^(?:\s*(?:Created At|Completed At)\s*:[^\n]*\n)*\s*Showing lines \d+-\d+ of \d+\b"
-)
-_BG_SENDER_RE = re.compile(r"\bsender=([\w-]+)/(task-\d+)\b")
 _SYS_MSG_SENDER_ANY_RE = re.compile(r"\bsender=([^\s<>]+)")
 _SYS_MSG_CONTENT_RE = re.compile(r"\bcontent=(.*)$", re.DOTALL)
 _SYS_MSG_SPLIT_RE = re.compile(r"(?m)(?=^\[Message\]\s+)")

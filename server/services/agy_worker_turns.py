@@ -337,6 +337,7 @@ class _AgyWorkerTurnsMixin:
         else_entered_at: float | None = None
         else_acp_activity = turn.last_acp_activity
         last_disk_check = time.monotonic()
+        last_db_reconcile_at = -1e9
         steered = False
         disconnected = False
         timed_out = False
@@ -434,6 +435,32 @@ class _AgyWorkerTurnsMixin:
                     turn=turn,
                 )
                 silent = now_mono - turn.last_progress_at
+                db_reconcile_grace = max(0.0, float(_rt().POST_SETTLE_DB_RECONCILE_GRACE))
+                db_reconcile_interval = min(5.0, max(0.05, db_reconcile_grace)) if db_reconcile_grace > 0 else 0.05
+                if (
+                    disk_state.has_running_tasks
+                    and disk_state.terminal_reply_observed
+                    and not disk_pending_reply
+                    and not disk_child_working
+                    and not live_command_alive
+                    and not turn.normalizer.has_active_tools()
+                    and not turn.normalizer.has_active_compaction()
+                    and silent >= db_reconcile_grace
+                    and (now_mono - last_db_reconcile_at) >= db_reconcile_interval
+                ):
+                    last_db_reconcile_at = now_mono
+                    reconciled_ids = monitor.disk_tracker.reconcile_terminal_tasks_from_db()
+                    if reconciled_ids:
+                        _rt()._append_log(
+                            f"reconciled terminal disk task(s) from db session={self.session_id} "
+                            f"acp_sid={acp_sid} run_id={run_id} tasks={reconciled_ids}"
+                        )
+                        disk_child_working, disk_pending_reply, disk_state, subagent_summary = (
+                            monitor.poll_post_settle_state()
+                        )
+                        last_disk_check = now_mono
+                        if not disk_state.has_running_tasks:
+                            continue
                 hold_budget = _compute_background_timeout(
                     _rt().POST_SETTLE_COMMAND_HOLD_TIMEOUT,
                     turn,
@@ -462,6 +489,7 @@ class _AgyWorkerTurnsMixin:
                         f"{log_prefix} session={self.session_id} acp_sid={acp_sid} "
                         f"run_id={run_id} silent={silent:.1f}s budget={hold_budget:.1f}s "
                         f"disk_tasks={disk_state.running_task_count} "
+                        f"disk_task_ids={list(disk_state.running_task_ids)} "
                         f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
                         f"has_cmd_wait={has_cmd_wait} "
                         f"live_cmd_children={live_cmd_probe} "
@@ -1191,6 +1219,7 @@ class _AgyWorkerTurnsMixin:
                                 f"kind=bg_wait silent={silent_tool:.1f}s budget={wait_budget:.1f}s "
                                 f"inactivity_paused={turn.inactivity_paused()} "
                                 f"disk_tasks={disk_state.running_task_count} "
+                                f"disk_task_ids={list(disk_state.running_task_ids)} "
                                 f"disk_cmd_tasks={disk_state.has_running_command_tasks} "
                                 f"has_cmd_wait={has_cmd_wait} "
                                 f"live_cmd_children={live_cmd_probe} "
