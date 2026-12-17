@@ -24,6 +24,8 @@ from .services.session_coordinator import (
     SessionControlBusyError,
     SessionCoordinatorStoppedError,
 )
+from .services.agy_profile import AgyProfileError
+from .services.agy_profile import AgyProfileError
 from .services.agy_slow_lane import AgySlowLaneBusyError
 from .services.session_runtime_factory import RuntimeRestoreError
 from .services.core_contract import CoreRuntimeUnavailable
@@ -127,3 +129,11 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AgySlowLaneBusyError)
     async def _agy_slow_lane_busy(request: Request, exc: AgySlowLaneBusyError) -> JSONResponse:
         return _json(503, exc.to_payload())
+
+    @app.exception_handler(AgyProfileError)
+    async def _agy_profile_error(request: Request, exc: AgyProfileError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"detail": exc.to_http_detail()})
+
+    @app.exception_handler(AgyProfileError)
+    async def _agy_profile_error(request: Request, exc: AgyProfileError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"detail": exc.to_http_detail()})

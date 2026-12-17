@@ -472,7 +472,8 @@ def create_app() -> FastAPI:
             try:
                 from .services.anti_engine import AntiSessions
 
-                recovered_runs = await asyncio.to_thread(lambda: AntiSessions().recover_orphaned_runs())
+                agy_sessions = services.get_or_create_agy_sessions(AntiSessions)
+                recovered_runs = await asyncio.to_thread(agy_sessions.recover_orphaned_runs)
                 if recovered_runs:
                     log.info("recovered %d orphaned Agy run(s) after restart", recovered_runs)
             except Exception:

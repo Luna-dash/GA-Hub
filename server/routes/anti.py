@@ -6,6 +6,7 @@ directly inside GA-Hub without an external AntiCLI daemon.
 """
 import asyncio
 from collections.abc import Callable, Hashable
+import contextvars
 from dataclasses import asdict
 import json
 import threading
@@ -100,11 +101,20 @@ from ..services.agy_runtime import runtime as daemon
 from ..services.agy_slow_lane import AgySlowLaneBusyError, AgySlowTaskLane
 from ..services.anti_engine import AntiError, AntiSessions
 
-router = APIRouter(prefix="/api/anti", tags=["anti"])
+_CURRENT_APP: contextvars.ContextVar[Any] = contextvars.ContextVar("anti_current_app", default=None)
+
+
+async def _bind_request_app(request: Request) -> None:
+    """Bind `request.app` to a contextvar on the event loop without altering OpenAPI schemas."""
+    app = request.scope.get("app") if hasattr(request, "scope") else None
+    _CURRENT_APP.set(app)
+
+
+router = APIRouter(prefix="/api/anti", tags=["anti"], dependencies=[Depends(_bind_request_app)])
 _T = TypeVar("_T")
 
-_SESSIONS_SINGLETON_LOCK = threading.Lock()
-_SESSIONS_SINGLETON: tuple[tuple[Any, Any], Any] | None = None
+_APP_SESSIONS_LOCK = threading.Lock()
+_NO_APP_FALLBACK_SESSIONS: tuple[tuple[Any, Any], Any] | None = None
 _FALLBACK_LANE_LOCK = threading.Lock()
 _FALLBACK_LANE: AgySlowTaskLane | None = None
 
@@ -157,7 +167,7 @@ async def _run_slow(
     except AgySlowLaneBusyError as exc:
         raise HTTPException(503, exc.to_payload()) from exc
     except (AntiError, agy_profile.AgyProfileError) as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 async def _run_control(
@@ -172,20 +182,57 @@ async def _run_control(
     except AgySlowLaneBusyError as exc:
         raise HTTPException(503, exc.to_payload()) from exc
     except (AntiError, agy_profile.AgyProfileError) as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
-def _get_sessions() -> Any:
-    """Reuse a process-wide AntiSessions instance in production while respecting test monkeypatches."""
-    global _SESSIONS_SINGLETON
-    if AntiSessions is not anti_engine.AntiSessions:
-        return AntiSessions()
+def _get_sessions(request: Request | None = None) -> Any:
+    """Resolve the `AppServices`-owned `AntiSessions` instance while preserving test monkeypatch seams."""
+    global _NO_APP_FALLBACK_SESSIONS
+    app = (
+        request.scope.get("app")
+        if request is not None and hasattr(request, "scope")
+        else None
+    ) or _CURRENT_APP.get()
     cache_key = (anti_engine._paths.ADMIN_DATA, anti_engine.default_runtime)
-    with _SESSIONS_SINGLETON_LOCK:
-        if _SESSIONS_SINGLETON is not None and _SESSIONS_SINGLETON[0] == cache_key:
-            return _SESSIONS_SINGLETON[1]
+
+    if AntiSessions is not anti_engine.AntiSessions:
+        if app is not None and hasattr(app, "state"):
+            with _APP_SESSIONS_LOCK:
+                cached = getattr(app.state, "_anti_patched_sessions", None)
+                if cached is not None and cached[0] is AntiSessions and cached[1] == cache_key:
+                    return cached[2]
+                inst = AntiSessions()
+                app.state._anti_patched_sessions = (AntiSessions, cache_key, inst)
+                return inst
+        return AntiSessions()
+
+    if app is not None and hasattr(app, "state"):
+        services = getattr(app.state, "services", None)
+        if services is not None:
+            owned = getattr(services, "agy_sessions", None)
+            if isinstance(owned, anti_engine.AntiSessions) and (
+                getattr(owned, "_explicit_db", False)
+                or owned.db.resolve() == (anti_engine._paths.ADMIN_DATA / "anti_sessions.sqlite3").resolve()
+            ):
+                return owned
+            get_or_create = getattr(services, "get_or_create_agy_sessions", None)
+            if callable(get_or_create) and owned is None:
+                return get_or_create(AntiSessions)
+        with _APP_SESSIONS_LOCK:
+            cached_app = getattr(app.state, "_anti_fallback_sessions", None)
+            if cached_app is not None and cached_app[0] == cache_key:
+                return cached_app[1]
+            inst = AntiSessions()
+            app.state._anti_fallback_sessions = (cache_key, inst)
+            if services is not None and getattr(services, "agy_sessions", None) is None:
+                services.agy_sessions = inst
+            return inst
+
+    with _APP_SESSIONS_LOCK:
+        if _NO_APP_FALLBACK_SESSIONS is not None and _NO_APP_FALLBACK_SESSIONS[0] == cache_key:
+            return _NO_APP_FALLBACK_SESSIONS[1]
         inst = AntiSessions()
-        _SESSIONS_SINGLETON = (cache_key, inst)
+        _NO_APP_FALLBACK_SESSIONS = (cache_key, inst)
         return inst
 
 
@@ -193,7 +240,7 @@ def _call(method, *args, **kwargs):
     try:
         return getattr(_get_sessions(), method)(*args, **kwargs)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 def _call_raw(method: str, *args: Any, **kwargs: Any) -> Any:
@@ -317,7 +364,7 @@ def update_acp_config(body: AgyAcpConfigUpdateReq, request: Request):
             invalidate_cfg(recycle_idle=True)
         return res
     except (AntiError, agy_profile.AgyProfileError) as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.get("/workers", response_model=AntiWorkerList)
@@ -354,7 +401,7 @@ def agy_profiles():
             "login_profile": daemon.active_login_profile(),
         }
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/profiles", response_model=AgyProfile, response_model_exclude_none=True)
@@ -363,7 +410,7 @@ def create_agy_profile(body: AgyProfileCreate, request: Request):
     try:
         return asdict(daemon.add_profile(body.name))
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/profiles/capture", response_model=AgyProfile, response_model_exclude_none=True)
@@ -372,7 +419,7 @@ def capture_agy_profile(body: AgyProfileCreate, request: Request):
     try:
         return asdict(daemon.capture_profile(body.name))
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/profiles/{profile_id}/switch", response_model=AgyProfiles, response_model_exclude_none=True)
@@ -382,7 +429,7 @@ def switch_agy_profile(profile_id: str, request: Request):
         daemon.switch_profile(profile_id)
         return agy_profiles()
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.patch("/profiles/{profile_id}", response_model=AgyProfile, response_model_exclude_none=True)
@@ -401,7 +448,7 @@ def rename_agy_profile(profile_id: str, body: AgyProfilePatch, request: Request)
             raise HTTPException(404, "找不到 Agy 账号")
         return result
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.delete("/profiles/{profile_id}", status_code=204)
@@ -413,7 +460,7 @@ def delete_agy_profile(profile_id: str, request: Request):
         sessions_svc.delete_profile_conversations(profile_id)
         sessions_svc.ledger.delete_profile(profile_id)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.get("/profiles/{profile_id}/orchestrator", response_model=AgyOrchestratorSettings)
@@ -421,7 +468,7 @@ def get_profile_orchestrator(profile_id: str):
     try:
         return agy_profile.get_orchestrator_settings(profile_id)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.patch("/profiles/{profile_id}/orchestrator", response_model=AgyOrchestratorSettings)
@@ -430,7 +477,7 @@ def update_profile_orchestrator(profile_id: str, body: AgyOrchestratorUpdate, re
     try:
         return daemon.set_profile_orchestrator(profile_id, planner=body.planner, executor=body.executor)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/profiles/{profile_id}/login", status_code=204)
@@ -470,7 +517,7 @@ def logout_agy_profile(profile_id: str, request: Request):
         _get_sessions().ledger.clear_quota_state(profile_id)
         return res
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/account-usage", response_model=AntiAccountUsage, response_model_exclude_none=True)
@@ -510,7 +557,7 @@ def gateway_quota(profile_id: str | None = Query(default=None)):
         data = _get_sessions().ledger.quota_pools(profile_id=target_id)
         return [AntiQuotaPool.model_validate(item) for item in data]
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
     except ValidationError as exc:
         raise HTTPException(502, "返回了无法识别的配额状态。") from exc
 
@@ -526,7 +573,7 @@ def reset_gateway_breaker(
         target_id = _resolve_target_profile(profile_id or body.profile_id)
         _get_sessions().ledger.reset_breaker(body.model_group, profile_id=target_id)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.get("/stats", response_model=AntiUsageStats)
@@ -540,7 +587,7 @@ def gateway_stats(
         data = _get_sessions().ledger.stats(window_hours, profile_id=target_id, today=today)
         return AntiUsageStats.model_validate(data)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
     except ValidationError as exc:
         raise HTTPException(502, "返回了无法识别的统计信息。") from exc
 
@@ -699,7 +746,7 @@ def compact_session(sid: str, body: AntiSessionCompactReq | None = None):
                 permission_mode=req.permission_mode,
             )
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/sessions/{sid}/runs", response_model=AntiRunResp)
@@ -729,7 +776,7 @@ def submit_run(sid: str, body: AntiRunCreate):
                 **extra_orch,
             )
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.get("/sessions/{sid}/runs/{rid}", response_model=AntiRunResp)
@@ -756,7 +803,7 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
             sessions_svc.poll_stream_step, sid, rid, after, 0, skip_initial_ephemeral=(after > 0)
         )
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
     async def iter_sse():
         cur, eph_cur, ver = cursor, eph_cursor, initial_ver
@@ -826,7 +873,7 @@ def get_permission_allowlist():
     try:
         return agy_profile.list_workspace_permission_allows()
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.delete("/permissions/allowlist", response_model=AntiPermissionAllowlistResp)
@@ -835,7 +882,7 @@ def delete_permission_allowlist(request: Request, rule: str | None = Query(defau
     try:
         return agy_profile.remove_workspace_permission_allow(rule)
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.get("/sessions/{sid}/approvals", response_model=list[AntiApprovalPrompt])
@@ -914,7 +961,7 @@ def dispatch_queued_prompt(sid: str, body: AntiQueueDispatchReq | None = None):
                 profile_id=profile_id,
             )
     except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
 
 @router.post("/progress/translate", response_model=AntiProgressTranslateResp)

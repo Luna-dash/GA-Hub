@@ -313,7 +313,7 @@ class _AgyEngineQueueAndCancelMixin:
         if session_row is None:
             session_row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         if not session_row:
-            raise AntiError(404, "Anti session not found")
+            raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
         rows = db.execute(
             "SELECT * FROM queued_prompts WHERE session_id=? ORDER BY position ASC, rowid ASC",
             (sid,),
@@ -393,7 +393,7 @@ class _AgyEngineQueueAndCancelMixin:
                 db.execute("BEGIN IMMEDIATE")
                 session_row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
                 if not session_row:
-                    raise AntiError(404, "Anti session not found")
+                    raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
                 count = int(db.execute("SELECT COUNT(*) FROM queued_prompts WHERE session_id=?", (sid,)).fetchone()[0])
                 if count >= 50:
                     raise AntiError(409, "当前会话待发队列已满（最多 50 条）")
@@ -540,7 +540,7 @@ class _AgyEngineQueueAndCancelMixin:
             self.session(sid)
             with self.connect() as db:
                 if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
-                    raise AntiError(409, "当前仍有正在运行的任务，请等待本轮结束或直接插话")
+                    raise AntiError(409, "当前仍有正在运行的任务，请等待本轮结束或直接插话", code=agy_profile.AGY_ERR_RUN_ACTIVE)
                 if qid:
                     row = db.execute("SELECT * FROM queued_prompts WHERE session_id=? AND id=?", (sid, qid)).fetchone()
                     if not row:

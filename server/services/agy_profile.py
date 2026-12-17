@@ -108,11 +108,58 @@ _USER_CONFIG_FILES = (
 _RULE_COPIES_MANIFEST = ".ga-rule-copies.json"
 _RETIRED_TEMP_PREFIX = "agy-tmp.old-"
 
+AGY_ERR_QUOTA_EXHAUSTED = "agy_quota_exhausted"
+AGY_ERR_RATE_LIMITED = "agy_rate_limited"
+AGY_ERR_PROFILE_UNAVAILABLE = "agy_profile_unavailable"
+AGY_ERR_RUNTIME_NOT_READY = "agy_runtime_not_ready"
+AGY_ERR_RUN_ACTIVE = "agy_run_active"
+AGY_ERR_SESSION_NOT_FOUND = "agy_session_not_found"
+AGY_ERR_PROBE_TIMEOUT = "agy_probe_timeout"
+AGY_ERR_SERVICE_BUSY = "agy_service_busy"
+
+
 class AgyProfileError(Exception):
-    def __init__(self, status: int, detail: str):
+    code: str | None = None
+
+    def __init__(
+        self,
+        status: int,
+        detail: str,
+        *,
+        code: str | None = None,
+        retryable: bool | None = None,
+        retry_after: int | None = None,
+        **context: Any,
+    ) -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        self.code = code if code is not None else type(self).code
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.context: dict[str, Any] = dict(context)
+
+    def to_payload(self, default_code: str = "agy_error") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code or default_code,
+            "detail": self.detail,
+        }
+        if self.retryable is not None:
+            payload["retryable"] = bool(self.retryable)
+        if self.retry_after is not None:
+            payload["retry_after"] = int(self.retry_after)
+        payload.update(self.context)
+        return payload
+
+    def to_http_detail(self) -> dict[str, Any] | str:
+        if (
+            self.code is None
+            and self.retryable is None
+            and self.retry_after is None
+            and not self.context
+        ):
+            return self.detail
+        return self.to_payload()
 
 
 @dataclass(frozen=True)
@@ -144,7 +191,7 @@ def _load_raw() -> tuple[str, list[Profile], dict[str, dict[str, Any]]]:
     except FileNotFoundError:
         return DEFAULT, [default], {}
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise AgyProfileError(503, "无法读取 Agy 账号设置") from exc
+        raise AgyProfileError(503, "无法读取 Agy 账号设置", code=AGY_ERR_PROFILE_UNAVAILABLE) from exc
 
 
 def snapshot() -> tuple[str, list[Profile]]:
@@ -202,7 +249,7 @@ def _save(active: str, profiles: list[Profile], meta: dict[str, dict[str, Any]] 
     try:
         _atomic_write_json(path, payload)
     except OSError as exc:
-        raise AgyProfileError(503, "无法保存 Agy 账号设置") from exc
+        raise AgyProfileError(503, "无法保存 Agy 账号设置", code=AGY_ERR_PROFILE_UNAVAILABLE) from exc
 
 
 def workspace_home() -> Path:
@@ -235,7 +282,7 @@ def _host_default_gemini_dir() -> Path:
 
 def profile_vault_home(profile_id: str) -> Path:
     if not re.fullmatch(PROFILE_ID, profile_id):
-        raise AgyProfileError(404, "找不到 Agy 账号")
+        raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
     return _root() / profile_id / "home"
 
 
@@ -265,7 +312,7 @@ def profile_runtime_temp_root(profile_id: str) -> Path:
     if profile_id == DEFAULT:
         return _root() / "default-runtime-tmp"
     if not re.fullmatch(PROFILE_ID, profile_id):
-        raise AgyProfileError(404, "找不到 Agy 账号")
+        raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
     return _root() / profile_id / "runtime-tmp"
 
 
@@ -451,7 +498,7 @@ def rename(profile_id: str, name: str) -> Profile:
     with _profile_metadata_lock:
         active, profiles, meta = _load_raw()
         if not any(p.id == profile_id for p in profiles):
-            raise AgyProfileError(404, "找不到 Agy 账号")
+            raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
         if profile_id == DEFAULT:
             raise AgyProfileError(409, "系统默认账号不能修改备注")
         if any(p.id != profile_id and p.name.casefold() == name.casefold() for p in profiles):
@@ -466,7 +513,7 @@ VALID_ACCOUNT_TIERS = frozenset({"ultra", "pro", "plus", "enterprise", "free"})
 
 def set_account_tier(profile_id: str, account_tier: str | None) -> dict[str, Any]:
     if not re.fullmatch(PROFILE_ID, profile_id):
-        raise AgyProfileError(404, "找不到 Agy 账号")
+        raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
     cleaned = (account_tier or "").strip().lower()
     if cleaned and cleaned not in VALID_ACCOUNT_TIERS:
         raise AgyProfileError(422, "不支持的账号档位")
@@ -474,7 +521,7 @@ def set_account_tier(profile_id: str, account_tier: str | None) -> dict[str, Any
         active, profiles, meta = _load_raw()
         target = next((p for p in profiles if p.id == profile_id), None)
         if target is None:
-            raise AgyProfileError(404, "找不到 Agy 账号")
+            raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
         entry = dict(meta.get(profile_id) or {})
         if cleaned:
             entry["account_tier"] = cleaned
@@ -496,7 +543,7 @@ def select(profile_id: str) -> None:
     with _profile_metadata_lock:
         active, profiles, meta = _load_raw()
         if not any(p.id == profile_id for p in profiles):
-            raise AgyProfileError(404, "找不到 Agy 账号")
+            raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
         if active != profile_id:
             _save(profile_id, profiles, meta)
 
@@ -506,12 +553,12 @@ def delete(profile_id: str) -> None:
     if profile_id == DEFAULT:
         raise AgyProfileError(409, "系统默认账号不能删除")
     if not re.fullmatch(PROFILE_ID, profile_id):
-        raise AgyProfileError(404, "找不到 Agy 账号")
+        raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
     with profile_lock(profile_id):
         with _profile_metadata_lock:
             active, profiles, meta = _load_raw()
             if not any(p.id == profile_id for p in profiles):
-                raise AgyProfileError(404, "找不到 Agy 账号")
+                raise AgyProfileError(404, "找不到 Agy 账号", code=AGY_ERR_PROFILE_UNAVAILABLE)
             if active == profile_id or active_workspace_profile() == profile_id:
                 raise AgyProfileError(409, "请先切换到其他账号后再删除当前账号")
             next_profiles = [p for p in profiles if p.id != profile_id]

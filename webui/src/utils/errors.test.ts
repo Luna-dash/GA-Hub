@@ -89,3 +89,21 @@ describe('extractErrorMessage', () => {
     expect(extractErrorMessage(new Error('{"error":{"message":"json nested error"}}'))).toBe('json nested error')
   })
 })
+
+describe('extractErrorCode', () => {
+  it('extracts structured machine error codes while preserving human messages', async () => {
+    const { extractErrorCode } = await import('./errors')
+    const err = new HttpError(429, {
+      detail: {
+        code: 'agy_rate_limited',
+        detail: '当前账号的 Gemini 4 配额处于风控冷却期（剩余 90 秒）',
+        retryable: true,
+        retry_after: 90,
+      },
+    })
+    expect(extractErrorCode(err)).toBe('agy_rate_limited')
+    expect(extractErrorMessage(err)).toBe('当前账号的 Gemini 4 配额处于风控冷却期（剩余 90 秒）')
+    expect(extractErrorCode(new HttpError(404, { detail: '纯文本兼容错误' }))).toBeNull()
+    expect(extractErrorCode('{"detail":{"code":"agy_quota_exhausted","detail":"配额耗尽"}}')).toBe('agy_quota_exhausted')
+  })
+})

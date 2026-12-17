@@ -172,3 +172,42 @@ export function extractErrorMessage(error: unknown, fallback = '请求失败'): 
 
   return fallback
 }
+
+export function extractErrorCode(error: unknown): string | null {
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    if (!trimmed.startsWith('{')) return null
+    try {
+      return extractErrorCode(JSON.parse(trimmed))
+    } catch {
+      return null
+    }
+  }
+  if (!error || typeof error !== 'object') return null
+  const record = error as Record<string, unknown>
+  const body = record.body
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    const bodyObj = body as Record<string, unknown>
+    const detail = bodyObj.detail
+    if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      const code = (detail as Record<string, unknown>).code
+      if (typeof code === 'string' && code.trim()) return code.trim()
+    }
+    if (typeof bodyObj.code === 'string' && bodyObj.code.trim()) {
+      return bodyObj.code.trim()
+    }
+  } else if (typeof body === 'string') {
+    const nested = extractErrorCode(body)
+    if (nested) return nested
+  }
+  const topDetail = record.detail
+  if (topDetail && typeof topDetail === 'object' && !Array.isArray(topDetail)) {
+    const code = (topDetail as Record<string, unknown>).code
+    if (typeof code === 'string' && code.trim()) return code.trim()
+  }
+  if (typeof record.code === 'string' && record.code.trim()) {
+    const topCode = record.code.trim()
+    if (topCode !== 'http_error') return topCode
+  }
+  return null
+}

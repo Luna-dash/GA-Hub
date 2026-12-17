@@ -327,8 +327,18 @@ def agy_executable() -> str:
         if found is None:
             if source == "config_missing":
                 saved = _saved_agy_path() or ""
-                raise AgyProfileError(503, f"已记录的 agy CLI 路径不存在：{saved}，请在设置中重新扫描或清除")
-            raise AgyProfileError(503, "找不到官方 agy CLI，请先安装")
+                raise AgyProfileError(
+                    503,
+                    f"已记录的 agy CLI 路径不存在：{saved}，请在设置中重新扫描或清除",
+                    code="agy_runtime_not_ready",
+                    retryable=False,
+                )
+            raise AgyProfileError(
+                503,
+                "找不到官方 agy CLI，请先安装",
+                code="agy_runtime_not_ready",
+                retryable=False,
+            )
     return found
 
 

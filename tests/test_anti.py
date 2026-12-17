@@ -460,7 +460,11 @@ def test_account_cooldown_blocks_submit_until_reset_or_switch(tmp_path, monkeypa
             json={"operation": "op_blocked", "prompt": "try run"},
         )
         assert blocked.status_code == 429
-        assert "风控冷却" in blocked.json()["detail"]
+        blocked_detail = blocked.json()["detail"]
+        assert blocked_detail["code"] == "agy_rate_limited"
+        assert blocked_detail["retryable"] is True
+        assert isinstance(blocked_detail["retry_after"], int) and blocked_detail["retry_after"] > 0
+        assert "风控冷却" in blocked_detail["detail"]
 
         # Switching to another profile does not inherit default's cooldown.
         sid_other = client.post("/api/anti/sessions", json={"project": "project"}).json()["id"]

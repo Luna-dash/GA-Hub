@@ -53,6 +53,14 @@ from .agy_engine_run import _AgyEngineRunMixin
 from .agy_profile import AgyProfileError as AntiError
 from .agy_protocol import PERMISSION_MODES, default_permission_mode, should_skip_permissions
 from .agy_runtime import AgyRuntimeManager, runtime as default_runtime
+from .agy_state import (
+    AgyRunRegistry,
+    AgySessionCache,
+    DEFAULT_ARTIFACT_CACHE_MAX,
+    DEFAULT_ARTIFACT_CACHE_TTL,
+    DEFAULT_SESSION_CACHE_MAX,
+    TerminalStatesDescriptor,
+)
 from .agy_usage import AgyLedger
 from .anti_references import ReferenceError, prepare_inputs
 from .event_bus import bus
@@ -79,30 +87,28 @@ def project(name: str) -> tuple[Path, Path]:
 
 
 
+class _DualMethod:
+    """Descriptor passing the instance when called on `self`, or the class when called on `cls`."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __get__(self, instance: Any, owner: type | None = None):
+        target = owner if instance is None else instance
+        return lambda *args, **kwargs: self._fn(target, *args, **kwargs)
+
+
 class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueAndCancelMixin):
-    _local_runs: set[tuple[Path, str]] = set()
-    _live_run_sids: dict[tuple[Path, str], str] = {}
-    _cancel_requested: set[tuple[Path, str]] = set()
-    _live_events: dict[tuple[Path, str], list[dict[str, Any]]] = {}
-    _live_event_seqs: dict[tuple[Path, str], list[int]] = {}
-    _live_events_evicted_before: dict[tuple[Path, str], int] = {}
     _LIVE_EVENTS_TAIL_LIMIT = 512
-    _extra_staging_dirs: dict[tuple[Path, str], list[Path]] = {}
-    _steering_queued_ids: set[tuple[Path, str]] = set()
-    _terminal_states: dict[tuple[Path, str], dict[str, Any]] = {}
-    _session_checklists: dict[tuple[Path, str], tuple[list[dict[str, str]], str | None]] = {}
-    _session_contexts: dict[tuple[Path, str], tuple[int, int]] = {}
-    _active_run_artifacts_ctx: dict[tuple[Path, str], tuple[str | None, dict[str, list[int]] | None, set[str]]] = {}
-    _local_lock = threading.RLock()
     _schema_lock = threading.Lock()
     _initialized_dbs: dict[Path, int] = {}
-    _artifact_cache_lock = threading.Lock()
-    _artifact_list_cache: OrderedDict[str, tuple[float, int, list[dict[str, Any]]]] = OrderedDict()
-    _ARTIFACT_CACHE_TTL = 5.0
-    _ARTIFACT_CACHE_MAX = 512
-    _SESSION_CACHE_MAX = 256
+    _ARTIFACT_CACHE_TTL = DEFAULT_ARTIFACT_CACHE_TTL
+    _ARTIFACT_CACHE_MAX = DEFAULT_ARTIFACT_CACHE_MAX
+    _SESSION_CACHE_MAX = DEFAULT_SESSION_CACHE_MAX
     _EVENT_FLUSH_INTERVAL = 0.10
     _EVENT_FLUSH_BATCH_SIZE = 64
+    _CLASS_FALLBACK_SESSION_CACHE = AgySessionCache()
+    _terminal_states = TerminalStatesDescriptor()
 
     def _is_cancel_requested(self, key: tuple[Path, str]) -> bool:
         with self._local_lock:
@@ -113,7 +119,11 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         db: Path | None = None,
         runtime: AgyRuntimeManager | None = None,
         thought_translator: Any = _UNSET,
+        *,
+        run_registry: AgyRunRegistry | None = None,
+        session_cache: AgySessionCache | None = None,
     ):
+        self._explicit_db = db is not None
         self.db = db or (_paths.ADMIN_DATA / "anti_sessions.sqlite3")
         self.runtime = runtime or default_runtime
         if thought_translator is not _UNSET:
@@ -124,6 +134,32 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
             self._thought_translator = None
         self._db_key = self.db.resolve()
         self.ledger = AgyLedger(self.db)
+        self.run_registry = run_registry if run_registry is not None else AgyRunRegistry()
+        self.session_cache = (
+            session_cache
+            if session_cache is not None
+            else AgySessionCache(
+                lock=self.run_registry.lock,
+                run_registry=self.run_registry,
+                max_sessions_getter=lambda: self._SESSION_CACHE_MAX,
+                max_artifacts_getter=lambda: self._ARTIFACT_CACHE_MAX,
+                artifact_ttl_getter=lambda: self._ARTIFACT_CACHE_TTL,
+            )
+        )
+        self._local_lock = self.run_registry.lock
+        self._local_runs = self.run_registry.local_runs
+        self._live_run_sids = self.run_registry.live_run_sids
+        self._cancel_requested = self.run_registry.cancel_requested
+        self._live_events = self.run_registry.live_events
+        self._live_event_seqs = self.run_registry.live_event_seqs
+        self._live_events_evicted_before = self.run_registry.live_events_evicted_before
+        self._extra_staging_dirs = self.run_registry.extra_staging_dirs
+        self._steering_queued_ids = self.run_registry.steering_queued_ids
+        self._active_run_artifacts_ctx = self.run_registry.active_run_artifacts_ctx
+        self._session_checklists = self.session_cache.session_checklists
+        self._session_contexts = self.session_cache.session_contexts
+        self._artifact_cache_lock = self.session_cache.artifact_cache_lock
+        self._artifact_list_cache = self.session_cache.artifact_list_cache
         set_wakeup = getattr(self.runtime, "set_async_wakeup_handler", None)
         if callable(set_wakeup):
             set_wakeup(
@@ -382,7 +418,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
             return None
         _, profiles = agy_profile.snapshot()
         if not any(p.id == cleaned for p in profiles):
-            raise AntiError(404, "找不到指定的 Agy 账号")
+            raise AntiError(404, "找不到指定的 Agy 账号", code=agy_profile.AGY_ERR_PROFILE_UNAVAILABLE)
         return cleaned
 
     def models(self, allow_fallback: bool = True, profile_id: str | None = None, *, force_refresh: bool = False) -> dict:  # noqa: ARG002
@@ -562,21 +598,27 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
             out.append(item)
         return out
 
-    @classmethod
-    def _invalidate_artifact_cache(cls, conversation_id: str | None) -> None:
+    @staticmethod
+    def _artifact_session_cache_of(owner_or_self: Any) -> AgySessionCache:
+        if isinstance(owner_or_self, AntiSessions):
+            return owner_or_self.session_cache
+        return AntiSessions._CLASS_FALLBACK_SESSION_CACHE
+
+    @_DualMethod
+    def _invalidate_artifact_cache(owner_or_self: Any, conversation_id: str | None) -> None:
         if not conversation_id:
             return
         try:
             cache_key = str(agy_profile.workspace_app_data_dir() / "brain" / conversation_id)
         except Exception:
             return
-        with cls._artifact_cache_lock:
-            cls._artifact_list_cache.pop(cache_key, None)
+        AntiSessions._artifact_session_cache_of(owner_or_self).invalidate_artifact(cache_key)
 
-    @classmethod
-    def _list_artifacts_for_conversation(cls, conversation_id: str) -> list[dict[str, Any]]:
+    @_DualMethod
+    def _list_artifacts_for_conversation(owner_or_self: Any, conversation_id: str) -> list[dict[str, Any]]:
         if not agy_protocol._NATIVE_ID_RE.fullmatch(conversation_id):
             return []
+        cache = AntiSessions._artifact_session_cache_of(owner_or_self)
         try:
             brain_dir = agy_profile.workspace_app_data_dir() / "brain" / conversation_id
             dir_st = os.lstat(brain_dir)
@@ -584,12 +626,9 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                 return []
             dir_mtime_ns = int(getattr(dir_st, "st_mtime_ns", int(dir_st.st_mtime * 1_000_000_000)))
             cache_key = str(brain_dir)
-            now = time.monotonic()
-            with cls._artifact_cache_lock:
-                cached = cls._artifact_list_cache.get(cache_key)
-                if cached is not None and cached[1] == dir_mtime_ns and (now - cached[0]) < cls._ARTIFACT_CACHE_TTL:
-                    cls._artifact_list_cache.move_to_end(cache_key)
-                    return [dict(row) for row in cached[2]]
+            cached = cache.get_cached_artifacts(cache_key, dir_mtime_ns=dir_mtime_ns)
+            if cached is not None:
+                return cached
             resolved_dir = brain_dir.resolve()
             items: list[tuple[float, dict[str, Any]]] = []
             for entry in brain_dir.iterdir():
@@ -615,12 +654,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                 ))
             items.sort(key=lambda pair: pair[0], reverse=True)
             result = [row for _, row in items[:20]]
-            with cls._artifact_cache_lock:
-                if cache_key in cls._artifact_list_cache:
-                    cls._artifact_list_cache.move_to_end(cache_key)
-                elif len(cls._artifact_list_cache) >= cls._ARTIFACT_CACHE_MAX:
-                    cls._artifact_list_cache.popitem(last=False)
-                cls._artifact_list_cache[cache_key] = (time.monotonic(), dir_mtime_ns, result)
+            cache.put_cached_artifacts(cache_key, dir_mtime_ns=dir_mtime_ns, items=result)
             return [dict(row) for row in result]
         except OSError:
             return []
@@ -818,7 +852,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                 "UPDATE sessions SET title=?, title_manual=1, title_source='manual' WHERE id=?",
                 (cleaned, sid),
             ).rowcount:
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
             return self._enrich_session(self._public_sessions(db, sid)[0])
 
     def update_preferences(
@@ -839,7 +873,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         with self.connect() as db, db:
             row = db.execute("SELECT mode, permission_mode FROM sessions WHERE id=?", (sid,)).fetchone()
             if row is None:
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
             updates: list[str] = []
             params: list[Any] = []
             if model is not None:
@@ -883,19 +917,19 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         # stranding live ACP child processes.
         with self.connect() as db:
             if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
-                raise AntiError(409, "请先结束这条 Anti 会话中尚未完成的运行，再删除会话。")
+                raise AntiError(409, "请先结束这条 Anti 会话中尚未完成的运行，再删除会话。", code=agy_profile.AGY_ERR_RUN_ACTIVE)
             if db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is None:
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
         self.runtime.close_session(str(self._db_key), sid)
 
         conv_ids: set[str] = set()
         with self.connect() as db, db:
             db.execute("BEGIN IMMEDIATE")
             if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
-                raise AntiError(409, "请先结束这条 Anti 会话中尚未完成的运行，再删除会话。")
+                raise AntiError(409, "请先结束这条 Anti 会话中尚未完成的运行，再删除会话。", code=agy_profile.AGY_ERR_RUN_ACTIVE)
             sess_row = db.execute("SELECT conversation FROM sessions WHERE id=?", (sid,)).fetchone()
             if sess_row is None:
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
             if sess_row[0]:
                 conv_ids.add(str(sess_row[0]).strip())
             for row in db.execute("SELECT conversation FROM profile_conversations WHERE session_id=?", (sid,)):
@@ -948,7 +982,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
             ]
         if active_ids:
             if not force:
-                raise AntiError(409, "当前有正在运行的任务，请先停止后再重连会话。")
+                raise AntiError(409, "当前有正在运行的任务，请先停止后再重连会话。", code=agy_profile.AGY_ERR_RUN_ACTIVE)
             for rid in active_ids:
                 self.cancel(sid, rid, force=True)
         self._close_session_runtime(sid, force=force)
@@ -1104,7 +1138,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         with self.connect() as db:
             row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
         if not row:
-            raise AntiError(404, "Anti session not found")
+            raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
         return dict(row)
 
     @staticmethod
@@ -1237,7 +1271,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
     def history(self, sid: str) -> list[dict]:
         with self.connect() as db:
             if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
             runs = [self._decode_run(row) for row in db.execute("SELECT * FROM runs WHERE session_id=? ORDER BY rowid", (sid,))]
         return self._finalize_run_rows(runs)
 
@@ -1254,7 +1288,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         safe_limit = max(1, min(int(limit), 500))
         with self.connect() as db:
             if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
-                raise AntiError(404, "Anti session not found")
+                raise AntiError(404, "Anti session not found", code=agy_profile.AGY_ERR_SESSION_NOT_FOUND)
             outline: list[dict[str, Any]] | None = None
             if include_outline:
                 outline_rows = db.execute(
@@ -1370,7 +1404,11 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                         raise AntiError(409, "Operation already exists with different parameters")
                     return decoded
                 if any(row[0] in ACTIVE for row in db.execute("SELECT status FROM runs WHERE session_id=?", (sid,))):
-                    raise AntiError(409, "Another Anti run is already active for this session")
+                    raise AntiError(
+                        409,
+                        "Another Anti run is already active for this session",
+                        code=agy_profile.AGY_ERR_RUN_ACTIVE,
+                    )
                 if consume_queued_id is not None:
                     cur = db.execute(
                         "DELETE FROM queued_prompts WHERE session_id=? AND id=?",
@@ -1378,9 +1416,19 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                     )
                     if cur.rowcount == 0:
                         raise AntiError(409, "该排队消息已取消或已开始发送")
-                allowed, blocked_reason = self.ledger.check_run_allowed(model, profile_id=profile_id, conn=db)
+                allowed, blocked_reason, err_code, retry_after = self.ledger.check_run_allowed_detail(
+                    model,
+                    profile_id=profile_id,
+                    conn=db,
+                )
                 if not allowed:
-                    raise AntiError(429, blocked_reason or "当前账号处于风控冷却中，请稍后重试。")
+                    raise AntiError(
+                        429,
+                        blocked_reason or "当前账号处于风控冷却中，请稍后重试。",
+                        code=err_code or agy_profile.AGY_ERR_RATE_LIMITED,
+                        retryable=True,
+                        retry_after=retry_after,
+                    )
 
                 auto_compact = self._resolve_auto_pre_compact(
                     db,

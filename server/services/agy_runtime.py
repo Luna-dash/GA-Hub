@@ -405,7 +405,12 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
             self._require_workers_available_locked()
             executable = agy_profile.agy_executable_or_none()
             if executable is None:
-                raise AgyProfileError(503, "找不到官方 agy CLI，请先安装 agy 并加入 PATH")
+                raise AgyProfileError(
+                    503,
+                    "找不到官方 agy CLI，请先安装 agy 并加入 PATH",
+                    code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                    retryable=False,
+                )
             agy_profile.require_agy_proxy()
             self._shutdown_event.clear()
             self._stopped_manually = False
@@ -418,9 +423,19 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
 
     def _require_workers_available_locked(self) -> None:
         if self._draining_workers:
-            raise AgyProfileError(409, "Agy 正在关闭旧会话，请稍后重试")
+            raise AgyProfileError(
+                409,
+                "Agy 正在关闭旧会话，请稍后重试",
+                code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                retryable=True,
+            )
         if self._switching_profile:
-            raise AgyProfileError(409, "正在切换 Agy 账号，请稍后重试")
+            raise AgyProfileError(
+                409,
+                "正在切换 Agy 账号，请稍后重试",
+                code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                retryable=True,
+            )
 
     def stop(self, *, force: bool = False) -> AntiDaemonStatus:
         return self._stop_or_restart(restart=False, force=force)
@@ -436,6 +451,7 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
                     raise AgyProfileError(
                         409,
                         "当前有正在运行的 Anti 任务、后台子代理或待审批项，请先停止或等待任务结束",
+                        code=agy_profile.AGY_ERR_RUN_ACTIVE,
                     )
                 active_workers = list(dict.fromkeys(self._active_turns.values())) if force else []
                 self._draining_workers = True
@@ -1034,11 +1050,20 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
         with self._lock:
             active, profiles = agy_profile.snapshot()
             if profile_id is not None and not any(p.id == profile_id for p in profiles):
-                raise AgyProfileError(404, "找不到指定的 Agy 账号")
+                raise AgyProfileError(
+                    404,
+                    "找不到指定的 Agy 账号",
+                    code=agy_profile.AGY_ERR_PROFILE_UNAVAILABLE,
+                )
             target = active
             self._require_login_closed(target)
             if self._stopped_manually:
-                raise AgyProfileError(409, "Agy 运行时已停止，请先在顶部状态栏重新启用")
+                raise AgyProfileError(
+                    409,
+                    "Agy 运行时已停止，请先在顶部状态栏重新启用",
+                    code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                    retryable=False,
+                )
             agy_profile.agy_executable()
             self._active_submissions += 1
         try:
@@ -1090,10 +1115,20 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
     def _require_session_available_locked(self, db_key: str, profile_id: str, session_id: str) -> None:
         self._require_login_closed(profile_id)
         if self._stopped_manually:
-            raise AgyProfileError(409, "Agy 运行时已停止，请先在顶部状态栏重新启用")
+            raise AgyProfileError(
+                409,
+                "Agy 运行时已停止，请先在顶部状态栏重新启用",
+                code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                retryable=False,
+            )
         self._prune_retiring_locked()
         if any(key[0] == db_key and key[2] == session_id for key in self._retiring):
-            raise AgyProfileError(409, "Agy 正在关闭旧会话，请稍后重试")
+            raise AgyProfileError(
+                409,
+                "Agy 正在关闭旧会话，请稍后重试",
+                code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                retryable=True,
+            )
 
     def get_worker(
         self,
@@ -1222,11 +1257,13 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
                         raise AgyProfileError(
                             409,
                             "当前全放行进程仍有活跃任务、后台子代理或待审批项，无法直接降级权限，请先停止后台子代理或强制重连会话。",
+                            code=agy_profile.AGY_ERR_RUN_ACTIVE,
                         )
                     else:
                         raise AgyProfileError(
                             409,
                             "当前会话仍有活跃任务、后台子代理或待审批项，无法切换运行进程，请等待完成或先停止。",
+                            code=agy_profile.AGY_ERR_RUN_ACTIVE,
                         )
                 else:
                     upgraded_worker = None
@@ -1561,7 +1598,12 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
         with self._lock:
             self._require_workers_available_locked()
             if self._workers.get((str(db_path), worker.profile_id, worker.session_id)) is not worker:
-                raise AgyProfileError(409, "Agy 会话已关闭，请重试")
+                raise AgyProfileError(
+                    409,
+                    "Agy 会话已关闭，请重试",
+                    code=agy_profile.AGY_ERR_RUNTIME_NOT_READY,
+                    retryable=True,
+                )
             self._active_turns[(db_path, run_id)] = worker
 
     def unregister_turn(self, db_path: Path, run_id: str) -> None:
@@ -1734,7 +1776,11 @@ class AgyRuntimeManager(_AgyRuntimeModelsAndProfilesMixin):
                 if self._worker_protection_reason(self._workers[k], refresh_disk=False) is not None
             ]
             if protected_workers and not force:
-                raise AgyProfileError(409, "当前有正在运行的任务、后台子代理或待审批项，请先停止后再重连会话。")
+                raise AgyProfileError(
+                    409,
+                    "当前有正在运行的任务、后台子代理或待审批项，请先停止后再重连会话。",
+                    code=agy_profile.AGY_ERR_RUN_ACTIVE,
+                )
             workers = self._detach_workers_locked(keys)
         if force:
             for protected_worker in protected_workers:

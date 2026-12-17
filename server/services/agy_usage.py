@@ -949,6 +949,7 @@ class AgyLedger:
                 profile_id TEXT NOT NULL DEFAULT 'default',
                 model_group TEXT NOT NULL,
                 cooldown_until TEXT,
+                last_status TEXT,
                 calibrated_remaining_pct REAL,
                 calibrated_at TEXT,
                 calibrated_note TEXT,
@@ -1025,21 +1026,26 @@ class AgyLedger:
                         profile_id TEXT NOT NULL DEFAULT 'default',
                         model_group TEXT NOT NULL,
                         cooldown_until TEXT,
+                        last_status TEXT,
                         calibrated_remaining_pct REAL,
                         calibrated_at TEXT,
                         calibrated_note TEXT,
                         PRIMARY KEY (profile_id, model_group)
                     );
                     INSERT INTO quota_state_v2 (
-                        profile_id, model_group, cooldown_until,
+                        profile_id, model_group, cooldown_until, last_status,
                         calibrated_remaining_pct, calibrated_at, calibrated_note
                     )
-                    SELECT 'default', model_group, cooldown_until,
+                    SELECT 'default', model_group, cooldown_until, NULL,
                            calibrated_remaining_pct, calibrated_at, calibrated_note
                     FROM quota_state;
                     DROP TABLE quota_state;
                     ALTER TABLE quota_state_v2 RENAME TO quota_state;
                 """)
+            quota_cols = {row[1] for row in conn.execute("PRAGMA table_info(quota_state)")}
+        if "last_status" not in quota_cols:
+            with conn:
+                conn.execute("ALTER TABLE quota_state ADD COLUMN last_status TEXT")
 
     def _connect(self):
         self.db.parent.mkdir(parents=True, exist_ok=True)
@@ -1430,10 +1436,12 @@ class AgyLedger:
                 until = (now + timedelta(seconds=cooldown_seconds)).isoformat()
                 db.execute(
                     """
-                    INSERT INTO quota_state (profile_id, model_group, cooldown_until) VALUES (?, ?, ?)
-                    ON CONFLICT(profile_id, model_group) DO UPDATE SET cooldown_until=excluded.cooldown_until
+                    INSERT INTO quota_state (profile_id, model_group, cooldown_until, last_status) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(profile_id, model_group) DO UPDATE SET
+                        cooldown_until=excluded.cooldown_until,
+                        last_status=excluded.last_status
                     """,
-                    (pid, group, until),
+                    (pid, group, until, status),
                 )
 
         if conn is not None:
@@ -1441,6 +1449,46 @@ class AgyLedger:
         else:
             with self._connect() as db, db:
                 _write(db)
+
+    def check_run_allowed_detail(
+        self,
+        model: str,
+        profile_id: str = agy_profile.DEFAULT,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[bool, str | None, str | None, int | None]:
+        """Return `(allowed, message, machine_code, retry_after_seconds)` for profile+model cooldown."""
+        pid = profile_id or agy_profile.DEFAULT
+        group = _model_group(model)
+        cfg = _QUOTA_GROUPS.get(group, {"display_name": group})
+        display_name = str(cfg.get("display_name") or group)
+        now = datetime.now(timezone.utc)
+        query = "SELECT last_status, cooldown_until FROM quota_state WHERE profile_id=? AND model_group=?"
+        if conn is not None:
+            row = conn.execute(query, (pid, group)).fetchone()
+        else:
+            with self._connect() as db:
+                row = db.execute(query, (pid, group)).fetchone()
+        if row is None:
+            return True, None, None, None
+        cooldown_dt = _parse_iso(row["cooldown_until"])
+        if cooldown_dt and cooldown_dt > now:
+            rem = max(1, int((cooldown_dt - now).total_seconds()))
+            last_status = str(row["last_status"] or "").strip().lower()
+            if last_status == "quota_exhausted":
+                return (
+                    False,
+                    f"当前账号的 {display_name} 配额已耗尽（风控冷却剩余 {rem} 秒），请切换其他账号、更换模型或等待额度刷新。",
+                    agy_profile.AGY_ERR_QUOTA_EXHAUSTED,
+                    rem,
+                )
+            return (
+                False,
+                f"当前账号的 {display_name} 配额处于风控冷却期（剩余 {rem} 秒），为保护账号安全请稍后重试、切换其他账号或手动重置熔断。",
+                agy_profile.AGY_ERR_RATE_LIMITED,
+                rem,
+            )
+        return True, None, None, None
 
     def check_run_allowed(
         self,
@@ -1450,27 +1498,8 @@ class AgyLedger:
         conn: sqlite3.Connection | None = None,
     ) -> tuple[bool, str | None]:
         """Guard account safety: fail fast if active profile+model pool is cooling down."""
-        pid = profile_id or agy_profile.DEFAULT
-        group = _model_group(model)
-        cfg = _QUOTA_GROUPS.get(group, {"display_name": group})
-        display_name = str(cfg.get("display_name") or group)
-        now = datetime.now(timezone.utc)
-        query = "SELECT cooldown_until FROM quota_state WHERE profile_id=? AND model_group=?"
-        if conn is not None:
-            row = conn.execute(query, (pid, group)).fetchone()
-        else:
-            with self._connect() as db:
-                row = db.execute(query, (pid, group)).fetchone()
-        if row is None:
-            return True, None
-        cooldown_dt = _parse_iso(row["cooldown_until"])
-        if cooldown_dt and cooldown_dt > now:
-            rem = max(1, int((cooldown_dt - now).total_seconds()))
-            return (
-                False,
-                f"当前账号的 {display_name} 配额处于风控冷却期（剩余 {rem} 秒），为保护账号安全请稍后重试、切换其他账号或手动重置熔断。",
-            )
-        return True, None
+        allowed, msg, _, _ = self.check_run_allowed_detail(model, profile_id=profile_id, conn=conn)
+        return allowed, msg
 
     def quota_pools(self, profile_id: str = agy_profile.DEFAULT) -> list[dict[str, Any]]:
         pid = profile_id or agy_profile.DEFAULT
@@ -1541,11 +1570,11 @@ class AgyLedger:
         with self._connect() as db, db:
             if model_group:
                 db.execute(
-                    "UPDATE quota_state SET cooldown_until=NULL WHERE profile_id=? AND model_group=?",
+                    "UPDATE quota_state SET cooldown_until=NULL, last_status=NULL WHERE profile_id=? AND model_group=?",
                     (pid, model_group),
                 )
             else:
-                db.execute("UPDATE quota_state SET cooldown_until=NULL WHERE profile_id=?", (pid,))
+                db.execute("UPDATE quota_state SET cooldown_until=NULL, last_status=NULL WHERE profile_id=?", (pid,))
 
     def clear_quota_state(self, profile_id: str) -> None:
         if not profile_id:

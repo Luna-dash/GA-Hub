@@ -7,9 +7,11 @@ using a getter that might construct fresh work during partial startup/teardown.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import sys
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -25,13 +27,29 @@ class AppServices:
     mykey_sync: Any | None = None
     agy_runtime: Any | None = None
     agy_slow_lane: AgySlowTaskLane | None = None
+    agy_sessions: Any | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def get_or_create_agy_sessions(self, factory: Callable[[], Any]) -> Any:
+        """Return the app-owned `AntiSessions` instance, creating it atomically once."""
+        inst = self.agy_sessions
+        if inst is not None:
+            return inst
+        with self._lock:
+            inst = self.agy_sessions
+            if inst is None:
+                inst = factory()
+                self.agy_sessions = inst
+            return inst
 
     def clear(self) -> None:
         """Forget every owner before a new lifespan or after teardown."""
-        self.scheduler_host = None
-        self.mykey_sync = None
-        self.agy_runtime = None
-        self.agy_slow_lane = None
+        with self._lock:
+            self.scheduler_host = None
+            self.mykey_sync = None
+            self.agy_runtime = None
+            self.agy_slow_lane = None
+            self.agy_sessions = None
 
     def status_snapshot(self) -> dict[str, Any]:
         """Merge per-service status reports; failures degrade, never raise."""

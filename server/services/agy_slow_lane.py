@@ -22,6 +22,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Hashable
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import copy
 from dataclasses import dataclass
 import functools
@@ -227,7 +228,8 @@ class AgySlowTaskLane:
         await self._acquire_slot(eff_timeout)
         loop = asyncio.get_running_loop()
         try:
-            call = functools.partial(fn, *args, **kwargs)
+            ctx = contextvars.copy_context()
+            call = functools.partial(ctx.run, fn, *args, **kwargs)
             return await loop.run_in_executor(self._slow_executor, call)
         finally:
             self._release_slot()
@@ -306,7 +308,8 @@ class AgySlowTaskLane:
                     max_queue=self._max_queue,
                 )
         loop = asyncio.get_running_loop()
-        call = functools.partial(fn, *args, **kwargs)
+        ctx = contextvars.copy_context()
+        call = functools.partial(ctx.run, fn, *args, **kwargs)
         return await loop.run_in_executor(self._control_executor, call)
 
     def shutdown(self) -> None:

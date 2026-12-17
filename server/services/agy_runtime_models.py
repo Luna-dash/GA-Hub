@@ -131,11 +131,21 @@ class _AgyRuntimeModelsAndProfilesMixin:
                 while True:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
-                        raise AgyProfileError(503, f"Agy ACP {method} 探测超时")
+                        raise AgyProfileError(
+                            503,
+                            f"Agy ACP {method} 探测超时",
+                            code=agy_profile.AGY_ERR_PROBE_TIMEOUT,
+                            retryable=True,
+                        )
                     try:
                         msg = incoming.get(timeout=rem)
                     except queue.Empty as exc:
-                        raise AgyProfileError(503, f"Agy ACP {method} 探测超时") from exc
+                        raise AgyProfileError(
+                            503,
+                            f"Agy ACP {method} 探测超时",
+                            code=agy_profile.AGY_ERR_PROBE_TIMEOUT,
+                            retryable=True,
+                        ) from exc
                     if msg is None:
                         detail = "；".join(stderr_lines[-3:]) if stderr_lines else "ACP 进程提前退出"
                         if re.search(r"please sign in|not logged in|login required|authentication required", detail, re.I):
