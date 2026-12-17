@@ -132,6 +132,85 @@ def _start_owner_exit_watchdog(
     return watchdog
 
 
+OWNER_PIPE_FAST_POLL_SECONDS = 0.05
+OWNER_PIPE_IDLE_POLL_SECONDS = 0.20
+OWNER_PIPE_FAST_WINDOW_SECONDS = 3.0
+
+
+def _read_owner_byte(fd: int) -> bytes:
+    """Read 1 byte from the owner pipe without blocking inside synchronous I/O.
+
+    On Windows, a blocking ``ReadFile`` / ``os.read`` on a synchronous pipe
+    handle (like Tauri's ``Stdio::piped()``) holds the kernel pipe file lock.
+    Loading native extensions such as ``numpy`` / OpenBLAS / ``libgfortran``
+    queries standard handles (e.g. ``GetFileType`` / ``fstat`` on stdin) during
+    ``DllMain``, which deadlocks forever against a pending ``ReadFile``.
+    Polling ``PeekNamedPipe`` leaves the pipe handle unlocked between polls so
+    startup and native imports never block.
+    """
+    if os.name != "nt":
+        return os.read(fd, 1)
+
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    import time
+
+    FILE_TYPE_PIPE = 0x0003
+    PIPE_EOF_ERRORS = frozenset({
+        38,   # ERROR_HANDLE_EOF
+        109,  # ERROR_BROKEN_PIPE
+        232,  # ERROR_NO_DATA
+        233,  # ERROR_PIPE_NOT_CONNECTED
+    })
+
+    raw_handle = msvcrt.get_osfhandle(fd)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_file_type = kernel32.GetFileType
+    get_file_type.argtypes = [wintypes.HANDLE]
+    get_file_type.restype = wintypes.DWORD
+
+    peek_named_pipe = kernel32.PeekNamedPipe
+    peek_named_pipe.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    peek_named_pipe.restype = wintypes.BOOL
+
+    pipe_handle = wintypes.HANDLE(raw_handle)
+    if get_file_type(pipe_handle) != FILE_TYPE_PIPE:
+        return os.read(fd, 1)
+
+    avail = wintypes.DWORD(0)
+    fast_until = time.monotonic() + OWNER_PIPE_FAST_WINDOW_SECONDS
+    while True:
+        ok = peek_named_pipe(
+            pipe_handle,
+            None,
+            0,
+            None,
+            ctypes.byref(avail),
+            None,
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err in PIPE_EOF_ERRORS:
+                return b""
+            raise ctypes.WinError(err)
+        if avail.value > 0:
+            return os.read(fd, 1)
+        delay = (
+            OWNER_PIPE_FAST_POLL_SECONDS
+            if time.monotonic() < fast_until
+            else OWNER_PIPE_IDLE_POLL_SECONDS
+        )
+        time.sleep(delay)
+
+
 def _stdin_shutdown(
     server: object,
     fd: int,
@@ -149,7 +228,7 @@ def _stdin_shutdown(
     # lifetime, so a blocking BufferedReader call would monopolise its lock
     # while libraries and child-process probes inspect standard I/O.
     try:
-        data = os.read(fd, 1)
+        data = _read_owner_byte(fd)
     except OSError as exc:
         setattr(server, "should_exit", True)
         if arm_hard_exit is not None:

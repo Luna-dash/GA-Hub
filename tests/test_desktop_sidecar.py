@@ -177,6 +177,113 @@ class OwnerStdinReaderTests(unittest.TestCase):
         arm_hard_exit.assert_not_called()
         emit.assert_called_once_with("shutdown_requested", reason="owner_stdin")
 
+    def test_owner_pipe_wait_does_not_deadlock_native_module_import(self) -> None:
+        # Regression: blocking UCRT os.read(dup(0), 1) on Windows deadlocks
+        # `import numpy` (OpenBLAS/CRT init) in another thread during startup.
+        script = (
+            "import os, sys, threading, time\n"
+            "from server import desktop_sidecar\n"
+            "fd = desktop_sidecar._owner_stdin_fd()\n"
+            "server = type('S', (), {'should_exit': False})()\n"
+            "t = threading.Thread(target=desktop_sidecar._stdin_shutdown, args=(server, fd), daemon=True)\n"
+            "t.start()\n"
+            "time.sleep(0.05)\n"
+            "import numpy\n"
+            "print('OK', numpy.__name__, flush=True)\n"
+        )
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed in test interpreter")
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            proc.stdin.flush()
+            deadline = time.monotonic() + 10
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                proc.kill()
+                self.fail("owner stdin wait deadlocked native module import")
+            out, err = proc.communicate(timeout=2)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("OK numpy", out)
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows pipe error codes and PeekNamedPipe backoff")
+    def test_owner_pipe_disconnected_error_codes_and_adaptive_backoff(self) -> None:
+        import ctypes
+
+        sleeps: list[float] = []
+        clock = [100.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            clock[0] += 2.0
+
+        calls = [0]
+
+        class _FakeFunc:
+            def __init__(self, fn):
+                self._fn = fn
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        def fake_peek(_handle, _buf, _size, _read, avail_ptr, _left):
+            calls[0] += 1
+            if calls[0] <= 3:
+                return 1
+            # Simulate ERROR_PIPE_NOT_CONNECTED (233) on pipe teardown race.
+            ctypes.set_last_error(233)
+            return 0
+
+        fake_kernel32 = type(
+            "FakeKernel32",
+            (),
+            {
+                "GetFileType": _FakeFunc(lambda _h: 0x0003),
+                "PeekNamedPipe": _FakeFunc(fake_peek),
+            },
+        )()
+
+        read_fd, write_fd = os.pipe()
+        try:
+            with (
+                patch("ctypes.WinDLL", return_value=fake_kernel32),
+                patch("time.monotonic", side_effect=fake_monotonic),
+                patch("time.sleep", side_effect=fake_sleep),
+            ):
+                data = desktop_sidecar._read_owner_byte(read_fd)
+            self.assertEqual(data, b"")
+            self.assertIsNotNone(fake_kernel32.GetFileType.argtypes)
+            self.assertIsNotNone(fake_kernel32.PeekNamedPipe.argtypes)
+            self.assertEqual(
+                sleeps,
+                [
+                    desktop_sidecar.OWNER_PIPE_FAST_POLL_SECONDS,
+                    desktop_sidecar.OWNER_PIPE_FAST_POLL_SECONDS,
+                    desktop_sidecar.OWNER_PIPE_IDLE_POLL_SECONDS,
+                ],
+            )
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+
     def test_owner_exit_watchdog_enforces_deadline(self) -> None:
         hard_exit_called = Event()
 
