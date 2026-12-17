@@ -57,6 +57,7 @@ def _registered_names() -> set[str]:
         constants.ENV_THOUGHT_TRANSLATE_URL,
         constants.ENV_THOUGHT_TRANSLATE_MODEL,
         constants.ENV_THOUGHT_TRANSLATE_API_KEY,
+        constants.ENV_STRICT_TEST_DEPS,
     }
 
 

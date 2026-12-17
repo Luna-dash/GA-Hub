@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
+import pytest
 
 from server.main import app
 
@@ -22,6 +23,7 @@ OPENAPI_PATH = ROOT / "docs" / "api" / "openapi.json"
 
 
 class GeneratedApiContractTests(unittest.TestCase):
+    @pytest.mark.requires_ga
     def test_checked_in_openapi_matches_running_app(self) -> None:
         """Fail when routes or schemas change without regenerating the artifact."""
         from server import _paths

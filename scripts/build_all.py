@@ -621,7 +621,13 @@ def main(argv: list[str] | None = None) -> int:
         # 使 --full 永远走不到本该补上 dist 的这一步（自锁）。check.bat 早已按此顺序。
         run_stage("前端生产构建", [npm, "--prefix", "webui", "run", "build"])
         if args.full:
-            test_env = {"GA_ROOT": str(ga_root), "PYTHONPATH": str(ga_root)}
+            from server.constants import ENV_STRICT_TEST_DEPS
+
+            test_env = {
+                "GA_ROOT": str(ga_root),
+                "PYTHONPATH": str(ga_root),
+                ENV_STRICT_TEST_DEPS: "1",
+            }
             run_stage(
                 "后端测试",
                 [sidecar_python, "-m", "pytest", "tests/", "-q"],

@@ -26,7 +26,12 @@ sys.path.remove(connector_path)
 # Set NOVA_CLOUD_ROOT when the private cloud repo is not a sibling checkout.
 cloud_root = Path(os.environ.get('NOVA_CLOUD_ROOT', str(ROOT.parent / 'GA-Hub-Nova-Cloud')))
 cloud = None
-if (cloud_root / 'server.py').is_file():
+try:
+    with (cloud_root / 'server.py').open('rb'):
+        _has_cloud_server = True
+except OSError:
+    _has_cloud_server = False
+if _has_cloud_server:
     spec = importlib.util.spec_from_file_location('nova_cloud_e2e', cloud_root / 'server.py')
     cloud = importlib.util.module_from_spec(spec)
     # Cloud-local modules (for example snapshots.py) are not installed packages.

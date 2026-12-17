@@ -42,7 +42,7 @@ def test_models_keep_valid_turns_but_not_user_turns():
     assert page.model_dump()["items"][1]["turn_segs"] == ["step", "answer"]
 
 
-@pytest.mark.skipif(_paths.GA_ROOT is None, reason="requires configured GA_ROOT")
+@pytest.mark.requires_ga
 def test_native_paging_keeps_turns_and_identity(tmp_path):
     import json
     path = tmp_path / "archive.txt"

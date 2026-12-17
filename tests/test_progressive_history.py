@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -48,6 +49,7 @@ def _session_client(tmp_path: Path, monkeypatch) -> TestClient:
     return TestClient(app)
 
 
+@pytest.mark.requires_ga
 def test_session_summary_outline_process_and_incremental_append(tmp_path: Path, monkeypatch) -> None:
     archive = tmp_path / "session_archive.txt"
     archive.write_text("".join(_archive_turn(i) for i in range(6)), encoding="utf-8")
@@ -166,6 +168,7 @@ def test_archive_summary_cache_lru_eviction_and_split_counters(tmp_path: Path, m
     assert set(remaining.keys()) == {"h1", "h3"}
 
 
+@pytest.mark.requires_ga
 def test_conversation_summary_round_flat_and_process(tmp_path: Path, monkeypatch) -> None:
     archive = tmp_path / "conv_001.txt"
     archive.write_text("".join(_archive_turn(i) for i in range(5)), encoding="utf-8")
@@ -346,6 +349,7 @@ def test_run_event_bus_pruning_preserves_active_waiters_and_monotonic_versions()
     assert asyncio.run(bus.wait_async(active_key, timeout=0.05, after_version=seen_version)) is True
 
 
+@pytest.mark.requires_ga
 def test_project_groups_summary_cache_hit_avoids_redecoding(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(_paths, "ADMIN_DATA", tmp_path / "admin_zero_copy")
     archive_messages._build_archive_index.cache_clear()

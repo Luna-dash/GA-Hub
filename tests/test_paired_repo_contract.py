@@ -24,13 +24,20 @@ from server import _paths
 ROOT = Path(__file__).resolve().parents[1]
 
 
+pytestmark = pytest.mark.requires_ga
+
+
 def _ga_root() -> Path:
     return Path(_paths.GA_ROOT) if _paths.GA_ROOT else ROOT.parent / "GA"
 
 
 def _require(checkout_relative: str) -> Path:
     path = _ga_root() / checkout_relative
-    if not path.is_file():
+    try:
+        exists = path.is_file()
+    except OSError:
+        exists = False
+    if not exists:
         pytest.skip(f"requires a paired GA checkout ({checkout_relative})")
     return path
 

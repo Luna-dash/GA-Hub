@@ -81,6 +81,7 @@ def test_list_conversations_keeps_search_and_pagination_semantics(tmp_path, monk
     }
 
 
+@pytest.mark.requires_ga
 def test_list_uses_first_user_question_only_for_untitled_page_items(tmp_path, monkeypatch):
     untitled = tmp_path / "untitled.txt"
     titled = tmp_path / "titled.txt"
@@ -122,6 +123,7 @@ def test_list_uses_first_user_question_only_for_untitled_page_items(tmp_path, mo
     assert all("_archive_path" not in item for item in result["items"])
 
 
+@pytest.mark.requires_ga
 def test_first_user_preview_reads_a_bounded_head_and_invalidates_on_append(tmp_path, monkeypatch):
     archive = tmp_path / "large.txt"
     archive.write_text(

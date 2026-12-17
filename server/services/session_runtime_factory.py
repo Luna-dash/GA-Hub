@@ -110,18 +110,34 @@ class SessionRuntimeFactory:
             from .agent_service import AgentService
 
             service_factory = AgentService
-        if continue_inplace is None or acquire_birth_lock is None or release_current is None:
-            ga_session = _ga_session_bridge()
-            continue_inplace = continue_inplace or ga_session.continue_inplace
-            acquire_birth_lock = acquire_birth_lock or ga_session.acquire_birth_lock
-            release_current = release_current or ga_session.release_current
         self._store = store
         self._service_factory = service_factory
-        self._continue_inplace = continue_inplace
-        self._acquire_birth_lock = acquire_birth_lock
-        self._release_current = release_current
+        self._continue_inplace_fn = continue_inplace
+        self._acquire_birth_lock_fn = acquire_birth_lock
+        self._release_current_fn = release_current
         self._takeover_stale_lock = takeover_stale_lock or _takeover_stale_lock
         self._begin_fresh_session = begin_fresh_session
+
+    def _continue_inplace(self, *args: Any, **kwargs: Any) -> tuple[str, bool]:
+        fn = self._continue_inplace_fn
+        if fn is None:
+            fn = _ga_session_bridge().continue_inplace
+            self._continue_inplace_fn = fn
+        return fn(*args, **kwargs)
+
+    def _acquire_birth_lock(self, *args: Any, **kwargs: Any) -> Any:
+        fn = self._acquire_birth_lock_fn
+        if fn is None:
+            fn = _ga_session_bridge().acquire_birth_lock
+            self._acquire_birth_lock_fn = fn
+        return fn(*args, **kwargs)
+
+    def _release_current(self, *args: Any, **kwargs: Any) -> Any:
+        fn = self._release_current_fn
+        if fn is None:
+            fn = _ga_session_bridge().release_current
+            self._release_current_fn = fn
+        return fn(*args, **kwargs)
 
     def _begin_fresh(self, agent: Any) -> None:
         if self._begin_fresh_session is not None:

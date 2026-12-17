@@ -21,6 +21,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+import pytest
+
 
 class ContractReportStructureTests(unittest.TestCase):
     """Pure shape tests — no real GA core, no network."""
@@ -90,6 +92,7 @@ class ContractReportStructureTests(unittest.TestCase):
         self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
 
+@pytest.mark.requires_ga
 class LiveContractTests(unittest.TestCase):
     """Run against the real GA core if GA_ROOT resolves to a checkout."""
 
@@ -104,11 +107,15 @@ class LiveContractTests(unittest.TestCase):
         discovered = paths.discover_ga_root()
         env_root = os.environ.get("GA_ROOT") or ""
         sibling = Path(__file__).resolve().parents[1].parent / "GA"
+        try:
+            has_sibling_ga = (sibling / "agentmain.py").is_file()
+        except OSError:
+            has_sibling_ga = False
         if discovered is not None:
             self._ga_root = discovered
         elif env_root and os.path.isdir(env_root):
             self._ga_root = Path(env_root)
-        elif (sibling / "agentmain.py").is_file():
+        elif has_sibling_ga:
             self._ga_root = sibling
         else:
             self._ga_root = None

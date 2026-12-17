@@ -253,6 +253,7 @@ def _imported_top_level_names() -> set[str]:
     return names
 
 
+@pytest.mark.requires_ga
 def test_root_list_covers_every_ga_module_the_checkout_ships():
     """The hardcoded root list must not become a hiding place.
 
@@ -263,7 +264,11 @@ def test_root_list_covers_every_ga_module_the_checkout_ships():
     from server import _paths
 
     ga_root = Path(_paths.GA_ROOT) if _paths.GA_ROOT else ROOT.parent / "GA"
-    if not (ga_root / "agentmain.py").is_file():
+    try:
+        has_checkout = (ga_root / "agentmain.py").is_file()
+    except OSError:
+        has_checkout = False
+    if not has_checkout:
         pytest.skip("requires a paired GA checkout to derive module names")
 
     shipped = _checkout_ga_module_names()

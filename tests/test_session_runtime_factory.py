@@ -164,6 +164,7 @@ def test_restore_failure_does_not_start_runtime(tmp_path: Path) -> None:
         store,
         service_factory=make_service,
         continue_inplace=restore,
+        release_current=lambda *_: None,
     )
 
     with pytest.raises(RuntimeRestoreError, match="cannot restore"):
@@ -183,7 +184,11 @@ def test_bound_project_is_restored_when_runtime_is_created(tmp_path: Path) -> No
     def make_service(*, session_id: str, manage_global_preference: bool) -> FakeService:
         return FakeService(tmp_path / "model_responses_project.txt", calls)
 
-    runtime = SessionRuntimeFactory(store, service_factory=make_service)(row["id"])
+    runtime = SessionRuntimeFactory(
+        store,
+        service_factory=make_service,
+        acquire_birth_lock=lambda *_: None,
+    )(row["id"])
 
     assert runtime.agent._ga_project_mode_name == "GA-Hub-a1b2c3d4"
     assert runtime.started is True
@@ -287,6 +292,7 @@ def test_live_lock_holder_keeps_restore_failure(tmp_path: Path) -> None:
         store,
         service_factory=make_service,
         continue_inplace=restore,
+        release_current=lambda *_: None,
         takeover_stale_lock=lambda path: False,
     )
 
@@ -295,6 +301,7 @@ def test_live_lock_holder_keeps_restore_failure(tmp_path: Path) -> None:
     assert calls == ["restore"]
 
 
+@pytest.mark.requires_ga
 def test_takeover_stale_lock_removes_only_dead_holder_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -406,6 +413,7 @@ def test_busy_lock_refusal_still_raises_without_rotation(tmp_path: Path) -> None
         store,
         service_factory=make_service,
         continue_inplace=restore,
+        release_current=lambda *_: None,
         takeover_stale_lock=lambda path: False,
         begin_fresh_session=fresh,
     )

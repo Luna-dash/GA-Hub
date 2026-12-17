@@ -38,3 +38,9 @@ packages = ["server", "server.routes", "server.services"]
 # 只收集 tests/ —— 仓库里的 temp/、node_modules/ 等构建产物目录
 # 不应进入收集范围（temp/ 下部分目录带受限 ACL，扫描会直接报错）。
 testpaths = ["tests"]
+markers = [
+    "l0: pure unit, protocol, cache, or schema tests with zero external repo or build dependencies",
+    "l1: Hub service, API, or isolated database tests requiring only a temp data directory",
+    "requires_ga: L2 cross-repo tests requiring a local GenericAgent checkout (GA_ROOT or ../GA)",
+    "requires_webui_dist: L3 integration tests requiring built frontend assets (webui/dist)",
+]

@@ -15,7 +15,7 @@ from server import _paths, main
 from server.services import core_contract
 from server.services.core_contract import ContractReport, CoreRuntimeUnavailable
 
-pytestmark = pytest.mark.skipif(_paths.GA_ROOT is None, reason="requires configured GA_ROOT")
+pytestmark = pytest.mark.requires_ga
 
 
 @pytest.mark.parametrize("failure", ["contract", "probe_crash", "route_import"])

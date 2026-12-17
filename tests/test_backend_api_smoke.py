@@ -21,6 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 import server.main as main
@@ -135,6 +136,7 @@ class BackendApiSmokeTests(unittest.TestCase):
             },
         )
 
+    @pytest.mark.requires_webui_dist
     def test_built_spa_deep_link_and_hashed_entry_asset(self) -> None:
         app = main.create_app()
         with TestClient(app, base_url="http://127.0.0.1") as client:

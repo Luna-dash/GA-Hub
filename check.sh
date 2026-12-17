@@ -66,10 +66,8 @@ say "生产构建..."
 "$PKG" run build
 cd ..
 
-# 后端套件需要 GA 核心仓库（agentmain/frontends）：把 GA_ROOT 指过去，或把 GA 克隆到
-# 与本仓库同级（默认 ../GA）。没有它，pytest 会在采集期就中断（17 errors / 0 passed）。
-# 它还需要上一步产出的 webui/dist（test_backend_api_smoke 断言构建后的 SPA）。
-say "运行 pytest（需要 GA 核心仓库：GA_ROOT 或 ../GA）..."
-"$PY" -m pytest -q
+# 正式提交门禁启用 --strict-external：缺失 GA 核心仓库（GA_ROOT / ../GA）或 webui/dist 时直接失败不跳过。
+say "运行 pytest（严格门禁：需要 GA 核心仓库与 webui/dist）..."
+"$PY" -m pytest --strict-external -q
 
 printf "\n${GREEN}✓ All checks passed.${NC}\n"

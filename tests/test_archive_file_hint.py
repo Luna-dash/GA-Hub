@@ -17,7 +17,7 @@ import pytest
 from server import _paths
 from server.services import archive_messages
 
-pytestmark = pytest.mark.skipif(_paths.GA_ROOT is None, reason="requires configured GA_ROOT")
+pytestmark = pytest.mark.requires_ga
 from server.services.archive_messages import (
     _FILE_HINT,
     _NATIVE_HEADER_BYTES_RE,

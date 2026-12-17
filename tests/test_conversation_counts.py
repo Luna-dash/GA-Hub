@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 from server.routes import conversations
 from server.services import archive_messages, archive_summary_cache
 
+pytestmark = pytest.mark.requires_ga
+
 
 def prompt(text: str) -> str:
     import json

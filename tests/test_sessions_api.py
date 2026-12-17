@@ -151,6 +151,7 @@ def test_bound_missing_archive_is_structured_error_without_path_leak(
     assert str(missing) not in caplog.text
 
 
+@pytest.mark.requires_ga
 @pytest.mark.parametrize("params,warm_index", [({}, False), ({"limit": 2}, False), ({"turns": 1}, False), ({"limit": 2}, True), ({"turns": 1}, True)])
 @pytest.mark.parametrize("error_type", [ValueError, TypeError, OSError, UnicodeError])
 def test_bound_archive_parser_failure_is_stable_error(
@@ -185,6 +186,7 @@ def test_bound_archive_parser_failure_is_stable_error(
         assert str(archive) not in response.text + caplog.text
 
 
+@pytest.mark.requires_ga
 def test_bound_archive_projects_ga_messages_without_copying_body(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -229,6 +231,7 @@ def test_bound_archive_projects_ga_messages_without_copying_body(
     assert "hello from GA" not in sidecar
 
 
+@pytest.mark.requires_ga
 def test_legacy_archive_without_header_times_projects_null_timestamps(tmp_path: Path) -> None:
     from server.services.archive_messages import read_archive_messages
 
@@ -246,6 +249,7 @@ def test_legacy_archive_without_header_times_projects_null_timestamps(tmp_path: 
     assert [item["timestamp"] for item in items] == [None, None]
 
 
+@pytest.mark.requires_ga
 def test_archive_messages_support_bounded_backwards_paging(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -604,6 +608,7 @@ def test_unknown_session_update_and_delete_return_404(tmp_path: Path, monkeypatc
         assert client.delete("/api/sessions/missing").status_code == 404
 
 
+@pytest.mark.requires_ga
 def test_sessions_router_is_wired_in_normal_mode(tmp_path: Path, monkeypatch) -> None:
     """Inspect the real app route table without starting GA background services."""
     from server import _paths
@@ -692,6 +697,7 @@ def test_invalid_project_display_name_does_not_create_workspace(tmp_path, monkey
     assert client.post("/api/projects", json={"path": "D:/demo", "display_name": label}).status_code == 422
 
 
+@pytest.mark.requires_ga
 def test_compact_messages_uses_hub_presentation(tmp_path, monkeypatch):
     archive = tmp_path / "compact_archive.txt"
     archive.write_text(
@@ -720,6 +726,7 @@ def test_compact_messages_uses_hub_presentation(tmp_path, monkeypatch):
         finally:
             client.portal.call(client.app.state.message_presentation.close)
 
+@pytest.mark.requires_ga
 def test_compact_history_validator_skips_projection_and_changes_on_append(tmp_path, monkeypatch):
     from server.routes import sessions
 

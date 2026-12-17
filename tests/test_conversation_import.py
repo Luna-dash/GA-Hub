@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from server import _paths
 from server.error_mapping import install_error_handlers
 
-pytestmark = pytest.mark.skipif(_paths.GA_ROOT is None, reason="requires configured GA_ROOT")
+pytestmark = pytest.mark.requires_ga
 from server.routes import conversations
 from server.services import archive_import
 from server.services.archive_import import (

@@ -13,9 +13,7 @@ import pytest
 from server import _paths
 from server.services.archive_messages import _extract_ui_messages_from_text
 
-pytestmark = pytest.mark.skipif(
-    not _paths.GA_ROOT, reason="requires a discoverable GA checkout"
-)
+pytestmark = pytest.mark.requires_ga
 
 
 def _round(index: int) -> str:

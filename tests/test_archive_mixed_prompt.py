@@ -9,7 +9,7 @@ from server.services.archive_messages import (
     read_ui_messages,
 )
 
-pytestmark = pytest.mark.skipif(_paths.GA_ROOT is None, reason="requires configured GA_ROOT")
+pytestmark = pytest.mark.requires_ga
 
 
 def _round(blocks, response, n):

@@ -80,10 +80,8 @@ if errorlevel 1 ( popd & exit /b 1 )
 popd
 
 echo == Pytest ==
-rem 后端套件需要 GA 核心仓库（agentmain/frontends）：把 GA_ROOT 指过去，或把 GA 克隆到
-rem 与本仓库同级（默认 ..\GA）。没有它，pytest 会在采集期就中断（17 errors / 0 passed）。
-rem 它还需要上一步产出的 webui/dist（test_backend_api_smoke 断言构建后的 SPA）。
-%PY% -m pytest -q
+rem 正式提交门禁启用 --strict-external：缺失 GA 核心仓库（GA_ROOT / ..\GA）或 webui/dist 时直接失败不跳过。
+%PY% -m pytest --strict-external -q
 if errorlevel 1 exit /b 1
 
 echo.
