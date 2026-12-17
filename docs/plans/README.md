@@ -35,6 +35,7 @@
 | `gahub-frontend-implementation-plan.md` | 📌 权威方案 | **GA/GA-Hub 关系治理唯一架构与实施依据**：特殊 frontend + 双连接面 + Memory 授权编辑 |
 | `next-phase-roadmap-20261123.md` | 📌 活文档 | **2026-11-23 四方向演进细化方案**（基线 `e4fd708` / 上次包 `0874252`）：桌面图标收尾与重建、`Autonomous`/`AntiChat`/`Conductor` UI 收口、Agy 隔离与 Nova ACP 协议对齐、DB/内存技术债实况 |
 | `resource-optimization-plan-20261127.md` | ✅ 代码全部落地 | **2026-11-27 全栈资源占用优化与绿色更新体系重构方案**（基线 `62fcf82`）：四波次代码全部完成并通过 `pytest`（1556 passed）、`vitest`（1220 passed）、`tsc`/`api:check`/`vite build` 与 Rust `cargo test`（40 passed），待退出当前运行的 GA-Hub 后执行 `build_all.bat` 重建新便携包 |
+| `architecture-governance-plan-20261216.md` | 📌 活文档 | **2026-12-16 v1.5.0 架构治理与运行期隔离实施方案**（基线 `7bdd9ce`）：Wave 5（异步 `Depends` 与 Agy 慢任务执行器三车道隔离）→ Wave 6（L0–L3 测试分级、`AntiSessions` 状态收权、嵌套机器错误码）→ Wave 7（前端状态下沉与后端门面解耦）→ Wave 8（SQLite 事务统一与按需演进） |
 | `TODO_REMAINING.md` | 📌 活文档 | **唯一待办入口**（波次顺序 + 决策区 + 已收口清单）。原 W0（key 轮换）/ W1（重建与验收）已于 2026-09-18 按用户决定移出，故波次从 W2 起 |
 
 ### 2.2 docs/architecture/
