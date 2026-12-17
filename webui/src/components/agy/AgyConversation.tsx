@@ -11,7 +11,6 @@ import { ConversationTurnMinimap } from '@/components/ConversationTurnMinimap'
 import { TranscriptNavDock } from '@/components/TranscriptNavDock'
 import { VirtualMessageList, type VirtualMessageListHandle } from '@/components/VirtualMessageList'
 import { bubbleTone } from '@/components/bubbleTone'
-import { Z_LAYERS } from '@/config/zLayers'
 import { AntiDockTray } from '@/components/AntiDockTray'
 import type { AntiSubagentStripProps } from '@/components/AntiSubagentStrip'
 import {
@@ -39,8 +38,6 @@ import { AgyComposerAccessory } from '@/components/agy/AgyComposerAccessory'
 import type { AntiContextWindowState, AntiLiveWaitState, AntiTaskChecklistState } from '@/pages/AntiTaskProgress'
 import type { PasteAttachment } from '@/api/types'
 import { useTranscriptViewport } from '@/hooks/useTranscriptViewport'
-import { useOverlayRegistration } from '@/hooks/useOverlayRegistration'
-import { hasHigherLayerOverlay } from '@/utils/overlayStack'
 import { usePageState } from '@/utils/pageState'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
@@ -73,7 +70,6 @@ import {
   DEFAULT_COMPACT_COLD_MINUTES,
   DEFAULT_COMPACT_IDLE_MIN_TOKENS,
   DEFAULT_COMPACT_IDLE_MINUTES,
-  DEFAULT_COMPACT_WINDOW_K,
   deriveInitialSessionPreferences,
   EMPTY_ATTACHMENTS,
   EMPTY_QUEUED_ITEMS,
@@ -83,7 +79,6 @@ import {
   EXECUTION_POLICIES,
   extractCompactFocusInstruction,
   formatRateLimitResetHint,
-  grantLabels,
   INITIAL_VISIBLE_TURNS,
   isAnyCompactRun,
   isAutoCompactQueuedPrompt,
@@ -203,55 +198,11 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
       effort: serverEffort,
     }
   }, [sid, session.mode, session.permission_mode, session.model, session.effort, setMode, setPermissionMode, setFamilyKey, setEffort])
-  const [policyOpen, setPolicyOpen] = useState(false)
-  const [contextOpen, setContextOpen] = useState(false)
-  const policyAnchorRef = useRef<HTMLDivElement>(null)
-  const policyTriggerRef = useRef<HTMLButtonElement>(null)
-  const policyMenuRef = useRef<HTMLDivElement>(null)
-  const contextAnchorRef = useRef<HTMLDivElement>(null)
-  const contextTriggerRef = useRef<HTMLButtonElement>(null)
-  const contextMenuRef = useRef<HTMLDivElement>(null)
   const composerWrapRef = useRef<HTMLDivElement>(null)
   const activePolicy = mode === 'plan'
     ? PLAN_POLICY_OPTION
     : (EXECUTION_POLICIES.find(p => p.mode === 'accept-edits' && p.permissionMode === permissionMode)
       ?? EXECUTION_POLICIES[0])
-
-  useOverlayRegistration({
-    active: policyOpen,
-    zIndex: Z_LAYERS.contextMenu,
-    getPanel: () => policyMenuRef.current,
-    onEscape: () => {
-      setPolicyOpen(false)
-      policyTriggerRef.current?.focus()
-    },
-    trapFocus: false,
-  })
-
-  useOverlayRegistration({
-    active: contextOpen,
-    zIndex: Z_LAYERS.contextMenu,
-    getPanel: () => contextMenuRef.current,
-    onEscape: () => {
-      setContextOpen(false)
-      contextTriggerRef.current?.focus()
-    },
-    trapFocus: false,
-  })
-
-  useEffect(() => {
-    if (!policyOpen && !contextOpen) return
-    const onPointerDown = (event: PointerEvent) => {
-      if (hasHigherLayerOverlay(Z_LAYERS.contextMenu)) return
-      const target = event.target as Node
-      if (policyOpen && !policyAnchorRef.current?.contains(target)) setPolicyOpen(false)
-      if (contextOpen && !contextAnchorRef.current?.contains(target)) setContextOpen(false)
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-    }
-  }, [policyOpen, contextOpen])
   const [fontScale, setFontScale] = useState(getChatFontScale)
   useEffect(() => {
     const sync = (event: Event) => setFontScale((event as CustomEvent<number>).detail || getChatFontScale())
@@ -620,12 +571,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   }, [activeRunId, latestSubagentActivityMs])
   const [cancelSubagentConfirmOpen, setCancelSubagentConfirmOpen] = useState(false)
   const [liveContext, setLiveContext] = useState<AntiContextWindowState | null>(null)
-  const [idleNowMs, setIdleNowMs] = useState(() => Date.now())
-  const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
-  const [compactCacheMinutesInput, setCompactCacheMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
-  const [compactColdMinutesInput, setCompactColdMinutesInput] = useState(String(DEFAULT_COMPACT_COLD_MINUTES))
-  const [compactModelInput, setCompactModelInput] = useState('')
-  const [compactColdWindowInput, setCompactColdWindowInput] = useState(String(DEFAULT_COMPACT_WINDOW_K))
   useEffect(() => {
     setLiveContext(null)
   }, [sid, activeRunId])
@@ -684,46 +629,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     }
     return null
   }, [effectiveAutoCompactOverride, liveContext, session.context_used, session.context_size])
-  const hasContextWindow = contextWindow !== null
-  useEffect(() => {
-    if (!hasContextWindow || sessionLastActivityMs === null) return
-    setIdleNowMs(Date.now())
-    const timer = window.setInterval(() => setIdleNowMs(Date.now()), 30_000)
-    const onVis = () => {
-      if (document.visibilityState !== 'hidden') setIdleNowMs(Date.now())
-    }
-    document.addEventListener('visibilitychange', onVis)
-    return () => {
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVis)
-    }
-  }, [hasContextWindow, sessionLastActivityMs])
-  const toggleColdAutoCompact = useMutation({
-    mutationFn: (enabled: boolean) => antiApi.saveAcpConfig({ compact_idle_auto: enabled }),
-    onSuccess: (saved) => {
-      cache.setQueryData(queryKeys.anti.acpConfig, saved)
-      toast.success(saved.compact_idle_auto ? '已开启冷启动自动压缩' : '已关闭冷启动自动压缩')
-    },
-    onError: (error) => {
-      toast.error(extractErrorMessage(error, '切换冷启动自动压缩失败'))
-    },
-  })
-  const saveCompactSettings = useMutation({
-    mutationFn: (payload: {
-      compact_idle_minutes: number
-      compact_cold_minutes: number
-      compact_idle_model: string
-      compact_idle_min_tokens: string
-    }) => antiApi.saveAcpConfig(payload),
-    onSuccess: (saved) => {
-      cache.setQueryData(queryKeys.anti.acpConfig, saved)
-      setCompactSettingsOpen(false)
-      toast.success('已保存压缩设置')
-    },
-    onError: (error) => {
-      toast.error(extractErrorMessage(error, '保存压缩设置失败'))
-    },
-  })
   const compactContext = useMutation({
     mutationFn: () => {
       let targetModel: string | undefined = model || undefined
@@ -1239,37 +1144,7 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
       switchAndRetry.reset()
     },
   })
-  const clearGrants = useMutation({
-    mutationFn: (kind?: string) => antiApi.clearSessionGrants(sid, kind),
-    onSuccess: (updated, kind) => {
-      cache.setQueryData<Session[]>(sessionsKey, old => old?.map(row => row.id === updated.id ? { ...row, ...updated } : row))
-      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
-      toast.success(kind ? `已收回本会话「${grantLabels[kind] ?? kind}」授权` : '已收回本会话全部常驻授权')
-    },
-    onError: error => {
-      toast.error(extractErrorMessage(error, '收回授权失败'))
-      clearGrants.reset()
-    },
-  })
-  const allowlistQuery = useQuery({
-    queryKey: ['anti-permission-allowlist'],
-    enabled: policyOpen,
-    queryFn: ({ signal }) => antiApi.permissionAllowlist(signal),
-    staleTime: 10_000,
-    retry: false,
-  })
-  const allowlistRules = allowlistQuery.data?.rules ?? []
-  const removeAllowRule = useMutation({
-    mutationFn: (rule?: string) => antiApi.removePermissionAllowlist(rule),
-    onSuccess: (updated, rule) => {
-      cache.setQueryData(['anti-permission-allowlist'], updated)
-      toast.success(rule ? `已移除永久白名单：${rule}` : '已清空永久白名单')
-    },
-    onError: error => {
-      toast.error(extractErrorMessage(error, '更新永久白名单失败，请稍后重试'))
-      removeAllowRule.reset()
-    },
-  })
+
   const lastRun = runs.at(-1)
   const lastRunId = lastRun?.id ?? null
   useEffect(() => {
@@ -1862,15 +1737,13 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     || compactContext.isPending
     || (showOptimisticPending && pending && isManualCompactPrompt(pending.rawPrompt)),
   )
-  useEffect(() => {
-    if (!contextOpen) setCompactSettingsOpen(false)
-  }, [contextOpen])
   const pendingApprovalsCount = session.pending_approvals?.length ?? 0
+  const handleCompactContext = useCallback(() => compactContext.mutate(), [compactContext.mutate])
   const composerSubmitAccessory = useMemo(() => (
     <AgyComposerAccessory
+      sid={sid}
       contextWindow={contextWindow}
       sessionLastActivityMs={sessionLastActivityMs}
-      idleNowMs={idleNowMs}
       configuredIdleCompactFamily={configuredIdleCompactFamily}
       compactIdleMinutes={compactIdleMinutes}
       compactColdMinutes={compactColdMinutes}
@@ -1884,94 +1757,49 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
       pendingApprovalsCount={pendingApprovalsCount}
       queueLength={queueItems.length}
       isCompactingNow={isCompactingNow}
-      contextOpen={contextOpen}
-      setContextOpen={setContextOpen}
-      policyOpen={policyOpen}
-      setPolicyOpen={setPolicyOpen}
-      compactSettingsOpen={compactSettingsOpen}
-      setCompactSettingsOpen={setCompactSettingsOpen}
-      compactModelInput={compactModelInput}
-      setCompactModelInput={setCompactModelInput}
-      compactCacheMinutesInput={compactCacheMinutesInput}
-      setCompactCacheMinutesInput={setCompactCacheMinutesInput}
-      compactColdMinutesInput={compactColdMinutesInput}
-      setCompactColdMinutesInput={setCompactColdMinutesInput}
-      compactColdWindowInput={compactColdWindowInput}
-      setCompactColdWindowInput={setCompactColdWindowInput}
       legalCompactFamilies={legalCompactFamilies}
-      contextAnchorRef={contextAnchorRef}
-      contextTriggerRef={contextTriggerRef}
-      contextMenuRef={contextMenuRef}
-      policyAnchorRef={policyAnchorRef}
-      policyTriggerRef={policyTriggerRef}
-      policyMenuRef={policyMenuRef}
       activePolicy={activePolicy}
       grants={grants}
-      allowlistRules={allowlistRules}
-      allowlistLoading={allowlistQuery.isLoading}
-      saveCompactSettingsPending={saveCompactSettings.isPending}
-      toggleColdAutoCompactPending={toggleColdAutoCompact.isPending}
       compactContextPending={compactContext.isPending}
-      clearGrantsPending={clearGrants.isPending}
-      removeAllowRulePending={removeAllowRule.isPending}
-      onSaveCompactSettings={saveCompactSettings.mutate}
-      onToggleColdAutoCompact={toggleColdAutoCompact.mutate}
-      onCompactContext={() => compactContext.mutate()}
-      onClearGrants={clearGrants.mutate}
-      onRemoveAllowRule={removeAllowRule.mutate}
+      onCompactContext={handleCompactContext}
       setMode={setMode}
       setPermissionMode={setPermissionMode}
       persistSessionPreferences={persistSessionPreferences}
     />
   ), [
     activePolicy,
-    allowlistQuery.isLoading,
-    allowlistRules,
-    clearGrants.isPending,
-    clearGrants.mutate,
-    compactCacheMinutesInput,
     compactColdMinutes,
-    compactColdMinutesInput,
-    compactColdWindowInput,
     compactContext.isPending,
-    compactContext.mutate,
     compactIdleAuto,
     compactIdleMinTokens,
     compactIdleMinutes,
-    compactModelInput,
-    compactSettingsOpen,
     configuredIdleCompactFamily,
-    contextOpen,
     contextWindow,
     grants,
+    handleCompactContext,
     hasActiveOrPending,
     hasCurrentRun,
     hasLiveSubagents,
-    idleNowMs,
     isCompactingNow,
     lastRunIsCompact,
     legalCompactFamilies,
     pendingApprovalsCount,
     persistSessionPreferences,
-    policyOpen,
     queueItems.length,
-    removeAllowRule.isPending,
-    removeAllowRule.mutate,
-    saveCompactSettings.isPending,
-    saveCompactSettings.mutate,
     session.has_conversation,
     sessionLastActivityMs,
     setMode,
     setPermissionMode,
-    toggleColdAutoCompact.isPending,
-    toggleColdAutoCompact.mutate,
+    sid,
   ])
+  const dispatchQueuedMutate = dispatchQueued.mutate
+  const removeQueuedMutate = removeQueued.mutate
   const handleContinueAfterPreCompact = useCallback((queuedItem: AntiQueuedPromptItem) => {
-    dispatchQueued.mutate(queuedItem.id)
-  }, [dispatchQueued])
+    dispatchQueuedMutate(queuedItem.id)
+  }, [dispatchQueuedMutate])
   const handleRemoveHostedQueueItem = useCallback((queuedItemId: string) => {
-    removeQueued.mutate(queuedItemId)
-  }, [removeQueued])
+    removeQueuedMutate(queuedItemId)
+  }, [removeQueuedMutate])
   const compactActionDepsRef = useRef({
     cancelMutate: cancel.mutate,
     compactMutate: compactContext.mutate,
@@ -2030,6 +1858,14 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     const postCompactModelLabel = rawPostCompactModel
       ? (modelDisplayById.get(rawPostCompactModel) ?? rawPostCompactModel)
       : null
+    const isEntryActive = Boolean(
+      liveRun
+      || livePostCompact
+      || active(run)
+      || (preCompact && active(preCompact))
+      || (postCompact && active(postCompact)),
+    )
+    const isCompactEntry = Boolean(preCompact || postCompact || isManualCompactRun(run))
     return (
       <AgyTurnCard
         sid={sid}
@@ -2038,7 +1874,7 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
         preCompact={preCompact}
         postCompact={postCompact}
         hostedQueuedPrompt={hostedQueuedPrompt}
-        autoCompactDraftHint={autoCompactDraftHint}
+        autoCompactDraftHint={(meta.isLast || isEntryActive) ? autoCompactDraftHint : null}
         liveRun={liveRun}
         livePostCompact={livePostCompact}
         runIndex={runIndex}
@@ -2052,9 +1888,9 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
         fallbackChecklist={meta.isLast ? lastRunFallbackChecklist : null}
         subagentPill={run.id === subagentHostRunId ? turnSubagentProps : null}
         canRetryTurn={canRetryTurn}
-        continuePending={dispatchQueued.isPending || removeQueued.isPending}
-        cancelPending={cancel.isPending}
-        contextUsedHint={contextWindow?.used ?? session.context_used ?? null}
+        continuePending={hostedQueuedPrompt ? (dispatchQueued.isPending || removeQueued.isPending) : false}
+        cancelPending={isEntryActive ? cancel.isPending : false}
+        contextUsedHint={(isEntryActive || isCompactEntry) ? (contextWindow?.used ?? session.context_used ?? null) : null}
         onRetryTurn={handleRetryTurn}
         onRetryCompactRun={handleRetryCompactRun}
         onCancelCompactRun={handleCancelCompactRun}

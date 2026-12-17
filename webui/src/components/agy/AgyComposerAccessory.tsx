@@ -1,18 +1,27 @@
-import { memo, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { memo, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import clsx from 'clsx'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, HelpCircle, Minimize2, Settings2, Snowflake, X } from 'lucide-react'
-import type { AntiMode, AntiPermissionMode } from '@/api/client'
+import { antiApi, type AntiMode, type AntiPermissionMode } from '@/api/client'
 import type { AntiContextWindowState } from '@/pages/AntiTaskProgress'
 import { Z_LAYERS } from '@/config/zLayers'
+import { useOverlayRegistration } from '@/hooks/useOverlayRegistration'
+import { hasHigherLayerOverlay } from '@/utils/overlayStack'
+import { extractErrorMessage } from '@/utils/errors'
+import { queryKeys } from '@/queries/queryKeys'
 import { toast } from '@/stores/toastStore'
 import {
+  DEFAULT_COMPACT_COLD_MINUTES,
+  DEFAULT_COMPACT_IDLE_MINUTES,
   DEFAULT_COMPACT_WINDOW_K,
   EXECUTION_POLICIES,
   formatKTokens,
   grantLabels,
   parsePositiveIntInput,
   parsePositiveTokensOrNull,
+  sessionsKey,
   type ExecutionPolicyOption,
+  type Session,
   type SessionPreferencePatch,
 } from '@/utils/agyChatModel'
 import { PolicyModeIcon } from '@/components/agy/AgyStatusWidgets'
@@ -30,9 +39,9 @@ export interface CompactSettingsPayload {
 }
 
 export interface AgyComposerAccessoryProps {
+  sid: string
   contextWindow: AntiContextWindowState | null
   sessionLastActivityMs: number | null
-  idleNowMs: number
   configuredIdleCompactFamily: CompactFamilyOption | null
   compactIdleMinutes: number
   compactColdMinutes: number
@@ -46,50 +55,20 @@ export interface AgyComposerAccessoryProps {
   pendingApprovalsCount: number
   queueLength: number
   isCompactingNow: boolean
-  contextOpen: boolean
-  setContextOpen: Dispatch<SetStateAction<boolean>>
-  policyOpen: boolean
-  setPolicyOpen: Dispatch<SetStateAction<boolean>>
-  compactSettingsOpen: boolean
-  setCompactSettingsOpen: Dispatch<SetStateAction<boolean>>
-  compactModelInput: string
-  setCompactModelInput: Dispatch<SetStateAction<string>>
-  compactCacheMinutesInput: string
-  setCompactCacheMinutesInput: Dispatch<SetStateAction<string>>
-  compactColdMinutesInput: string
-  setCompactColdMinutesInput: Dispatch<SetStateAction<string>>
-  compactColdWindowInput: string
-  setCompactColdWindowInput: Dispatch<SetStateAction<string>>
   legalCompactFamilies: CompactFamilyOption[]
-  contextAnchorRef: RefObject<HTMLDivElement>
-  contextTriggerRef: RefObject<HTMLButtonElement>
-  contextMenuRef: RefObject<HTMLDivElement>
-  policyAnchorRef: RefObject<HTMLDivElement>
-  policyTriggerRef: RefObject<HTMLButtonElement>
-  policyMenuRef: RefObject<HTMLDivElement>
   activePolicy: ExecutionPolicyOption
   grants: string[]
-  allowlistRules: string[]
-  allowlistLoading: boolean
-  saveCompactSettingsPending: boolean
-  toggleColdAutoCompactPending: boolean
   compactContextPending: boolean
-  clearGrantsPending: boolean
-  removeAllowRulePending: boolean
-  onSaveCompactSettings: (payload: CompactSettingsPayload) => void
-  onToggleColdAutoCompact: (enabled: boolean) => void
   onCompactContext: () => void
-  onClearGrants: (kind?: string) => void
-  onRemoveAllowRule: (rule?: string) => void
   setMode: Dispatch<SetStateAction<AntiMode>>
   setPermissionMode: Dispatch<SetStateAction<AntiPermissionMode>>
   persistSessionPreferences: (patch: SessionPreferencePatch) => void
 }
 
 export const AgyComposerAccessory = memo(function AgyComposerAccessory({
+  sid,
   contextWindow,
   sessionLastActivityMs,
-  idleNowMs,
   configuredIdleCompactFamily,
   compactIdleMinutes,
   compactColdMinutes,
@@ -103,45 +82,160 @@ export const AgyComposerAccessory = memo(function AgyComposerAccessory({
   pendingApprovalsCount,
   queueLength,
   isCompactingNow,
-  contextOpen,
-  setContextOpen,
-  policyOpen,
-  setPolicyOpen,
-  compactSettingsOpen,
-  setCompactSettingsOpen,
-  compactModelInput,
-  setCompactModelInput,
-  compactCacheMinutesInput,
-  setCompactCacheMinutesInput,
-  compactColdMinutesInput,
-  setCompactColdMinutesInput,
-  compactColdWindowInput,
-  setCompactColdWindowInput,
   legalCompactFamilies,
-  contextAnchorRef,
-  contextTriggerRef,
-  contextMenuRef,
-  policyAnchorRef,
-  policyTriggerRef,
-  policyMenuRef,
   activePolicy,
   grants,
-  allowlistRules,
-  allowlistLoading,
-  saveCompactSettingsPending,
-  toggleColdAutoCompactPending,
   compactContextPending,
-  clearGrantsPending,
-  removeAllowRulePending,
-  onSaveCompactSettings,
-  onToggleColdAutoCompact,
   onCompactContext,
-  onClearGrants,
-  onRemoveAllowRule,
   setMode,
   setPermissionMode,
   persistSessionPreferences,
 }: AgyComposerAccessoryProps) {
+  const cache = useQueryClient()
+  const [policyOpen, setPolicyOpen] = useState(false)
+  const [contextOpen, setContextOpen] = useState(false)
+  const [compactSettingsOpen, setCompactSettingsOpen] = useState(false)
+  const [compactCacheMinutesInput, setCompactCacheMinutesInput] = useState(String(DEFAULT_COMPACT_IDLE_MINUTES))
+  const [compactColdMinutesInput, setCompactColdMinutesInput] = useState(String(DEFAULT_COMPACT_COLD_MINUTES))
+  const [compactModelInput, setCompactModelInput] = useState('')
+  const [compactColdWindowInput, setCompactColdWindowInput] = useState(String(DEFAULT_COMPACT_WINDOW_K))
+  const [idleNowMs, setIdleNowMs] = useState(() => Date.now())
+
+  const policyAnchorRef = useRef<HTMLDivElement>(null)
+  const policyTriggerRef = useRef<HTMLButtonElement>(null)
+  const policyMenuRef = useRef<HTMLDivElement>(null)
+  const contextAnchorRef = useRef<HTMLDivElement>(null)
+  const contextTriggerRef = useRef<HTMLButtonElement>(null)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setPolicyOpen(false)
+    setContextOpen(false)
+    setCompactSettingsOpen(false)
+  }, [sid])
+
+  useEffect(() => {
+    if (!contextOpen) setCompactSettingsOpen(false)
+  }, [contextOpen])
+
+  const hasContextWindow = contextWindow !== null
+  useEffect(() => {
+    if (!hasContextWindow || sessionLastActivityMs === null) return
+    setIdleNowMs(Date.now())
+    const timer = window.setInterval(() => setIdleNowMs(Date.now()), 30_000)
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') setIdleNowMs(Date.now())
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [hasContextWindow, sessionLastActivityMs])
+
+  useOverlayRegistration({
+    active: policyOpen,
+    zIndex: Z_LAYERS.contextMenu,
+    getPanel: () => policyMenuRef.current,
+    onEscape: () => {
+      setPolicyOpen(false)
+      policyTriggerRef.current?.focus()
+    },
+    trapFocus: false,
+  })
+
+  useOverlayRegistration({
+    active: contextOpen,
+    zIndex: Z_LAYERS.contextMenu,
+    getPanel: () => contextMenuRef.current,
+    onEscape: () => {
+      setContextOpen(false)
+      contextTriggerRef.current?.focus()
+    },
+    trapFocus: false,
+  })
+
+  useEffect(() => {
+    if (!policyOpen && !contextOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (hasHigherLayerOverlay(Z_LAYERS.contextMenu)) return
+      const target = event.target as Node
+      if (policyOpen && !policyAnchorRef.current?.contains(target)) setPolicyOpen(false)
+      if (contextOpen && !contextAnchorRef.current?.contains(target)) setContextOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [policyOpen, contextOpen])
+
+  const toggleColdAutoCompact = useMutation({
+    mutationFn: (enabled: boolean) => antiApi.saveAcpConfig({ compact_idle_auto: enabled }),
+    onSuccess: (saved) => {
+      cache.setQueryData(queryKeys.anti.acpConfig, saved)
+      toast.success(saved.compact_idle_auto ? '已开启冷启动自动压缩' : '已关闭冷启动自动压缩')
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '切换冷启动自动压缩失败'))
+    },
+  })
+
+  const saveCompactSettings = useMutation({
+    mutationFn: (payload: CompactSettingsPayload) => antiApi.saveAcpConfig(payload),
+    onSuccess: (saved) => {
+      cache.setQueryData(queryKeys.anti.acpConfig, saved)
+      setCompactSettingsOpen(false)
+      toast.success('已保存压缩设置')
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error, '保存压缩设置失败'))
+    },
+  })
+
+  const clearGrants = useMutation({
+    mutationFn: (kind?: string) => antiApi.clearSessionGrants(sid, kind),
+    onSuccess: (updated, kind) => {
+      cache.setQueryData<Session[]>(sessionsKey, old => old?.map(row => row.id === updated.id ? { ...row, ...updated } : row))
+      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
+      toast.success(kind ? `已收回本会话「${grantLabels[kind] ?? kind}」授权` : '已收回本会话全部常驻授权')
+    },
+    onError: error => {
+      toast.error(extractErrorMessage(error, '收回授权失败'))
+      clearGrants.reset()
+    },
+  })
+
+  const allowlistQuery = useQuery({
+    queryKey: ['anti-permission-allowlist'],
+    enabled: policyOpen,
+    queryFn: ({ signal }) => antiApi.permissionAllowlist(signal),
+    staleTime: 10_000,
+    retry: false,
+  })
+  const allowlistRules = allowlistQuery.data?.rules ?? []
+  const allowlistLoading = allowlistQuery.isLoading
+
+  const removeAllowRule = useMutation({
+    mutationFn: (rule?: string) => antiApi.removePermissionAllowlist(rule),
+    onSuccess: (updated, rule) => {
+      cache.setQueryData(['anti-permission-allowlist'], updated)
+      toast.success(rule ? `已移除永久白名单：${rule}` : '已清空永久白名单')
+    },
+    onError: error => {
+      toast.error(extractErrorMessage(error, '更新永久白名单失败，请稍后重试'))
+      removeAllowRule.reset()
+    },
+  })
+
+  const saveCompactSettingsPending = saveCompactSettings.isPending
+  const toggleColdAutoCompactPending = toggleColdAutoCompact.isPending
+  const clearGrantsPending = clearGrants.isPending
+  const removeAllowRulePending = removeAllowRule.isPending
+  const onSaveCompactSettings = saveCompactSettings.mutate
+  const onToggleColdAutoCompact = toggleColdAutoCompact.mutate
+  const onClearGrants = clearGrants.mutate
+  const onRemoveAllowRule = removeAllowRule.mutate
+
   return (
     <div className="mb-0.5 flex shrink-0 items-center gap-1.5">
       {contextWindow !== null && (() => {
