@@ -24,6 +24,7 @@ from .services.session_coordinator import (
     SessionControlBusyError,
     SessionCoordinatorStoppedError,
 )
+from .services.agy_slow_lane import AgySlowLaneBusyError
 from .services.session_runtime_factory import RuntimeRestoreError
 from .services.core_contract import CoreRuntimeUnavailable
 
@@ -121,4 +122,8 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(LlmRegistryError)
     async def _llm_registry(request: Request, exc: LlmRegistryError) -> JSONResponse:
         return _json(409, _payload(
-            "llm_registry_error", "LLM 配置映射校验失败，请检查 MyKey 配置。"))
+            "llm_registry_error", "LLM 配置映射校验失败，请检查 MyKey 配置。"))    
+
+    @app.exception_handler(AgySlowLaneBusyError)
+    async def _agy_slow_lane_busy(request: Request, exc: AgySlowLaneBusyError) -> JSONResponse:
+        return _json(503, exc.to_payload())

@@ -4,7 +4,7 @@ import secrets
 from fastapi import HTTPException, Request
 
 
-def require_desktop_instance(request: Request) -> None:
+async def require_desktop_instance(request: Request) -> None:
     expected = getattr(request.app.state, "desktop_instance_token", None)
     if not expected:
         return  # Standalone browser/server mode has no owning desktop shell.

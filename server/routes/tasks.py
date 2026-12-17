@@ -21,7 +21,7 @@ from ..services.task_scheduler import TaskScheduler
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
-def _task_service(request: Request) -> TaskScheduler:
+async def _task_service(request: Request) -> TaskScheduler:
     host = request.app.state.services.scheduler_host
     service = host.service_of("tasks") if host is not None else None
     if service is None:

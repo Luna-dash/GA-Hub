@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .agy_slow_lane import AgySlowTaskLane
     from .scheduler_host import SchedulerHost
 
 log = logging.getLogger(__name__)
@@ -23,12 +24,14 @@ class AppServices:
     scheduler_host: SchedulerHost | None = None
     mykey_sync: Any | None = None
     agy_runtime: Any | None = None
+    agy_slow_lane: AgySlowTaskLane | None = None
 
     def clear(self) -> None:
         """Forget every owner before a new lifespan or after teardown."""
         self.scheduler_host = None
         self.mykey_sync = None
         self.agy_runtime = None
+        self.agy_slow_lane = None
 
     def status_snapshot(self) -> dict[str, Any]:
         """Merge per-service status reports; failures degrade, never raise."""
@@ -39,6 +42,8 @@ class AppServices:
             count = scheduler_status.get("tasks", {}).get("schedule_count")
             if count is not None:
                 out["tasks"] = {"schedule_count": count}
+        if self.agy_slow_lane is not None:
+            out["agy_slow_lane"] = self.agy_slow_lane.status_snapshot()
         return out
 
     def shutdown_all(self) -> None:
@@ -50,6 +55,11 @@ class AppServices:
                     log.warning("scheduler host shutdown exceeded its graceful deadline")
             except Exception:
                 log.exception("scheduler host shutdown failed")
+        if self.agy_slow_lane is not None:
+            try:
+                self.agy_slow_lane.shutdown()
+            except Exception:
+                log.exception("agy slow lane shutdown failed")
         if "server.services.agent_service" in sys.modules:
             try:
                 peek = sys.modules["server.services.agent_service"].AgentService.peek_instance()

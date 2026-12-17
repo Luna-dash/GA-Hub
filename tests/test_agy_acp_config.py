@@ -1,6 +1,7 @@
 """Tests for Agy ACP executable discovery, probing, and config.json persistence."""
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from unittest import mock
@@ -133,11 +134,11 @@ def test_anti_acp_routes_enforce_action_header_and_invalidate_cache(tmp_path, mo
     )
 
     try:
-        cfg = anti.get_acp_config()
+        cfg = asyncio.run(anti.get_acp_config())
         assert cfg["resolved_path"] == str(exe.resolve())
 
         with pytest.raises(HTTPException) as err_discover:
-            anti.discover_acp_candidates(_make_request(), anti.AgyAcpDiscoverReq(auto_record=True))
+            asyncio.run(anti.discover_acp_candidates(_make_request(), anti.AgyAcpDiscoverReq(auto_record=True)))
         assert err_discover.value.status_code == 403
 
         with pytest.raises(HTTPException) as err_update:
@@ -146,7 +147,7 @@ def test_anti_acp_routes_enforce_action_header_and_invalidate_cache(tmp_path, mo
 
         req = _make_request(headers={"X-GA-Hub-Action": "manage-anti-gateway"})
         with mock.patch.object(daemon, "invalidate_executable_cache") as inv:
-            res = anti.discover_acp_candidates(req, anti.AgyAcpDiscoverReq(auto_record=True))
+            res = asyncio.run(anti.discover_acp_candidates(req, anti.AgyAcpDiscoverReq(auto_record=True)))
             assert res["config"]["saved_path"] == str(exe.resolve())
             inv.assert_called_once()
 

@@ -5,13 +5,14 @@ table, while all Agy ACP sessions, approvals, profiles, and quota tracking run
 directly inside GA-Hub without an external AntiCLI daemon.
 """
 import asyncio
+from collections.abc import Callable, Hashable
 from dataclasses import asdict
 import json
 import threading
 import time
-from typing import Any
+from typing import Annotated, Any, TypeVar
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
@@ -96,13 +97,82 @@ from ..schemas_agy import (
 )
 from ..services import agy_models, agy_profile, agy_usage, anti_engine, thought_translate
 from ..services.agy_runtime import runtime as daemon
+from ..services.agy_slow_lane import AgySlowLaneBusyError, AgySlowTaskLane
 from ..services.anti_engine import AntiError, AntiSessions
 
 router = APIRouter(prefix="/api/anti", tags=["anti"])
-
+_T = TypeVar("_T")
 
 _SESSIONS_SINGLETON_LOCK = threading.Lock()
 _SESSIONS_SINGLETON: tuple[tuple[Any, Any], Any] | None = None
+_FALLBACK_LANE_LOCK = threading.Lock()
+_FALLBACK_LANE: AgySlowTaskLane | None = None
+
+
+def _fallback_lane() -> AgySlowTaskLane:
+    global _FALLBACK_LANE
+    lane = _FALLBACK_LANE
+    if lane is None:
+        with _FALLBACK_LANE_LOCK:
+            lane = _FALLBACK_LANE
+            if lane is None:
+                lane = _FALLBACK_LANE = AgySlowTaskLane()
+    return lane
+
+
+def _lane_for_request(request: Request | None) -> AgySlowTaskLane:
+    if request is not None:
+        app = request.scope.get("app") if hasattr(request, "scope") else None
+        if app is not None:
+            services = getattr(getattr(app, "state", None), "services", None)
+            owned = getattr(services, "agy_slow_lane", None)
+            if isinstance(owned, AgySlowTaskLane):
+                return owned
+    return _fallback_lane()
+
+
+async def _optional_agy_lane(request: Request) -> AgySlowTaskLane:
+    return _lane_for_request(request)
+
+
+AgyLane = Annotated[AgySlowTaskLane | None, Depends(_optional_agy_lane)]
+
+
+def _resolve_lane(lane_or_request: AgySlowTaskLane | Request | None) -> AgySlowTaskLane:
+    if isinstance(lane_or_request, AgySlowTaskLane):
+        return lane_or_request
+    return _lane_for_request(lane_or_request)
+
+
+async def _run_slow(
+    lane_or_request: AgySlowTaskLane | Request | None,
+    fn: Callable[..., _T],
+    *args: Any,
+    coalesce_key: Hashable | None = None,
+    **kwargs: Any,
+) -> _T:
+    lane = _resolve_lane(lane_or_request)
+    try:
+        return await lane.run_slow(fn, *args, coalesce_key=coalesce_key, **kwargs)
+    except AgySlowLaneBusyError as exc:
+        raise HTTPException(503, exc.to_payload()) from exc
+    except (AntiError, agy_profile.AgyProfileError) as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+async def _run_control(
+    lane_or_request: AgySlowTaskLane | Request | None,
+    fn: Callable[..., _T],
+    *args: Any,
+    **kwargs: Any,
+) -> _T:
+    lane = _resolve_lane(lane_or_request)
+    try:
+        return await lane.run_control(fn, *args, **kwargs)
+    except AgySlowLaneBusyError as exc:
+        raise HTTPException(503, exc.to_payload()) from exc
+    except (AntiError, agy_profile.AgyProfileError) as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 def _get_sessions() -> Any:
@@ -126,6 +196,10 @@ def _call(method, *args, **kwargs):
         raise HTTPException(exc.status, str(exc)) from exc
 
 
+def _call_raw(method: str, *args: Any, **kwargs: Any) -> Any:
+    return getattr(_get_sessions(), method)(*args, **kwargs)
+
+
 def _require_action(request: Request, action: str, missing_detail: str) -> None:
     if not is_allowed_ui_origin(request.headers.get("origin"), request.headers.get("host")):
         raise HTTPException(403, "Untrusted UI origin")
@@ -134,77 +208,85 @@ def _require_action(request: Request, action: str, missing_detail: str) -> None:
 
 
 @router.get("/status", response_model=AntiDaemonStatus)
-def daemon_status(request: Request):
+async def daemon_status(request: Request):
     verify = (
         request.headers.get("x-ga-hub-action") == "verify-anti-auth"
         and is_allowed_ui_origin(request.headers.get("origin"), request.headers.get("host"))
     )
-    try:
-        return asdict(daemon.status(verify_auth=verify))
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    if verify:
+        return await _run_slow(
+            request,
+            lambda: asdict(daemon.status(verify_auth=True)),
+            coalesce_key=("daemon_status_verify",),
+        )
+    return await _run_control(request, lambda: asdict(daemon.status(verify_auth=False)))
 
 
 @router.post("/start", response_model=AntiDaemonStatus)
-def start_daemon(request: Request):
+async def start_daemon(request: Request):
     _require_action(request, "start-anti", "Missing Anti start action")
-    try:
-        return asdict(daemon.start())
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    return await _run_slow(request, lambda: asdict(daemon.start()), coalesce_key=("daemon_start",))
 
 
 @router.post("/stop", response_model=AntiDaemonStatus)
-def stop_daemon(request: Request, force: bool = Query(default=False)):
+async def stop_daemon(request: Request, force: bool = Query(default=False)):
     _require_action(request, "stop-anti", "Missing Anti stop action")
-    try:
+
+    def _stop() -> dict[str, Any]:
         if force:
             _get_sessions().force_cancel_all_active()
             return asdict(daemon.stop(force=True))
         return asdict(daemon.stop())
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+
+    return await _run_control(request, _stop)
 
 
 @router.post("/restart", response_model=AntiDaemonStatus)
-def restart_daemon(request: Request, force: bool = Query(default=False)):
+async def restart_daemon(request: Request, force: bool = Query(default=False)):
     _require_action(request, "restart-anti", "Missing Anti restart action")
-    try:
-        if force:
+    if force:
+        def _force_restart() -> dict[str, Any]:
             _get_sessions().force_cancel_all_active()
             return asdict(daemon.restart(force=True))
-        return asdict(daemon.restart())
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+
+        return await _run_control(request, _force_restart)
+    return await _run_slow(request, lambda: asdict(daemon.restart()), coalesce_key=("daemon_restart",))
 
 
 @router.get("/logs", response_model=AntiDaemonLogsResp)
-def daemon_logs(lines: int = Query(default=80, ge=1, le=500)):
-    tail, log_path = daemon.tail_logs(lines)
+async def daemon_logs(lines: int = Query(default=80, ge=1, le=500), lane: AgyLane = None):
+    tail, log_path = await _run_control(lane, daemon.tail_logs, lines)
     return {"lines": tail, "log_path": log_path}
 
 
 @router.get("/acp/config", response_model=AgyAcpConfigResp)
-def get_acp_config():
-    try:
-        return agy_profile.get_agy_acp_config(probe=True)
-    except (AntiError, agy_profile.AgyProfileError) as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+async def get_acp_config(lane: AgyLane = None):
+    return await _run_slow(
+        lane,
+        lambda: agy_profile.get_agy_acp_config(probe=True),
+        coalesce_key=("acp_config_probe",),
+    )
 
 
 @router.post("/acp/discover", response_model=AgyAcpDiscoverResp)
-def discover_acp_candidates(request: Request, body: AgyAcpDiscoverReq | None = None):
+async def discover_acp_candidates(request: Request, body: AgyAcpDiscoverReq | None = None):
     _require_action(request, "manage-anti-gateway", "Missing Anti gateway action")
-    try:
-        res = agy_profile.discover_and_record_agy_acp(auto_record=bool(body and body.auto_record))
-        if body and body.auto_record:
+    auto_record = bool(body and body.auto_record)
+
+    def _discover() -> dict[str, Any]:
+        res = agy_profile.discover_and_record_agy_acp(auto_record=auto_record)
+        if auto_record:
             daemon.invalidate_executable_cache()
             invalidate_cfg = getattr(daemon, "invalidate_runtime_config", None)
             if callable(invalidate_cfg):
                 invalidate_cfg(recycle_idle=True)
         return res
-    except (AntiError, agy_profile.AgyProfileError) as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+
+    return await _run_slow(
+        request,
+        _discover,
+        coalesce_key=None if auto_record else ("acp_discover_readonly",),
+    )
 
 
 @router.put("/acp/config", response_model=AgyAcpConfigResp)
@@ -352,47 +434,32 @@ def update_profile_orchestrator(profile_id: str, body: AgyOrchestratorUpdate, re
 
 
 @router.post("/profiles/{profile_id}/login", status_code=204)
-def login_agy_profile(profile_id: str, request: Request):
+async def login_agy_profile(profile_id: str, request: Request):
     _profile_action(request)
-    try:
-        daemon.login_profile(profile_id)
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    await _run_slow(request, daemon.login_profile, profile_id)
 
 
 @router.post("/profiles/{profile_id}/login/start", response_model=AgyCodeLoginState)
-def start_code_login(profile_id: str, request: Request):
+async def start_code_login(profile_id: str, request: Request):
     _profile_action(request)
-    try:
-        return daemon.start_code_login(profile_id)
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    return await _run_slow(request, daemon.start_code_login, profile_id)
 
 
 @router.get("/profiles/login/status/{flow_id}", response_model=AgyCodeLoginState)
-def code_login_status(flow_id: str):
-    try:
-        return daemon.code_login_status(flow_id)
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+async def code_login_status(flow_id: str, lane: AgyLane = None):
+    return await _run_control(lane, daemon.code_login_status, flow_id)
 
 
 @router.post("/profiles/login/submit/{flow_id}", response_model=AgyCodeLoginState)
-def submit_code_login(flow_id: str, body: AgyCodeLoginSubmit, request: Request):
+async def submit_code_login(flow_id: str, body: AgyCodeLoginSubmit, request: Request):
     _profile_action(request)
-    try:
-        return daemon.submit_code_login(flow_id, body.code)
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    return await _run_slow(request, daemon.submit_code_login, flow_id, body.code)
 
 
 @router.post("/profiles/login/cancel/{flow_id}", response_model=AgyCodeLoginState)
-def cancel_code_login(flow_id: str, request: Request):
+async def cancel_code_login(flow_id: str, request: Request):
     _profile_action(request)
-    try:
-        return daemon.cancel_code_login(flow_id)
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+    return await _run_control(request, daemon.cancel_code_login, flow_id)
 
 
 @router.post("/profiles/{profile_id}/logout", response_model=AgyProfile, response_model_exclude_none=True)
@@ -407,10 +474,11 @@ def logout_agy_profile(profile_id: str, request: Request):
 
 
 @router.post("/account-usage", response_model=AntiAccountUsage, response_model_exclude_none=True)
-def check_account_usage(request: Request, profile_id: str | None = Query(default=None)):
+async def check_account_usage(request: Request, profile_id: str | None = Query(default=None)):
     _require_action(request, "check-anti-usage", "Missing Anti usage action")
-    try:
-        target_id = _resolve_target_profile(profile_id)
+    target_id = await _run_control(request, _resolve_target_profile, profile_id)
+
+    def _probe_and_record() -> AntiAccountUsage:
         report = agy_usage.probe_account_usage(target_id)
         parsed = AntiAccountUsage.model_validate(report)
         if parsed.rows:
@@ -424,8 +492,13 @@ def check_account_usage(request: Request, profile_id: str | None = Query(default
         else:
             agy_profile.record_auth_state(target_id, parsed.state)
         return parsed
-    except AntiError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+
+    try:
+        return await _run_slow(
+            request,
+            _probe_and_record,
+            coalesce_key=("account_usage", target_id),
+        )
     except ValidationError as exc:
         raise HTTPException(502, "返回了无法识别的额度报告。") from exc
 
@@ -473,13 +546,23 @@ def gateway_stats(
 
 
 @router.get("/models", response_model=AntiModelList, response_model_exclude_none=True)
-def models(profile_id: str | None = Query(default=None)):
-    return _call("models", profile_id=profile_id) if profile_id else _call("models")
+async def models(profile_id: str | None = Query(default=None), lane: AgyLane = None):
+    call_kwargs = {"profile_id": profile_id} if profile_id else {}
+    return await _run_slow(
+        lane,
+        lambda: _call_raw("models", **call_kwargs),
+        coalesce_key=("models", (profile_id or "").strip()),
+    )
 
 
 @router.post("/models/sync", response_model=AntiModelList, response_model_exclude_none=True)
-def sync_models(profile_id: str | None = Query(default=None)):
-    return _call("sync_models", profile_id=profile_id) if profile_id else _call("sync_models")
+async def sync_models(profile_id: str | None = Query(default=None), lane: AgyLane = None):
+    call_kwargs = {"profile_id": profile_id} if profile_id else {}
+    return await _run_slow(
+        lane,
+        lambda: _call_raw("sync_models", **call_kwargs),
+        coalesce_key=("sync_models", (profile_id or "").strip()),
+    )
 
 
 @router.get("/models/config", response_model=AntiModelsConfigResp)
@@ -511,8 +594,13 @@ def update_models_config(body: AntiModelsConfigPatch, request: Request):
 
 
 @router.get("/commands", response_model=AntiCommandList)
-def commands(profile_id: str | None = Query(default=None)):
-    return _call("commands", profile_id=profile_id) if profile_id else _call("commands")
+async def commands(profile_id: str | None = Query(default=None), lane: AgyLane = None):
+    call_kwargs = {"profile_id": profile_id} if profile_id else {}
+    return await _run_slow(
+        lane,
+        lambda: _call_raw("commands", **call_kwargs),
+        coalesce_key=("commands", (profile_id or "").strip()),
+    )
 
 
 @router.get("/sessions", response_model=list[AntiSessionResp])
@@ -551,8 +639,11 @@ def update_session_preferences(sid: str, body: AntiSessionPreferencesUpdate):
 
 
 @router.post("/sessions/{sid}/reset", response_model=AntiSessionResp)
-def reset_session(sid: str, force: bool = Query(default=False)):
-    return _call("reset_runtime", sid, force=True) if force else _call("reset_runtime", sid)
+async def reset_session(sid: str, force: bool = Query(default=False), lane: AgyLane = None):
+    return await _run_control(
+        lane,
+        lambda: _call_raw("reset_runtime", sid, force=True) if force else _call_raw("reset_runtime", sid),
+    )
 
 
 @router.delete("/sessions/{sid}", status_code=204)
@@ -711,8 +802,11 @@ async def events_stream(sid: str, rid: str, request: Request, after: int = Query
 
 
 @router.post("/sessions/{sid}/runs/{rid}/cancel", response_model=AntiRunResp)
-def cancel(sid: str, rid: str, force: bool = Query(default=False)):
-    return _call("cancel", sid, rid, force=True) if force else _call("cancel", sid, rid)
+async def cancel(sid: str, rid: str, force: bool = Query(default=False), lane: AgyLane = None):
+    return await _run_control(
+        lane,
+        lambda: _call_raw("cancel", sid, rid, force=True) if force else _call_raw("cancel", sid, rid),
+    )
 
 
 @router.post("/sessions/{sid}/runs/{rid}/steer", response_model=AntiRunResp)
@@ -745,20 +839,26 @@ def delete_permission_allowlist(request: Request, rule: str | None = Query(defau
 
 
 @router.get("/sessions/{sid}/approvals", response_model=list[AntiApprovalPrompt])
-def list_session_approvals(sid: str):
-    return _call("pending_approvals", sid)
+async def list_session_approvals(sid: str, lane: AgyLane = None):
+    return await _run_control(lane, _call_raw, "pending_approvals", sid)
 
 
 @router.post("/sessions/{sid}/approvals/{approval_id}", response_model=list[AntiApprovalPrompt])
-def decide_session_approval(sid: str, approval_id: str, body: AntiSessionApprovalDecision, request: Request):
+async def decide_session_approval(sid: str, approval_id: str, body: AntiSessionApprovalDecision, request: Request):
     _require_action(request, "approve-agy", "Approval action header required")
-    return _call("approve_session", sid, approval_id, body.decision, body.option_id, persist=body.persist)
+    return await _run_control(
+        request,
+        lambda: _call_raw("approve_session", sid, approval_id, body.decision, body.option_id, persist=body.persist),
+    )
 
 
 @router.post("/sessions/{sid}/runs/{rid}/approval", response_model=AntiRunResp)
-def approve(sid: str, rid: str, body: AntiApprovalDecision, request: Request):
+async def approve(sid: str, rid: str, body: AntiApprovalDecision, request: Request):
     _require_action(request, "approve-agy", "Approval action header required")
-    return _call("approve", sid, rid, body.approval_id, body.decision, body.option_id, persist=body.persist)
+    return await _run_control(
+        request,
+        lambda: _call_raw("approve", sid, rid, body.approval_id, body.decision, body.option_id, persist=body.persist),
+    )
 
 
 @router.get("/sessions/{sid}/queue", response_model=AntiQueueStateResp)

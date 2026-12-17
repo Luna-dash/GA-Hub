@@ -92,7 +92,7 @@ router = APIRouter()
 log = logging.getLogger(__name__)
 
 
-def _request_lifecycle(request: Request) -> SessionLifecycle:
+async def _request_lifecycle(request: Request) -> SessionLifecycle:
     return session_lifecycle_of(request.app)
 
 

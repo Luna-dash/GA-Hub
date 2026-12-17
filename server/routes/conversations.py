@@ -128,7 +128,7 @@ def _metadata_for(target: Request | SessionLifecycle | Any | None = None) -> Any
     return _DEFAULT_METADATA
 
 
-def _request_lifecycle(request: Request) -> SessionLifecycle:
+async def _request_lifecycle(request: Request) -> SessionLifecycle:
     return session_lifecycle_of(request.app)
 
 

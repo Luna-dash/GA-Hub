@@ -292,6 +292,11 @@ def create_app() -> FastAPI:
                 await nova.stop()
                 await _shutdown()
             finally:
+                if services.agy_slow_lane is not None:
+                    try:
+                        services.agy_slow_lane.shutdown()
+                    except Exception:
+                        log.exception("agy slow lane finalizer failed")
                 services.clear()
                 bus.detach_loop(owner_loop)
                 io_executor.shutdown(wait=False)
@@ -352,7 +357,10 @@ def create_app() -> FastAPI:
 
     async def _startup():
         nonlocal runtime_initialized
+        from .services.agy_slow_lane import AgySlowTaskLane
+
         services.clear()
+        services.agy_slow_lane = AgySlowTaskLane()
         runtime_initialized = False
         bus.attach_loop(asyncio.get_running_loop())
         # Collect long-lived children a previous GA-Hub left behind (crash or
