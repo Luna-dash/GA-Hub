@@ -7,8 +7,8 @@ import { Z_LAYERS } from '@/config/zLayers'
 import { useOverlayRegistration } from '@/hooks/useOverlayRegistration'
 import { hasHigherLayerOverlay, isInsideTrappedOverlay } from '@/utils/overlayStack'
 
-export const DEFAULT_FAMILY = 'gemini-4-hydrogen'
-export const DEFAULT_MODEL = { id: `${DEFAULT_FAMILY}-high`, display_name: 'Gemini 4 Hydrogen (High)' }
+export const DEFAULT_FAMILY = 'gemini-helium'
+export const DEFAULT_MODEL = { id: `${DEFAULT_FAMILY}-high`, display_name: 'Gemini Helium (High)' }
 export const DEFAULT_EFFORT = 'high'
 const ANTI_MODEL_MENU_WIDTH = 272
 export const EFFORT_OPTIONS = [

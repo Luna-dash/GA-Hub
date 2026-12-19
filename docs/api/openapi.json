@@ -4334,6 +4334,16 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4352,6 +4362,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AntiDaemonStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4389,12 +4409,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4432,12 +4452,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4477,12 +4497,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4504,6 +4524,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgyAcpConfigResp"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4537,12 +4567,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4585,12 +4615,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4615,6 +4645,16 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4633,6 +4673,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgyProfiles"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4666,12 +4716,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4707,12 +4757,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4749,12 +4799,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4801,12 +4851,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4834,12 +4884,12 @@
           "204": {
             "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4876,12 +4926,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4926,12 +4976,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -4961,12 +5011,12 @@
           "204": {
             "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5003,12 +5053,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5045,12 +5095,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5097,12 +5147,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5139,12 +5189,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5181,12 +5231,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5230,12 +5280,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5283,12 +5333,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5335,12 +5385,12 @@
           "204": {
             "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5406,12 +5456,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5455,12 +5505,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5504,12 +5554,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5531,6 +5581,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AntiModelsConfigResp"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5564,12 +5624,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5613,12 +5673,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5644,6 +5704,16 @@
                   },
                   "type": "array",
                   "title": "Response Sessions Api Anti Sessions Get"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5677,12 +5747,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5729,12 +5799,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5762,12 +5832,12 @@
           "204": {
             "description": "Successful Response"
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5814,12 +5884,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5866,12 +5936,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5912,12 +5982,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -5962,12 +6032,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6060,12 +6130,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6111,12 +6181,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6169,12 +6239,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6228,12 +6298,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6279,12 +6349,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6367,12 +6437,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6427,12 +6497,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6488,12 +6558,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6549,12 +6619,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6576,6 +6646,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AntiPermissionAllowlistResp"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Agy service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6617,12 +6697,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6663,12 +6743,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6728,12 +6808,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6789,12 +6869,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6831,12 +6911,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6881,12 +6961,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6921,12 +7001,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -6972,12 +7052,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7033,12 +7113,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7084,12 +7164,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7143,12 +7223,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7184,12 +7264,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7225,12 +7305,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -7264,12 +7344,12 @@
               }
             }
           },
-          "422": {
-            "description": "Validation Error",
+          "default": {
+            "description": "Agy service error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/AgyErrorResponse"
                 }
               }
             }
@@ -8031,6 +8111,73 @@
         ],
         "title": "AgyCodeLoginSubmit"
       },
+      "AgyErrorDetail": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "examples": [
+              "agy_service_busy",
+              "agy_rate_limited",
+              "agy_quota_exhausted"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          },
+          "retryable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retryable"
+          },
+          "retry_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "code",
+          "detail"
+        ],
+        "title": "AgyErrorDetail",
+        "description": "Machine-readable errors may carry additional operation-specific context."
+      },
+      "AgyErrorResponse": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgyErrorDetail"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "AgyErrorResponse"
+      },
       "AgyGcPolicyModel": {
         "properties": {
           "auto_enabled": {
@@ -8717,6 +8864,45 @@
           "ok"
         ],
         "title": "AgyProxyProbeResp"
+      },
+      "AgySlowLaneStatus": {
+        "properties": {
+          "closed": {
+            "type": "boolean",
+            "title": "Closed"
+          },
+          "active_workers": {
+            "type": "integer",
+            "title": "Active Workers"
+          },
+          "max_workers": {
+            "type": "integer",
+            "title": "Max Workers"
+          },
+          "queued_waiters": {
+            "type": "integer",
+            "title": "Queued Waiters"
+          },
+          "max_queue": {
+            "type": "integer",
+            "title": "Max Queue"
+          },
+          "inflight_coalesced": {
+            "type": "integer",
+            "title": "Inflight Coalesced"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "closed",
+          "active_workers",
+          "max_workers",
+          "queued_waiters",
+          "max_queue",
+          "inflight_coalesced"
+        ],
+        "title": "AgySlowLaneStatus"
       },
       "AntiAccountQuotaRow": {
         "properties": {
@@ -9893,7 +10079,7 @@
           "default_model": {
             "type": "string",
             "title": "Default Model",
-            "default": "gemini-4-hydrogen-high"
+            "default": "gemini-helium-high"
           },
           "default_effort": {
             "type": "string",
@@ -12569,6 +12755,16 @@
               }
             ],
             "title": "Mode"
+          },
+          "agy_slow_lane": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgySlowLaneStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tasks": {
             "anyOf": [

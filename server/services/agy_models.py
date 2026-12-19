@@ -22,7 +22,7 @@ from . import agy_profile
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL_ID = "gemini-4-hydrogen-high"
+DEFAULT_MODEL_ID = "gemini-helium-high"
 DEFAULT_EFFORT_LEVEL = "high"
 DEFAULT_SCHEDULE_HOURS: tuple[int, ...] = (0, 6, 12, 18)
 

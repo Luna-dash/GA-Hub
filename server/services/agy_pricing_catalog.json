@@ -42,6 +42,7 @@
     ["gemini-4-neon", "gemini-4-neon"],
     ["gemini-4-carbon", "gemini-4-carbon"],
     ["gemini-4-argon", "gemini-4-argon"],
+    ["gemini-helium", "gemini-helium"],
     ["gemini-4-hydrogen", "gemini-4-hydrogen"],
     ["gemini-3.8-flash", "gemini-3.8-flash"],
     ["gemini-3.1-pro", "gemini-3.1-pro"],
@@ -133,6 +134,16 @@
           }
         }
       ]
+    },
+    "gemini-helium": {
+      "display_name": "Gemini Helium",
+      "quota_group": "gemini-4",
+      "rates": {
+        "input": 1.5,
+        "cache_read": 0.075,
+        "cache_write": 1.5,
+        "output": 7.5
+      }
     },
     "gemini-4-hydrogen": {
       "display_name": "Gemini 4 Hydrogen",

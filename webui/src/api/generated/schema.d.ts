@@ -2967,6 +2967,32 @@ export interface components {
             /** Code */
             code: string;
         };
+        /**
+         * AgyErrorDetail
+         * @description Machine-readable errors may carry additional operation-specific context.
+         */
+        AgyErrorDetail: {
+            /**
+             * Code
+             * @example agy_service_busy
+             * @example agy_rate_limited
+             * @example agy_quota_exhausted
+             */
+            code: string;
+            /** Detail */
+            detail: string;
+            /** Retryable */
+            retryable?: boolean | null;
+            /** Retry After */
+            retry_after?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** AgyErrorResponse */
+        AgyErrorResponse: {
+            /** Detail */
+            detail: components["schemas"]["AgyErrorDetail"] | string;
+        };
         /** AgyGcPolicyModel */
         AgyGcPolicyModel: {
             /**
@@ -3192,6 +3218,21 @@ export interface components {
              * @default
              */
             display: string;
+        };
+        /** AgySlowLaneStatus */
+        AgySlowLaneStatus: {
+            /** Closed */
+            closed: boolean;
+            /** Active Workers */
+            active_workers: number;
+            /** Max Workers */
+            max_workers: number;
+            /** Queued Waiters */
+            queued_waiters: number;
+            /** Max Queue */
+            max_queue: number;
+            /** Inflight Coalesced */
+            inflight_coalesced: number;
         };
         /** AntiAccountQuotaRow */
         AntiAccountQuotaRow: {
@@ -3514,7 +3555,7 @@ export interface components {
             last_error?: string | null;
             /**
              * Default Model
-             * @default gemini-4-hydrogen-high
+             * @default gemini-helium-high
              */
             default_model: string;
             /**
@@ -4466,6 +4507,7 @@ export interface components {
             resolved_python_source: string | null;
             /** Mode */
             mode?: "setup" | null;
+            agy_slow_lane?: components["schemas"]["AgySlowLaneStatus"] | null;
             tasks?: components["schemas"]["SchedulerDomainCount"] | null;
             /** Schedulers */
             schedulers?: {
@@ -10236,6 +10278,15 @@ export interface operations {
                     "application/json": components["schemas"]["AntiDaemonStatus"];
                 };
             };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
+                };
+            };
         };
     };
     start_daemon_api_anti_start_post: {
@@ -10254,6 +10305,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiDaemonStatus"];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10278,13 +10338,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiDaemonStatus"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10309,13 +10369,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiDaemonStatus"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10340,13 +10400,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiDaemonLogsResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10367,6 +10427,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgyAcpConfigResp"];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10393,13 +10462,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyAcpConfigResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10426,13 +10495,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyAcpDiscoverResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10455,6 +10524,15 @@ export interface operations {
                     "application/json": components["schemas"]["AntiWorkerList"];
                 };
             };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
+                };
+            };
         };
     };
     agy_profiles_api_anti_profiles_get: {
@@ -10473,6 +10551,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgyProfiles"];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10499,13 +10586,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyProfile"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10532,13 +10619,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyProfile"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10563,13 +10650,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyProfiles"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10592,13 +10679,13 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10627,13 +10714,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyProfile"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10658,13 +10745,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyOrchestratorSettings"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10693,13 +10780,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyOrchestratorSettings"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10722,13 +10809,13 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10753,13 +10840,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyCodeLoginState"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10784,13 +10871,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyCodeLoginState"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10819,13 +10906,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyCodeLoginState"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10850,13 +10937,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyCodeLoginState"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10881,13 +10968,13 @@ export interface operations {
                     "application/json": components["schemas"]["AgyProfile"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10912,13 +10999,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiAccountUsage"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10943,13 +11030,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQuotaPool"][];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -10976,13 +11063,13 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11009,13 +11096,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiUsageStats"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11040,13 +11127,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiModelList"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11071,13 +11158,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiModelList"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11098,6 +11185,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiModelsConfigResp"];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11124,13 +11220,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiModelsConfigResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11155,13 +11251,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiCommandList"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11182,6 +11278,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiSessionResp"][];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11208,13 +11313,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiSessionResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11237,13 +11342,13 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11272,13 +11377,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiSessionResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11307,13 +11412,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiSessionResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11340,13 +11445,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiSessionResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11371,13 +11476,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"][];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11406,13 +11511,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11442,13 +11547,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunsWindowResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11474,13 +11579,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiArtifactContentResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11507,13 +11612,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiSessionResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11542,13 +11647,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11574,13 +11679,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11608,13 +11713,13 @@ export interface operations {
                     "application/json": (components["schemas"]["AntiMessageDelta"] | components["schemas"]["AntiStepUpdate"] | components["schemas"]["AntiStepsUpdate"] | components["schemas"]["AntiContextUpdate"])[];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11642,13 +11747,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11676,13 +11781,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11712,13 +11817,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11739,6 +11844,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AntiPermissionAllowlistResp"];
+                };
+            };
+            /** @description Agy service error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11763,13 +11877,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiPermissionAllowlistResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11794,13 +11908,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiApprovalPrompt"][];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11830,13 +11944,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiApprovalPrompt"][];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11866,13 +11980,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiRunResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11897,13 +12011,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueueStateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11932,13 +12046,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueueStateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11963,13 +12077,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueueStateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -11995,13 +12109,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueueStateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12031,13 +12145,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueueStateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12063,13 +12177,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueuePromoteResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12098,13 +12212,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiQueuePromoteResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12131,13 +12245,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiProgressTranslateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12164,13 +12278,13 @@ export interface operations {
                     "application/json": components["schemas"]["AntiThoughtTranslateResp"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };
@@ -12197,13 +12311,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description Agy service error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["AgyErrorResponse"];
                 };
             };
         };

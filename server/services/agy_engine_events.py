@@ -16,7 +16,7 @@ log = logging.getLogger("server.services.anti_engine")
 
 ACTIVE = frozenset({"submitting", "queued", "running", "unknown"})
 TERMINAL = frozenset({"success", "rejected", "timeout", "rate_limited", "cli_error", "cancelled"})
-DEFAULT_MODEL = "gemini-4-hydrogen-high"
+DEFAULT_MODEL = "gemini-helium-high"
 DEFAULT_EFFORT = "high"
 EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 # Empirically measured across 62 local Agy CHECKPOINT -> next PLANNER_RESPONSE steps

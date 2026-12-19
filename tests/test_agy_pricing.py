@@ -19,6 +19,7 @@ def test_pricing_catalog_loads_without_hardcoded_user_file(tmp_path, monkeypatch
     assert "gemini-4-neon" in cat["models"]
     assert "gemini-4-carbon" in cat["models"]
     assert "gemini-4-argon" in cat["models"]
+    assert "gemini-helium" in cat["models"]
     assert "gemini-4-hydrogen" in cat["models"]
     assert "gemini-3.8-flash" in cat["models"]
     assert "gemini-3.1-pro" in cat["models"]
