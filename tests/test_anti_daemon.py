@@ -8591,6 +8591,94 @@ def test_subagent_wait_heartbeat_calm_wording_non_sticky_progress_and_unblock_cl
     assert events[0]["step"]["state"] == "DONE"
 
 
+def test_unified_oauth_token_credentials_lifecycle_and_usage(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from server.services import agy_usage
+
+    fake_home = tmp_path / "host_home"
+    fake_home.mkdir()
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "data")
+    monkeypatch.setattr(agy_profile.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(agy_profile, "_read_windows_keyring_safely", lambda: None)
+
+    # Host default uses unified OAuth token (Workspace / unified CLI login)
+    host_app = fake_home / ".gemini" / agy_profile.APP_DATA_DIR_NAME
+    host_app.mkdir(parents=True)
+    host_tok = host_app / "antigravity-oauth-token-unified"
+    host_tok.write_text(
+        json.dumps({"token": {"access_token": "uni-host", "refresh_token": "rt-host"}, "unified": True}),
+        encoding="utf-8",
+    )
+    (host_app / "antigravity-oauth-token-unified-session").write_bytes(b"")
+
+    assert agy_profile.has_local_credentials("default") is True
+    assert agy_profile._seed_default_vault_if_empty() is True
+    assert (agy_profile.profile_vault_app_data_dir("default") / "antigravity-oauth-token-unified").is_file()
+
+    captured = agy_profile.capture_default("WorkspaceRoot")
+    cap_app = agy_profile.profile_vault_app_data_dir(captured.id)
+    assert (cap_app / "antigravity-oauth-token-unified").is_file()
+    assert agy_profile.has_local_credentials(captured.id) is True
+
+    # Stale login_required heals when unified token is newer than auth_state_at
+    past_iso = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    cap_tok = cap_app / "antigravity-oauth-token-unified"
+    cap_tok.write_text(
+        json.dumps({"token": {"access_token": "uni-v1", "refresh_token": "rt-uni"}, "unified": True}),
+        encoding="utf-8",
+    )
+    (cap_app / "antigravity-oauth-token-unified-session").write_bytes(b"sess-marker")
+    assert agy_profile.effective_auth_state(captured.id, {"auth_state": "login_required", "auth_state_at": past_iso}) == "authenticated"
+
+    # Hot-swap between regular account and unified account leaves no cross-account residue
+    reg = agy_profile.add("Personal")
+    reg_app = agy_profile.profile_vault_app_data_dir(reg.id)
+    reg_app.mkdir(parents=True, exist_ok=True)
+    (reg_app / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "reg-v1", "refresh_token": "rt-reg"}}),
+        encoding="utf-8",
+    )
+
+    ws_app = agy_profile.workspace_app_data_dir()
+    agy_profile.activate_profile_in_workspace(reg.id)
+    fp_reg = agy_usage.workspace_token_fingerprint()
+    assert fp_reg is not None
+
+    agy_profile.activate_profile_in_workspace(captured.id)
+    assert not (ws_app / "antigravity-oauth-token").exists()
+    assert (ws_app / "antigravity-oauth-token-unified").is_file()
+    assert (ws_app / "antigravity-oauth-token-unified-session").is_file()
+    fp_uni = agy_usage.workspace_token_fingerprint()
+    assert fp_uni is not None and fp_uni != fp_reg
+    assert agy_usage._has_cli_refresh_token(captured.id) is True
+
+    # Refresh in workspace syncs back to vault
+    (ws_app / "antigravity-oauth-token-unified").write_text(
+        json.dumps({"token": {"access_token": "uni-refreshed", "refresh_token": "rt-uni"}, "unified": True}),
+        encoding="utf-8",
+    )
+    assert agy_profile.sync_workspace_credentials_to_vault(captured.id) is True
+    assert json.loads(cap_tok.read_text(encoding="utf-8"))["token"]["access_token"] == "uni-refreshed"
+    assert agy_usage.workspace_token_fingerprint() != fp_uni
+
+    # Switching back cleans unified token & session marker from workspace
+    agy_profile.activate_profile_in_workspace(reg.id)
+    assert not (ws_app / "antigravity-oauth-token-unified").exists()
+    assert not (ws_app / "antigravity-oauth-token-unified-session").exists()
+    assert (ws_app / "antigravity-oauth-token").is_file()
+
+    # clear_credentials removes unified token & session marker from both vault and workspace
+    agy_profile.activate_profile_in_workspace(captured.id)
+    agy_profile.clear_credentials(captured.id)
+    assert not (cap_app / "antigravity-oauth-token-unified").exists()
+    assert not (cap_app / "antigravity-oauth-token-unified-session").exists()
+    assert not (ws_app / "antigravity-oauth-token-unified").exists()
+    assert not (ws_app / "antigravity-oauth-token-unified-session").exists()
+    assert agy_profile.has_local_credentials(captured.id) is False
+
+
 
 
 

@@ -40,8 +40,15 @@ _LOCK_ID = r"(?:default|workspace|[0-9a-f]{32})"
 APP_DATA_DIR_NAME = "antigravity-cli"
 _PROXY_KEYS = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
 _LOOPBACK = "localhost,127.0.0.1,::1"
+_PRIMARY_TOKEN_FILES = (
+    "acp_token.json",
+    "antigravity-oauth-token",
+    "antigravity-oauth-token-unified",
+)
 _VAULT_CREDENTIAL_FILES = (
     "antigravity-oauth-token",
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token-unified-session",
     "acp_token.json",
     "jetski_state.pbtxt",
 )
@@ -381,7 +388,7 @@ def _read_host_default_credentials() -> tuple[dict[str, bytes], str | None]:
                     creds[fname] = src.read_bytes()
             except OSError:
                 continue
-    if "antigravity-oauth-token" not in creds:
+    if "antigravity-oauth-token" not in creds and "antigravity-oauth-token-unified" not in creds:
         keyring_blob = _read_windows_keyring_safely()
         if keyring_blob:
             creds["antigravity-oauth-token"] = keyring_blob
@@ -404,13 +411,10 @@ def _seed_default_vault_if_empty() -> bool:
         if _default_host_import_disabled().exists():
             return False
         vault_gemini = profile_vault_gemini_dir(DEFAULT)
-        if (
-            _find_file_in_gemini_dir(vault_gemini, "antigravity-oauth-token") is not None
-            or _find_file_in_gemini_dir(vault_gemini, "acp_token.json") is not None
-        ):
+        if any(_find_file_in_gemini_dir(vault_gemini, fname) is not None for fname in _PRIMARY_TOKEN_FILES):
             return False
         creds, auth_type = _read_host_default_credentials()
-        if "antigravity-oauth-token" not in creds and "acp_token.json" not in creds:
+        if not any(fname in creds for fname in _PRIMARY_TOKEN_FILES):
             return False
         vault_app = profile_vault_app_data_dir(DEFAULT)
         try:
@@ -429,7 +433,7 @@ def _seed_default_vault_if_empty() -> bool:
 def has_local_credentials(profile_id: str) -> bool:
     if not re.fullmatch(PROFILE_ID, profile_id):
         return False
-    for fname in ("acp_token.json", "antigravity-oauth-token"):
+    for fname in _PRIMARY_TOKEN_FILES:
         if find_credential_file(profile_id, fname) is not None:
             return True
     if profile_id == DEFAULT and not _default_host_import_disabled().exists():
@@ -451,7 +455,7 @@ def effective_auth_state(profile_id: str, meta_entry: dict[str, Any] | None = No
         try:
             marked_dt = datetime.fromisoformat(marked_at_raw.replace("Z", "+00:00"))
             marked_ns = marked_dt.timestamp() * 1_000_000_000
-            for fname in ("acp_token.json", "antigravity-oauth-token"):
+            for fname in _PRIMARY_TOKEN_FILES:
                 cred = find_credential_file(profile_id, fname)
                 if cred is not None and cred.stat().st_mtime_ns > marked_ns:
                     return "authenticated"
@@ -577,7 +581,7 @@ def delete(profile_id: str) -> None:
 def capture_default(name: str) -> Profile:
     """Clone the host default CLI/ACP (or default vault) credentials into a new account vault."""
     creds, auth_type = _read_host_default_credentials()
-    if "antigravity-oauth-token" not in creds and "acp_token.json" not in creds:
+    if not any(fname in creds for fname in _PRIMARY_TOKEN_FILES):
         # Also allow capturing from default vault if already seeded/logged in via Hub.
         default_gemini = profile_vault_gemini_dir(DEFAULT)
         for fname in _VAULT_CREDENTIAL_FILES:
@@ -587,7 +591,7 @@ def capture_default(name: str) -> Profile:
                     creds[fname] = cand.read_bytes()
                 except OSError:
                     pass
-    if "antigravity-oauth-token" not in creds and "acp_token.json" not in creds:
+    if not any(fname in creds for fname in _PRIMARY_TOKEN_FILES):
         raise AgyProfileError(409, "系统默认账号尚未登录 agy CLI，无法另存")
 
     profile = Profile(uuid4().hex, name)

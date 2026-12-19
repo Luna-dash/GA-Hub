@@ -189,15 +189,26 @@ def _profile_auth_type(profile_id: str) -> str:
     return "oauth-personal"
 
 
+_CLI_TOKEN_FILES = ("antigravity-oauth-token", "antigravity-oauth-token-unified")
+
+
 def workspace_token_fingerprint() -> str | None:
-    """Return a short non-secret digest of the active workspace's OAuth token file."""
-    path = agy_profile.workspace_app_data_dir() / "antigravity-oauth-token"
-    try:
-        if path.is_file() and not path.is_symlink() and path.stat().st_size > 0:
-            return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
-        pass
-    return None
+    """Return a short non-secret digest of the active workspace's OAuth token file(s)."""
+    app_dir = agy_profile.workspace_app_data_dir()
+    h = hashlib.sha256()
+    found = False
+    for fname in _CLI_TOKEN_FILES:
+        path = app_dir / fname
+        try:
+            if path.is_file() and not path.is_symlink() and path.stat().st_size > 0:
+                h.update(fname.encode("utf-8"))
+                h.update(b"\0")
+                h.update(path.read_bytes())
+                h.update(b"\0")
+                found = True
+        except OSError:
+            continue
+    return h.hexdigest()[:16] if found else None
 
 
 def _read_cli_token_raw(profile_id: str) -> bytes | None:
@@ -205,10 +216,21 @@ def _read_cli_token_raw(profile_id: str) -> bytes | None:
         agy_profile.sync_workspace_credentials_to_vault(profile_id)
     except Exception:
         pass
-    cli_tok_path = agy_profile.find_credential_file(profile_id, "antigravity-oauth-token")
-    if cli_tok_path is not None:
+    candidates: list[tuple[int, Path]] = []
+    for fname in _CLI_TOKEN_FILES:
+        path = agy_profile.find_credential_file(profile_id, fname)
+        if path is None:
+            continue
         try:
-            return cli_tok_path.read_bytes()
+            st = path.stat()
+            if st.st_size > 0:
+                candidates.append((st.st_mtime_ns, path))
+        except OSError:
+            continue
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        try:
+            return candidates[0][1].read_bytes()
         except OSError:
             return None
     if (
