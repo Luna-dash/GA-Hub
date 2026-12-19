@@ -28,6 +28,7 @@ from ..schemas_agy import (
     AgyAcpRecordedMeta,
     AgyCodeLoginState,
     AgyCodeLoginSubmit,
+    AgyErrorResponse,
     AgyOrchestratorSettings,
     AgyOrchestratorUpdate,
     AgyProfile,
@@ -110,7 +111,12 @@ async def _bind_request_app(request: Request) -> None:
     _CURRENT_APP.set(app)
 
 
-router = APIRouter(prefix="/api/anti", tags=["anti"], dependencies=[Depends(_bind_request_app)])
+router = APIRouter(
+    prefix="/api/anti",
+    tags=["anti"],
+    dependencies=[Depends(_bind_request_app)],
+    responses={"default": {"model": AgyErrorResponse, "description": "Agy service error"}},
+)
 _T = TypeVar("_T")
 
 _APP_SESSIONS_LOCK = threading.Lock()
@@ -285,7 +291,7 @@ async def stop_daemon(request: Request, force: bool = Query(default=False)):
             return asdict(daemon.stop(force=True))
         return asdict(daemon.stop())
 
-    return await _run_control(request, _stop)
+    return await _run_slow(request, _stop)
 
 
 @router.post("/restart", response_model=AntiDaemonStatus)
@@ -296,7 +302,7 @@ async def restart_daemon(request: Request, force: bool = Query(default=False)):
             _get_sessions().force_cancel_all_active()
             return asdict(daemon.restart(force=True))
 
-        return await _run_control(request, _force_restart)
+        return await _run_slow(request, _force_restart)
     return await _run_slow(request, lambda: asdict(daemon.restart()), coalesce_key=("daemon_restart",))
 
 

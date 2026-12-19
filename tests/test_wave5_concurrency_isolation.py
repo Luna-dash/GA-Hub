@@ -288,10 +288,10 @@ def test_cross_engine_ga_sessions_and_agy_cancel_stay_fast_when_agy_slow_lane_is
                     asyncio.create_task(
                         client.post("/api/anti/acp/discover", headers=headers_gw, json={"auto_record": True})
                     )
-                    for _ in range(5)
+                    for _ in range(12)
                 ]
-                await asyncio.to_thread(probes_started.wait, 1.0)
-                await asyncio.sleep(0.03)
+                assert await asyncio.to_thread(probes_started.wait, 1.0)
+                assert lane.status_snapshot()["active_workers"] == 2
 
                 # 1. GA session listing responds in single-digit ms despite saturated Agy slow lane.
                 t_ga = time.perf_counter()
@@ -299,7 +299,7 @@ def test_cross_engine_ga_sessions_and_agy_cancel_stay_fast_when_agy_slow_lane_is
                 ga_ms = (time.perf_counter() - t_ga) * 1000.0
                 assert ga_resp.status_code == 200
                 assert ga_resp.json()["total"] == 1
-                assert ga_ms < 60.0, f"GA /api/sessions took {ga_ms:.1f}ms"
+                assert ga_ms < 50.0, f"GA /api/sessions took {ga_ms:.1f}ms"
 
                 # 2. Agy run cancellation responds immediately on the dedicated control fast lane!
                 t_cancel = time.perf_counter()
@@ -307,13 +307,14 @@ def test_cross_engine_ga_sessions_and_agy_cancel_stay_fast_when_agy_slow_lane_is
                 cancel_ms = (time.perf_counter() - t_cancel) * 1000.0
                 assert cancel_resp.status_code == 200
                 assert cancel_resp.json()["status"] == "cancelled"
-                assert cancel_ms < 60.0, f"Agy cancel took {cancel_ms:.1f}ms"
+                assert cancel_ms < 50.0, f"Agy cancel took {cancel_ms:.1f}ms"
 
-                # Collect the 5 slow tasks: overflow/queued ones return structured 503 agy_service_busy.
+                # Collect all 12 slow tasks: overflow/queued ones return structured 503 agy_service_busy.
                 probe_gate.set()
                 slow_resps = await asyncio.gather(*bg_slow)
                 statuses = [r.status_code for r in slow_resps]
-                assert 503 in statuses
+                assert statuses.count(503) >= 8
+                assert set(statuses) == {200, 503}
                 busy_body = next(r.json() for r in slow_resps if r.status_code == 503)
                 assert busy_body["detail"]["code"] == "agy_service_busy"
         finally:
@@ -321,3 +322,89 @@ def test_cross_engine_ga_sessions_and_agy_cancel_stay_fast_when_agy_slow_lane_is
             app.state.services.shutdown_all()
 
     asyncio.run(_scenario())
+
+
+@pytest.mark.parametrize("max_queue", [0, 1])
+def test_cancellation_keeps_capacity_until_actual_worker_exit(max_queue: int) -> None:
+    async def scenario() -> None:
+        lane = AgySlowTaskLane(max_workers=1, max_queue=max_queue)
+        started, gate = threading.Event(), threading.Event()
+
+        def block() -> None:
+            started.set()
+            gate.wait(3)
+
+        try:
+            running = asyncio.create_task(lane.run_slow(block))
+            assert await asyncio.to_thread(started.wait, 1)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+            for _ in range(3):
+                if max_queue:
+                    queued = asyncio.create_task(lane.run_slow(lambda: pytest.fail("ran cancelled job")))
+                    await asyncio.sleep(0)
+                    assert lane.status_snapshot()["queued_waiters"] == 1
+                    queued.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await queued
+                assert lane.status_snapshot()["queued_waiters"] == 0
+                assert lane.status_snapshot()["active_workers"] == 1
+                with pytest.raises(AgySlowLaneBusyError):
+                    await lane.run_slow(lambda: None, acquire_timeout=0.01)
+            gate.set()
+            async with asyncio.timeout(1):
+                while lane.status_snapshot()["active_workers"]:
+                    await asyncio.sleep(0.001)
+            assert await lane.run_slow(lambda: 42) == 42
+        finally:
+            gate.set()
+            lane.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_blocked_daemon_operations_leave_control_threads_free(action, monkeypatch) -> None:
+    from server.routes import system
+    from server.services.agy_runtime import AntiDaemonStatus
+
+    async def scenario() -> None:
+        app = FastAPI()
+        lane = AgySlowTaskLane(max_workers=2)
+        app.state.services = AppServices(agy_slow_lane=lane)
+        app.state.setup_mode = False
+        app.include_router(system.router)
+        app.include_router(anti.router)
+        gate = threading.Event()
+        started = threading.Barrier(3, timeout=3)
+
+        def blocked(*, force=False):
+            started.wait()
+            gate.wait(timeout=3)
+            return AntiDaemonStatus(state="stopped")
+
+        monkeypatch.setattr(anti.daemon, action, blocked)
+        monkeypatch.setattr(anti, "_get_sessions", lambda: SimpleNamespace(force_cancel_all_active=lambda: None))
+        monkeypatch.setattr(anti.daemon, "status", lambda **kw: AntiDaemonStatus(state="ready"))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+            requests = [asyncio.create_task(client.post(
+                f"/api/anti/{action}?force=true", headers={"X-GA-Hub-Action": f"{action}-anti"}
+            )) for _ in range(2)]
+            try:
+                await asyncio.to_thread(started.wait)
+                status = await asyncio.wait_for(client.get("/api/anti/status"), timeout=0.5)
+                assert status.json()["state"] == "ready"
+                snapshot = await client.get("/api/status")
+                assert snapshot.json()["agy_slow_lane"] == lane.status_snapshot()
+                assert snapshot.json()["agy_slow_lane"]["active_workers"] == 2
+            finally:
+                gate.set()
+                try:
+                    responses = await asyncio.gather(*requests)
+                finally:
+                    app.state.services.shutdown_all()
+            assert [r.status_code for r in responses] == [200, 200]
+
+    asyncio.run(scenario())

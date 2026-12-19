@@ -2,7 +2,7 @@
 
 Design goals (Wave 5):
 1. Keep slow CLI / gateway probes (`agy usage`, `agy --version` discovery, ACP model sync,
-   gateway start/restart, interactive OAuth code login) completely off FastAPI's shared
+   gateway start/stop/restart, interactive OAuth code login) completely off FastAPI's shared
    AnyIO worker-thread limiter and off the general `gahub-io` file/metadata executor.
 2. Coalesce duplicate in-flight read/probe requests on the asyncio event loop via
    shared `asyncio.Task` futures BEFORE acquiring a worker slot, so N concurrent probes
@@ -12,7 +12,7 @@ Design goals (Wave 5):
    (`AgySlowLaneBusyError`, code `agy_service_busy`) rather than letting an unbounded
    `ThreadPoolExecutor` queue grow indefinitely.
 4. Provide a separate lightweight control executor (`gahub-agy-ctrl`) for `cancel`,
-   `stop`, `approve`, and `reset` so emergency control actions never queue behind slow probes.
+   `approve`, and `reset` so emergency control actions never queue behind slow probes.
 
 Layering contract: zero `fastapi` or `pydantic` imports (`tests/test_import_direction.py`).
 """
@@ -230,9 +230,14 @@ class AgySlowTaskLane:
         try:
             ctx = contextvars.copy_context()
             call = functools.partial(ctx.run, fn, *args, **kwargs)
-            return await loop.run_in_executor(self._slow_executor, call)
-        finally:
+            job = self._slow_executor.submit(call)
+        except BaseException:
             self._release_slot()
+            raise
+        # Cancelling an asyncio waiter cannot interrupt a running thread. Keep
+        # the permit until completion (or successful cancellation before start).
+        job.add_done_callback(lambda _: self._release_slot())
+        return await asyncio.wrap_future(job, loop=loop)
 
     async def run_slow(
         self,

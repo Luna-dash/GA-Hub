@@ -14,6 +14,20 @@ from .services.anti_engine import DEFAULT_EFFORT, DEFAULT_MODEL
 AntiSessionTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 
 
+class AgyErrorDetail(BaseModel):
+    """Machine-readable errors may carry additional operation-specific context."""
+
+    model_config = {"extra": "allow"}
+    code: str = Field(examples=["agy_service_busy", "agy_rate_limited", "agy_quota_exhausted"])
+    detail: str
+    retryable: bool | None = None
+    retry_after: int | None = None
+
+
+class AgyErrorResponse(BaseModel):
+    detail: AgyErrorDetail | str
+
+
 class AntiDaemonStatus(BaseModel):
     state: AntiDaemonState
     detail: str | None = None

@@ -71,6 +71,17 @@ class SchedulerDomainCount(BaseModel):
     schedule_count: int
 
 
+class AgySlowLaneStatus(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    closed: bool
+    active_workers: int
+    max_workers: int
+    queued_waiters: int
+    max_queue: int
+    inflight_coalesced: int
+
+
 class AppStatusResp(BaseModel):
     """Always-available application status contract.
 
@@ -86,6 +97,7 @@ class AppStatusResp(BaseModel):
     resolved_python: str | None
     resolved_python_source: str | None
     mode: Literal["setup"] | None = None
+    agy_slow_lane: AgySlowLaneStatus | None = None
     tasks: SchedulerDomainCount | None = None
     schedulers: dict[str, SchedulerRuntimeStatus | SchedulerDomainStatus] | None = None
 
