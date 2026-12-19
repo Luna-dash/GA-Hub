@@ -8616,10 +8616,13 @@ def test_unified_oauth_token_credentials_lifecycle_and_usage(tmp_path, monkeypat
     assert agy_profile.has_local_credentials("default") is True
     assert agy_profile._seed_default_vault_if_empty() is True
     assert (agy_profile.profile_vault_app_data_dir("default") / "antigravity-oauth-token-unified").is_file()
+    assert (agy_profile.profile_vault_app_data_dir("default") / "antigravity-oauth-token-unified-session").is_file()
 
     captured = agy_profile.capture_default("WorkspaceRoot")
     cap_app = agy_profile.profile_vault_app_data_dir(captured.id)
     assert (cap_app / "antigravity-oauth-token-unified").is_file()
+    assert (cap_app / "antigravity-oauth-token-unified-session").is_file()
+    assert (cap_app / "antigravity-oauth-token-unified-session").stat().st_size == 0
     assert agy_profile.has_local_credentials(captured.id) is True
 
     # Stale login_required heals when unified token is newer than auth_state_at
@@ -8629,7 +8632,8 @@ def test_unified_oauth_token_credentials_lifecycle_and_usage(tmp_path, monkeypat
         json.dumps({"token": {"access_token": "uni-v1", "refresh_token": "rt-uni"}, "unified": True}),
         encoding="utf-8",
     )
-    (cap_app / "antigravity-oauth-token-unified-session").write_bytes(b"sess-marker")
+    # Real agy 1.6+ unified auth creates a 0-byte marker file; empty marker alone is NOT a credential.
+    (cap_app / "antigravity-oauth-token-unified-session").write_bytes(b"")
     assert agy_profile.effective_auth_state(captured.id, {"auth_state": "login_required", "auth_state_at": past_iso}) == "authenticated"
 
     # Hot-swap between regular account and unified account leaves no cross-account residue
@@ -8650,9 +8654,16 @@ def test_unified_oauth_token_credentials_lifecycle_and_usage(tmp_path, monkeypat
     assert not (ws_app / "antigravity-oauth-token").exists()
     assert (ws_app / "antigravity-oauth-token-unified").is_file()
     assert (ws_app / "antigravity-oauth-token-unified-session").is_file()
+    assert (ws_app / "antigravity-oauth-token-unified-session").stat().st_size == 0
     fp_uni = agy_usage.workspace_token_fingerprint()
     assert fp_uni is not None and fp_uni != fp_reg
     assert agy_usage._has_cli_refresh_token(captured.id) is True
+
+    # In-place activation repairs a missing 0-byte session marker in workspace.
+    (ws_app / "antigravity-oauth-token-unified-session").unlink()
+    agy_profile.activate_profile_in_workspace(captured.id)
+    assert (ws_app / "antigravity-oauth-token-unified-session").is_file()
+    assert (ws_app / "antigravity-oauth-token-unified-session").stat().st_size == 0
 
     # Refresh in workspace syncs back to vault
     (ws_app / "antigravity-oauth-token-unified").write_text(
@@ -8677,6 +8688,57 @@ def test_unified_oauth_token_credentials_lifecycle_and_usage(tmp_path, monkeypat
     assert not (ws_app / "antigravity-oauth-token-unified").exists()
     assert not (ws_app / "antigravity-oauth-token-unified-session").exists()
     assert agy_profile.has_local_credentials(captured.id) is False
+
+
+def test_workspace_teams_tier_and_empty_quota_buckets_message(tmp_path, monkeypatch):
+    import json
+
+    from server.services import agy_usage
+
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path / "data")
+    prof = agy_profile.add("WorkspaceTeams")
+    prof_app = agy_profile.profile_vault_app_data_dir(prof.id)
+    prof_app.mkdir(parents=True, exist_ok=True)
+    (prof_app / "antigravity-oauth-token-unified").write_text(
+        json.dumps({"token": {"access_token": "uni", "refresh_token": "rt"}, "unified": True}),
+        encoding="utf-8",
+    )
+    (prof_app / "antigravity-oauth-token-unified-session").write_bytes(b"")
+
+    tier, tier_name = agy_usage.extract_acp_account_tier({
+        "_meta": {
+            "antigravity": {
+                "tier": {
+                    "name": "Gemini Teams Premium",
+                    "id": "ws-gemini-teams-premium-tier",
+                }
+            }
+        }
+    })
+    assert tier == "enterprise"
+    assert tier_name == "Gemini Teams Premium"
+
+    monkeypatch.setattr(agy_profile, "require_agy_proxy", lambda: None)
+    envelope = json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.",
+                        "buckets": [],
+                    }
+                ]
+            },
+        },
+    })
+    monkeypatch.setattr(agy_usage, "_run_cli_usage_command", lambda _pid: ("ok", 0, envelope, ""))
+    res = agy_usage.probe_account_usage(prof.id)
+    assert res["state"] == "authenticated"
+    assert res["rows"] == []
+    assert "Workspace" in res["detail"]
 
 
 

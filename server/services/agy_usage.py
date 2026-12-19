@@ -515,7 +515,7 @@ def _classify_tier_entry(obj: Any) -> tuple[str | None, str | None]:
         return "pro", friendly or "Google AI Pro"
     if re.search(r"\bplus\b|plus-tier|ai\s+plus", combined):
         return "plus", friendly or "Google AI Plus"
-    if any(tok in combined for tok in ("enterprise", "standard-tier", "business")):
+    if any(tok in combined for tok in ("enterprise", "standard-tier", "business", "teams", "ws-")):
         return "enterprise", friendly or "Enterprise"
     if "free" in combined or "legacy-tier" in combined:
         return "free", friendly or "Free"
@@ -862,7 +862,21 @@ def _probe_account_usage_once(profile_id: str) -> dict[str, Any]:
             result["account_tier_name"] = tier_name
     agy_profile.record_auth_state(profile_id, "authenticated")
     if not rows:
-        result["detail"] = "官方 agy 额度查询未返回该账号的可用额度窗口。"
+        groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+        is_admin_managed = False
+        if isinstance(groups, list):
+            for grp in groups:
+                if not isinstance(grp, dict):
+                    continue
+                desc = str(grp.get("description") or "").lower()
+                if any(tok in desc for tok in ("administrator", "pay-as-you-go", "managed by")):
+                    is_admin_managed = True
+                    break
+        result["detail"] = (
+            "该账号登录有效（Workspace / 管理员托管配额），官方 agy CLI 不提供个人百分比额度窗口。"
+            if is_admin_managed
+            else "官方 agy 额度查询未返回该账号的可用额度窗口。"
+        )
     return result
 
 

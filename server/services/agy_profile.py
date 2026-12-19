@@ -45,6 +45,11 @@ _PRIMARY_TOKEN_FILES = (
     "antigravity-oauth-token",
     "antigravity-oauth-token-unified",
 )
+# Official agy 1.6+ unified auth creates a 0-byte `-unified-session` marker next to
+# `antigravity-oauth-token-unified` and rejects ACP `authenticate()` without it.
+_ALLOW_EMPTY_CREDENTIAL_FILES = frozenset({
+    "antigravity-oauth-token-unified-session",
+})
 _VAULT_CREDENTIAL_FILES = (
     "antigravity-oauth-token",
     "antigravity-oauth-token-unified",
@@ -332,12 +337,13 @@ def active_workspace_profile() -> str | None:
 
 
 def _find_file_in_gemini_dir(gemini_dir: Path, filename: str) -> Path | None:
+    allow_empty = filename in _ALLOW_EMPTY_CREDENTIAL_FILES
     for app_dir in (APP_DATA_DIR_NAME, "antigravity-acp"):
         candidate = gemini_dir / app_dir / filename
         try:
             if candidate.is_symlink():
                 continue
-            if candidate.is_file() and candidate.stat().st_size > 0:
+            if candidate.is_file() and (allow_empty or candidate.stat().st_size > 0):
                 return candidate
         except OSError:
             continue
@@ -419,7 +425,7 @@ def _seed_default_vault_if_empty() -> bool:
         vault_app = profile_vault_app_data_dir(DEFAULT)
         try:
             for fname, blob in creds.items():
-                if blob:
+                if blob or fname in _ALLOW_EMPTY_CREDENTIAL_FILES:
                     _atomic_write_bytes(vault_app / fname, blob, mode=0o600)
             settings_path = vault_app / "settings.json"
             if auth_type and not settings_path.exists():
@@ -598,7 +604,7 @@ def capture_default(name: str) -> Profile:
     dest_cli = profile_vault_app_data_dir(profile.id)
     try:
         for fname, blob in creds.items():
-            if blob:
+            if blob or fname in _ALLOW_EMPTY_CREDENTIAL_FILES:
                 _atomic_write_bytes(dest_cli / fname, blob, mode=0o600)
         _atomic_write_json(
             dest_cli / "settings.json",
@@ -1200,7 +1206,7 @@ def sync_workspace_credentials_to_vault(expected_profile_id: str | None = None) 
             dst = vault_app / fname
             try:
                 src_bytes = src.read_bytes()
-                if not src_bytes:
+                if not src_bytes and fname not in _ALLOW_EMPTY_CREDENTIAL_FILES:
                     continue
                 if dst.is_file() and dst.read_bytes() == src_bytes:
                     continue
@@ -1226,7 +1232,7 @@ def sync_vault_token_to_workspace_if_newer(profile_id: str) -> None:
             try:
                 if not dst.exists() or src.stat().st_mtime_ns > dst.stat().st_mtime_ns:
                     data = src.read_bytes()
-                    if data and (not dst.is_file() or dst.read_bytes() != data):
+                    if (data or fname in _ALLOW_EMPTY_CREDENTIAL_FILES) and (not dst.is_file() or dst.read_bytes() != data):
                         _atomic_write_bytes(dst, data, mode=0o600)
             except OSError:
                 continue
@@ -1264,7 +1270,7 @@ def activate_profile_in_workspace(profile_id: str, *, force_reload: bool = False
                         continue
                     if not dst.exists() or src.stat().st_mtime_ns > dst.stat().st_mtime_ns:
                         data = src.read_bytes()
-                        if data and (not dst.is_file() or dst.read_bytes() != data):
+                        if (data or fname in _ALLOW_EMPTY_CREDENTIAL_FILES) and (not dst.is_file() or dst.read_bytes() != data):
                             _atomic_write_bytes(dst, data, mode=0o600)
 
             vault_settings = _read_settings_dict(vault_app / "settings.json")
