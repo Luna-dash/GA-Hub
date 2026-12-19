@@ -1,20 +1,13 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { createPortal } from 'react-dom'
-import clsx from 'clsx'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Minimize2 } from 'lucide-react'
-import { RotateCw } from '@/components/ActionIcons'
 import { guessTransferMime, type TransferredFile } from '@/components/FileTransferBox'
-import { ChatComposerFrame, ChatUtilityDock, TranscriptUtilityRail, chatTranscriptClass } from '@/components/ChatLayout'
+import { ChatComposerFrame, ChatUtilityDock, TranscriptUtilityRail } from '@/components/ChatLayout'
 import { ConversationCollapseControl, ConversationCollapseProvider } from '@/components/ConversationCollapse'
 import { ConversationTurnMinimap } from '@/components/ConversationTurnMinimap'
 import { TranscriptNavDock } from '@/components/TranscriptNavDock'
-import { VirtualMessageList, type VirtualMessageListHandle } from '@/components/VirtualMessageList'
-import { bubbleTone } from '@/components/bubbleTone'
-import { AntiDockTray } from '@/components/AntiDockTray'
+import type { VirtualMessageListHandle } from '@/components/VirtualMessageList'
 import type { AntiSubagentStripProps } from '@/components/AntiSubagentStrip'
 import {
-  AntiModelSelector,
   buildSelectorFamilies,
   composeModelVariantId,
   DEFAULT_EFFORT,
@@ -29,11 +22,12 @@ import {
   resolveUpstreamOrchestratorModelId,
   splitModelVariantId,
 } from '@/components/AntiModelSelector'
-import { AntiIcon } from '@/components/AntiMark'
-import { UserAttachments } from '@/components/MessageBubble'
-import { UserPromptContent } from '@/components/UserPromptContent'
 import { AgyTurnCard } from '@/components/agy/AgyTurnCard'
-import { AgyComposerBanners, AgyComposerInput } from '@/components/agy/AgyComposer'
+import { AgyComposer } from './AgyComposer'
+import { AgyConversationHeader } from './AgyConversationHeader'
+import { AgyMessageViewport } from './AgyMessageViewport'
+import { AgyQueuePanel } from './AgyQueuePanel'
+import { AgyRunStatus } from './AgyRunStatus'
 import { AgyComposerAccessory } from '@/components/agy/AgyComposerAccessory'
 import type { AntiContextWindowState, AntiLiveWaitState, AntiTaskChecklistState } from '@/pages/AntiTaskProgress'
 import type { PasteAttachment } from '@/api/types'
@@ -41,11 +35,9 @@ import { useTranscriptViewport } from '@/hooks/useTranscriptViewport'
 import { usePageState } from '@/utils/pageState'
 import { focusChatScrollFromUtilityRail } from '@/utils/utilityRailFocus'
 import { CHAT_FONT_SCALE_EVENT, chatFontPercent, getChatFontScale } from '@/utils/chatAppearance'
-import { extractErrorMessage, markErrorHandled } from '@/utils/errors'
-import { markSessionRead } from '@/stores/sessionUnreadStore'
+import { extractErrorCode, extractErrorMessage } from '@/utils/errors'
 import { UI_SETTINGS_HYDRATED_EVENT } from '@/stores/uiSettingsStore'
 import { useDraftStore } from '@/stores/draftStore'
-import { dialog } from '@/stores/dialogStore'
 import { toast } from '@/stores/toastStore'
 import { queryKeys } from '@/queries/queryKeys'
 import {
@@ -75,15 +67,12 @@ import {
   EMPTY_QUEUED_ITEMS,
   EMPTY_RUNS,
   EMPTY_SUBAGENTS,
-  estimateAntiDisplayEntrySize,
   EXECUTION_POLICIES,
   extractCompactFocusInstruction,
   formatRateLimitResetHint,
-  INITIAL_VISIBLE_TURNS,
   isAnyCompactRun,
   isAutoCompactQueuedPrompt,
   isAutoCompactRun,
-  isCancelledStatus,
   isManualCompactPrompt,
   isManualCompactRun,
   isOrchestratorModelKey,
@@ -94,16 +83,11 @@ import {
   parseIsoMs,
   pickBestFallbackProfile,
   PLAN_POLICY_OPTION,
-  queuedItemToAttachments,
   sessionsKey,
-  SOFT_STOP_ESCALATION_MS,
   toAntiEffort,
   toUserAttachments,
   TRANSFER_PREFIX,
-  TURN_WINDOW_STEP,
-  VALID_PERMISSION_MODES,
   type AntiDisplayTurnEntry,
-  type AntiEffort,
   type AutoCompactDraftHint,
   type PendingSubmission,
   type Run,
@@ -112,6 +96,12 @@ import {
   type SessionPreferenceSnapshot,
   type Submission,
 } from '@/utils/agyChatModel'
+
+function isQuotaOrRateLimit(error: unknown) {
+  const code = extractErrorCode(error)
+  if (code) return code === 'agy_quota_exhausted' || code === 'agy_rate_limited'
+  return error instanceof HttpError && error.status === 429
+}
 
 export const AgyConversation = memo(function AgyConversation({ session, headerActions, profileId, profilesData, supportsSteering, onOpenProfiles, onOpenOrchestratorSettings, onPreferencesChange }: {
   session: Session; headerActions: HTMLDivElement | null; profileId?: string; profilesData?: AgyProfiles; supportsSteering?: boolean | null; onOpenProfiles: () => void; onOpenOrchestratorSettings: () => void; onPreferencesChange?: (next: { sid: string; familyKey: string; preferences: SessionPreferenceSnapshot }) => void
@@ -123,7 +113,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     state => (state.attachments[draftKey] ?? EMPTY_ATTACHMENTS).filter(item => item.file_id.startsWith(TRANSFER_PREFIX)).length,
   )
   const setPrompt = useCallback((value: string) => useDraftStore.getState().setText(draftKey, value), [draftKey])
-  const setAttachments = useCallback((value: PasteAttachment[]) => useDraftStore.getState().setAttachments(draftKey, value), [draftKey])
   const restoreDraftIfEmpty = useCallback((rawPrompt: string, rawAttachments: PasteAttachment[]) => {
     const store = useDraftStore.getState()
     const curText = store.texts[draftKey] ?? ''
@@ -142,7 +131,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   const [recoveryDismissed, setRecoveryDismissed] = useState(false)
   const [rateLimitDismissed, setRateLimitDismissed] = useState(false)
   const [dismissedQueryError, setDismissedQueryError] = useState<string | null>(null)
-  const [pendingEditItem, setPendingEditItem] = useState<AntiQueuedPromptItem | null>(null)
   const [focusApprovalNonce, setFocusApprovalNonce] = useState(0)
   const effectiveProfileId = profileId ?? 'default'
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null)
@@ -448,11 +436,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   useEffect(() => {
     setAutoCompactDraftHint(null)
   }, [sid])
-  useEffect(() => {
-    if (pendingEditItem && !queueItems.some(item => item.id === pendingEditItem.id)) {
-      setPendingEditItem(null)
-    }
-  }, [pendingEditItem, queueItems])
   const live = useQuery({
     queryKey: ['anti-live', sid, current?.id], enabled: Boolean(current), refetchInterval: 5000, refetchIntervalInBackground: false,
     queryFn: async ({ signal }) => {
@@ -509,7 +492,7 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     onError: (error, variables) => {
       pendingCancelRequestedRef.current = false
       setPendingCancelling(false)
-      if (error instanceof HttpError && error.status === 429) {
+      if (isQuotaOrRateLimit(error)) {
         setLastRateLimitedInput(variables)
         setRateLimitDismissed(false)
       }
@@ -528,7 +511,7 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
         if (failedPending?.fromDraft && failedPending.body.operation === variables.operation) {
           restoreDraftIfEmpty(failedPending.rawPrompt, failedPending.rawAttachments)
         }
-        if (error instanceof HttpError && error.status !== 429) {
+        if (error instanceof HttpError && !isQuotaOrRateLimit(error)) {
           toast.error(extractErrorMessage(error, '发送失败，请稍后重试'))
           send.reset()
         }
@@ -682,14 +665,10 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
       setForceStopEligible(false)
     }
   }, [activeRunId])
-  useEffect(() => {
-    if (!stoppingRunId || stoppingRunId !== activeRunId) return
-    const timer = window.setTimeout(() => {
-      setForceStopEligible(true)
-      setRecoveryDismissed(false)
-    }, SOFT_STOP_ESCALATION_MS)
-    return () => window.clearTimeout(timer)
-  }, [stoppingRunId, activeRunId])
+  const handleEscalate = useCallback(() => {
+    setForceStopEligible(true)
+    setRecoveryDismissed(false)
+  }, [])
   const cancel = useMutation({
     mutationFn: ({ rid, force = false }: { rid: string; force?: boolean }) => antiApi.cancelRun(sid, rid, force),
     onMutate: ({ rid }) => {
@@ -1150,7 +1129,7 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   useEffect(() => {
     if (lastRun?.status === 'rate_limited') setRateLimitDismissed(false)
   }, [lastRunId, lastRun?.status])
-  const isRateLimited = (send.error instanceof HttpError && send.error.status === 429)
+  const isRateLimited = isQuotaOrRateLimit(send.error)
     || (!current && lastRun?.status === 'rate_limited')
   const currentRateLimitProfile = isRateLimited
     ? profilesData?.profiles?.find(p => p.id === effectiveProfileId)
@@ -1259,61 +1238,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
         toast.error(extractErrorMessage(error, '移除排队消息失败'))
       }
       removeQueued.reset()
-    },
-  })
-  const clearQueue = useMutation({
-    mutationFn: () => antiApi.clearQueue(sid),
-    onSuccess: updated => {
-      setPendingEditItem(null)
-      cache.setQueryData<AntiQueueState>(queueKey, updated)
-      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
-    },
-    onError: error => {
-      toast.error(extractErrorMessage(error, '清空队列失败'))
-      clearQueue.reset()
-    },
-  })
-  const clearQueueConfirmRef = useRef(false)
-  const confirmClearQueue = async () => {
-    if (clearQueue.isPending || clearQueueConfirmRef.current) return
-    clearQueueConfirmRef.current = true
-    try {
-      const ok = await dialog.confirm(
-        '清空待发队列？',
-        `将移除队列中的全部 ${queueItems.length} 条待发消息，清空后无法恢复。`,
-        { confirmText: '清空队列', tone: 'danger' },
-      )
-      if (ok) clearQueue.mutate()
-    } finally {
-      clearQueueConfirmRef.current = false
-    }
-  }
-  const moveQueued = useMutation({
-    mutationFn: ({ qid, direction }: { qid: string; direction: 'up' | 'down' | 'top' }) =>
-      antiApi.moveQueuedPrompt(sid, qid, direction),
-    onSuccess: updated => {
-      cache.setQueryData<AntiQueueState>(queueKey, updated)
-    },
-    onError: error => {
-      toast.error(extractErrorMessage(error, '调整队列顺序失败'))
-      moveQueued.reset()
-    },
-  })
-  const steerQueued = useMutation({
-    mutationFn: (qid: string) => antiApi.steerQueuedPrompt(sid, qid),
-    onSuccess: res => {
-      if (res.run) {
-        cache.setQueryData<Run[]>(key, old => old?.map(row => row.id === res.run.id ? res.run : row))
-        void cache.invalidateQueries({ queryKey: ['anti-live', sid, res.run.id] })
-      }
-      cache.setQueryData<AntiQueueState>(queueKey, res.queue)
-      void cache.invalidateQueries({ queryKey: key })
-      void cache.invalidateQueries({ queryKey: sessionsKey, exact: true })
-      toast.success('已将该排队消息作为插话发出')
-    },
-    onError: error => {
-      toast.error(extractErrorMessage(error, '排队消息插话失败'))
-      steerQueued.reset()
     },
   })
   const dispatchQueued = useMutation({
@@ -1488,50 +1412,6 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
       }
     } finally {
       setReplyingQuestion(false)
-    }
-  }
-  const applyEditQueuedItem = async (item: AntiQueuedPromptItem, stashCurrentDraft: boolean) => {
-    if (enqueue.isPending || removeQueued.isPending) return
-    const draftState = useDraftStore.getState()
-    const currentPrompt = draftState.texts[draftKey] ?? ''
-    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
-    if (stashCurrentDraft && (currentPrompt.trim() || currentAttachments.length > 0)) {
-      const payload = buildQueuePayload(currentPrompt, currentAttachments)
-      useDraftStore.getState().clearDraftIfMatch(draftKey, currentPrompt, currentAttachments)
-      await enqueue.mutateAsync({
-        payload,
-        rawPrompt: currentPrompt,
-        rawAttachments: currentAttachments,
-        restoreOnError: true,
-        silent: true,
-      })
-    }
-    try {
-      await removeQueued.mutateAsync(item.id)
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 404) {
-        removeQueued.reset()
-        setPendingEditItem(null)
-        void cache.invalidateQueries({ queryKey: queueKey })
-        void cache.invalidateQueries({ queryKey: key })
-        toast.info('该排队消息已开始发送，无法再编辑')
-        return
-      }
-      throw error
-    }
-    setPrompt(item.prompt)
-    setAttachments(queuedItemToAttachments(item))
-    setPendingEditItem(null)
-    requestAnimationFrame(() => composerWrapRef.current?.querySelector('textarea')?.focus())
-  }
-  const handleEditQueuedItem = (item: AntiQueuedPromptItem) => {
-    const draftState = useDraftStore.getState()
-    const currentPrompt = draftState.texts[draftKey] ?? ''
-    const currentAttachments = draftState.attachments[draftKey] ?? EMPTY_ATTACHMENTS
-    if (currentPrompt.trim() || currentAttachments.length > 0) {
-      setPendingEditItem(item)
-    } else {
-      void applyEditQueuedItem(item, false).catch(() => undefined)
     }
   }
   useEffect(() => {
@@ -1938,368 +1818,238 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   ])
 
   return <>
-    {headerActions && createPortal(<>
-      <AntiModelSelector
-        families={families}
-        selectedFamilyKey={family?.key}
-        effort={effort}
-        effortOptions={effortOptions}
-        isOrchestrator={isOrchestratorSelected}
-        disabled={Boolean(current || pending) || models.isPending}
-        title={models.error ? '模型列表加载失败' : undefined}
-        onSelectFamily={handleSelectFamily}
-        onSelectEffort={handleSelectEffort}
-        onOpenOrchestratorSettings={onOpenOrchestratorSettings}
-      />
-      {models.error && <button type="button" className="ga-btn-icon h-[35px] w-[35px] rounded-[9px]" title="重试加载模型" aria-label="重试加载模型" onClick={() => void models.refetch()}><RotateCw size={16} aria-hidden="true" /></button>}
-    </>, headerActions)}
+    <AgyConversationHeader
+      target={headerActions}
+      loadFailed={Boolean(models.error)}
+      onRetry={models.refetch}
+      families={families}
+      selectedFamilyKey={family?.key}
+      effort={effort}
+      effortOptions={effortOptions}
+      isOrchestrator={isOrchestratorSelected}
+      disabled={Boolean(current || pending) || models.isPending}
+      title={models.error ? '模型列表加载失败' : undefined}
+      onSelectFamily={handleSelectFamily}
+      onSelectEffort={handleSelectEffort}
+      onOpenOrchestratorSettings={onOpenOrchestratorSettings}
+    />
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
-        <ChatUtilityDock fileTransfer={{
-        canInsert: !current && !pending && !send.isPending && transferCount < 8,
-        insertDisabledReason: transferCount >= 8
-          ? '单次最多引用 8 个中转箱文件，请先移除部分后再添加'
-          : (current || pending || send.isPending)
-            ? '任务运行或提交中，暂不可插入中转文件'
-            : undefined,
-        source: { engine: 'anti', sessionId: sid, ...(project ? { project } : {}) },
-        onInsert: (file: TransferredFile) => {
-          const currentDraft = useDraftStore.getState().attachments[draftKey] ?? []
-          if (currentDraft.some(item => item.path === file.path)) return
-          const currentTransferCount = currentDraft.filter(item => item.file_id.startsWith(TRANSFER_PREFIX)).length
-          if (currentTransferCount >= 8) {
-            toast.warning('单次最多引用 8 个中转箱文件，请先移除部分后再添加')
-            return
-          }
-          useDraftStore.getState().setAttachments(draftKey, [...currentDraft, {
-            file_id: `${TRANSFER_PREFIX}${file.id}`,
-            url: '',
-            path: file.path,
-            name: file.name,
-            size: file.size,
-            mime: guessTransferMime(file.name),
-            source: 'local_ref',
-          }])
-        },
-      }}>
-        {displayEntries.length > 0 && (
-          <TranscriptUtilityRail
-            railRef={utilityRailRef}
-            className="pointer-events-auto hidden min-h-0 w-14 flex-1 flex-col items-center gap-2 sm:flex"
-            onPointerDown={(event) => focusChatScrollFromUtilityRail(event, transcript.current)}
-            minimap={displayEntries.length > 1 ? (
-              <ConversationTurnMinimap
-                items={minimapTurns}
-                activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, displayEntries.length - 1) : 0)}
-                onSelect={(index) => {
-                  jumpToTurnIndex(index)
-                  ensureAntiRangeLoaded(index, index)
-                }}
-              />
-            ) : null}
-            navDock={(
-              <TranscriptNavDock
-                stuckBottom={stuckBottom}
-                canPrev={activeTurn > 0}
-                canNext={activeTurn >= 0 && activeTurn < displayEntries.length - 1}
-                unread={unreadRuns}
-                onJumpToBottom={jumpToBottom}
-                onPrev={() => jumpToTurn(-1)}
-                onNext={() => jumpToTurn(1)}
+        <ConversationCollapseProvider key={sid} onAfterCollapse={collapseToLatest}>
+          <ChatUtilityDock fileTransfer={{
+            canInsert: !current && !pending && !send.isPending && transferCount < 8,
+            insertDisabledReason: transferCount >= 8
+              ? '单次最多引用 8 个中转箱文件，请先移除部分后再添加'
+              : (current || pending || send.isPending)
+                ? '任务运行或提交中，暂不可插入中转文件'
+                : undefined,
+            source: { engine: 'anti', sessionId: sid, ...(project ? { project } : {}) },
+            onInsert: (file: TransferredFile) => {
+              const currentDraft = useDraftStore.getState().attachments[draftKey] ?? []
+              if (currentDraft.some(item => item.path === file.path)) return
+              const currentTransferCount = currentDraft.filter(item => item.file_id.startsWith(TRANSFER_PREFIX)).length
+              if (currentTransferCount >= 8) {
+                toast.warning('单次最多引用 8 个中转箱文件，请先移除部分后再添加')
+                return
+              }
+              useDraftStore.getState().setAttachments(draftKey, [...currentDraft, {
+                file_id: `${TRANSFER_PREFIX}${file.id}`,
+                url: '',
+                path: file.path,
+                name: file.name,
+                size: file.size,
+                mime: guessTransferMime(file.name),
+                source: 'local_ref',
+              }])
+            },
+          }}>
+            {displayEntries.length > 0 && (
+              <TranscriptUtilityRail
+                railRef={utilityRailRef}
+                className="pointer-events-auto hidden min-h-0 w-14 flex-1 flex-col items-center gap-2 sm:flex"
+                onPointerDown={(event) => focusChatScrollFromUtilityRail(event, transcript.current)}
+                minimap={displayEntries.length > 1 ? (
+                  <ConversationTurnMinimap
+                    items={minimapTurns}
+                    activeIndex={activeTurn >= 0 ? activeTurn : (stuckBottom ? Math.max(0, displayEntries.length - 1) : 0)}
+                    onSelect={(index) => {
+                      jumpToTurnIndex(index)
+                      ensureAntiRangeLoaded(index, index)
+                    }}
+                  />
+                ) : null}
+                navDock={(
+                  <TranscriptNavDock
+                    stuckBottom={stuckBottom}
+                    canPrev={activeTurn > 0}
+                    canNext={activeTurn >= 0 && activeTurn < displayEntries.length - 1}
+                    unread={unreadRuns}
+                    onJumpToBottom={jumpToBottom}
+                    onPrev={() => jumpToTurn(-1)}
+                    onNext={() => jumpToTurn(1)}
+                  />
+                )}
               />
             )}
+          </ChatUtilityDock>
+          <ConversationCollapseControl />
+          <AgyMessageViewport
+            sid={sid}
+            transcript={transcript}
+            virtualListRef={virtualListRef}
+            stuckBottom={stuckBottom}
+            displayEntries={displayEntries}
+            pinnedRunKeys={pinnedRunKeys}
+            renderAntiTurn={renderAntiTurn}
+            ensureAntiRangeLoaded={ensureAntiRangeLoaded}
+            showEmpty={!history.data?.length && !showOptimisticPending && !compactContext.isPending && !history.error}
+            loading={history.isPending}
+            compacting={compactContext.isPending}
+            hasCurrent={Boolean(current)}
+            showOptimisticPending={showOptimisticPending}
+            pending={pending}
+            pendingCancelling={pendingCancelling}
+            messageFontStyle={messageFontStyle}
+            fontScalePercent={chatFontPercent(fontScale)}
+            sendFailed={send.isError}
           />
-        )}
-      </ChatUtilityDock>
-      <ConversationCollapseControl />
-      <div ref={transcript} tabIndex={-1} className={clsx(chatTranscriptClass, '[contain:layout_style]')} data-anti-chat-scroll data-chat-scope>
-        {!history.data?.length && !showOptimisticPending && !compactContext.isPending && !history.error && <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center text-sm text-ink-faint">
-          <AntiIcon className="h-11 w-11 text-accent" />
-          {history.isPending ? '正在加载 Agy 会话…' : '想让 Agy 为这个项目做什么？'}
-        </div>}
-        {displayEntries.length > 0 && (
-          <VirtualMessageList
-            key={sid}
-            ref={virtualListRef}
-            items={displayEntries}
-            scrollRef={transcript}
-            pinnedToBottom={stuckBottom}
-            virtualizationThreshold={24}
-            minVirtualizeItems={6}
-            rowGap="0.75rem"
-            pinnedKeys={pinnedRunKeys}
-            cacheScope={`anti:${sid}`}
-            itemKey={antiDisplayEntryKey}
-            estimateSize={estimateAntiDisplayEntrySize}
-            renderItem={renderAntiTurn}
-            onVisibleRangeChange={(range) => ensureAntiRangeLoaded(range.start, range.end)}
-          />
-        )}
-        {compactContext.isPending && !current && (
-          <div className={displayEntries.length > 0 ? 'mt-3' : undefined}>
-            <article className="space-y-1.5" data-anti-turn={displayEntries.length} data-anti-pending-turn="true">
-              <div
-                data-anti-compact-card="optimistic"
-                data-anti-compact-state="active"
-                className="w-full rounded-xl border border-accent/35 bg-accent-soft/20 px-3.5 py-2.5 text-xs text-ink"
-              >
-                <div className="flex items-center gap-2 font-medium">
-                  <Minimize2 size={13} className="shrink-0 animate-pulse text-accent" aria-hidden="true" />
-                  <span>正在发起上下文压缩…</span>
-                  <span className="rounded bg-bg-panel/85 px-1.5 py-0.5 font-mono text-[10px] leading-none text-ink-faint">
-                    手动按钮
-                  </span>
-                </div>
-                <p className="mt-1 text-[11px] text-ink-faint">
-                  压缩过程无流式正文输出，大上下文通常需 30–120 秒
-                </p>
-              </div>
-            </article>
-          </div>
-        )}
-        {showOptimisticPending && pending && (
-          <div className={displayEntries.length > 0 ? 'mt-3' : undefined}>
-            {isManualCompactPrompt(pending.rawPrompt) ? (
-              <article
-                className="space-y-1.5"
-                key={`pending-${pending.body.operation}`}
-                data-anti-turn={displayEntries.length}
-                data-anti-pending-turn="true"
-              >
-                <div
-                  data-anti-compact-card="optimistic"
-                  data-anti-compact-state={send.isError ? 'error' : 'active'}
-                  className={clsx(
-                    'w-full rounded-xl border px-3.5 py-2.5 text-xs text-ink',
-                    send.isError
-                      ? 'border-status-warning-line/70 bg-status-warning-soft/45'
-                      : 'border-accent/35 bg-accent-soft/20',
-                  )}
-                >
-                  <div className="flex items-center gap-2 font-medium">
-                    <Minimize2 size={13} className={clsx('shrink-0 text-accent', !send.isError && 'animate-pulse')} aria-hidden="true" />
-                    <span>
-                      {send.isError
-                        ? '压缩请求状态未确认'
-                        : pendingCancelling
-                          ? '正在取消本次压缩…'
-                          : '正在发起上下文压缩…'}
-                    </span>
-                    <span className="rounded bg-bg-panel/85 px-1.5 py-0.5 font-mono text-[10px] leading-none text-ink-faint">
-                      /compact
-                    </span>
-                  </div>
-                  {extractCompactFocusInstruction(pending.rawPrompt) && (
-                    <p data-anti-compact-focus className="mt-1 text-[11px] text-ink-muted">
-                      聚焦要求：{extractCompactFocusInstruction(pending.rawPrompt)}
-                    </p>
-                  )}
-                  {!send.isError && (
-                    <p className="mt-1 text-[11px] text-ink-faint">
-                      压缩过程无流式正文输出，大上下文通常需 30–120 秒
-                    </p>
-                  )}
-                </div>
-              </article>
-            ) : (
-            <article
-              className="space-y-2"
-              key={`pending-${pending.body.operation}`}
-              data-anti-turn={displayEntries.length}
-              data-anti-pending-turn="true"
-            >
-              {(pending.rawPrompt || pending.rawAttachments.length > 0) && (
-                <div className="flex justify-start">
-                  <div className="max-w-[80%] flex items-end gap-1.5">
-                    <div className="min-w-0 flex flex-col items-start gap-2">
-                      {pending.rawAttachments.length > 0 && <UserAttachments atts={pending.rawAttachments} />}
-                      {pending.rawPrompt && (
-                        <div
-                          data-chat-box
-                          className={`min-w-0 max-w-full rounded-lg px-3.5 py-2.5 leading-7 shadow-[0_2px_6px_rgba(45,34,22,0.16)] ${bubbleTone('user').surfaceClass}`}
-                          style={messageFontStyle}
-                        >
-                          <UserPromptContent content={pending.rawPrompt} fontScalePercent={chatFontPercent(fontScale)} />
-                        </div>
-                      )}
-                    </div>
-                    <span className="mb-1 shrink-0 select-none whitespace-nowrap text-[10px] leading-none text-ink-faint">
-                      {send.isError ? '发送状态未确认' : '发送中…'}
-                    </span>
-                  </div>
-                </div>
-              )}
-              {!send.isError && (
-                <div className="flex justify-start">
-                  <div className="max-w-full min-w-0 w-full flex flex-col items-start gap-1.5">
-                    <div
-                      data-chat-box
-                      className={clsx(
-                        'w-full min-w-0 max-w-full relative rounded-lg px-3.5 py-3 shadow-[0_2px_6px_rgba(45,34,22,0.13)]',
-                        bubbleTone('assistant').surfaceClass,
-                      )}
-                    >
-                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-accent">
-                        <AntiIcon className="h-3.5 w-3.5 shrink-0" />
-                        <span>Agy</span>
-                      </div>
-                      <div className="flex items-center gap-2 text-xs text-ink-muted">
-                        <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
-                        <span>{pendingCancelling ? '正在取消本次发送…' : '正在提交并启动任务…'}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </article>
-            )}
-          </div>
-        )}
-      </div>
-      </ConversationCollapseProvider>
-      <AntiDockTray
-        sessionId={sid}
-        className="sm:mr-[76px]"
-      hasActiveRun={Boolean(current)}
-      onLayoutChange={pinScrollToBottom}
-      approval={activeApproval}
-      approvalQueueCount={pendingApprovals.length}
-      approvalQueueIndex={clampedApprovalIndex}
-      onSelectApprovalIndex={setApprovalQueueIndex}
-      approvalPending={approve.isPending}
-      approvalCollapsed={approvalCollapsed}
-      onToggleApprovalCollapsed={() => setApprovalCollapsed(prev => !prev)}
-      onDecideApproval={(decision, optionId, persist) => {
-        if (!activeApproval) return
-        approve.mutate({
-          rid: current?.id ?? null,
-          approval_id: activeApproval.id,
-          decision,
-          ...(optionId ? { option_id: optionId } : {}),
-          ...(persist ? { persist: true } : {}),
-        })
-      }}
-      approvalDockRef={approvalDockRef}
-      focusApprovalNonce={focusApprovalNonce}
-      queueItems={dockQueueItems}
-      queuePaused={dockQueuePaused}
-      queuePauseReason={dockQueueItems.length > 0 ? queuePauseReason : null}
-      canNativeSteer={canNativeSteer}
-      queueSubagentWaiting={
-        (session.background_watching || hasLiveSubagents)
-          ? {
-              state: session.subagent_state === 'blocked' ? 'blocked' : 'working',
-              count: Math.max(session.subagent_count ?? 0, activeSubagents.length),
-            }
-          : null
-      }
-      queueBusy={enqueue.isPending || removeQueued.isPending || clearQueue.isPending || moveQueued.isPending}
-      steerPending={steerQueued.isPending}
-      dispatchPending={dispatchQueued.isPending}
-      pendingEditItem={pendingEditItem}
-      onClearQueue={() => { void confirmClearQueue() }}
-      onMoveQueueItem={(qid, direction) => moveQueued.mutate({ qid, direction })}
-      onSteerQueueItem={(item) => steerQueued.mutate(item.id)}
-      onDispatchQueueItem={(item) => dispatchQueued.mutate(item.id)}
-      onEditQueueItem={handleEditQueuedItem}
-      onRemoveQueueItem={(qid) => removeQueued.mutate(qid)}
-      onConfirmEditStashDraft={() => {
-        if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, true).catch(() => undefined)
-      }}
-      onConfirmEditOverwriteDraft={() => {
-        if (pendingEditItem) void applyEditQueuedItem(pendingEditItem, false).catch(() => undefined)
-      }}
-      onCancelPendingEdit={() => setPendingEditItem(null)}
-    />
-      </div>
-    <div ref={composerWrapRef}>
-      <ChatComposerFrame>
-        <AgyComposerBanners
-          current={current}
-          activeApprovalId={activeApprovalId}
-          healthyWaitState={healthyWaitState}
-          hasWorkingSubagents={hasWorkingSubagents}
-          lastActivityAtRef={lastActivityAtRef}
-          activityNotifyRef={activityNotifyRef}
-          canForceStop={canForceStop}
-          recoveryDismissed={recoveryDismissed}
-          showUncertainSendNotice={showUncertainSendNotice}
-          isRateLimited={isRateLimited}
-          rateLimitDismissed={rateLimitDismissed}
-          queryErrorMessage={queryErrorMessage}
-          dismissedQueryError={dismissedQueryError}
-          cancelSubagentConfirmOpen={cancelSubagentConfirmOpen}
-          subagentCount={Math.max(session.subagent_count ?? 0, activeSubagents.length)}
-          sendPending={send.isPending}
-          cancelPending={cancel.isPending}
-          cancelForce={Boolean(cancel.variables?.force)}
-          resetAcpPending={resetAcp.isPending}
-          switchAndRetryPending={switchAndRetry.isPending}
-          fallbackProfile={fallbackProfile}
-          rateLimitResetHint={rateLimitResetHint}
-          onConfirmStopSubagents={() => {
-            if (!current) return
-            setCancelSubagentConfirmOpen(false)
-            cancel.mutate({ rid: current.id, force: false })
-          }}
-          onCancelStopSubagents={() => setCancelSubagentConfirmOpen(false)}
-          onRetryUncertain={submit}
-          onAbandonUncertain={() => {
-            const abandoned = pendingRef.current
-            setPending(undefined)
-            send.reset()
-            if (abandoned?.fromDraft) {
-              restoreDraftIfEmpty(abandoned.rawPrompt, abandoned.rawAttachments)
-            }
-          }}
-          onForceCancel={() => { if (current) cancel.mutate({ rid: current.id, force: true }) }}
-          onForceResetAcp={() => resetAcp.mutate(true)}
-          onDismissRecovery={() => setRecoveryDismissed(true)}
-          onSwitchAndRetry={(targetProfileId) => switchAndRetry.mutate(targetProfileId)}
-          onOpenProfiles={onOpenProfiles}
-          onDismissRateLimit={() => { setRateLimitDismissed(true); send.reset() }}
-          onRetryQueries={() => {
-            void history.refetch()
-            if (current) void live.refetch()
-          }}
-          onDismissQueryError={(msg) => setDismissedQueryError(msg)}
-        />
-        <AgyComposerInput
+        </ConversationCollapseProvider>
+        <AgyQueuePanel
           draftKey={draftKey}
-          effectiveProfileId={effectiveProfileId}
-          hasConversation={Boolean(session.has_conversation)}
           composerWrapRef={composerWrapRef}
-          hasCurrent={Boolean(current)}
-          hasPending={Boolean(pending)}
-          isCompacting={isCompactingNow}
-          isActiveQuestion={isActiveQuestion}
-          activeApprovalId={activeApprovalId}
+          buildQueuePayload={buildQueuePayload}
+          enqueueDraft={enqueue.mutateAsync}
+          removeItem={removeQueued.mutateAsync}
+          sessionId={sid}
+          className="sm:mr-[76px]"
+          hasActiveRun={Boolean(current)}
+          onLayoutChange={pinScrollToBottom}
+          approval={activeApproval}
+          approvalQueueCount={pendingApprovals.length}
+          approvalQueueIndex={clampedApprovalIndex}
+          onSelectApprovalIndex={setApprovalQueueIndex}
+          approvalPending={approve.isPending}
+          approvalCollapsed={approvalCollapsed}
+          onToggleApprovalCollapsed={() => setApprovalCollapsed(prev => !prev)}
+          onDecideApproval={(decision, optionId, persist) => {
+            if (!activeApproval) return
+            approve.mutate({
+              rid: current?.id ?? null,
+              approval_id: activeApproval.id,
+              decision,
+              ...(optionId ? { option_id: optionId } : {}),
+              ...(persist ? { persist: true } : {}),
+            })
+          }}
+          approvalDockRef={approvalDockRef}
+          focusApprovalNonce={focusApprovalNonce}
+          queueItems={dockQueueItems}
+          queuePaused={dockQueuePaused}
+          queuePauseReason={dockQueueItems.length > 0 ? queuePauseReason : null}
           canNativeSteer={canNativeSteer}
-          historyIsSuccess={history.isSuccess}
-          sendIsPending={send.isPending}
-          sendIsError={send.isError}
-          replyingQuestion={replyingQuestion}
-          approveIsPending={approve.isPending}
-          steerIsPending={steer.isPending}
-          enqueueIsPending={enqueue.isPending}
-          hasLiveSubagents={hasLiveSubagents}
-          canForceStop={canForceStop}
-          composerStopActive={composerStopActive}
-          composerStopState={composerStopState}
-          isStoppingPending={isStoppingPending}
-          pendingCancelling={pendingCancelling}
-          cancelIsPending={cancel.isPending}
-          cancelForce={Boolean(cancel.variables?.force)}
-          onSubmit={handleComposerSubmit}
-          onReplyToQuestion={handleComposerReplyToQuestion}
-          onQueueCurrentInput={handleComposerQueue}
-          onSteerCurrentInput={handleComposerSteer}
-          onStop={handleComposerStop}
-          submitAccessory={composerSubmitAccessory}
+          queueSubagentWaiting={
+            (session.background_watching || hasLiveSubagents)
+              ? {
+                  state: session.subagent_state === 'blocked' ? 'blocked' : 'working',
+                  count: Math.max(session.subagent_count ?? 0, activeSubagents.length),
+                }
+              : null
+          }
+          queueBusy={enqueue.isPending || removeQueued.isPending}
+          dispatchPending={dispatchQueued.isPending}
+          onDispatchQueueItem={(item) => dispatchQueued.mutate(item.id)}
+          onRemoveQueueItem={(qid) => removeQueued.mutate(qid)}
         />
-      </ChatComposerFrame>
+      </div>
+      <div ref={composerWrapRef}>
+        <ChatComposerFrame>
+          <AgyRunStatus
+            stoppingRunId={stoppingRunId}
+            onEscalate={handleEscalate}
+            current={current}
+            activeApprovalId={activeApprovalId}
+            healthyWaitState={healthyWaitState}
+            hasWorkingSubagents={hasWorkingSubagents}
+            lastActivityAtRef={lastActivityAtRef}
+            activityNotifyRef={activityNotifyRef}
+            canForceStop={canForceStop}
+            recoveryDismissed={recoveryDismissed}
+            showUncertainSendNotice={showUncertainSendNotice}
+            isRateLimited={isRateLimited}
+            rateLimitDismissed={rateLimitDismissed}
+            queryErrorMessage={queryErrorMessage}
+            dismissedQueryError={dismissedQueryError}
+            cancelSubagentConfirmOpen={cancelSubagentConfirmOpen}
+            subagentCount={Math.max(session.subagent_count ?? 0, activeSubagents.length)}
+            sendPending={send.isPending}
+            cancelPending={cancel.isPending}
+            cancelForce={Boolean(cancel.variables?.force)}
+            resetAcpPending={resetAcp.isPending}
+            switchAndRetryPending={switchAndRetry.isPending}
+            fallbackProfile={fallbackProfile}
+            rateLimitResetHint={rateLimitResetHint}
+            onConfirmStopSubagents={() => {
+              if (!current) return
+              setCancelSubagentConfirmOpen(false)
+              cancel.mutate({ rid: current.id, force: false })
+            }}
+            onCancelStopSubagents={() => setCancelSubagentConfirmOpen(false)}
+            onRetryUncertain={submit}
+            onAbandonUncertain={() => {
+              const abandoned = pendingRef.current
+              setPending(undefined)
+              send.reset()
+              if (abandoned?.fromDraft) {
+                restoreDraftIfEmpty(abandoned.rawPrompt, abandoned.rawAttachments)
+              }
+            }}
+            onForceCancel={() => { if (current) cancel.mutate({ rid: current.id, force: true }) }}
+            onForceResetAcp={() => resetAcp.mutate(true)}
+            onDismissRecovery={() => setRecoveryDismissed(true)}
+            onSwitchAndRetry={(targetProfileId) => switchAndRetry.mutate(targetProfileId)}
+            onOpenProfiles={onOpenProfiles}
+            onDismissRateLimit={() => { setRateLimitDismissed(true); send.reset() }}
+            onRetryQueries={() => {
+              void history.refetch()
+              if (current) void live.refetch()
+            }}
+            onDismissQueryError={(msg) => setDismissedQueryError(msg)}
+          />
+          <AgyComposer
+            draftKey={draftKey}
+            effectiveProfileId={effectiveProfileId}
+            hasConversation={Boolean(session.has_conversation)}
+            composerWrapRef={composerWrapRef}
+            hasCurrent={Boolean(current)}
+            hasPending={Boolean(pending)}
+            isCompacting={isCompactingNow}
+            isActiveQuestion={isActiveQuestion}
+            activeApprovalId={activeApprovalId}
+            canNativeSteer={canNativeSteer}
+            historyIsSuccess={history.isSuccess}
+            sendIsPending={send.isPending}
+            sendIsError={send.isError}
+            replyingQuestion={replyingQuestion}
+            approveIsPending={approve.isPending}
+            steerIsPending={steer.isPending}
+            enqueueIsPending={enqueue.isPending}
+            hasLiveSubagents={hasLiveSubagents}
+            canForceStop={canForceStop}
+            composerStopActive={composerStopActive}
+            composerStopState={composerStopState}
+            isStoppingPending={isStoppingPending}
+            pendingCancelling={pendingCancelling}
+            cancelIsPending={cancel.isPending}
+            cancelForce={Boolean(cancel.variables?.force)}
+            onSubmit={handleComposerSubmit}
+            onReplyToQuestion={handleComposerReplyToQuestion}
+            onQueueCurrentInput={handleComposerQueue}
+            onSteerCurrentInput={handleComposerSteer}
+            onStop={handleComposerStop}
+            submitAccessory={composerSubmitAccessory}
+          />
+        </ChatComposerFrame>
+      </div>
     </div>
-  </div>
   </>
 })

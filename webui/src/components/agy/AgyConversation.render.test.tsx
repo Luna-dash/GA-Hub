@@ -49,7 +49,7 @@ beforeEach(() => {
   turnProfilerCommits.clear()
 })
 
-it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s idle ticks, popover edits, and stop escalation', async () => {
+it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s idle ticks, popover edits, streaming, and stop escalation', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.useFakeTimers()
   vi.setSystemTime(new Date('2026-12-17T10:00:00.000Z'))
@@ -99,6 +99,15 @@ it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s 
       finished_at: '2026-12-17T09:52:12.000Z',
     },
   ]
+
+  for (let i = 3; i <= 32; i++) {
+    completedRuns.push({ ...completedRuns[1], id: `run-hist-${i}`, operation: `op-hist-${i}`, prompt: `历史轮次 ${i}` })
+  }
+  const stream = new EventTarget()
+  vi.stubGlobal('EventSource', class {
+    addEventListener = stream.addEventListener.bind(stream)
+    close = vi.fn()
+  })
 
   const activeRun: Run = {
     id: 'run-active-3',
@@ -186,15 +195,16 @@ it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s 
 
     await vi.waitFor(async () => {
       await flush()
-      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(3)
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(6)
     })
     await flush()
 
     // Record baseline React Profiler commit counts for completed historical turns once hydration settles.
-    const hist1Before = turnProfilerCommits.get('run-hist-1') ?? 0
-    const hist2Before = turnProfilerCommits.get('run-hist-2') ?? 0
-    expect(hist1Before).toBeGreaterThan(0)
-    expect(hist2Before).toBeGreaterThan(0)
+    const baseline = completedRuns.map(run => turnProfilerCommits.get(run.id))
+    expect(baseline.filter(Boolean).length).toBeGreaterThanOrEqual(5)
+    const expectStableHistory = () => {
+      expect(completedRuns.map(run => turnProfilerCommits.get(run.id))).toEqual(baseline)
+    }
 
     // 1. Typing in composer textarea must not re-render completed historical turns.
     const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
@@ -203,15 +213,13 @@ it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s 
       useDraftStore.getState().setText(`antiChat:${session.id}`, '输入一段排队草稿内容')
     })
     await flush()
-    expect(turnProfilerCommits.get('run-hist-1')).toBe(hist1Before)
-    expect(turnProfilerCommits.get('run-hist-2')).toBe(hist2Before)
+    expectStableHistory()
 
     // 2. Advancing 65s triggers two 30s idleNowMs interval ticks inside AgyComposerAccessory only.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(65_000)
     })
-    expect(turnProfilerCommits.get('run-hist-1')).toBe(hist1Before)
-    expect(turnProfilerCommits.get('run-hist-2')).toBe(hist2Before)
+    expectStableHistory()
 
     // 3. Opening context popover and compact settings inside AgyComposerAccessory must not re-render historical turns.
     const ctxBtn = host.querySelector<HTMLButtonElement>('[data-anti-context-bar]')!
@@ -222,8 +230,20 @@ it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s 
     expect(settingsBtn).not.toBeNull()
     await act(async () => { settingsBtn.click() })
     await flush()
-    expect(turnProfilerCommits.get('run-hist-1')).toBe(hist1Before)
-    expect(turnProfilerCommits.get('run-hist-2')).toBe(hist2Before)
+    expectStableHistory()
+
+    const activeBefore = turnProfilerCommits.get(activeRun.id) ?? 0
+    for (const seq of [1, 2, 3]) {
+      await act(async () => {
+        stream.dispatchEvent(new MessageEvent('message.delta', { data: JSON.stringify({
+          seq, type: 'message.delta', text: `流式增量${seq}`, step: { index: 0, kind: 'agent_response', state: 'ACTIVE' },
+        }) }))
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expectStableHistory()
+    }
+    expect(turnProfilerCommits.get(activeRun.id) ?? 0).toBeGreaterThan(activeBefore)
+    expect(host.textContent).toContain('流式增量3')
 
     // 4. Clicking Stop + escalating through SOFT_STOP_ESCALATION_MS must not re-render completed historical turns.
     const stopBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="停止"]')
@@ -232,8 +252,8 @@ it('keeps completed historical AgyTurnCard render count at 0 during typing, 30s 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SOFT_STOP_ESCALATION_MS + 500)
     })
-    expect(turnProfilerCommits.get('run-hist-1')).toBe(hist1Before)
-    expect(turnProfilerCommits.get('run-hist-2')).toBe(hist2Before)
+    expect(host.textContent).toContain('强制终止')
+    expectStableHistory()
   } finally {
     vi.useRealTimers()
     await act(async () => root.unmount())
