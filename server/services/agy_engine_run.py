@@ -736,8 +736,7 @@ class _AgyEngineRunMixin:
                     higher_usage = self._select_higher_usage(usage, existing_usage)
                     if self._usage_rank(higher_usage) > self._usage_rank(usage):
                         usage, extra_slices = self._strip_internal_usage_fields(higher_usage)
-                        if extra_slices is not None:
-                            final_slices = extra_slices
+                        final_slices = extra_slices
                         usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
                     if existing_row is not None and existing_status == "cancelled":
                         existing_progress_raw = existing_row["progress_messages_json"]

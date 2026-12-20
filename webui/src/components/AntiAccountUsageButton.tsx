@@ -119,6 +119,8 @@ export function AntiAccountUsageButton({
   const [pinned, setPinned] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [showBreakdown, setShowBreakdown] = useState(false)
+  const [statsScope, setStatsScope] = useState<'current' | 'all'>('current')
+  const isAllScope = statsScope === 'all'
   const open = pinned || hovered
   openRef.current = open
   const hoverCloseTimerRef = useRef<number | null>(null)
@@ -141,8 +143,8 @@ export function AntiAccountUsageButton({
   }, [cancelHoverClose])
   useEffect(() => cancelHoverClose, [cancelHoverClose])
   const stats = useQuery({
-    queryKey: ['anti-stats', 'today', profileId ?? '__active__'],
-    queryFn: ({ signal }) => antiApi.stats(24, signal, profileId, true),
+    queryKey: ['anti-stats', 'today', isAllScope ? '__all__' : (profileId ?? '__active__')],
+    queryFn: ({ signal }) => antiApi.stats(24, signal, isAllScope ? undefined : profileId, true, isAllScope),
     enabled: open && running,
     staleTime: 0,
     refetchInterval: query => (
@@ -376,7 +378,7 @@ export function AntiAccountUsageButton({
             {running && !usage.isError && usage.data && !usage.data.rows.length && usage.data.detail && rows && rows.length > 0 && (
               <p className="mt-1.5 text-[11px] text-status-danger">{usage.data.detail}</p>
             )}
-            {running && (coolingPools.length > 0 || pools.isError || resetBreaker.isError || stats.data || stats.isError) && (
+            {running && (coolingPools.length > 0 || pools.isError || resetBreaker.isError || stats.data || stats.isError || isAllScope) && (
               <div className="mt-2.5 space-y-1.5 border-t border-line/65 pt-2">
                 {pools.isError && (
                   <div className="flex items-center justify-between gap-2 text-[11px] text-status-danger">
@@ -417,6 +419,49 @@ export function AntiAccountUsageButton({
                     {extractErrorMessage(resetBreaker.error, '解锁失败，请重试')}
                   </p>
                 )}
+                {(stats.data || stats.isError || isAllScope) && (
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span
+                      data-anti-usage-scope-label
+                      className="min-w-0 truncate font-medium text-ink-secondary"
+                      title={isAllScope ? '统计全部账号（含已删除账号与已删除会话的历史账本）' : (profileName ? `仅统计账号「${profileName}」` : '仅统计当前账号')}
+                    >
+                      {isAllScope ? '全部账号用量' : `当前账号${profileName ? ` · ${profileName}` : ''}`}
+                    </span>
+                    <div
+                      role="tablist"
+                      aria-label="今日用量统计范围"
+                      className="inline-flex shrink-0 items-center rounded-md border border-line/70 bg-bg-soft/75 p-0.5 text-[10px] leading-none"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={!isAllScope}
+                        data-anti-usage-scope="current"
+                        onClick={() => setStatsScope('current')}
+                        className={clsx(
+                          'rounded px-1.5 py-0.5 font-medium transition-colors',
+                          !isAllScope ? 'bg-bg-card text-ink shadow-xs' : 'text-ink-muted hover:text-ink',
+                        )}
+                      >
+                        当前
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isAllScope}
+                        data-anti-usage-scope="all"
+                        onClick={() => setStatsScope('all')}
+                        className={clsx(
+                          'rounded px-1.5 py-0.5 font-medium transition-colors',
+                          isAllScope ? 'bg-bg-card text-ink shadow-xs' : 'text-ink-muted hover:text-ink',
+                        )}
+                      >
+                        全部
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {stats.isError && (
                   <div className="flex items-center justify-between gap-2 text-[11px] text-status-danger">
                     <span role="alert" className="min-w-0 truncate">
@@ -431,6 +476,9 @@ export function AntiAccountUsageButton({
                       {stats.isFetching ? '重试中…' : '重试'}
                     </button>
                   </div>
+                )}
+                {isAllScope && stats.isPending && (
+                  <div className="text-[11px] text-ink-muted">正在读取全部账号用量…</div>
                 )}
                 {stats.data && (
                   <div className="space-y-1 text-[11px] tabular-nums text-ink-muted">

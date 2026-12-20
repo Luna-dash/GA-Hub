@@ -154,6 +154,65 @@ def test_profile_rename_switch_capture_and_delete(tmp_path, monkeypatch):
     assert client.delete(f"/api/anti/profiles/{captured.json()['id']}", headers=headers).status_code == 204
 
 
+def test_delete_profile_preserves_usage_ledger_and_clears_quota_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_profile._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_usage._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_profile, "agy_executable_or_none", lambda: "C:/fake/agy.exe")
+    monkeypatch.setattr(anti_engine, "project", lambda name: (tmp_path, tmp_path / "artifacts"))
+
+    db_path = tmp_path / "anti_sessions.sqlite3"
+    sessions_svc = anti_engine.AntiSessions(db_path, agy_runtime.AgyRuntimeManager())
+    monkeypatch.setattr(anti, "_get_sessions", lambda: sessions_svc)
+
+    client = make_client(monkeypatch)
+    headers = {"X-GA-Hub-Action": "manage-agy-profiles"}
+    prof = client.post("/api/anti/profiles", headers=headers, json={"name": "Temp"}).json()
+    pid = prof["id"]
+
+    sessions_svc.ledger.record_run(
+        "run-del-keep",
+        model="gemini-helium-high",
+        status="success",
+        profile_id=pid,
+        input_tokens=100_000,
+        output_tokens=1_000,
+        model_calls=2,
+        estimated_cost_usd=0.1575,
+        cooldown_seconds=300,
+    )
+    assert pid in sessions_svc.ledger.active_cooldown_by_profile()
+    assert sessions_svc.ledger.stats(window_hours=24, profile_id=pid)["total_runs"] == 1
+
+    assert client.delete(f"/api/anti/profiles/{pid}", headers=headers).status_code == 204
+    assert pid not in sessions_svc.ledger.active_cooldown_by_profile()
+    stats = sessions_svc.ledger.stats(window_hours=24, profile_id=pid)
+    assert stats["total_runs"] == 1
+    assert stats["estimated_cost_usd"] == pytest.approx(0.1575)
+    assert len(stats["by_model"]) == 1
+    assert stats["by_model"][0]["model"] == "gemini-helium"
+
+    # Second profile + all_profiles=true aggregates across active and deleted profiles
+    sessions_svc.ledger.record_run(
+        "run-other-profile",
+        model="gemini-4-neon-high",
+        status="success",
+        profile_id="other-profile",
+        input_tokens=200_000,
+        output_tokens=2_000,
+        model_calls=1,
+        estimated_cost_usd=0.63,
+    )
+    all_stats = client.get("/api/anti/stats?today=true&all_profiles=true").json()
+    assert all_stats["total_runs"] == 2
+    assert all_stats["estimated_cost_usd"] == pytest.approx(0.7875)
+    assert {m["model"] for m in all_stats["by_model"]} == {"gemini-helium", "gemini-4-neon"}
+
+    all_window0 = client.get("/api/anti/stats?window_hours=0&all_profiles=true").json()
+    assert all_window0["total_runs"] == 2
+    assert all_window0["estimated_cost_usd"] == pytest.approx(0.7875)
+
+
+
 def test_windows_proxy_env_injection(tmp_path, monkeypatch):
     import winreg
 

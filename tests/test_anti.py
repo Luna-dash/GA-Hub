@@ -3206,3 +3206,133 @@ def test_force_cancel_and_orphan_recover_process_outputs_from_run_events(tmp_pat
     assert orphan_row["progress_messages"] == ["孤儿阶段输出"]
     assert orphan_row["answer"] == "孤儿半截尾文"
 
+
+def test_force_cancel_backfill_drops_lower_worker_slices_when_existing_usage_wins(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    turn_started = threading.Event()
+    release_turn = threading.Event()
+    lower_usage = {
+        "input_tokens": 100_000,
+        "output_tokens": 1_000,
+        "cache_read_tokens": 0,
+        "model_calls": 1,
+        "_usage_slices": [
+            {
+                "bucket_at": "2026-12-20T12:00:00+00:00",
+                "created_at": "2026-12-20T12:01:00+00:00",
+                "model": "gemini-helium",
+                "display_name": "Gemini Helium",
+                "role": "model",
+                "calls": 1,
+                "input_tokens": 100_000,
+                "output_tokens": 1_000,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "estimated_cost_usd": 0.1575,
+                "pricing_source": "catalog",
+            }
+        ],
+    }
+    higher_usage = {
+        "input_tokens": 500_000,
+        "output_tokens": 5_000,
+        "cache_read_tokens": 0,
+        "model_calls": 3,
+        "estimated_cost_usd": 0.7875,
+        "model_breakdown": [
+            {
+                "model": "gemini-helium",
+                "display_name": "Gemini Helium",
+                "role": "model",
+                "calls": 3,
+                "input_tokens": 500_000,
+                "output_tokens": 5_000,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "thinking_tokens": 0,
+                "estimated_cost_usd": 0.7875,
+                "pricing_source": "catalog",
+            }
+        ],
+    }
+
+    class StaleSliceRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, ws):
+            worker = super().get_worker(db_key, profile_id, sid, ws)
+
+            def _run_turn(**kw):
+                turn_started.set()
+                release_turn.wait(3.0)
+                return {
+                    "status": "cancelled",
+                    "conversation_id": "conv-stale-slice",
+                    "answer": "partial",
+                    "effective_model": "gemini-helium-high",
+                    "usage": dict(lower_usage),
+                }
+
+            worker.run_turn = _run_turn
+            return worker
+
+        def cancel_turn(self, db_path, run_id, *, force=False):
+            return False
+
+    db = tmp_path / "anti_stale_slice.sqlite"
+    svc = engine.AntiSessions(db, StaleSliceRuntime())
+    sid = svc.create("project")["id"]
+    rid = svc.submit(sid, "op-stale-slice", "race stale slice")["id"]
+    assert turn_started.wait(2.0)
+
+    # Simulate _force_finalize_cancelled beating _run_background with higher recovered usage (without _usage_slices).
+    with sqlite3.connect(db) as c, c:
+        c.execute(
+            "UPDATE runs SET status='cancelled', usage_json=?, finished_at=? WHERE id=?",
+            (json.dumps(higher_usage, ensure_ascii=False), "2026-12-20T12:05:00+00:00", rid),
+        )
+    svc.ledger.record_run(
+        rid,
+        model="gemini-helium-high",
+        status="cancelled",
+        profile_id="default",
+        input_tokens=higher_usage["input_tokens"],
+        output_tokens=higher_usage["output_tokens"],
+        model_calls=higher_usage["model_calls"],
+        estimated_cost_usd=higher_usage["estimated_cost_usd"],
+        model_breakdown=higher_usage["model_breakdown"],
+    )
+
+    worker_recorded = threading.Event()
+    orig_record_run = svc.ledger.record_run
+
+    def _spy_record_run(*args, **kwargs):
+        res = orig_record_run(*args, **kwargs)
+        worker_recorded.set()
+        return res
+
+    svc.ledger.record_run = _spy_record_run
+
+    release_turn.set()
+    assert worker_recorded.wait(3.0)
+
+    with sqlite3.connect(db) as c:
+        l_row = c.execute(
+            "SELECT input_tokens, output_tokens, model_calls, estimated_cost_usd FROM usage_ledger WHERE run_id=?",
+            (rid,),
+        ).fetchone()
+        m_row = c.execute(
+            "SELECT SUM(input_tokens), SUM(output_tokens), SUM(calls), ROUND(SUM(estimated_cost_usd), 6) "
+            "FROM usage_ledger_models WHERE run_id=?",
+            (rid,),
+        ).fetchone()
+
+    assert l_row == (500_000, 5_000, 3, 0.7875)
+    assert m_row == (500_000, 5_000, 3, 0.7875)
+
+

@@ -464,7 +464,7 @@ def delete_agy_profile(profile_id: str, request: Request):
         daemon.delete_profile(profile_id)
         sessions_svc = _get_sessions()
         sessions_svc.delete_profile_conversations(profile_id)
-        sessions_svc.ledger.delete_profile(profile_id)
+        sessions_svc.ledger.clear_quota_state(profile_id)
     except AntiError as exc:
         raise HTTPException(exc.status, exc.to_http_detail()) from exc
 
@@ -587,10 +587,16 @@ def gateway_stats(
     window_hours: int = Query(default=24, ge=0, le=8760),
     profile_id: str | None = Query(default=None),
     today: bool = Query(default=False),
+    all_profiles: bool = Query(default=False),
 ):
     try:
-        target_id = _resolve_target_profile(profile_id)
-        data = _get_sessions().ledger.stats(window_hours, profile_id=target_id, today=today)
+        target_id = agy_profile.DEFAULT if all_profiles else _resolve_target_profile(profile_id)
+        data = _get_sessions().ledger.stats(
+            window_hours,
+            profile_id=target_id,
+            today=today,
+            all_profiles=all_profiles,
+        )
         return AntiUsageStats.model_validate(data)
     except AntiError as exc:
         raise HTTPException(exc.status, exc.to_http_detail()) from exc

@@ -703,14 +703,18 @@ export const antiApi = {
       { model_group: modelGroup ?? null },
       { headers: { 'X-GA-Hub-Action': 'manage-anti-gateway' } },
     ),
-  stats: (windowHours = 24, signal?: AbortSignal, profileId?: string, today = false) => {
+  stats: (windowHours = 24, signal?: AbortSignal, profileId?: string, today = false, allProfiles = false) => {
     const query = new URLSearchParams()
     if (today) {
       query.set('today', 'true')
     } else {
       query.set('window_hours', String(windowHours))
     }
-    if (profileId) query.set('profile_id', profileId)
+    if (allProfiles) {
+      query.set('all_profiles', 'true')
+    } else if (profileId) {
+      query.set('profile_id', profileId)
+    }
     return antiHttp<AntiUsageStats>(
       'GET',
       `/api/anti/stats?${query.toString()}`,

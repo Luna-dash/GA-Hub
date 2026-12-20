@@ -191,4 +191,62 @@ describe('AntiAccountUsageButton', () => {
     expect(status.textContent).toContain('含已过重置时段')
     expect(status.className).toContain('text-status-warning')
   })
+
+  it('toggles between current profile and all profiles stats', async () => {
+    antiApiMock.stats.mockImplementation((_wh, _sig, profileId, _today, allProfiles) => {
+      if (allProfiles) {
+        return Promise.resolve({
+          total_runs: 5,
+          success_runs: 5,
+          total_tokens: 500_000,
+          cache_hit_ratio: 0.4,
+          estimated_cost_usd: 1.25,
+          by_model: [],
+        })
+      }
+      return Promise.resolve({
+        total_runs: profileId === 'main' ? 2 : 0,
+        success_runs: profileId === 'main' ? 2 : 0,
+        total_tokens: profileId === 'main' ? 120_000 : 0,
+        cache_hit_ratio: 0.5,
+        estimated_cost_usd: profileId === 'main' ? 0.3 : 0,
+        by_model: [],
+      })
+    })
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiAccountUsageButton
+            running
+            profileId="main"
+            profileName="主账号"
+            cachedUsage={null}
+            onChecked={() => {}}
+          />
+        </QueryClientProvider>,
+      )
+    })
+
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="检测反重力额度"]')!
+    await act(async () => { trigger.click() })
+
+    await vi.waitFor(() => {
+      const dialog = document.body.querySelector('[role="dialog"]')!
+      expect(dialog.textContent).toContain('当前账号 · 主账号')
+      expect(dialog.textContent).toContain('~$0.3')
+    })
+    expect(antiApiMock.stats).toHaveBeenCalledWith(24, expect.any(AbortSignal), 'main', true, false)
+
+    const allTab = document.body.querySelector<HTMLButtonElement>('[data-anti-usage-scope="all"]')!
+    await act(async () => { allTab.click() })
+
+    await vi.waitFor(() => {
+      const dialog = document.body.querySelector('[role="dialog"]')!
+      expect(dialog.textContent).toContain('全部账号用量')
+      expect(dialog.textContent).toContain('今日对话 5')
+      expect(dialog.textContent).toContain('~$1.25')
+    })
+    expect(antiApiMock.stats).toHaveBeenCalledWith(24, expect.any(AbortSignal), undefined, true, true)
+  })
 })

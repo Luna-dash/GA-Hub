@@ -576,3 +576,46 @@ def test_actual_model_tracking_and_mismatch_detection(tmp_path, monkeypatch):
     assert orch_by_actual[("gemini-pro-orchestrator-neon", "planner")]["matches_requested"] is True
     assert orch_by_actual[("gemini-flash-worker-agy", "executor")]["matches_requested"] is True
     assert orch_by_actual[("gemini-4-hydrogen-tiered-high", "executor")]["matches_requested"] is False
+
+
+def test_gemini_4_helium_alias_uses_helium_catalog_rates(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_models._paths, "ADMIN_DATA", tmp_path)
+
+    for variant in ("gemini-4-helium", "gemini-4-helium-high", "gemini-4-helium-xhigh"):
+        rates = agy_pricing.resolve_model_rates(variant, run_date=date(2026, 12, 20))
+        assert rates.model == "gemini-helium"
+        assert rates.display_name == "Gemini Helium"
+        assert rates.pricing_source == "catalog"
+        assert rates.standard.input == pytest.approx(1.5)
+        assert rates.standard.cache_read == pytest.approx(0.075)
+        assert rates.standard.cache_write == pytest.approx(1.5)
+        assert rates.standard.output == pytest.approx(7.5)
+
+    res = agy_pricing.calculate_run_cost(
+        model="gemini-helium-high",
+        usage={
+            "input_tokens": 785_743,
+            "cache_read_tokens": 519_305,
+            "output_tokens": 474,
+            "model_calls": 1,
+        },
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-4-helium",
+                "input_tokens": 266_438,
+                "cache_read_tokens": 519_305,
+                "output_tokens": 474,
+            },
+        ],
+        run_date=date(2026, 12, 20),
+    )
+    assert res["estimated_cost_usd"] == pytest.approx(0.44216, abs=1e-6)
+    assert len(res["model_breakdown"]) == 1
+    item = res["model_breakdown"][0]
+    assert item["model"] == "gemini-helium"
+    assert item["display_name"] == "Gemini Helium"
+    assert item["pricing_source"] == "catalog"
+

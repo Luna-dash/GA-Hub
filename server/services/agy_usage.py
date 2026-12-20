@@ -1648,6 +1648,7 @@ class AgyLedger:
         profile_id: str = agy_profile.DEFAULT,
         *,
         today: bool = False,
+        all_profiles: bool = False,
     ) -> dict[str, Any]:
         pid = profile_id or agy_profile.DEFAULT
         cutoff: str | None = None
@@ -1657,20 +1658,39 @@ class AgyLedger:
         elif window_hours > 0:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
 
-        clauses = ["profile_id = ?"]
-        params: list[Any] = [pid]
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not all_profiles:
+            clauses.append("profile_id = ?")
+            params.append(pid)
         if cutoff is not None:
             clauses.append("created_at >= ?")
             params.append(cutoff)
-        where = "WHERE " + " AND ".join(clauses)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        legacy_where = (
+            f"{where} AND NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = u.run_id)"
+            if where
+            else "WHERE NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = u.run_id)"
+        )
 
-        if cutoff is not None:
+        if all_profiles:
+            if cutoff is not None:
+                run_where = (
+                    "WHERE (u.created_at >= ? "
+                    "OR EXISTS (SELECT 1 FROM usage_ledger_models m "
+                    "WHERE m.run_id = u.run_id AND m.created_at >= ?))"
+                )
+                run_params: tuple[Any, ...] = (cutoff, cutoff)
+            else:
+                run_where = ""
+                run_params = ()
+        elif cutoff is not None:
             run_where = (
                 "WHERE u.profile_id = ? AND (u.created_at >= ? "
                 "OR EXISTS (SELECT 1 FROM usage_ledger_models m "
                 "WHERE m.run_id = u.run_id AND m.profile_id = ? AND m.created_at >= ?))"
             )
-            run_params: tuple[Any, ...] = (pid, cutoff, pid, cutoff)
+            run_params = (pid, cutoff, pid, cutoff)
         else:
             run_where = "WHERE u.profile_id = ?"
             run_params = (pid,)
@@ -1688,7 +1708,7 @@ class AgyLedger:
             ).fetchall()
             legacy_rows = db.execute(
                 f"SELECT run_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens, model_calls, estimated_cost_usd "
-                f"FROM usage_ledger u {where} AND NOT EXISTS (SELECT 1 FROM usage_ledger_models m WHERE m.run_id = u.run_id)",
+                f"FROM usage_ledger u {legacy_where}",
                 tuple(params),
             ).fetchall()
 

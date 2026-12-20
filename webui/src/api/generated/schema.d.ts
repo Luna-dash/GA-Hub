@@ -11080,6 +11080,7 @@ export interface operations {
                 window_hours?: number;
                 profile_id?: string | null;
                 today?: boolean;
+                all_profiles?: boolean;
             };
             header?: never;
             path?: never;

@@ -5443,6 +5443,16 @@
               "default": false,
               "title": "Today"
             }
+          },
+          {
+            "name": "all_profiles",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "All Profiles"
+            }
           }
         ],
         "responses": {
