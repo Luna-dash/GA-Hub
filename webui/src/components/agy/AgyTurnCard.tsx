@@ -166,7 +166,8 @@ export const AgyTurnCard = memo(function AgyTurnCard({
   )
   const persistedProgressCount = displayRun.progress_messages?.length ?? 0
   const headerProgressCount = persistedProgressCount > 0 ? persistedProgressCount : processMeta.liveProgressCount
-  const hasPersistedFinalAnswer = !isRunActive && Boolean((displayRun.answer ?? '').trim())
+  const hasPersistedFinalAnswer = !isRunActive && displayRun.status === 'success' && Boolean((displayRun.answer ?? '').trim())
+  const needsEventFallback = !isRunActive && displayRun.status !== 'success' && persistedProgressCount === 0 && !(displayRun.answer ?? '').trim()
   const showProcessPill = !isRunActive && (processOpen || !processMeta.loaded || processMeta.stepCount > 0 || processMeta.isError)
   const showChecklistPill = checklistSteps.length > 0
   const showProgressPill = hasPersistedFinalAnswer && headerProgressCount > 0
@@ -1050,6 +1051,7 @@ export const AgyTurnCard = memo(function AgyTurnCard({
                     processOpen={processOpen}
                     onProcessOpenChange={setProcessOpen}
                     hideProcessSummary={!isRunActive}
+                    loadEventsWhenClosed={needsEventFallback}
                     checklistExpanded={checklistExpanded}
                     onChecklistExpandedChange={(open) => {
                       userToggledChecklistRef.current = true
@@ -1091,7 +1093,9 @@ export const AgyTurnCard = memo(function AgyTurnCard({
                       const progressMessages = isRunActive
                         ? (liveTrailing ? [...liveProgressMessages, liveTrailing] : liveProgressMessages)
                         : (persistedProgress.length > 0 ? persistedProgress : liveProgressMessages)
-                      const finalAnswer = isRunActive ? '' : (displayRun.answer ?? partial)
+                      const finalAnswer = isRunActive
+                        ? ''
+                        : ((displayRun.answer ?? '').trim() ? displayRun.answer! : partial)
                       const hasProgress = progressMessages.length > 0
                       const isSuccess = displayRun.status === 'success'
                       const showFinal = !isRunActive && Boolean(finalAnswer.trim())

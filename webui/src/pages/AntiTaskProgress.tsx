@@ -70,7 +70,7 @@ function TerminalOutputPre({ output, active }: { output: string; active: boolean
   )
 }
 
-export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, hideProcessChrome = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, onCompactPhaseChange, inlineLiveThought = false, renderBeforeProcess, children }: {
+export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey, loadEvents, streamUrl, fallbackChecklist, processOpen, onProcessOpenChange, hideProcessSummary = false, hideProcessChrome = false, loadEventsWhenClosed = false, checklistExpanded, onChecklistExpandedChange, onBeforeExpand, onProcessMetaChange, onEventsChanged, onApprovalRequested, onStreamEnded, onWaitStateChange, onChecklistChange, onContextChange, onCompactPhaseChange, inlineLiveThought = false, renderBeforeProcess, children }: {
   active: boolean
   runKey: string
   loadEvents: (signal: AbortSignal) => Promise<AntiEvent[]>
@@ -80,6 +80,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   onProcessOpenChange?: (open: boolean) => void
   hideProcessSummary?: boolean
   hideProcessChrome?: boolean
+  loadEventsWhenClosed?: boolean
   checklistExpanded?: boolean
   onChecklistExpandedChange?: (open: boolean) => void
   onBeforeExpand?: () => void
@@ -207,7 +208,7 @@ export const AntiTaskProgress = memo(function AntiTaskProgress({ active, runKey,
   const { data, isPending, isError, refetch } = useQuery({
     queryKey: ['anti-run-events', runKey, active ? 'active' : 'terminal'],
     queryFn: ({ signal }) => loadEvents(signal),
-    enabled: active || startedLive || open,
+    enabled: active || startedLive || open || loadEventsWhenClosed,
     refetchInterval: active && !streamConnected ? 900 : false,
     staleTime: Infinity,
     placeholderData: keepPreviousData,

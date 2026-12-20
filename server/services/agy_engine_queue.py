@@ -123,12 +123,16 @@ class _AgyEngineQueueAndCancelMixin:
         sid: str | None = None
         session_title = ""
         updated = False
+        ev_answer: str | None = None
+        ev_progress_json: str | None = None
         with self.connect() as db:
             row = db.execute(
                 "SELECT session_id, model, effective_model, profile_id, usage_json, recovery_cursor_json "
                 "FROM runs WHERE id=?",
                 (rid,),
             ).fetchone()
+            if row is not None:
+                ev_answer, ev_progress_json = self._extract_output_from_run_events(db, rid)
         rec_usage: dict[str, Any] | None = None
         rec_model: str | None = None
         rec_planner: str | None = None
@@ -162,10 +166,22 @@ class _AgyEngineQueueAndCancelMixin:
         with self.connect() as db, db:
             cur = db.execute(
                 f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"answer=COALESCE(answer, ?), progress_messages_json=COALESCE(progress_messages_json, ?), "
                 f"artifacts_json=COALESCE(?, artifacts_json), "
                 f"effective_model=COALESCE(?, effective_model), finished_at=? WHERE id=? "
                 f"AND status IN ({placeholders})",
-                ("cancelled", reason, usage_json, artifacts_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
+                (
+                    "cancelled",
+                    reason,
+                    usage_json,
+                    ev_answer,
+                    ev_progress_json,
+                    artifacts_json,
+                    eff_model,
+                    finished_at,
+                    rid,
+                    *tuple(ACTIVE),
+                ),
             )
             updated = cur.rowcount > 0
             if updated:

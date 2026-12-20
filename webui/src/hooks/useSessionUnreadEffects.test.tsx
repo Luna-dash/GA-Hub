@@ -266,6 +266,48 @@ describe('useSessionUnreadEffects', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-queue', 'a1'] })
   })
 
+  it('invalidates anti-runs on run_updated without overwriting session state or recording terminal unread', async () => {
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries')
+    qc.setQueryData(queryKeys.antiSessions, [
+      {
+        id: 'a-bf',
+        title: 'Backfill Test',
+        project: 'demo',
+        workspace: '/demo',
+        active_run_id: 'r-new',
+        completed_run_id: 'r-prev',
+        last_outcome: 'cancelled',
+      },
+    ])
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={qc}>
+          <Probe />
+        </QueryClientProvider>,
+      )
+    })
+    invalidateSpy.mockClear()
+
+    await act(async () => {
+      mocks.handlers.get('anti:runtime')?.({
+        topic: 'anti:runtime',
+        payload: {
+          session_id: 'a-bf',
+          event_kind: 'run_updated',
+          status: 'idle',
+          run_id: null,
+        },
+      })
+    })
+
+    const cached = qc.getQueryData<any[]>(queryKeys.antiSessions)?.[0]
+    expect(cached?.active_run_id).toBe('r-new')
+    expect(cached?.completed_run_id).toBe('r-prev')
+    expect(invalidateSpy).toHaveBeenCalledTimes(1)
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['anti-runs', 'a-bf'] })
+  })
+
   it('ignores system-* internal channels and unknown or freshly created theme tasks on session:runtime', async () => {
     await act(async () => {
       root.render(

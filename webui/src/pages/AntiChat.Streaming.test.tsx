@@ -2560,3 +2560,179 @@ it('renders working subagent capsule cleanly without 已静默 and suppresses 90
     vi.unstubAllGlobals()
   }
 })
+
+it('keeps process outputs expanded inline for cancelled turns with partial answers and falls back to run events when persisted output is empty', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  class FakeEventSource {
+    onopen: (() => void) | null = null
+    onmessage: ((event: MessageEvent<string>) => void) | null = null
+    onerror: (() => void) | null = null
+    listeners = new Map<string, Set<(event: MessageEvent<string>) => void>>()
+    addEventListener(type: string, listener: (event: MessageEvent<string>) => void) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+      this.listeners.get(type)!.add(listener)
+    }
+    removeEventListener(type: string, listener: (event: MessageEvent<string>) => void) {
+      this.listeners.get(type)?.delete(listener)
+    }
+    emit(type: string, payload: unknown) {
+      const event = { data: JSON.stringify(payload) } as MessageEvent<string>
+      this.listeners.get(type)?.forEach(fn => fn(event))
+    }
+    close() {}
+    constructor() {
+      activeSource = this
+    }
+  }
+  let activeSource: FakeEventSource | null = null
+  vi.stubGlobal('EventSource', FakeEventSource)
+
+  const session = {
+    id: 's-cancel-progress',
+    title: 'Cancelled Progress',
+    project: 'demo',
+    workspace: 'D:/demo',
+    has_conversation: true,
+    task_steps: [{ title: '步骤一', status: 'in_progress' }],
+    task_focus: null,
+  }
+  const cancelledBoth = {
+    id: 'r-cancel-both',
+    operation: 'op-cancel-both',
+    prompt: '同时有过程输出和半截回复',
+    status: 'cancelled',
+    progress_messages: ['阶段一：读取文件完成', '阶段二：定位根因'],
+    answer: '正在输出解决方案的半截正文…',
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    attachments: [],
+  }
+  const cancelledEventsOnly = {
+    id: 'r-cancel-events',
+    operation: 'op-cancel-events',
+    prompt: '强杀后仅剩 run_events 的历史中断任务',
+    status: 'cancelled',
+    progress_messages: [],
+    answer: null,
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    attachments: [],
+  }
+  let liveRun: Record<string, unknown> = {
+    id: 'r-live-cancel',
+    operation: 'op-live-cancel',
+    prompt: '运行中被中止的任务',
+    status: 'running',
+    progress_messages: [],
+    answer: null,
+    mode: 'accept-edits',
+    permission_mode: 'auto-accept-edits',
+    attachments: [],
+  }
+
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    const path = new URL(input, 'http://localhost').pathname
+    const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(data)) })
+    if (path === '/api/projects') return reply({ items: [{ name: 'demo', display_name: 'Demo', path: 'D:/demo', dangling: false }] })
+    if (path === '/api/anti/status') return reply({ state: 'ready', managed: true, agy_available: true, auth_state: 'authenticated' })
+    if (path === '/api/anti/profiles') return reply({ active: 'default', profiles: [{ id: 'default', name: '系统默认' }] })
+    if (path === '/api/anti/models') return reply({ items: [{ id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)' }] })
+    if (path === '/api/anti/sessions') return reply([session])
+    if (path === `/api/anti/sessions/${session.id}/runs`) return reply([cancelledBoth, cancelledEventsOnly, liveRun])
+    if (path === `/api/anti/sessions/${session.id}/runs/r-live-cancel`) return reply(liveRun)
+    if (path === `/api/anti/sessions/${session.id}/runs/r-live-cancel/events`) {
+      return reply([
+        { seq: 1, type: 'message.delta', text: '运行中过程片段', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },
+        { seq: 2, type: 'step.update', step: { index: 1, kind: 'tool_call', tool: 'view_file', state: 'DONE' } },
+        { seq: 3, type: 'steps.update', steps: [{ title: '步骤一', status: 'in_progress' }], focus: null },
+        { seq: 4, type: 'message.delta', text: '中止前刚写出的半句', step: { index: 2, kind: 'agent_response', state: 'ACTIVE' } },
+      ])
+    }
+    if (path === `/api/anti/sessions/${session.id}/runs/r-cancel-events/events`) {
+      return reply([
+        { seq: 1, type: 'message.delta', text: '回退恢复的过程输出一', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } },
+        { seq: 2, type: 'step.update', step: { index: 1, kind: 'tool_call', tool: 'view_file', state: 'DONE', detail: 'README.md' } },
+        { seq: 3, type: 'message.delta', text: '回退恢复的半截正文', step: { index: 2, kind: 'agent_response', state: 'ACTIVE' } },
+      ])
+    }
+    if (path.endsWith('/events')) return reply([])
+    if (path === `/api/anti/sessions/${session.id}/queue`) return reply({ items: [], paused: false, pause_reason: null })
+    if (path.startsWith('/api/file-transfer')) return reply([])
+    return reply({})
+  }))
+
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, refetchOnWindowFocus: false } } })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  try {
+    await act(async () => root.render(<QueryClientProvider client={cache}><AntiChat /></QueryClientProvider>))
+    await vi.waitFor(async () => {
+      await flush()
+      expect(host.querySelectorAll('[data-anti-turn]')).toHaveLength(3)
+      expect(activeSource).not.toBeNull()
+    })
+
+    // Turn 0: cancelled with BOTH non-empty progress_messages AND non-empty partial answer -> keeps progress inline.
+    const turn0 = host.querySelector('[data-anti-turn="0"]')!
+    expect(turn0.querySelector('[data-anti-progress-toggle]')).toBeNull()
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('阶段一：读取文件完成')
+    expect(turn0.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('阶段二：定位根因')
+    expect(turn0.querySelector('[data-anti-final-answer]')?.textContent).toContain('正在输出解决方案的半截正文…')
+    expect(turn0.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    expect(turn0.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn0.textContent).toContain('任务中止')
+
+    // Turn 1: reloaded cancelled run with empty persisted fields recovers outputs from /events while keeping 执行记录 collapsed.
+    const turn1 = host.querySelector('[data-anti-turn="1"]')!
+    await vi.waitFor(async () => {
+      await flush()
+      expect(turn1.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('回退恢复的过程输出一')
+    })
+    expect(turn1.querySelector('[data-anti-progress-toggle]')).toBeNull()
+    expect(turn1.querySelector('[data-anti-final-answer]')?.textContent).toContain('回退恢复的半截正文')
+    expect(turn1.querySelector('[data-final-conclusion-divider]')).toBeNull()
+    expect(turn1.querySelector('[data-anti-process-panel]')).toBeNull()
+    expect(turn1.querySelector('[data-anti-process-toggle]')?.getAttribute('aria-expanded')).toBe('false')
+
+    // Turn 2: live running turn -> emits progress + partial -> cancelled with both persisted -> stays expanded, checklist collapses.
+    const turn2 = host.querySelector('[data-anti-turn="2"]')!
+    await act(async () => {
+      activeSource!.onopen?.()
+      activeSource!.emit('message.delta', { seq: 1, type: 'message.delta', text: '运行中过程片段', step: { index: 0, kind: 'agent_response', state: 'ACTIVE' } })
+      activeSource!.emit('step.update', { seq: 2, type: 'step.update', step: { index: 1, kind: 'tool_call', tool: 'view_file', state: 'DONE' } })
+      activeSource!.emit('steps.update', { seq: 3, type: 'steps.update', steps: [{ title: '步骤一', status: 'in_progress' }], focus: null })
+      activeSource!.emit('message.delta', { seq: 4, type: 'message.delta', text: '中止前刚写出的半句', step: { index: 2, kind: 'agent_response', state: 'ACTIVE' } })
+    })
+    await vi.waitFor(() => {
+      expect(turn2.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('运行中过程片段')
+    })
+
+    liveRun = {
+      ...liveRun,
+      status: 'cancelled',
+      progress_messages: ['运行中过程片段'],
+      answer: '中止前刚写出的半句',
+    }
+    await act(async () => {
+      activeSource!.onerror?.()
+    })
+    await vi.waitFor(async () => {
+      await flush()
+      expect(turn2.textContent).toContain('任务中止')
+      expect(turn2.querySelector('[data-anti-progress-toggle]')).toBeNull()
+      expect(turn2.querySelector('section[data-anti-progress-outputs]')?.textContent).toContain('运行中过程片段')
+      expect(turn2.querySelector('[data-anti-final-answer]')?.textContent).toContain('中止前刚写出的半句')
+      expect(turn2.querySelector('[data-final-conclusion-divider]')).toBeNull()
+      expect(turn2.querySelector('[data-anti-process-panel]')).toBeNull()
+      expect(turn2.querySelector('[data-anti-checklist-toggle]')?.getAttribute('aria-expanded')).toBe('false')
+    })
+  } finally {
+    await act(async () => root.unmount())
+    cache.clear()
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})

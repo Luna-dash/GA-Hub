@@ -202,6 +202,83 @@ class _AgyEngineRecoveryMixin:
         artifacts = cls._diff_run_artifacts(conv_id, pre_snap)
         return json.dumps(artifacts, ensure_ascii=False) if artifacts else None
 
+    @staticmethod
+    def _extract_output_from_run_events(db: sqlite3.Connection, rid: str) -> tuple[str | None, str | None]:
+        """Reconstruct `(partial_answer, progress_messages_json)` from persisted `run_events`.
+
+        Matches `webui/src/utils/agyTaskProgressModel.ts` so force-cancelled or orphaned runs
+        preserve the process outputs already streamed to `run_events`.
+        """
+        try:
+            rows = db.execute(
+                "SELECT payload_json FROM run_events WHERE run_id=? ORDER BY seq",
+                (rid,),
+            ).fetchall()
+        except sqlite3.Error:
+            return None, None
+        if not rows:
+            return None, None
+
+        segments: list[dict[str, Any]] = []
+        by_index: dict[int, dict[str, Any]] = {}
+        fallback_index = 1 << 62
+        for row in rows:
+            raw = row[0]
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            etype = event.get("type")
+            step = event.get("step") if isinstance(event.get("step"), dict) else None
+            if etype == "message.delta":
+                raw_idx = step.get("index") if step is not None else None
+                seg_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else fallback_index
+                seg = by_index.get(seg_idx)
+                if seg is None:
+                    for prev in segments:
+                        if not prev["followed"] and prev["index"] < seg_idx:
+                            prev["followed"] = True
+                    seg = {"index": seg_idx, "chunks": [], "followed": False}
+                    by_index[seg_idx] = seg
+                    segments.append(seg)
+                text = event.get("text")
+                if isinstance(text, str) and text:
+                    seg["chunks"].append(text)
+            if step is None:
+                continue
+            raw_step_idx = step.get("index")
+            if not isinstance(raw_step_idx, int) or isinstance(raw_step_idx, bool):
+                continue
+            kind = step.get("kind")
+            tool = step.get("tool")
+            if (
+                kind == "thought"
+                or (kind == "tool_call" and tool not in ("agy_wait", "compact_phase"))
+                or kind == "user_steer"
+            ):
+                for prev in segments:
+                    if not prev["followed"] and prev["index"] < raw_step_idx:
+                        prev["followed"] = True
+
+        progress_messages: list[str] = []
+        partial_parts: list[str] = []
+        for seg in segments:
+            text = "".join(seg["chunks"])
+            if seg["followed"]:
+                trimmed = text.strip()
+                if trimmed:
+                    progress_messages.append(trimmed)
+            else:
+                partial_parts.append(text)
+        partial = "".join(partial_parts)
+        answer = partial if partial.strip() else None
+        progress_json = json.dumps(progress_messages, ensure_ascii=False) if progress_messages else None
+        return answer, progress_json
+
     def _finalize_orphaned_run(self, sid: str, rid: str) -> bool:
         with self.connect() as db:
             row = db.execute(
@@ -209,8 +286,9 @@ class _AgyEngineRecoveryMixin:
                 "FROM runs WHERE id=? AND session_id=?",
                 (rid, sid),
             ).fetchone()
-        if row is None or row["status"] not in ACTIVE:
-            return False
+            if row is None or row["status"] not in ACTIVE:
+                return False
+            ev_answer, ev_progress_json = self._extract_output_from_run_events(db, rid)
 
         fallback_model = str(row["effective_model"] or row["model"] or DEFAULT_MODEL)
         profile_id = str(row["profile_id"] or agy_profile.DEFAULT)
@@ -232,10 +310,22 @@ class _AgyEngineRecoveryMixin:
         with self.connect() as db, db:
             cur = db.execute(
                 f"UPDATE runs SET status=?, error=?, usage_json=COALESCE(?, usage_json), "
+                f"answer=COALESCE(answer, ?), progress_messages_json=COALESCE(progress_messages_json, ?), "
                 f"artifacts_json=COALESCE(?, artifacts_json), "
                 f"effective_model=COALESCE(?, effective_model), finished_at=? "
                 f"WHERE id=? AND status IN ({placeholders})",
-                ("cli_error", dead_error, usage_json, artifacts_json, eff_model, finished_at, rid, *tuple(ACTIVE)),
+                (
+                    "cli_error",
+                    dead_error,
+                    usage_json,
+                    ev_answer,
+                    ev_progress_json,
+                    artifacts_json,
+                    eff_model,
+                    finished_at,
+                    rid,
+                    *tuple(ACTIVE),
+                ),
             )
             updated = cur.rowcount > 0
             if updated:

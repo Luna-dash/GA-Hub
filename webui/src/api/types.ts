@@ -225,7 +225,7 @@ export interface KnownEventPayloadMap {
   'session:runtime': SessionRuntime
   'anti:runtime': {
     session_id: string
-    event_kind?: 'transition' | 'patch'
+    event_kind?: 'transition' | 'patch' | 'run_updated'
     title?: string
     status: 'running' | 'idle' | 'waiting_input'
     run_id: string | null

@@ -686,6 +686,7 @@ class _AgyEngineRunMixin:
 
         finished_at = _now()
         updated = False
+        backfilled_cancelled = False
         had_queued_at_finish = False
         session_title = ""
         outcome = _outcome_for_status(status)
@@ -724,11 +725,13 @@ class _AgyEngineRunMixin:
                         )
                 if not updated:
                     existing_row = db.execute(
-                        "SELECT status, usage_json FROM runs WHERE id=?",
+                        "SELECT status, usage_json, answer, progress_messages_json, "
+                        "effective_model, fallback_notice, artifacts_json FROM runs WHERE id=?",
                         (rid,),
                     ).fetchone()
-                    if existing_row is not None and str(existing_row["status"] or "") in TERMINAL:
-                        final_ledger_status = str(existing_row["status"])
+                    existing_status = str(existing_row["status"] or "") if existing_row is not None else ""
+                    if existing_status in TERMINAL:
+                        final_ledger_status = existing_status
                     existing_usage = self._parse_usage_json(existing_row["usage_json"] if existing_row else None)
                     higher_usage = self._select_higher_usage(usage, existing_usage)
                     if self._usage_rank(higher_usage) > self._usage_rank(usage):
@@ -736,18 +739,77 @@ class _AgyEngineRunMixin:
                         if extra_slices is not None:
                             final_slices = extra_slices
                         usage_json = json.dumps(usage, ensure_ascii=False) if usage else None
-                    if usage_json or answer or progress_messages_json or effective_model or fallback_notice or artifacts_json:
-                        db.execute(
-                            "UPDATE runs SET "
-                            "usage_json = COALESCE(?, usage_json), "
-                            "answer = COALESCE(answer, ?), "
-                            "progress_messages_json = COALESCE(progress_messages_json, ?), "
-                            "effective_model = COALESCE(effective_model, ?), "
-                            "fallback_notice = COALESCE(fallback_notice, ?), "
-                            "artifacts_json = COALESCE(?, artifacts_json) "
-                            "WHERE id=? AND status='cancelled'",
-                            (usage_json, answer, progress_messages_json, effective_model, fallback_notice, artifacts_json, rid),
+                    if existing_row is not None and existing_status == "cancelled":
+                        existing_progress_raw = existing_row["progress_messages_json"]
+                        existing_progress: list[str] = []
+                        if existing_progress_raw:
+                            try:
+                                parsed_prog = json.loads(existing_progress_raw)
+                                if isinstance(parsed_prog, list):
+                                    existing_progress = [
+                                        str(entry).strip()
+                                        for entry in parsed_prog
+                                        if isinstance(entry, str) and entry.strip()
+                                    ]
+                            except ValueError:
+                                existing_progress = []
+                        progress_upgraded = bool(progress_messages) and (
+                            len(progress_messages) > len(existing_progress)
+                            or (
+                                len(progress_messages) == len(existing_progress)
+                                and sum(len(m) for m in progress_messages) > sum(len(m) for m in existing_progress)
+                            )
                         )
+                        next_progress_json = progress_messages_json if progress_upgraded else existing_progress_raw
+                        existing_answer = existing_row["answer"]
+                        existing_answer_s = existing_answer.strip() if isinstance(existing_answer, str) else ""
+                        new_answer_s = answer.strip() if isinstance(answer, str) else ""
+                        if new_answer_s and (
+                            not existing_answer_s
+                            or (len(new_answer_s) > len(existing_answer_s) and new_answer_s.startswith(existing_answer_s))
+                        ):
+                            next_answer = answer
+                        elif progress_upgraded and not new_answer_s and existing_answer_s and existing_answer_s in progress_messages:
+                            next_answer = None
+                        else:
+                            next_answer = existing_answer
+                        next_usage_json = (
+                            usage_json
+                            if usage_json is not None and self._usage_rank(usage) > self._usage_rank(existing_usage)
+                            else existing_row["usage_json"]
+                        )
+                        next_effective_model = existing_row["effective_model"] if existing_row["effective_model"] is not None else effective_model
+                        next_fallback_notice = existing_row["fallback_notice"] if existing_row["fallback_notice"] is not None else fallback_notice
+                        next_artifacts_json = existing_row["artifacts_json"] if existing_row["artifacts_json"] is not None else artifacts_json
+                        row_changed = (
+                            next_usage_json != existing_row["usage_json"]
+                            or next_answer != existing_answer
+                            or next_progress_json != existing_progress_raw
+                            or next_effective_model != existing_row["effective_model"]
+                            or next_fallback_notice != existing_row["fallback_notice"]
+                            or next_artifacts_json != existing_row["artifacts_json"]
+                        )
+                        if row_changed:
+                            bf_cur = db.execute(
+                                "UPDATE runs SET "
+                                "usage_json = ?, "
+                                "answer = ?, "
+                                "progress_messages_json = ?, "
+                                "effective_model = ?, "
+                                "fallback_notice = ?, "
+                                "artifacts_json = ? "
+                                "WHERE id=? AND status='cancelled'",
+                                (
+                                    next_usage_json,
+                                    next_answer,
+                                    next_progress_json,
+                                    next_effective_model,
+                                    next_fallback_notice,
+                                    next_artifacts_json,
+                                    rid,
+                                ),
+                            )
+                            backfilled_cancelled = bf_cur.rowcount > 0
                 # Always persist live checklist & context metadata (even if force-cancelled before
                 # _run_background returned) so restarts never revert progress.
                 finished_operation = ""
@@ -958,6 +1020,14 @@ class _AgyEngineRunMixin:
                     if live_context_to_persist is not None
                     else {}
                 ),
+            })
+        elif backfilled_cancelled and sid:
+            self._publish_anti_runtime({
+                "session_id": sid,
+                "event_kind": "run_updated",
+                "status": "idle",
+                "run_id": None,
+                "updated_at": _now(),
             })
         if should_arm_watch and worker is not None:
             arm_fn = getattr(worker, "arm_watch_wakeup", None)

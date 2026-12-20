@@ -152,6 +152,10 @@ export function useSessionUnreadEffects() {
       const payload = event.payload
       if (!payload || typeof payload.session_id !== 'string' || !payload.session_id) return
       const sid = payload.session_id
+      if (payload.event_kind === 'run_updated') {
+        void qc.invalidateQueries({ queryKey: ['anti-runs', sid] })
+        return
+      }
       const isPatch = payload.event_kind === 'patch'
 
       let matched = false

@@ -3084,3 +3084,125 @@ def test_compact_run_persists_before_after_context_and_emits_phase_events(tmp_pa
         assert usage["context_before_tokens"] == 320_000
         assert usage["context_after_tokens"] == 18_000
         assert usage["context_after_tokens"] < usage["context_before_tokens"]
+
+
+def test_force_cancel_and_orphan_recover_process_outputs_from_run_events(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(engine, "project", lambda name: (workspace, tmp_path / "artifacts"))
+
+    published: list[dict] = []
+    turn_started = threading.Event()
+    release_turn = threading.Event()
+
+    class RaceRuntime(FakeRuntime):
+        def get_worker(self, db_key, profile_id, sid, workspace):
+            worker = super().get_worker(db_key, profile_id, sid, workspace)
+
+            def _run_turn(*, on_event=None, **kw):
+                assert callable(on_event)
+                on_event({
+                    "seq": 1,
+                    "type": "message.delta",
+                    "text": "阶段一：已定位问题",
+                    "step": {"index": 0, "kind": "agent_response", "state": "ACTIVE"},
+                })
+                on_event({
+                    "seq": 2,
+                    "type": "step.update",
+                    "step": {"index": 1, "kind": "tool_call", "tool": "view_file", "state": "DONE"},
+                })
+                on_event({
+                    "seq": 3,
+                    "type": "message.delta",
+                    "text": "阶段二：正在准备补丁",
+                    "step": {"index": 2, "kind": "agent_response", "state": "ACTIVE"},
+                })
+                # agy_wait heartbeat must not falsely flush segment 2 into progress_messages.
+                on_event({
+                    "seq": 4,
+                    "type": "step.update",
+                    "step": {"index": 3, "kind": "tool_call", "tool": "agy_wait", "state": "ACTIVE"},
+                })
+                # Trigger immediate SQLite flush (mirrors periodic flush in live streaming).
+                on_event({
+                    "seq": 5,
+                    "type": "context.update",
+                    "used": 1000,
+                    "size": 100000,
+                })
+                turn_started.set()
+                release_turn.wait(3.0)
+                return {
+                    "status": "cancelled",
+                    "conversation_id": "conv-recover-events",
+                    "answer": "阶段二：正在准备补丁（补全尾字）",
+                    "progress_messages": ["阶段一：已定位问题", "阶段二：中间补充"],
+                    "effective_model": "gemini-4-hydrogen-high",
+                    "usage": {},
+                }
+
+            worker.run_turn = _run_turn
+            return worker
+
+    db = tmp_path / "anti_recover_events.sqlite"
+    svc = engine.AntiSessions(db, RaceRuntime())
+    svc._publish_anti_runtime = published.append  # type: ignore[method-assign]
+    sid = svc.create("project")["id"]
+    rid = svc.submit(sid, "op-force-events", "run then force cancel")["id"]
+    assert turn_started.wait(2.0)
+
+    # Flush live event batch to SQLite (normalizer flushes on interval/batch; simulate persisted tail).
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with sqlite3.connect(db) as c:
+            count = c.execute("SELECT COUNT(*) FROM run_events WHERE run_id=?", (rid,)).fetchone()[0]
+        if count >= 4:
+            break
+        time.sleep(0.02)
+
+    svc._force_finalize_cancelled(rid)
+    cancelled_row = svc.run(sid, rid)
+    assert cancelled_row["status"] == "cancelled"
+    assert cancelled_row["progress_messages"] == ["阶段一：已定位问题"]
+    assert cancelled_row["answer"] == "阶段二：正在准备补丁"
+
+    # Let worker unwind: richer output upgrades DB and emits `run_updated` (not a second terminal transition).
+    published.clear()
+    release_turn.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if any(evt.get("event_kind") == "run_updated" for evt in published):
+            break
+        time.sleep(0.02)
+
+    upgraded = svc.run(sid, rid)
+    assert upgraded["progress_messages"] == ["阶段一：已定位问题", "阶段二：中间补充"]
+    assert upgraded["answer"] == "阶段二：正在准备补丁（补全尾字）"
+    assert [evt.get("event_kind") for evt in published] == ["run_updated"]
+
+    # Orphan recovery also restores progress_messages and partial answer from run_events.
+    orphan_rid = "run-orphan-ev"
+    with sqlite3.connect(db) as c, c:
+        c.execute(
+            "INSERT INTO runs (id,session_id,operation,prompt,status,model,effort,references_json,profile_id,attachments_json,mode,permission_mode,started_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (orphan_rid, sid, "op-orphan", "orphan", "running", "gemini-4-hydrogen-high", "high", "[]", "default", "[]", "accept-edits", "full-access", "2026-12-20T00:00:00+00:00"),
+        )
+        c.executemany(
+            "INSERT INTO run_events (run_id, seq, payload_json) VALUES (?,?,?)",
+            [
+                (orphan_rid, 1, json.dumps({"seq": 1, "type": "message.delta", "text": "孤儿阶段输出", "step": {"index": 0, "kind": "agent_response", "state": "ACTIVE"}}, ensure_ascii=False)),
+                (orphan_rid, 2, json.dumps({"seq": 2, "type": "step.update", "step": {"index": 1, "kind": "thought", "state": "DONE", "text_delta": "thinking"}}, ensure_ascii=False)),
+                (orphan_rid, 3, json.dumps({"seq": 3, "type": "message.delta", "text": "孤儿半截尾文", "step": {"index": 2, "kind": "agent_response", "state": "ACTIVE"}}, ensure_ascii=False)),
+            ],
+        )
+    assert svc._finalize_orphaned_run(sid, orphan_rid) is True
+    orphan_row = svc.run(sid, orphan_rid)
+    assert orphan_row["status"] == "cli_error"
+    assert orphan_row["progress_messages"] == ["孤儿阶段输出"]
+    assert orphan_row["answer"] == "孤儿半截尾文"
+
