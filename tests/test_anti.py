@@ -1565,6 +1565,17 @@ def test_session_preferences_persistence_inheritance_and_legacy_backfill(tmp_pat
     assert r_s2["mode"] == "accept-edits"
     assert r_s2["permission_mode"] == "approval-required"
 
+    # Explicit orch-preset:* model passed by any caller (e.g. cloud) must also resolve via desktop presets.
+    eff_model, eff_effort, eff_planner, eff_executor = svc._resolve_session_run_defaults(
+        svc.session(s2_data["id"]),
+        "orch-preset:preset-2",
+        None,
+    )
+    assert eff_model == "gemini-pro-orchestrator"
+    assert eff_effort == "high"
+    assert eff_planner == "gemini-4-carbon-high"
+    assert eff_executor == "gemini-4-hydrogen-high"
+
 
 def test_force_cancel_race_still_backfills_run_usage_json(tmp_path, monkeypatch):
     workspace = tmp_path / "project"

@@ -1036,11 +1036,9 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
         resolved_effort = effort or session.get("effort") or def_effort
         eff_planner = orchestrator_planner
         eff_executor = orchestrator_executor
-        if model:
-            return model, str(resolved_effort), eff_planner, eff_executor
-        sess_model = str(session.get("model") or "").strip()
-        if sess_model.startswith("orch-preset:"):
-            preset_id = sess_model.split(":", 1)[1]
+        target_model = (model or "").strip() or str(session.get("model") or "").strip()
+        if target_model.startswith("orch-preset:"):
+            preset_id = target_model.split(":", 1)[1]
             presets = agy_models.load_models_config().get("orchestrator_presets") or []
             matched = next(
                 (p for p in presets if isinstance(p, dict) and p.get("id") == preset_id),
@@ -1061,7 +1059,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                 else "gemini-pro-orchestrator-neon"
             )
             return orch_model, str(resolved_effort), eff_planner, eff_executor
-        return (sess_model or def_model), str(resolved_effort), eff_planner, eff_executor
+        return (target_model or def_model), str(resolved_effort), eff_planner, eff_executor
 
     @classmethod
     def _resolve_session_submission_params(
