@@ -531,6 +531,10 @@ class _AgyEngineRunMixin:
                                     with snapshot_lock:
                                         if self._usage_rank(usage_copy) > self._usage_rank(last_snapshot_usage):
                                             last_snapshot_usage = dict(usage_copy)
+                                    _EVENT_BUS.notify(
+                                        (self._db_key, rid),
+                                        ephemeral={"seq": 0, "type": "usage.update", "usage": public_usage},
+                                    )
 
                             if continuation_worker is not None:
                                 cont_kwargs: dict[str, Any] = {

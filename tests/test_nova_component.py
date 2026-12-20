@@ -469,21 +469,14 @@ class ConnectorAgyParityTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('saved_path', acp_body)
         self.assertNotIn('resolved_path', acp_body)
 
-        r_acp_put = await gw.handle_agy(json_req('PUT', '/api/agy/acp/config', {
-            'compact_idle_minutes': 20,
-            'compact_cold_minutes': 40,
-            'compact_idle_model': 'gemini-3-flash',
-            'compact_idle_auto': True,
-            'compact_idle_min_tokens': '200K',
-        }))
-        acp_put_body = json.loads(r_acp_put.text)
-        self.assertEqual(acp_put_body['compact_idle_minutes'], 20)
-        self.assertEqual(acp_put_body['compact_idle_auto'], True)
-        self.assertEqual(calls[-1][3], 'manage-anti-gateway')
-        self.assertNotIn('resolved_path', acp_put_body)
-
-        with self.assertRaises(web.HTTPBadRequest):
-            await gw.handle_agy(json_req('PUT', '/api/agy/acp/config', {'agy_path': 'C:/evil.exe'}))
+        with self.assertRaises(web.HTTPForbidden):
+            await gw.handle_agy(json_req('PUT', '/api/agy/acp/config', {
+                'compact_idle_minutes': 20,
+                'compact_cold_minutes': 40,
+                'compact_idle_model': 'gemini-3-flash',
+                'compact_idle_auto': True,
+                'compact_idle_min_tokens': '200K',
+            }))
 
         r_tr_prog = await gw.handle_agy(json_req('POST', '/api/agy/thoughts/translate', {'text': 'Inspect tests', 'mode': 'progress'}))
         self.assertEqual(json.loads(r_tr_prog.text)['mode'], 'progress')
@@ -1010,3 +1003,132 @@ class ConnectorHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('internal_secret', out['active_subagents'][0])
         self.assertEqual(out['active_subagents'][1]['parent_conversation_id'], 'c-parent')
         self.assertEqual(out['active_subagents'][1]['last_activity_at'], 1765700025.0)
+
+    def test_public_usage_and_usage_update_event_forward_rich_metrics(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets' / 'nova'))
+        import connector
+
+        rich_usage = {
+            'input_tokens': 12000,
+            'output_tokens': 1500,
+            'cache_read_tokens': 8000,
+            'avg_ttft_ms': 640,
+            'ttft_samples': 3,
+            'tokens_per_sec': 62.5,
+            'estimated_cost_usd': 0.042,
+            'actual_model': 'gemini-helium-high',
+            'actual_model_enum': 'MODEL_GEMINI_HELIUM_HIGH',
+            'model_breakdown': [{
+                'model': 'gemini-helium-high',
+                'display_name': 'Gemini Helium (High)',
+                'role': 'model',
+                'calls': 3,
+                'input_tokens': 12000,
+                'output_tokens': 1500,
+                'estimated_cost_usd': 0.042,
+                'pricing_source': 'catalog',
+                'secret_key': 'drop-me',
+            }],
+            'actual_models': [{
+                'model': 'gemini-helium-high',
+                'model_enum': 'MODEL_GEMINI_HELIUM_HIGH',
+                'role': 'model',
+                'calls': 3,
+                'matches_requested': True,
+                'secret_key': 'drop-me',
+            }],
+            '_usage_slices': [{'internal': True}],
+        }
+        ev = connector._public_agy_event({'seq': 0, 'type': 'usage.update', 'usage': rich_usage})
+        self.assertEqual(ev['type'], 'usage.update')
+        self.assertEqual(ev['usage']['ttft_samples'], 3)
+        self.assertEqual(ev['usage']['actual_model'], 'gemini-helium-high')
+        self.assertEqual(ev['usage']['actual_model_enum'], 'MODEL_GEMINI_HELIUM_HIGH')
+        self.assertEqual(ev['usage']['model_breakdown'][0]['estimated_cost_usd'], 0.042)
+        self.assertNotIn('secret_key', ev['usage']['model_breakdown'][0])
+        self.assertEqual(ev['usage']['actual_models'][0]['matches_requested'], True)
+        self.assertNotIn('secret_key', ev['usage']['actual_models'][0])
+        self.assertNotIn('_usage_slices', ev['usage'])
+
+        run_out = connector._public_run({
+            'id': 'run-u1', 'status': 'running', 'operation': 'op-u1', 'prompt': 'hi', 'usage': rich_usage,
+        })
+        self.assertEqual(run_out['usage'], ev['usage'])
+
+    def test_on_usage_snapshot_emits_ephemeral_usage_update(self):
+        from server.services import agy_engine_events, agy_engine_run, agy_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'anti.db'
+            captured = {}
+
+            release = __import__('threading').Event()
+
+            class SnapRuntime:
+                def __init__(self):
+                    self.app_data_dir = Path(tmp) / 'app'
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+                def status(self):
+                    return {'state': 'ready'}
+
+                def register_turn(self, _db_path, _run_id, _worker):
+                    pass
+
+                def unregister_turn(self, _db_path, _run_id):
+                    pass
+
+                def active_turn_approval(self, _db_path, _run_id):
+                    return None
+
+                def next_conv(self, _profile_id, _run_id):
+                    return 'conv-snap'
+
+                def get_worker(self, _db_key, _profile_id, _sid, _ws):
+                    class W:
+                        def run_turn(self, *, on_usage_snapshot=None, **_kw):
+                            captured['snap'] = on_usage_snapshot
+                            on_usage_snapshot({
+                                'input_tokens': 2000,
+                                'output_tokens': 300,
+                                'model_calls': 1,
+                                'generation_ms': 4000,
+                            })
+                            release.wait(3.0)
+                            return {'status': 'success', 'answer': 'done', 'usage': {
+                                'input_tokens': 2000, 'output_tokens': 300, 'model_calls': 1, 'generation_ms': 4000,
+                            }}
+                    return W()
+
+            from server.services import anti_engine
+            with patch.object(anti_engine, 'project', return_value=(Path(tmp), Path(tmp) / 'arts')):
+                svc = anti_engine.AntiSessions(db, SnapRuntime())
+                sess = svc.create('demo', 'Usage SSE Test')
+                run = svc.submit(sess['id'], 'op-usage-sse', 'hello')
+                deadline = __import__('time').monotonic() + 3.0
+                found = None
+                key = (svc._db_key, run['id'])
+                try:
+                    while __import__('time').monotonic() < deadline:
+                        _, ephs = agy_engine_events._EVENT_BUS.ephemeral_after(key, 0)
+                        hits = [e for e in ephs if e.get('type') == 'usage.update']
+                        if hits:
+                            found = hits[-1]
+                            break
+                        __import__('time').sleep(0.02)
+                finally:
+                    release.set()
+                # Wait for turn thread to settle cleanly
+                deadline = __import__('time').monotonic() + 3.0
+                while __import__('time').monotonic() < deadline:
+                    if not svc._local_runs:
+                        break
+                    __import__('time').sleep(0.02)
+            self.assertIsNotNone(found)
+            self.assertEqual(found['usage']['input_tokens'], 2000)
+            self.assertEqual(found['usage']['output_tokens'], 300)

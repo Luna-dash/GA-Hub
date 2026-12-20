@@ -184,8 +184,18 @@ _RUN_KEYS = (
 )
 _USAGE_KEYS = (
     'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
-    'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'tokens_per_sec', 'estimated_cost_usd',
+    'thinking_tokens', 'model_calls', 'generation_ms', 'avg_ttft_ms', 'ttft_samples',
+    'tokens_per_sec', 'estimated_cost_usd', 'actual_model', 'actual_model_enum',
     'context_before_tokens', 'context_after_tokens',
+)
+_USAGE_MODEL_BREAKDOWN_KEYS = (
+    'model', 'display_name', 'role', 'calls', 'input_tokens', 'output_tokens',
+    'cache_read_tokens', 'cache_write_tokens', 'thinking_tokens',
+    'estimated_cost_usd', 'pricing_source',
+)
+_USAGE_ACTUAL_MODEL_KEYS = (
+    'model', 'model_enum', 'role', 'calls', 'input_tokens', 'output_tokens',
+    'cache_read_tokens', 'cache_write_tokens', 'thinking_tokens', 'matches_requested',
 )
 _SESSION_KEYS = (
     'id', 'project', 'title', 'updated_at', 'active_run_id', 'completed_run_id',
@@ -306,12 +316,31 @@ def _public_list(raw, keys):
     return [_public_dict(item, keys) for item in raw if isinstance(item, dict)]
 
 
+def _public_usage(raw):
+    usage = _public_dict(raw, _USAGE_KEYS)
+    if not isinstance(raw, dict):
+        return None
+    out = dict(usage) if usage else {}
+    if isinstance(raw.get('model_breakdown'), list):
+        breakdown = _public_list(raw['model_breakdown'], _USAGE_MODEL_BREAKDOWN_KEYS)
+        if breakdown:
+            out['model_breakdown'] = breakdown
+    if isinstance(raw.get('actual_models'), list):
+        actuals = _public_list(raw['actual_models'], _USAGE_ACTUAL_MODEL_KEYS)
+        if actuals:
+            out['actual_models'] = actuals
+    return out or None
+
+
 def _public_agy_event(row, *, compact_override=None):
     if not isinstance(row, dict):
         return None
     out = {k: row[k] for k in ('seq', 'type', 'text', 'status', 'error', 'focus', 'used', 'size') if k in row}
     if 'size' in out:
         out['size'] = _normalize_agy_context_size(out['size'], compact_override)
+    usage = _public_usage(row.get('usage'))
+    if usage:
+        out['usage'] = usage
     step = _public_dict(row.get('step'), _STEP_KEYS)
     if step:
         if 'thought_ticker' in step:
@@ -400,7 +429,7 @@ def _public_run(row, *, include_approval=False):
         msgs = [m for m in row['progress_messages'] if isinstance(m, str) and m.strip()]
         if msgs:
             out['progress_messages'] = msgs
-    usage = _public_dict(row.get('usage'), _USAGE_KEYS)
+    usage = _public_usage(row.get('usage'))
     if usage:
         out['usage'] = usage
     if isinstance(row.get('artifacts'), list):
@@ -807,50 +836,6 @@ class LocalGateway(gateway.Gateway):
             if request.query_string:
                 raise web.HTTPForbidden()
             cfg = await self.anti_json('GET', '/acp/config')
-            if isinstance(cfg, dict):
-                val = cfg.get('effective_auto_compact_override')
-                self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None
-                self._agy_compact_override_at = time.monotonic()
-            return web.json_response(_public_dict(cfg, _ACP_CONFIG_KEYS) or {})
-
-        if method == 'PUT' and path == '/acp/config':
-            if request.query_string:
-                raise web.HTTPForbidden()
-            allowed_fields = {
-                'compact_idle_minutes',
-                'compact_cold_minutes',
-                'compact_idle_model',
-                'compact_idle_auto',
-                'compact_idle_min_tokens',
-            }
-            body = await self.agy_body(request, set(), allowed_fields)
-            payload = {}
-            for key, label in (('compact_idle_minutes', '缓存超时'), ('compact_cold_minutes', '冷启动超时')):
-                if key in body and body[key] is not None:
-                    val = body[key]
-                    if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 1440:
-                        raise web.HTTPBadRequest(text=f'{label}须为 1–1440 的整数')
-                    payload[key] = val
-            if 'compact_idle_auto' in body and body['compact_idle_auto'] is not None:
-                if not isinstance(body['compact_idle_auto'], bool):
-                    raise web.HTTPBadRequest(text='冷启动自动压缩开关参数无效')
-                payload['compact_idle_auto'] = body['compact_idle_auto']
-            if 'compact_idle_model' in body:
-                raw_model = body['compact_idle_model']
-                if raw_model is None or raw_model == '':
-                    payload['compact_idle_model'] = ''
-                elif isinstance(raw_model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}', raw_model):
-                    payload['compact_idle_model'] = raw_model
-                else:
-                    raise web.HTTPBadRequest(text='无缓压缩模型无效')
-            if 'compact_idle_min_tokens' in body and body['compact_idle_min_tokens'] is not None:
-                raw_tok = body['compact_idle_min_tokens']
-                if not isinstance(raw_tok, str) or len(raw_tok.strip()) > 64 or not re.fullmatch(r'\d+(?:\.\d+)?[kKmM]?', raw_tok.strip()):
-                    raise web.HTTPBadRequest(text='冷启动窗口参数无效')
-                payload['compact_idle_min_tokens'] = raw_tok.strip()
-            if not payload:
-                raise web.HTTPBadRequest(text='至少需要更新一项压缩设置')
-            cfg = await self.anti_json('PUT', '/acp/config', payload, action='manage-anti-gateway')
             if isinstance(cfg, dict):
                 val = cfg.get('effective_auto_compact_override')
                 self._agy_compact_override = val.strip() if isinstance(val, str) and val.strip() else None
