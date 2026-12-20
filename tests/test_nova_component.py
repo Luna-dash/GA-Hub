@@ -1132,3 +1132,142 @@ class ConnectorHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(found)
             self.assertEqual(found['usage']['input_tokens'], 2000)
             self.assertEqual(found['usage']['output_tokens'], 300)
+
+    async def test_agy_quota_stats_switch_breaker_orch_presets_and_grants(self):
+        from aiohttp import web
+        from aiohttp.test_utils import make_mocked_request
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets' / 'nova'))
+        import connector
+
+        gw = connector.LocalGateway()
+        headers = {'Origin': 'http://localhost'}
+        calls = []
+
+        async def fake_anti_json(method, path, payload=None, *, action=None):
+            calls.append((method, path, payload, action))
+            if path == '/models':
+                return {'items': [
+                    {'id': 'gemini-helium-high', 'display_name': 'Gemini Helium (High)', 'efforts': ['low', 'high']},
+                    {'id': 'gemini-pro-orchestrator-neon', 'display_name': 'Orch Neon', 'is_orchestrator': True},
+                ]}
+            if path == '/models/config':
+                return {
+                    'hidden_models': ['legacy-m'],
+                    'orchestrator_presets': [
+                        {'id': 'preset-1', 'name': 'Neon', 'planner': 'gemini-4-neon-high', 'executor': 'gemini-helium-high'},
+                        {'id': 'bad', 'name': 'Evil', 'planner': '../escape', 'executor': None},
+                    ],
+                }
+            if path.startswith('/account-usage'):
+                return {
+                    'state': 'authenticated',
+                    'account_tier': 'ultra',
+                    'account_tier_name': 'Ultra',
+                    'detail': '额度已刷新',
+                    'secret_path': 'C:/nope',
+                    'rows': [{'model': 'Gemini', 'limit': '5h', 'remaining_pct': 82.5, 'resets_at': '2026-12-20T12:00:00Z', 'internal': 'drop'}],
+                }
+            if path.startswith('/stats'):
+                return {
+                    'window_hours': 24, 'total_runs': 5, 'success_runs': 4, 'active_runs': 1,
+                    'failed_runs': 0, 'rate_limited_runs': 0, 'total_tokens': 50000,
+                    'model_calls': 10, 'tokens_per_sec': 55.2, 'cache_hit_ratio': 0.72,
+                    'estimated_cost_usd': 0.15, 'secret': 'drop',
+                    'by_model': [{'model': 'gemini-helium-high', 'display_name': 'Gemini Helium (High)', 'runs': 5, 'calls': 10, 'input_tokens': 45000, 'output_tokens': 5000, 'estimated_cost_usd': 0.15, 'extra': 'drop'}],
+                }
+            if path == '/profiles/p2/switch':
+                return {
+                    'active': 'p2',
+                    'profiles': [{'id': 'p2', 'name': 'Backup', 'has_credentials': True, 'auth_state': 'authenticated',
+                                  'usage': {'checked_at': '2026-12-20T03:00:00Z', 'min_remaining_pct': 95.0, 'rows': []}}],
+                }
+            if path == '/breaker/reset':
+                return None
+            if path == '/acp/config':
+                return {}
+            if path.startswith('/sessions/s1/grants'):
+                return {'id': 's1', 'project': 'demo', 'title': 'S1', 'updated_at': '2026-12-20T00:00:00Z', 'active_run_id': None, 'grants': []}
+            if path == '/sessions/s1/runs' and method == 'POST':
+                return {'id': 'r-orch', 'status': 'running', 'operation': payload['operation'], 'prompt': payload['prompt']}
+            if path == '/sessions/s1/queue' and method == 'POST':
+                return {'items': [{'id': 'q-orch', 'session_id': 's1', 'position': 0, 'prompt': payload['prompt'],
+                                   'orchestrator_planner': payload.get('orchestrator_planner'),
+                                   'orchestrator_executor': payload.get('orchestrator_executor'),
+                                   'created_at': '2026-12-20T00:00:00Z'}], 'paused': False}
+            raise AssertionError((method, path, payload, action))
+
+        def json_req(method, url, body):
+            from aiohttp import streams
+            raw = json.dumps(body).encode('utf-8')
+            protocol = type('Proto', (), {'_reading_paused': False, 'pause_reading': lambda self: None, 'resume_reading': lambda self: None})()
+            reader = streams.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+            reader.feed_data(raw)
+            reader.feed_eof()
+            return make_mocked_request(method, url, headers={**headers, 'Content-Type': 'application/json', 'Content-Length': str(len(raw))}, payload=reader)
+
+        with patch.object(gw, 'anti_json', side_effect=fake_anti_json):
+            r_models = await gw.handle_agy(make_mocked_request('GET', '/api/agy/models', headers=headers))
+            m_data = json.loads(r_models.text)
+            self.assertEqual(m_data['orchestrator_presets'][0]['planner'], 'gemini-4-neon-high')
+            self.assertIsNone(m_data['orchestrator_presets'][1]['planner'])
+
+            r_usage = await gw.handle_agy(make_mocked_request('POST', '/api/agy/account-usage?profile_id=p1', headers=headers))
+            u_data = json.loads(r_usage.text)
+            self.assertEqual(u_data['account_tier'], 'ultra')
+            self.assertNotIn('secret_path', u_data)
+            self.assertNotIn('internal', u_data['rows'][0])
+            self.assertEqual(calls[-1][3], 'check-anti-usage')
+
+            r_stats = await gw.handle_agy(make_mocked_request('GET', '/api/agy/stats?today=true&profile_id=p1', headers=headers))
+            s_data = json.loads(r_stats.text)
+            self.assertEqual(s_data['total_runs'], 5)
+            self.assertNotIn('secret', s_data)
+            self.assertNotIn('extra', s_data['by_model'][0])
+
+            with self.assertRaises(web.HTTPForbidden):
+                await gw.handle_agy(make_mocked_request('GET', '/api/agy/stats?evil=1', headers=headers))
+            with self.assertRaises(web.HTTPBadRequest):
+                await gw.handle_agy(make_mocked_request('GET', '/api/agy/stats?window_hours=9999', headers=headers))
+
+            r_sw = await gw.handle_agy(make_mocked_request('POST', '/api/agy/profiles/p2/switch', headers=headers))
+            sw_data = json.loads(r_sw.text)
+            self.assertEqual(sw_data['active'], 'p2')
+            self.assertEqual(sw_data['profiles'][0]['checked_at'], '2026-12-20T03:00:00Z')
+            self.assertEqual(calls[-1][3], 'manage-agy-profiles')
+
+            r_brk = await gw.handle_agy(json_req('POST', '/api/agy/breaker/reset', {'model_group': 'gemini-4', 'profile_id': 'p1'}))
+            self.assertEqual(r_brk.status, 204)
+            self.assertEqual(calls[-1][3], 'manage-anti-gateway')
+
+            with self.assertRaises(web.HTTPBadRequest):
+                await gw.handle_agy(json_req('POST', '/api/agy/breaker/reset', {'model_group': '../bad'}))
+
+            r_run = await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/runs', {
+                'text': 'hi orch', 'request_id': '11111111-1111-1111-1111-111111111111',
+                'model': 'gemini-pro-orchestrator-neon',
+                'orchestrator_planner': 'gemini-4-neon-high',
+                'orchestrator_executor': 'gemini-helium-high',
+            }))
+            self.assertEqual(r_run.status, 200)
+            self.assertEqual(calls[-1][2]['orchestrator_planner'], 'gemini-4-neon-high')
+            self.assertEqual(calls[-1][2]['orchestrator_executor'], 'gemini-helium-high')
+
+            r_q = await gw.handle_agy(json_req('POST', '/api/agy/sessions/s1/queue', {
+                'text': 'queued orch',
+                'orchestrator_planner': 'gemini-4-carbon-high',
+                'orchestrator_executor': 'gemini-helium-high',
+            }))
+            q_data = json.loads(r_q.text)
+            self.assertEqual(q_data['items'][0]['orchestrator_planner'], 'gemini-4-carbon-high')
+
+            pub_sess = connector._public_session({
+                'id': 's1', 'project': 'demo', 'title': 'S1', 'updated_at': '2026-12-20T00:00:00Z',
+                'active_run_id': None, 'grants': ['edit', 'command', 123, 'x' * 80],
+            })
+            self.assertEqual(pub_sess['grants'], ['edit', 'command'])
+
+            r_clr = await gw.handle_agy(make_mocked_request('DELETE', '/api/agy/sessions/s1/grants?kind=edit', headers=headers))
+            self.assertEqual(r_clr.status, 200)
+            self.assertEqual(json.loads(r_clr.text)['grants'], [])
+            with self.assertRaises(web.HTTPBadRequest):
+                await gw.handle_agy(make_mocked_request('DELETE', '/api/agy/sessions/s1/grants?kind=../bad', headers=headers))
