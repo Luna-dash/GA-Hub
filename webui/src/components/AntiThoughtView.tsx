@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, Languages, RotateCw, Sparkles } from 'lucide-react'
 import clsx from 'clsx'
 import {
-  extractSealedThoughtSegments,
+  hasChineseThoughtText,
   needsThoughtTranslation,
   splitThoughtParagraphs,
   translationCacheKey,
@@ -196,11 +196,89 @@ export interface LiveThoughtStepInput {
 }
 
 const MAX_TICKER_RECENT_STEPS = 3
+const MARKDOWN_BOLD_HEADING_RE = /^\*\*([^*\n]+)\*\*$/
 
 interface TickerSlot {
   id: string
   rawText: string
   serverText: string | null
+}
+
+function formatNativeThoughtText(text: string): string {
+  return text.replace(/\*\*([^*\n]+)\*\*/g, '$1').replace(/\s+/g, ' ').trim()
+}
+
+function buildTickerSlotsForStep(step: LiveThoughtStepInput): TickerSlot[] {
+  const serverTickers = (step.thought_ticker ?? [])
+    .map((t) => (typeof t === 'string' ? t.trim() : ''))
+    .filter(Boolean)
+  const raw = typeof step.description === 'string' ? step.description.replace(/\r\n?/g, '\n') : ''
+  const stepDone = step.state !== 'ACTIVE'
+  const blocks = raw ? raw.split(/\n[ \t]*\n+/) : []
+  const sealedCount = stepDone ? blocks.length : Math.max(0, blocks.length - 1)
+
+  const slots: TickerSlot[] = []
+  let englishIdx = 0
+  let i = 0
+  while (i < sealedCount) {
+    const block = blocks[i].trim()
+    if (!block) {
+      i += 1
+      continue
+    }
+    if (needsThoughtTranslation(block)) {
+      slots.push({
+        id: `${step.index}:en:${englishIdx}`,
+        rawText: block,
+        serverText: serverTickers[englishIdx] ?? null,
+      })
+      englishIdx += 1
+      i += 1
+      continue
+    }
+    if (hasChineseThoughtText(block)) {
+      const headingMatch = block.match(MARKDOWN_BOLD_HEADING_RE)
+      if (headingMatch) {
+        if (i + 1 < sealedCount) {
+          const nextBlock = blocks[i + 1].trim()
+          if (
+            nextBlock
+            && !needsThoughtTranslation(nextBlock)
+            && hasChineseThoughtText(nextBlock)
+            && !MARKDOWN_BOLD_HEADING_RE.test(nextBlock)
+          ) {
+            slots.push({
+              id: `${step.index}:zh:${i}`,
+              rawText: '',
+              serverText: `${headingMatch[1].trim()}：${formatNativeThoughtText(nextBlock)}`,
+            })
+            i += 2
+            continue
+          }
+        } else if (!stepDone && i + 1 < blocks.length && blocks[i + 1].trim()) {
+          // Wait for the paired body paragraph to seal so heading + body render once without flicker.
+          i += 1
+          continue
+        }
+      }
+      slots.push({
+        id: `${step.index}:zh:${i}`,
+        rawText: '',
+        serverText: formatNativeThoughtText(block),
+      })
+    }
+    i += 1
+  }
+
+  while (englishIdx < serverTickers.length) {
+    slots.push({
+      id: `${step.index}:en:${englishIdx}`,
+      rawText: '',
+      serverText: serverTickers[englishIdx],
+    })
+    englishIdx += 1
+  }
+  return slots
 }
 
 export function AntiLiveThoughtTicker({
@@ -230,18 +308,7 @@ export function AntiLiveThoughtTicker({
   const tickerSlots = useMemo<TickerSlot[]>(() => {
     const slots: TickerSlot[] = []
     for (const step of recentThoughtSteps) {
-      const sealed = extractSealedThoughtSegments([step], 1)
-      const serverTickers = (step.thought_ticker ?? [])
-        .map((t) => (typeof t === 'string' ? t.trim() : ''))
-        .filter(Boolean)
-      const count = Math.max(sealed.length, serverTickers.length)
-      for (let i = 0; i < count; i += 1) {
-        slots.push({
-          id: `${step.index}:${i}`,
-          rawText: sealed[i]?.text ?? '',
-          serverText: serverTickers[i] ?? null,
-        })
-      }
+      slots.push(...buildTickerSlotsForStep(step))
     }
     return slots
   }, [recentThoughtSteps])
@@ -258,7 +325,7 @@ export function AntiLiveThoughtTicker({
       step.kind === 'thought'
       && step.state === 'ACTIVE'
       && typeof step.description === 'string'
-      && needsThoughtTranslation(step.description)
+      && step.description.trim().length > 0
     )),
     [active, steps],
   )
@@ -412,7 +479,7 @@ export function AntiLiveThoughtTicker({
         {renderedItems.length === 0 && hasActiveThought && (
           <p data-anti-live-thought-pending className="flex items-center gap-1.5 text-[11px] text-ink-faint">
             <span aria-hidden="true" className="h-1 w-1 shrink-0 animate-pulse rounded-full bg-accent/55" />
-            <span>思考中，分段提炼即将输出…</span>
+            <span>思考中，摘要即将输出…</span>
           </p>
         )}
       </div>

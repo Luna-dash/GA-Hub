@@ -73,6 +73,11 @@ export function splitThoughtParagraphs(text: string): string[] {
     .filter(Boolean)
 }
 
+export function hasChineseThoughtText(text: string): boolean {
+  const cjkMatches = text.match(CJK_CHAR_RE)
+  return Boolean(cjkMatches && cjkMatches.length >= 2)
+}
+
 export function needsThoughtTranslation(text: string): boolean {
   const stripped = text.trim()
   if (!stripped) return false

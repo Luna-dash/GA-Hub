@@ -230,6 +230,87 @@ describe('AntiThoughtView', () => {
     expect(mockTranslateStream).not.toHaveBeenCalled()
   })
 
+  it('renders native Chinese thought steps directly in the live ticker without translation API calls', async () => {
+    const activeSteps = [
+      {
+        index: 1,
+        kind: 'thought',
+        state: 'DONE',
+        description: '**排查思考状态显示异常**\n\n我正在核查界面偏好配置与后台服务日志。',
+      },
+      {
+        index: 2,
+        kind: 'thought',
+        state: 'DONE',
+        description: '先对比时间戳，再确认是否是上游已直出中文摘要。',
+      },
+      {
+        index: 3,
+        kind: 'thought',
+        state: 'ACTIVE',
+        description: '**等待正文闭合**\n\n正在输出中',
+      },
+    ]
+
+    await act(async () => {
+      root.render(<AntiLiveThoughtTicker steps={activeSteps} active />)
+    })
+
+    const scrollBox = host.querySelector('[data-anti-live-thought-scroll]')
+    expect(scrollBox).not.toBeNull()
+    expect(scrollBox?.textContent).toContain('排查思考状态显示异常：我正在核查界面偏好配置与后台服务日志。')
+    expect(scrollBox?.textContent).not.toContain('**')
+    expect(scrollBox?.textContent).toContain('先对比时间戳，再确认是否是上游已直出中文摘要。')
+    // Unsealed Chinese heading+body waits until DONE so it does not flicker as duplicate lines
+    expect(scrollBox?.textContent).not.toContain('等待正文闭合')
+    expect(mockTranslateStream).not.toHaveBeenCalled()
+
+    // While only an unsealed ACTIVE Chinese thought exists, keep the pulsing card visible
+    await act(async () => {
+      root.render(
+        <AntiLiveThoughtTicker
+          steps={[{ index: 4, kind: 'thought', state: 'ACTIVE', description: '**正在分析**\n\n检查中' }]}
+          active
+        />,
+      )
+    })
+    expect(host.querySelector('[data-anti-live-thought-pending]')?.textContent).toContain('思考中')
+    expect(mockTranslateStream).not.toHaveBeenCalled()
+
+    // Mixed Chinese heading + English sentence preserves backend thought_ticker alignment
+    await act(async () => {
+      root.render(
+        <AntiLiveThoughtTicker
+          steps={[
+            {
+              index: 5,
+              kind: 'thought',
+              state: 'DONE',
+              description: '**检查路由**\n\nInspect the backend routing table carefully.',
+              thought_ticker: ['后端直推：检查路由表。'],
+            },
+            {
+              index: 6,
+              kind: 'thought',
+              state: 'DONE',
+              description: 'Checking files.',
+            },
+          ]}
+          active
+        />,
+      )
+    })
+    const mixedItems = [...host.querySelectorAll('[data-anti-live-thought-item]')].map(el => el.textContent)
+    expect(mixedItems).toEqual(['检查路由', '后端直推：检查路由表。'])
+    expect(mockTranslateStream).not.toHaveBeenCalled()
+
+    // Still hidden in explicit original mode
+    act(() => {
+      useThoughtTranslationStore.getState().setMode('original')
+    })
+    expect(host.querySelector('[data-anti-live-thought-ticker]')).toBeNull()
+  })
+
   it('uses pre-synced summary prop without calling stream API and caches fetched summaries in memory only', async () => {
     const english = 'Inspect synced history summary cleanly.'
     await act(async () => {
