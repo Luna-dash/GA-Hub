@@ -35,6 +35,7 @@ export const OFFICIAL_ORCH_PLANNER_FAMILIES = [
 ] as const
 
 export const OFFICIAL_ORCH_EXECUTOR_FAMILIES = [
+  'gemini-helium',
   'gemini-4-hydrogen',
   'gemini-4-neon',
   'claude-sonnet-5-5',
@@ -217,7 +218,7 @@ export function formatOrchestratorPresetLabel(name: string): string {
 
 function compactFamilyName(name: string): string {
   return name
-    .replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '')
+    .replace(/^Gemini\s+(?:\d+(?:\.\d+)?\s+)?/i, '')
     .replace(/^Claude\s+/i, '')
     .trim() || name
 }
