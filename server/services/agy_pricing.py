@@ -96,6 +96,27 @@ def _merge_catalogs(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, An
                     target[ks] = vs
             merged[dict_key] = target
 
+    if isinstance(extra.get("orchestrator_roles"), dict):
+        roles_merged = dict(merged.get("orchestrator_roles") or {})
+        for role_key in ("planners", "executors"):
+            val = extra["orchestrator_roles"].get(role_key)
+            if isinstance(val, list):
+                cleaned = [str(item).strip().lower() for item in val if str(item).strip()]
+                if cleaned:
+                    roles_merged[role_key] = cleaned
+        merged["orchestrator_roles"] = roles_merged
+
+    if isinstance(extra.get("role_alias_compatible_models"), dict):
+        target = dict(merged.get("role_alias_compatible_models") or {})
+        for k, v in extra["role_alias_compatible_models"].items():
+            ks = str(k).strip().lower()
+            if not ks or not isinstance(v, list):
+                continue
+            vals = [str(item).strip().lower() for item in v if str(item).strip()]
+            if vals:
+                target[ks] = vals
+        merged["role_alias_compatible_models"] = target
+
     if isinstance(extra.get("prefix_aliases"), list):
         rules: list[list[str]] = []
         for pair in extra["prefix_aliases"]:
@@ -144,6 +165,17 @@ def _normalize_catalog(raw: dict[str, Any]) -> dict[str, Any]:
         for k, v in (raw.get("orchestrator_inferences") or {}).items()
         if str(k).strip() and str(v).strip()
     }
+    raw_orch_roles = raw.get("orchestrator_roles") if isinstance(raw.get("orchestrator_roles"), dict) else {}
+    orch_roles = {
+        role_key: tuple(
+            dict.fromkeys(
+                str(item).strip().lower()
+                for item in (raw_orch_roles.get(role_key) or [])
+                if str(item).strip()
+            )
+        )
+        for role_key in ("planners", "executors")
+    }
     internal_aliases = {
         str(k).strip().lower(): str(v).strip().lower()
         for k, v in (raw.get("internal_aliases") or {}).items()
@@ -154,6 +186,14 @@ def _normalize_catalog(raw: dict[str, Any]) -> dict[str, Any]:
         for k, v in (raw.get("role_aliases") or {}).items()
         if str(k).strip() and str(v).strip()
     }
+    role_alias_compatible_models: dict[str, tuple[str, ...]] = {}
+    for k, v in (raw.get("role_alias_compatible_models") or {}).items():
+        ks = str(k).strip().lower()
+        if not ks or not isinstance(v, (list, tuple)):
+            continue
+        vals = tuple(dict.fromkeys(str(item).strip().lower() for item in v if str(item).strip()))
+        if vals:
+            role_alias_compatible_models[ks] = vals
     prefix_aliases: list[tuple[str, str]] = []
     for item in raw.get("prefix_aliases") or []:
         if isinstance(item, (list, tuple)) and len(item) == 2:
@@ -178,8 +218,10 @@ def _normalize_catalog(raw: dict[str, Any]) -> dict[str, Any]:
         "strip_suffixes": strip_suffixes,
         "orchestrator_prefixes": orch_prefixes,
         "orchestrator_inferences": orch_inferences,
+        "orchestrator_roles": orch_roles,
         "internal_aliases": internal_aliases,
         "role_aliases": role_aliases,
+        "role_alias_compatible_models": role_alias_compatible_models,
         "prefix_aliases": prefix_aliases,
         "group_fallbacks": group_fallbacks,
         "models": models,
@@ -309,6 +351,62 @@ def model_display_name(model_id: str, catalog: dict[str, Any] | None = None) -> 
         return str(entry["display_name"]).strip()
     raw = canon or str(model_id or "").strip()
     return raw or "Unknown"
+
+
+def model_quota_group(model_id: str, catalog: dict[str, Any] | None = None) -> str | None:
+    """Return catalog `quota_group` for a known canonical model, or `None` if unknown."""
+    cat = catalog or load_pricing_catalog()
+    raw = str(model_id or "").strip().lower()
+    if not raw:
+        return None
+    canon = canonicalize_model_id(raw, cat)
+    entry = cat["models"].get(canon) or cat["models"].get(raw)
+    if isinstance(entry, dict):
+        group = str(entry.get("quota_group") or "").strip().lower()
+        if group:
+            return group
+    return None
+
+
+def resolve_orchestrator_model_id(
+    planner_model: str | None,
+    catalog: dict[str, Any] | None = None,
+) -> str:
+    """Map a concrete planner model ID to its upstream orchestrator ID via `orchestrator_inferences`."""
+    cat = catalog or load_pricing_catalog()
+    inferences: dict[str, str] = cat["orchestrator_inferences"]
+    fallback = "gemini-pro-orchestrator-neon"
+    if fallback not in inferences:
+        fallback = next(iter(inferences), fallback)
+    if not planner_model or not str(planner_model).strip():
+        return fallback
+    target_canon = canonicalize_model_id(str(planner_model).strip(), cat)
+    matches = [orch_id for orch_id, mapped in inferences.items() if mapped == target_canon]
+    if not matches:
+        return fallback
+    # Prefer the shortest upstream alias when multiple keys map to the same planner
+    # (e.g. `gemini-pro-orchestrator` over `gemini-pro-orchestrator-carbon`).
+    return min(matches, key=lambda key: (len(key), key))
+
+
+def orchestrator_role_families(catalog: dict[str, Any] | None = None) -> dict[str, list[str]]:
+    """Return catalog-defined Orchestrator planner and executor model family allowlists."""
+    cat = catalog or load_pricing_catalog()
+    roles = cat.get("orchestrator_roles") or {}
+    return {
+        "planners": list(roles.get("planners") or ()),
+        "executors": list(roles.get("executors") or ()),
+    }
+
+
+def orchestrator_planner_model_map(catalog: dict[str, Any] | None = None) -> dict[str, str]:
+    """Return `{canonical_planner_family: preferred_upstream_orchestrator_id}` preserving catalog order."""
+    cat = catalog or load_pricing_catalog()
+    out: dict[str, str] = {}
+    for target in (cat.get("orchestrator_inferences") or {}).values():
+        if target and target not in out:
+            out[target] = resolve_orchestrator_model_id(target, cat)
+    return out
 
 
 def _select_scheduled_block(entry: dict[str, Any], on_date: date) -> tuple[dict[str, Any], str]:
@@ -462,14 +560,77 @@ def _split_effort_suffix(model_id: str) -> tuple[str, str | None]:
     return clean, None
 
 
+def _normalize_target_base(base_id: str, catalog: dict[str, Any] | None = None) -> str:
+    """Resolve exact `internal_aliases` without `prefix_aliases` so gray-routing variants stay distinct."""
+    low = base_id.strip().lower()
+    if not low:
+        return ""
+    if catalog is None:
+        return low
+    return catalog["internal_aliases"].get(low, low)
+
+
+def _role_alias_info(model_id: str, catalog: dict[str, Any]) -> tuple[str | None, str]:
+    raw = str(model_id or "").strip().lower()
+    if not raw:
+        return None, ""
+    if raw in catalog["role_aliases"]:
+        return catalog["role_aliases"][raw], raw
+    stripped = _strip_suffixes(raw, catalog)
+    if stripped in catalog["role_aliases"]:
+        return catalog["role_aliases"][stripped], stripped
+    return None, ""
+
+
+def _role_alias_matches_executor(
+    alias_key: str,
+    target_executor: str | None,
+    catalog: dict[str, Any],
+) -> bool:
+    clean_exec = str(target_executor or "").strip().lower()
+    if not clean_exec:
+        return False
+    exec_base = _normalize_target_base(_split_effort_suffix(clean_exec)[0], catalog)
+    compatible = catalog["role_alias_compatible_models"].get(alias_key, ())
+    return exec_base in compatible or _normalize_target_base(alias_key, catalog) == exec_base
+
+
+def _select_step_model(step: dict[str, Any], catalog: dict[str, Any]) -> tuple[str, str | None]:
+    """Choose the single authoritative `(raw_model, model_enum)` for a step.
+
+    Prefers concrete `gen_model` from SQLite `gen_metadata` when `transcript.jsonl`
+    is empty, generic, or differs in base family (e.g. `*-tiered-*` gray routing),
+    while preventing a generic role alias `gen_model` from overwriting a concrete
+    non-orchestrator transcript model.
+    """
+    raw_step_model = str(step.get("model") or "").strip()
+    step_gen_model = str(step.get("gen_model") or "").strip()
+    step_model_enum = str(step.get("model_enum") or "").strip() or None
+    if step_gen_model:
+        gen_is_role_alias = _role_alias_info(step_gen_model, catalog)[0] is not None
+        raw_is_role_alias = _role_alias_info(raw_step_model, catalog)[0] is not None
+        if not raw_step_model:
+            raw_step_model = step_gen_model
+        elif (
+            not (gen_is_role_alias and not raw_is_role_alias and not _is_orchestrator_id(raw_step_model, catalog))
+            and _split_effort_suffix(step_gen_model)[0] != _split_effort_suffix(raw_step_model)[0]
+        ):
+            raw_step_model = step_gen_model
+    return raw_step_model, step_model_enum
+
+
 def _matches_expected_target(
     actual_id: str,
     expected_id: str,
     expected_effort: str | None = None,
+    *,
+    catalog: dict[str, Any] | None = None,
 ) -> bool:
     a_base, a_eff = _split_effort_suffix(actual_id)
     e_base, e_eff = _split_effort_suffix(expected_id)
-    if not a_base or not e_base or a_base != e_base:
+    a_norm = _normalize_target_base(a_base, catalog)
+    e_norm = _normalize_target_base(e_base, catalog)
+    if not a_norm or not e_norm or a_norm != e_norm:
         return False
     target_eff = e_eff or (expected_effort.strip().lower() if isinstance(expected_effort, str) and expected_effort.strip() else None)
     if a_eff is not None and target_eff is not None and a_eff != target_eff:
@@ -506,26 +667,28 @@ def _step_matches_requested(
             inferred = cat["orchestrator_inferences"].get(req.lower())
             if inferred:
                 candidates.append(inferred)
-            return any(_matches_expected_target(raw_actual, cand) for cand in candidates)
+            return any(_matches_expected_target(raw_actual, cand, catalog=cat) for cand in candidates)
         if role == "executor":
             exp_exec = str(orchestrator_executor or "").strip()
-            if exp_exec and _matches_expected_target(raw_actual, exp_exec):
+            if exp_exec and _matches_expected_target(raw_actual, exp_exec, catalog=cat):
                 return True
-            if low_actual in cat["internal_aliases"] or low_actual in cat["role_aliases"]:
-                alias_canon = canonicalize_model_id(low_actual, cat)
-                if not exp_exec:
-                    return True
-                return alias_canon == canonicalize_model_id(exp_exec, cat)
+            alias_role, alias_key = _role_alias_info(low_actual, cat)
+            if alias_role:
+                return True if not exp_exec else _role_alias_matches_executor(alias_key, exp_exec, cat)
             if not exp_exec:
-                return _matches_expected_target(raw_actual, req)
+                return (
+                    True
+                    if low_actual in cat["internal_aliases"]
+                    else _matches_expected_target(raw_actual, req, catalog=cat)
+                )
             return False
         if role == "compaction":
             candidates = [req]
             if orchestrator_planner and str(orchestrator_planner).strip():
                 candidates.append(str(orchestrator_planner).strip())
-            return any(_matches_expected_target(raw_actual, cand) for cand in candidates)
+            return any(_matches_expected_target(raw_actual, cand, catalog=cat) for cand in candidates)
 
-    return _matches_expected_target(raw_actual, req, requested_effort)
+    return _matches_expected_target(raw_actual, req, requested_effort, catalog=cat)
 
 
 def resolve_step_model_and_role(
@@ -580,9 +743,11 @@ def resolve_step_model_and_role(
         return (chosen, role, raw_run or chosen)
 
     # Role alias (e.g., gemini-flash-worker-agy -> executor)
-    stripped_step = _strip_suffixes(raw_step, cat)
-    alias_role = cat["role_aliases"].get(raw_step) or cat["role_aliases"].get(stripped_step)
+    alias_role, alias_key = _role_alias_info(raw_step, cat)
     if alias_role:
+        if alias_role == "executor" and _role_alias_matches_executor(alias_key, raw_executor, cat):
+            exec_base = _normalize_target_base(_split_effort_suffix(raw_executor)[0], cat)
+            return (canon_executor or exec_base, alias_role, raw_executor)
         chosen = canonicalize_model_id(raw_step, cat)
         return (chosen, alias_role, raw_step)
 
@@ -840,14 +1005,7 @@ def calculate_run_cost(
             if not isinstance(step, dict):
                 continue
             step_role = str(step.get("role") or "").strip().lower()
-            raw_step_model = str(step.get("model") or "").strip()
-            step_gen_model = str(step.get("gen_model") or "").strip()
-            step_model_enum = str(step.get("model_enum") or "").strip() or None
-            if step_gen_model:
-                if not raw_step_model:
-                    raw_step_model = step_gen_model
-                elif _split_effort_suffix(step_gen_model)[0] != _split_effort_suffix(raw_step_model)[0]:
-                    raw_step_model = step_gen_model
+            raw_step_model, step_model_enum = _select_step_model(step, cat)
             kind = str(step.get("kind") or "PLANNER_RESPONSE").strip().upper()
             if step_role == "subagent":
                 subagent_step_count += 1

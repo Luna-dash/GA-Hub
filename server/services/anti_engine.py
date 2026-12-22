@@ -1050,14 +1050,7 @@ class AntiSessions(_AgyEngineRunMixin, _AgyEngineRecoveryMixin, _AgyEngineQueueA
                 eff_planner = planner.strip()
             if eff_executor is None and isinstance(executor, str) and executor.strip():
                 eff_executor = executor.strip()
-            planner_low = (eff_planner or "").lower()
-            orch_model = (
-                "gemini-pro-orchestrator"
-                if "carbon" in planner_low
-                else "gemini-pro-orchestrator-argon"
-                if "argon" in planner_low
-                else "gemini-pro-orchestrator-neon"
-            )
+            orch_model = agy_pricing.resolve_orchestrator_model_id(eff_planner)
             return orch_model, str(resolved_effort), eff_planner, eff_executor
         return (target_model or def_model), str(resolved_effort), eff_planner, eff_executor
 

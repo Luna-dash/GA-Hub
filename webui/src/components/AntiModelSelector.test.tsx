@@ -53,6 +53,32 @@ describe('AntiModelSelector helpers and component', () => {
     expect(resolveUpstreamOrchestratorModelId(SAMPLE_ITEMS, 'gemini-4-neon-xhigh')).toBe('gemini-pro-orchestrator-neon')
     expect(resolveUpstreamOrchestratorModelId(SAMPLE_ITEMS, 'gemini-4-carbon-high')).toBe('gemini-pro-orchestrator')
     expect(resolveUpstreamOrchestratorModelId(SAMPLE_ITEMS, 'claude-opus-5-5-high')).toBe('gemini-pro-orchestrator-neon')
+
+    // Backend-driven Orch role lists, planner model map, and inferences override cold-boot defaults
+    const futureItems: AntiModels['items'] = [
+      ...SAMPLE_ITEMS,
+      { id: 'gemini-5-nova', display_name: 'Gemini 5 Nova', efforts: ['high'] },
+      { id: 'gemini-pro-orchestrator-nova', display_name: 'Orchestrator (Nova)', is_orchestrator: true },
+    ]
+    expect(
+      getOfficialOrchestratorRoleFamilies(futureItems, 'planner', ['gemini-5-nova', 'gemini-4-neon']).map(f => f.key),
+    ).toEqual(['gemini-5-nova', 'gemini-4-neon'])
+    expect(
+      resolveUpstreamOrchestratorModelId(futureItems, 'gemini-5-nova-high', {
+        'gemini-5-nova': 'gemini-pro-orchestrator-nova',
+        'gemini-4-neon': 'gemini-pro-orchestrator-neon',
+      }),
+    ).toBe('gemini-pro-orchestrator-nova')
+    const futurePresets = [
+      { id: 'preset-1', name: 'Nova', planner: 'gemini-5-nova-high', executor: 'gemini-helium-high' },
+      { id: 'preset-2', name: 'Carbon', planner: 'gemini-4-carbon-high', executor: 'gemini-helium-high' },
+    ]
+    const futureVisible = buildSelectorFamilies(futureItems, futurePresets, [], futurePresets)
+    expect(
+      normalizeSelectedFamilyKey('gemini-pro-orchestrator-nova', futureVisible, futurePresets, {
+        'gemini-pro-orchestrator-nova': 'gemini-5-nova',
+      }),
+    ).toBe(`${ORCH_PRESET_KEY_PREFIX}preset-1`)
   })
 
   it('hides filtered normal models while keeping both Orch presets and safely migrates legacy keys', () => {

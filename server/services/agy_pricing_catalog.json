@@ -21,6 +21,20 @@
     "gemini-pro-orchestrator-hydrogen": "gemini-4-hydrogen",
     "gemini-pro-orchestrator": "gemini-4-carbon"
   },
+  "orchestrator_roles": {
+    "planners": [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-argon",
+      "claude-opus-5-5"
+    ],
+    "executors": [
+      "gemini-helium",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "claude-sonnet-5-5"
+    ]
+  },
   "internal_aliases": {
     "gemini-flash-worker-agy": "gemini-4-hydrogen",
     "gemini-4-helium": "gemini-helium",
@@ -38,6 +52,12 @@
   },
   "role_aliases": {
     "gemini-flash-worker-agy": "executor"
+  },
+  "role_alias_compatible_models": {
+    "gemini-flash-worker-agy": [
+      "gemini-4-hydrogen",
+      "gemini-helium"
+    ]
   },
   "prefix_aliases": [
     ["gemini-4-neon", "gemini-4-neon"],

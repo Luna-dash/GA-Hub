@@ -3576,6 +3576,20 @@ export interface components {
             quota_rules?: components["schemas"]["AntiQuotaRule"][];
             /** Orchestrator Presets */
             orchestrator_presets?: components["schemas"]["AntiOrchestratorPreset"][];
+            /** Default Orchestrator Presets */
+            default_orchestrator_presets?: components["schemas"]["AntiOrchestratorPreset"][];
+            /** Orchestrator Planner Families */
+            orchestrator_planner_families?: string[];
+            /** Orchestrator Executor Families */
+            orchestrator_executor_families?: string[];
+            /** Orchestrator Planner Model Map */
+            orchestrator_planner_model_map?: {
+                [key: string]: string;
+            };
+            /** Orchestrator Model Inferences */
+            orchestrator_model_inferences?: {
+                [key: string]: string;
+            };
             /** Hidden Models */
             hidden_models?: string[];
             /** Pricing Overrides */

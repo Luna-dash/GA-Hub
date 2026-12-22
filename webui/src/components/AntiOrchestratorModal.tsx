@@ -14,8 +14,8 @@ import {
   getOfficialOrchestratorRoleFamilies,
   modelFamilies,
   normalizeOrchestratorPresets,
-  ORCH_PRESET_KEY_PREFIX,
   resolveEffortForFamily,
+  resolveOrchestratorPresetId,
   splitModelVariantId,
   type AgyModelFamily,
 } from '@/components/AntiModelSelector'
@@ -38,18 +38,15 @@ function formatSyncTime(raw?: string | null) {
   return Number.isFinite(ms) ? syncTimeFormat.format(ms) : null
 }
 
-function resolveActivePresetIdFromStorage(activeFamilyKey?: string | null): 'preset-1' | 'preset-2' | null {
+function resolveActivePresetIdFromStorage(
+  activeFamilyKey?: string | null,
+  presets?: ReadonlyArray<AntiOrchestratorPreset> | null,
+  inferences?: Readonly<Record<string, string>> | null,
+): string | null {
   const stored = activeFamilyKey !== undefined
     ? (activeFamilyKey ?? '')
     : readPageState<string>('antiChat.modelFamily', '')
-  if (stored === `${ORCH_PRESET_KEY_PREFIX}preset-1`) return 'preset-1'
-  if (stored === `${ORCH_PRESET_KEY_PREFIX}preset-2`) return 'preset-2'
-  if (/orchestrator/i.test(stored)) {
-    return stored === 'gemini-pro-orchestrator' || stored.toLowerCase().includes('carbon')
-      ? 'preset-2'
-      : 'preset-1'
-  }
-  return null
+  return resolveOrchestratorPresetId(stored, presets ?? DEFAULT_ORCHESTRATOR_PRESETS, inferences)
 }
 
 function RoleConfigRow({
@@ -162,12 +159,17 @@ export function AntiOrchestratorModal({
     retry: false,
   })
 
+  const defaultPresets = useMemo(
+    () => normalizeOrchestratorPresets(modelsConfigQuery.data?.default_orchestrator_presets),
+    [modelsConfigQuery.data?.default_orchestrator_presets],
+  )
+
   useEffect(() => {
     if (!open) return
-    setPresetDrafts(normalizeOrchestratorPresets(modelsConfigQuery.data?.orchestrator_presets))
+    setPresetDrafts(normalizeOrchestratorPresets(modelsConfigQuery.data?.orchestrator_presets, defaultPresets))
     setHiddenDraft(Array.isArray(modelsConfigQuery.data?.hidden_models) ? modelsConfigQuery.data.hidden_models : [])
     setHideLegacyDraft(modelsConfigQuery.data?.hide_legacy_models ?? true)
-  }, [open, modelsConfigQuery.data])
+  }, [open, modelsConfigQuery.data, defaultPresets])
 
   const syncModels = useMutation({
     mutationFn: () => antiApi.syncModels(),
@@ -191,16 +193,20 @@ export function AntiOrchestratorModal({
       hiddenModels: ReadonlyArray<string>
       hideLegacyModels: boolean
     }) => {
-      const cleanedPresets = normalizeOrchestratorPresets(presets).map((preset, idx) => ({
+      const cleanedPresets = normalizeOrchestratorPresets(presets, defaultPresets).map((preset, idx) => ({
         ...preset,
-        name: preset.name.trim() || DEFAULT_ORCHESTRATOR_PRESETS[idx].name,
+        name: preset.name.trim() || defaultPresets[idx].name,
       }))
       const saved = await antiApi.updateModelsConfig({
         orchestrator_presets: cleanedPresets,
         hidden_models: [...new Set(hiddenModels.map(m => m.trim()).filter(Boolean))],
         hide_legacy_models: hideLegacyModels,
       })
-      const activePresetId = resolveActivePresetIdFromStorage(activeFamilyKey)
+      const activePresetId = resolveActivePresetIdFromStorage(
+        activeFamilyKey,
+        cleanedPresets,
+        modelsConfigQuery.data?.orchestrator_model_inferences,
+      )
       const activePreset = activePresetId
         ? cleanedPresets.find(p => p.id === activePresetId)
         : undefined
@@ -219,7 +225,7 @@ export function AntiOrchestratorModal({
     },
     onSuccess: saved => {
       cache.setQueryData(['anti-models-config'], saved)
-      setPresetDrafts(normalizeOrchestratorPresets(saved.orchestrator_presets))
+      setPresetDrafts(normalizeOrchestratorPresets(saved.orchestrator_presets, saved.default_orchestrator_presets ?? defaultPresets))
       setHiddenDraft(Array.isArray(saved.hidden_models) ? saved.hidden_models : [])
       setHideLegacyDraft(saved.hide_legacy_models ?? true)
       void cache.invalidateQueries({ queryKey: ['anti-models'] })
@@ -228,8 +234,14 @@ export function AntiOrchestratorModal({
   })
 
   const allItems: AntiModels['items'] = modelsQuery.data?.items ?? [DEFAULT_MODEL]
-  const plannerFamilies = useMemo(() => getOfficialOrchestratorRoleFamilies(allItems, 'planner'), [allItems])
-  const executorFamilies = useMemo(() => getOfficialOrchestratorRoleFamilies(allItems, 'executor'), [allItems])
+  const plannerFamilies = useMemo(
+    () => getOfficialOrchestratorRoleFamilies(allItems, 'planner', modelsConfigQuery.data?.orchestrator_planner_families),
+    [allItems, modelsConfigQuery.data?.orchestrator_planner_families],
+  )
+  const executorFamilies = useMemo(
+    () => getOfficialOrchestratorRoleFamilies(allItems, 'executor', modelsConfigQuery.data?.orchestrator_executor_families),
+    [allItems, modelsConfigQuery.data?.orchestrator_executor_families],
+  )
   const normalFamilies = useMemo(() => modelFamilies(allItems).filter(f => !f.isOrchestrator), [allItems])
   const hasUpstreamOrch = useMemo(
     () => allItems.some(item => Boolean(item.is_orchestrator) || /orchestrator/i.test(item.id)),
@@ -247,8 +259,8 @@ export function AntiOrchestratorModal({
   }
 
   const baselinePresets = useMemo(
-    () => normalizeOrchestratorPresets(modelsConfigQuery.data?.orchestrator_presets),
-    [modelsConfigQuery.data?.orchestrator_presets],
+    () => normalizeOrchestratorPresets(modelsConfigQuery.data?.orchestrator_presets, defaultPresets),
+    [modelsConfigQuery.data?.orchestrator_presets, defaultPresets],
   )
   const baselineHidden = useMemo(
     () => [...new Set((Array.isArray(modelsConfigQuery.data?.hidden_models) ? modelsConfigQuery.data.hidden_models : []).map(m => m.trim()).filter(Boolean))].sort(),
@@ -396,7 +408,7 @@ export function AntiOrchestratorModal({
             <div className="space-y-2.5">
               {presetDrafts.map((preset, idx) => {
                 const slot = (idx === 0 ? 0 : 1) as 0 | 1
-                const defaultName = DEFAULT_ORCHESTRATOR_PRESETS[slot].name
+                const defaultName = defaultPresets[slot].name
                 return (
                   <div
                     key={preset.id}
@@ -508,7 +520,7 @@ export function AntiOrchestratorModal({
               className="ga-btn-sm shrink-0 px-2 text-[11px]"
               disabled={formDisabled}
               onClick={() => saveConfig.mutate({
-                presets: [...DEFAULT_ORCHESTRATOR_PRESETS],
+                presets: [...defaultPresets],
                 hiddenModels: [],
                 hideLegacyModels: true,
               })}

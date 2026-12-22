@@ -10,14 +10,14 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from . import thought_translate
+from . import agy_models, thought_translate
 
 log = logging.getLogger("server.services.anti_engine")
 
 ACTIVE = frozenset({"submitting", "queued", "running", "unknown"})
 TERMINAL = frozenset({"success", "rejected", "timeout", "rate_limited", "cli_error", "cancelled"})
-DEFAULT_MODEL = "gemini-helium-high"
-DEFAULT_EFFORT = "high"
+DEFAULT_MODEL = agy_models.DEFAULT_MODEL_ID
+DEFAULT_EFFORT = agy_models.DEFAULT_EFFORT_LEVEL
 EFFORT_VARIANTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 # Empirically measured across 62 local Agy CHECKPOINT -> next PLANNER_RESPONSE steps
 # (median base system+tools prompt overhead ~12.5k, median compact summary output ~5.5k).

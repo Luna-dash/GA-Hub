@@ -143,6 +143,12 @@ def _model_group(model: str) -> str:
             return matched
     except Exception:
         pass
+    try:
+        catalog_group = agy_pricing.model_quota_group(model)
+        if catalog_group:
+            return catalog_group
+    except Exception:
+        pass
     lower = (model or "").lower()
     if "claude" in lower or "gpt" in lower or lower.startswith("3p-"):
         return "claude-3p"

@@ -618,4 +618,205 @@ def test_gemini_4_helium_alias_uses_helium_catalog_rates(tmp_path, monkeypatch):
     assert item["model"] == "gemini-helium"
     assert item["display_name"] == "Gemini Helium"
     assert item["pricing_source"] == "catalog"
+    assert res["actual_models"][0]["matches_requested"] is True
+
+
+def test_orchestrator_helium_executor_attribution_and_matching(tmp_path, monkeypatch):
+    monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_models._paths, "ADMIN_DATA", tmp_path)
+
+    # 1. Generic worker alias with helium executor attributes to gemini-helium and matches requested
+    worker_res = agy_pricing.calculate_run_cost(
+        model="gemini-pro-orchestrator-neon",
+        orchestrator_planner="gemini-4-neon-high",
+        orchestrator_executor="gemini-helium-high",
+        usage={"input_tokens": 40_000, "output_tokens": 2_000, "model_calls": 2},
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-pro-orchestrator-neon",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "gemini-flash-worker-agy",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+        ],
+        run_date=date(2026, 12, 22),
+    )
+    by_role = {(b["model"], b["role"]): b for b in worker_res["model_breakdown"]}
+    assert ("gemini-helium", "executor") in by_role
+    assert ("gemini-4-hydrogen", "executor") not in by_role
+    assert by_role[("gemini-helium", "executor")]["display_name"] == "Gemini Helium"
+    actual_by_key = {(a["model"], a["role"]): a for a in worker_res["actual_models"]}
+    assert actual_by_key[("gemini-flash-worker-agy", "executor")]["matches_requested"] is True
+
+    # 2. Aliased helium IDs match gemini-helium-high; effort/tiered variants & hydrogen fallback still mismatch
+    variant_res = agy_pricing.calculate_run_cost(
+        model="gemini-pro-orchestrator-neon",
+        orchestrator_planner="gemini-4-neon-high",
+        orchestrator_executor="gemini-helium-high",
+        usage={"input_tokens": 100_000, "output_tokens": 5_000, "model_calls": 5},
+        step_usages=[
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "model": "gemini-4-helium-high",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "gemini-4-helium",
+                "gen_model": "gemini-flash-worker-agy",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 3,
+                "model": "gemini-4-helium-medium",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 4,
+                "model": "gemini-4-helium-tiered-high",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+            {
+                "kind": "PLANNER_RESPONSE",
+                "step_index": 5,
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+            },
+        ],
+        run_date=date(2026, 12, 22),
+    )
+    by_actual = {(a["model"], a["role"]): a for a in variant_res["actual_models"]}
+    assert by_actual[("gemini-4-helium-high", "executor")]["matches_requested"] is True
+    # Concrete gemini-4-helium must not be overwritten by generic gen_model gemini-flash-worker-agy
+    assert by_actual[("gemini-4-helium", "executor")]["matches_requested"] is True
+    assert by_actual[("gemini-4-helium-medium", "executor")]["matches_requested"] is False
+    assert by_actual[("gemini-4-helium-tiered-high", "executor")]["matches_requested"] is False
+    assert by_actual[("gemini-4-hydrogen-high", "executor")]["matches_requested"] is False
+    v_breakdown = {(b["model"], b["role"]): b for b in variant_res["model_breakdown"]}
+    assert v_breakdown[("gemini-helium", "executor")]["calls"] == 4
+    assert v_breakdown[("gemini-4-hydrogen", "executor")]["calls"] == 1
+
+
+def test_model_config_and_pricing_catalog_stay_in_sync(tmp_path, monkeypatch):
+    """Guardrail: catch drift between catalog aliases, defaults, quota groups, and UI allowlists."""
+    import re
+    from pathlib import Path
+
+    from server.services import agy_engine_events, agy_usage
+
+    monkeypatch.setattr(agy_pricing._paths, "ADMIN_DATA", tmp_path)
+    monkeypatch.setattr(agy_models._paths, "ADMIN_DATA", tmp_path)
+
+    cat = agy_pricing.load_pricing_catalog()
+    models = cat["models"]
+    assert models
+    assert cat["default_fallback_model"] in models
+
+    # 1. Every alias / inference / fallback / compatibility target must exist in catalog["models"]
+    for table_name in ("internal_aliases", "orchestrator_inferences", "group_fallbacks"):
+        for key, target in cat[table_name].items():
+            assert target in models, f"{table_name}[{key!r}] -> unknown model {target!r}"
+    for pref, target in cat["prefix_aliases"]:
+        assert target in models, f"prefix_aliases[{pref!r}] -> unknown model {target!r}"
+    for alias_key, targets in cat["role_alias_compatible_models"].items():
+        assert alias_key in cat["role_aliases"], f"{alias_key!r} missing from role_aliases"
+        for target in targets:
+            assert target in models, f"role_alias_compatible_models[{alias_key!r}] -> unknown model {target!r}"
+
+    # 2. Every catalog model has display_name, valid quota_group, and non-negative rates
+    for mid, entry in models.items():
+        assert str(entry.get("display_name") or "").strip(), f"{mid} missing display_name"
+        qg = str(entry.get("quota_group") or "").strip().lower()
+        assert qg in agy_usage._QUOTA_GROUPS, f"{mid} has invalid quota_group {qg!r}"
+        rates = entry.get("rates") or {}
+        for field in ("input", "cache_read", "cache_write", "output"):
+            assert float(rates[field]) >= 0.0, f"{mid} invalid rate {field}"
+
+    # 3. Exact internal aliases match with or without effort suffix, while *-tiered-* stays distinct
+    for alias, target in cat["internal_aliases"].items():
+        if alias in cat["role_aliases"]:
+            continue
+        assert agy_pricing._matches_expected_target(alias, target, catalog=cat) is True
+        assert agy_pricing._matches_expected_target(f"{alias}-high", f"{target}-high", catalog=cat) is True
+        assert agy_pricing._matches_expected_target(f"{target}-tiered-high", f"{target}-high", catalog=cat) is False
+
+    # 4. Backend defaults & orchestrator resolution stay aligned
+    assert agy_engine_events.DEFAULT_MODEL == agy_models.DEFAULT_MODEL_ID
+    assert agy_engine_events.DEFAULT_EFFORT == agy_models.DEFAULT_EFFORT_LEVEL
+    for model_id in (
+        agy_models.DEFAULT_MODEL_ID,
+        *[p["planner"] for p in agy_models.DEFAULT_ORCHESTRATOR_PRESETS if p.get("planner")],
+        *[p["executor"] for p in agy_models.DEFAULT_ORCHESTRATOR_PRESETS if p.get("executor")],
+    ):
+        assert agy_pricing.resolve_model_rates(model_id).pricing_source != "fallback", model_id
+
+    assert agy_pricing.resolve_orchestrator_model_id("gemini-4-carbon-high", cat) == "gemini-pro-orchestrator"
+    assert agy_pricing.resolve_orchestrator_model_id("gemini-4-argon-high", cat) == "gemini-pro-orchestrator-argon"
+    assert agy_pricing.resolve_orchestrator_model_id("gemini-4-neon-high", cat) == "gemini-pro-orchestrator-neon"
+    assert agy_pricing.resolve_orchestrator_model_id("claude-opus-5-5-high", cat) == "gemini-pro-orchestrator-neon"
+
+    # 5. agy_usage._model_group falls back to catalog quota_group for newly added models
+    (tmp_path / "agy_pricing.json").write_text(
+        json.dumps({
+            "models": {
+                "gemini-5-custom": {
+                    "display_name": "Gemini 5 Custom",
+                    "quota_group": "claude-3p",
+                    "rates": {"input": 1.0, "cache_read": 0.1, "cache_write": 1.0, "output": 2.0},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    assert agy_usage._model_group("gemini-5-custom-high") == "claude-3p"
+
+    # 6. Frontend AntiModelSelector defaults & Orch allowlists stay aligned with backend
+    selector_src = Path("webui/src/components/AntiModelSelector.tsx").read_text(encoding="utf-8")
+
+    def _extract_ts_list(const_name: str) -> list[str]:
+        m = re.search(rf"export const {const_name} = \[(.*?)\] as const", selector_src, re.S)
+        assert m, f"Missing {const_name} in AntiModelSelector.tsx"
+        return re.findall(r"'([^']+)'", m.group(1))
+
+    m_def = re.search(r"export const DEFAULT_FAMILY = '([^']+)'", selector_src)
+    assert m_def, "Missing DEFAULT_FAMILY in AntiModelSelector.tsx"
+    assert agy_pricing.canonicalize_model_id(agy_models.DEFAULT_MODEL_ID, cat) == agy_pricing.canonicalize_model_id(
+        m_def.group(1), cat
+    )
+    for fam in (
+        *_extract_ts_list("OFFICIAL_ORCH_PLANNER_FAMILIES"),
+        *_extract_ts_list("OFFICIAL_ORCH_EXECUTOR_FAMILIES"),
+    ):
+        assert agy_pricing.canonicalize_model_id(fam, cat) in models, f"UI Orch family {fam!r} missing from pricing catalog"
+
+    # 7. public_config_view exposes catalog-driven Orch metadata matching UI fallbacks
+    orch_roles = agy_pricing.orchestrator_role_families(cat)
+    assert orch_roles["planners"] == _extract_ts_list("OFFICIAL_ORCH_PLANNER_FAMILIES")
+    assert orch_roles["executors"] == _extract_ts_list("OFFICIAL_ORCH_EXECUTOR_FAMILIES")
+    for fam in (*orch_roles["planners"], *orch_roles["executors"]):
+        assert fam in models, f"orchestrator_roles contains unknown model {fam!r}"
+
+    cfg_view = agy_models.public_config_view()
+    assert cfg_view["default_orchestrator_presets"] == agy_models.DEFAULT_ORCHESTRATOR_PRESETS
+    assert cfg_view["orchestrator_planner_families"] == orch_roles["planners"]
+    assert cfg_view["orchestrator_executor_families"] == orch_roles["executors"]
+    assert cfg_view["orchestrator_planner_model_map"] == agy_pricing.orchestrator_planner_model_map(cat)
+    assert cfg_view["orchestrator_model_inferences"] == dict(cat["orchestrator_inferences"])
 

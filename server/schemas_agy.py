@@ -221,6 +221,13 @@ class AntiModelsConfigResp(BaseModel):
     orchestrator_presets: list[AntiOrchestratorPreset] = Field(
         default_factory=lambda: [AntiOrchestratorPreset(**p) for p in agy_models.DEFAULT_ORCHESTRATOR_PRESETS]
     )
+    default_orchestrator_presets: list[AntiOrchestratorPreset] = Field(
+        default_factory=lambda: [AntiOrchestratorPreset(**p) for p in agy_models.DEFAULT_ORCHESTRATOR_PRESETS]
+    )
+    orchestrator_planner_families: list[str] = Field(default_factory=list)
+    orchestrator_executor_families: list[str] = Field(default_factory=list)
+    orchestrator_planner_model_map: dict[str, str] = Field(default_factory=dict)
+    orchestrator_model_inferences: dict[str, str] = Field(default_factory=dict)
     hidden_models: list[str] = Field(default_factory=list)
     pricing_overrides: dict[str, AntiModelPricingOverride] = Field(default_factory=dict)
 

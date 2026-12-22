@@ -146,4 +146,75 @@ describe('AntiOrchestratorModal', () => {
       }))
     })
   })
+
+  it('uses backend-supplied Orch role families and default_orchestrator_presets', async () => {
+    antiApiMock.models.mockResolvedValue({
+      items: [
+        { id: 'gemini-5-nova', display_name: 'Gemini 5 Nova', efforts: ['high'] },
+        { id: 'gemini-5-bolt', display_name: 'Gemini 5 Bolt', efforts: ['high'] },
+        { id: 'gemini-pro-orchestrator-nova', display_name: 'Orchestrator (Nova)', is_orchestrator: true },
+      ],
+    })
+    antiApiMock.modelsConfig.mockResolvedValue({
+      config_path: '',
+      orchestrator_presets: [
+        { id: 'preset-1', name: 'Custom', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+        { id: 'preset-2', name: 'Alt', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+      ],
+      default_orchestrator_presets: [
+        { id: 'preset-1', name: 'NovaDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+        { id: 'preset-2', name: 'BoltDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+      ],
+      orchestrator_planner_families: ['gemini-5-nova'],
+      orchestrator_executor_families: ['gemini-5-bolt'],
+      orchestrator_planner_model_map: { 'gemini-5-nova': 'gemini-pro-orchestrator-nova' },
+      orchestrator_model_inferences: { 'gemini-pro-orchestrator-nova': 'gemini-5-nova' },
+      hidden_models: [],
+      hide_legacy_models: true,
+    })
+    antiApiMock.updateModelsConfig.mockResolvedValue({
+      config_path: '',
+      orchestrator_presets: [
+        { id: 'preset-1', name: 'NovaDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+        { id: 'preset-2', name: 'BoltDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+      ],
+      default_orchestrator_presets: [
+        { id: 'preset-1', name: 'NovaDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+        { id: 'preset-2', name: 'BoltDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+      ],
+      orchestrator_planner_families: ['gemini-5-nova'],
+      orchestrator_executor_families: ['gemini-5-bolt'],
+      hidden_models: [],
+      hide_legacy_models: true,
+    })
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AntiOrchestratorModal open onClose={() => {}} profileId="p1" />
+        </QueryClientProvider>,
+      )
+    })
+
+    await vi.waitFor(() => {
+      const dialog = document.body.querySelector('[role="dialog"]')!
+      const plannerSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="预设 1 Planner 模型"]')!
+      const executorSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="预设 1 Executor 模型"]')!
+      expect(Array.from(plannerSelect.options).map(o => o.value)).toEqual(['gemini-5-nova'])
+      expect(Array.from(executorSelect.options).map(o => o.value)).toEqual(['gemini-5-bolt'])
+    })
+
+    const dialog = document.body.querySelector('[role="dialog"]')!
+    const resetBtn = Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === '恢复默认') as HTMLButtonElement
+    await act(async () => { resetBtn.click() })
+
+    await vi.waitFor(() => {
+      expect(antiApiMock.updateModelsConfig).toHaveBeenCalledWith(expect.objectContaining({
+        orchestrator_presets: [
+          { id: 'preset-1', name: 'NovaDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+          { id: 'preset-2', name: 'BoltDefault', planner: 'gemini-5-nova-high', executor: 'gemini-5-bolt-high' },
+        ],
+      }))
+    })
+  })
 })

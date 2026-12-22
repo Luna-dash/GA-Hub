@@ -10122,6 +10122,41 @@
             "type": "array",
             "title": "Orchestrator Presets"
           },
+          "default_orchestrator_presets": {
+            "items": {
+              "$ref": "#/components/schemas/AntiOrchestratorPreset"
+            },
+            "type": "array",
+            "title": "Default Orchestrator Presets"
+          },
+          "orchestrator_planner_families": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Orchestrator Planner Families"
+          },
+          "orchestrator_executor_families": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Orchestrator Executor Families"
+          },
+          "orchestrator_planner_model_map": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Orchestrator Planner Model Map"
+          },
+          "orchestrator_model_inferences": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Orchestrator Model Inferences"
+          },
           "hidden_models": {
             "items": {
               "type": "string"

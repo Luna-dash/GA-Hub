@@ -103,7 +103,9 @@ export function modelFamilies(items: AntiModels['items']) {
 
 export function normalizeOrchestratorPresets(
   raw?: ReadonlyArray<AntiOrchestratorPreset> | null,
+  fallbackPresets: ReadonlyArray<AntiOrchestratorPreset> = DEFAULT_ORCHESTRATOR_PRESETS,
 ): [AntiOrchestratorPreset, AntiOrchestratorPreset] {
+  const baseDefaults = (fallbackPresets.length >= 2 ? fallbackPresets : DEFAULT_ORCHESTRATOR_PRESETS).slice(0, 2)
   const entries = Array.isArray(raw) ? raw : []
   const byId = new Map<string, AntiOrchestratorPreset>()
   for (const entry of entries) {
@@ -111,7 +113,7 @@ export function normalizeOrchestratorPresets(
       byId.set(entry.id, entry)
     }
   }
-  return DEFAULT_ORCHESTRATOR_PRESETS.map((fallback, idx) => {
+  return baseDefaults.map((fallback, idx) => {
     const src = byId.get(fallback.id) ?? (entries[idx] && typeof entries[idx] === 'object' ? entries[idx] : undefined)
     const trimmedName = typeof src?.name === 'string' ? src.name.trim() : ''
     const hasPlanner = Boolean(src && Object.prototype.hasOwnProperty.call(src, 'planner'))
@@ -175,10 +177,13 @@ export function composeModelVariantId(familyKey: string, effort: string, family?
 export function getOfficialOrchestratorRoleFamilies(
   items: AntiModels['items'],
   role: 'planner' | 'executor',
+  overrideFamilies?: ReadonlyArray<string> | null,
 ): AgyModelFamily[] {
-  const allowlist: ReadonlyArray<string> = role === 'planner'
-    ? OFFICIAL_ORCH_PLANNER_FAMILIES
-    : OFFICIAL_ORCH_EXECUTOR_FAMILIES
+  const allowlist: ReadonlyArray<string> = overrideFamilies && overrideFamilies.length > 0
+    ? overrideFamilies
+    : role === 'planner'
+      ? OFFICIAL_ORCH_PLANNER_FAMILIES
+      : OFFICIAL_ORCH_EXECUTOR_FAMILIES
   const byKey = new Map(
     modelFamilies(items)
       .filter(f => !f.isOrchestrator)
@@ -192,23 +197,67 @@ export function getOfficialOrchestratorRoleFamilies(
   return out
 }
 
+const FALLBACK_ORCH_PLANNER_MODEL_MAP: Readonly<Record<string, string>> = {
+  'gemini-4-neon': 'gemini-pro-orchestrator-neon',
+  'gemini-4-carbon': 'gemini-pro-orchestrator',
+  'gemini-4-argon': 'gemini-pro-orchestrator-argon',
+}
+
 export function resolveUpstreamOrchestratorModelId(
   items: AntiModels['items'],
   plannerId?: string | null,
+  plannerModelMap?: Readonly<Record<string, string>> | null,
 ): string {
   const upstreamOrchIds = items
     .filter(item => Boolean(item.is_orchestrator) || /orchestrator/i.test(item.id))
     .map(item => item.id)
   const { familyKey } = splitModelVariantId(plannerId)
-  const preferredOrder = familyKey === 'gemini-4-carbon'
-    ? ['gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-argon']
-    : familyKey === 'gemini-4-argon'
-      ? ['gemini-pro-orchestrator-argon', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator']
-      : ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon']
+  const effectiveMap = plannerModelMap && Object.keys(plannerModelMap).length > 0
+    ? plannerModelMap
+    : FALLBACK_ORCH_PLANNER_MODEL_MAP
+  const mappedPrimary = familyKey ? effectiveMap[familyKey] : undefined
+  const preferredOrder = [
+    ...(mappedPrimary ? [mappedPrimary] : []),
+    ...new Set(Object.values(effectiveMap)),
+  ]
   for (const candidate of preferredOrder) {
     if (upstreamOrchIds.includes(candidate)) return candidate
   }
   return upstreamOrchIds[0] ?? preferredOrder[0]
+}
+
+export function resolveOrchestratorPresetId(
+  rawKey: string | null | undefined,
+  presets: ReadonlyArray<AntiOrchestratorPreset> = DEFAULT_ORCHESTRATOR_PRESETS,
+  orchestratorInferences?: Readonly<Record<string, string>> | null,
+): string | null {
+  const clean = (rawKey ?? '').trim()
+  if (!clean) return null
+  if (clean.startsWith(ORCH_PRESET_KEY_PREFIX)) {
+    const presetId = clean.slice(ORCH_PRESET_KEY_PREFIX.length)
+    return presets.some(p => p.id === presetId) ? presetId : (presetId || null)
+  }
+  if (!/orchestrator/i.test(clean)) return null
+  const lower = clean.toLowerCase()
+  const hasInferences = Boolean(orchestratorInferences && Object.keys(orchestratorInferences).length > 0)
+  const inferred = hasInferences ? orchestratorInferences![lower] : undefined
+  if (inferred) {
+    const target = inferred.toLowerCase()
+    const matched = presets.find(p => {
+      const plannerFam = splitModelVariantId(p.planner).familyKey.toLowerCase()
+      return plannerFam === target || (p.planner || '').toLowerCase().includes(target)
+    })
+    if (matched) return matched.id
+  } else if (!hasInferences) {
+    const targetHint = lower.includes('argon')
+      ? 'argon'
+      : clean === 'gemini-pro-orchestrator' || lower.includes('carbon')
+        ? 'carbon'
+        : 'neon'
+    const matched = presets.find(p => (p.planner || '').toLowerCase().includes(targetHint))
+    if (matched) return matched.id
+  }
+  return presets[0]?.id ?? 'preset-1'
 }
 
 export function formatOrchestratorPresetLabel(name: string): string {
@@ -251,6 +300,7 @@ export function buildSelectorFamilies(
   items: AntiModels['items'],
   presets?: ReadonlyArray<AntiOrchestratorPreset> | null,
   hiddenModels?: ReadonlyArray<string> | null,
+  fallbackPresets: ReadonlyArray<AntiOrchestratorPreset> = DEFAULT_ORCHESTRATOR_PRESETS,
 ): AgyModelFamily[] {
   const allFamilies = modelFamilies(items)
   const normalFamilies = allFamilies.filter(f => !f.isOrchestrator)
@@ -259,7 +309,7 @@ export function buildSelectorFamilies(
   const hasUpstreamOrch = items.some(item => Boolean(item.is_orchestrator) || /orchestrator/i.test(item.id))
 
   const orchFamilies: AgyModelFamily[] = hasUpstreamOrch
-    ? normalizeOrchestratorPresets(presets).map(preset => {
+    ? normalizeOrchestratorPresets(presets, fallbackPresets).map(preset => {
       const plannerCompact = formatCompactRoleLabel(preset.planner, normalFamilies)
       const executorCompact = formatCompactRoleLabel(preset.executor, normalFamilies)
       const plannerFull = formatFullRoleLabel(preset.planner, normalFamilies)
@@ -285,18 +335,13 @@ export function normalizeSelectedFamilyKey(
   rawKey: string | undefined,
   visibleFamilies: ReadonlyArray<AgyModelFamily>,
   presets: ReadonlyArray<AntiOrchestratorPreset> = DEFAULT_ORCHESTRATOR_PRESETS,
+  orchestratorInferences?: Readonly<Record<string, string>> | null,
 ): string | undefined {
   if (visibleFamilies.length === 0) return undefined
   if (rawKey && visibleFamilies.some(f => f.key === rawKey)) return rawKey
-  if (rawKey && /orchestrator/i.test(rawKey)) {
-    const lower = rawKey.toLowerCase()
-    const targetHint = lower.includes('argon')
-      ? 'argon'
-      : rawKey === 'gemini-pro-orchestrator' || lower.includes('carbon')
-        ? 'carbon'
-        : 'neon'
-    const matchedPreset = presets.find(p => (p.planner || '').toLowerCase().includes(targetHint)) ?? presets[0]
-    const candidateKey = `${ORCH_PRESET_KEY_PREFIX}${matchedPreset?.id ?? 'preset-1'}`
+  const matchedPresetId = resolveOrchestratorPresetId(rawKey, presets, orchestratorInferences)
+  if (matchedPresetId) {
+    const candidateKey = `${ORCH_PRESET_KEY_PREFIX}${matchedPresetId}`
     if (visibleFamilies.some(f => f.key === candidateKey)) return candidateKey
   }
   return visibleFamilies[0]?.key

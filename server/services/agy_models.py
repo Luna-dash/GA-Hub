@@ -748,8 +748,12 @@ def clear_profile_catalog(profile_id: str | None = None) -> None:
 
 
 def public_config_view(*, now: datetime | None = None) -> dict[str, Any]:
+    from . import agy_pricing
+
     cfg = load_models_config()
     hours = cfg["sync"].get("schedule_hours") or list(DEFAULT_SCHEDULE_HOURS)
+    cat = agy_pricing.load_pricing_catalog()
+    orch_roles = agy_pricing.orchestrator_role_families(cat)
     return {
         "config_path": str(config_path()),
         "auto_sync": bool(cfg["sync"].get("auto_sync", True)),
@@ -764,6 +768,11 @@ def public_config_view(*, now: datetime | None = None) -> dict[str, Any]:
         "aliases": dict(cfg.get("aliases") or {}),
         "quota_rules": [dict(r) for r in (cfg.get("quota_rules") or [])],
         "orchestrator_presets": [dict(p) for p in (cfg.get("orchestrator_presets") or DEFAULT_ORCHESTRATOR_PRESETS)],
+        "default_orchestrator_presets": [dict(p) for p in DEFAULT_ORCHESTRATOR_PRESETS],
+        "orchestrator_planner_families": orch_roles["planners"],
+        "orchestrator_executor_families": orch_roles["executors"],
+        "orchestrator_planner_model_map": agy_pricing.orchestrator_planner_model_map(cat),
+        "orchestrator_model_inferences": dict(cat.get("orchestrator_inferences") or {}),
         "hidden_models": list(cfg.get("hidden_models") or []),
         "pricing_overrides": deepcopy(cfg.get("pricing_overrides") or {}),
     }

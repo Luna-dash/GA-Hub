@@ -241,21 +241,27 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
     () => modelFamilies(allUpstreamItems).filter(item => !item.isOrchestrator),
     [allUpstreamItems],
   )
+  const defaultPresets = useMemo(
+    () => normalizeOrchestratorPresets(modelsConfig.data?.default_orchestrator_presets),
+    [modelsConfig.data?.default_orchestrator_presets],
+  )
   const normalizedPresets = useMemo(
-    () => normalizeOrchestratorPresets(modelsConfig.data?.orchestrator_presets),
-    [modelsConfig.data?.orchestrator_presets],
+    () => normalizeOrchestratorPresets(modelsConfig.data?.orchestrator_presets, defaultPresets),
+    [modelsConfig.data?.orchestrator_presets, defaultPresets],
   )
   const hiddenModels = useMemo(
     () => (Array.isArray(modelsConfig.data?.hidden_models) ? modelsConfig.data.hidden_models : []),
     [modelsConfig.data?.hidden_models],
   )
   const families = useMemo(
-    () => buildSelectorFamilies(allUpstreamItems, normalizedPresets, hiddenModels),
-    [allUpstreamItems, normalizedPresets, hiddenModels],
+    () => buildSelectorFamilies(allUpstreamItems, normalizedPresets, hiddenModels, defaultPresets),
+    [allUpstreamItems, normalizedPresets, hiddenModels, defaultPresets],
   )
   const resolvedFamilyKey = useMemo(
-    () => (modelsCatalogReady ? normalizeSelectedFamilyKey(familyKey, families, normalizedPresets) : familyKey),
-    [modelsCatalogReady, familyKey, families, normalizedPresets],
+    () => (modelsCatalogReady
+      ? normalizeSelectedFamilyKey(familyKey, families, normalizedPresets, modelsConfig.data?.orchestrator_model_inferences)
+      : familyKey),
+    [modelsCatalogReady, familyKey, families, normalizedPresets, modelsConfig.data?.orchestrator_model_inferences],
   )
   const family = useMemo(
     () => families.find(item => item.key === resolvedFamilyKey) ?? families[0],
@@ -289,12 +295,12 @@ export const AgyConversation = memo(function AgyConversation({ session, headerAc
   const preservedSessionModel = typeof session.model === 'string' && session.model.trim() ? session.model.trim() : null
   const model = !modelsCatalogReady
     ? (isOrchestratorSelected
-      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
+      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner, modelsConfig.data?.orchestrator_planner_model_map)
       : (preservedSessionModel && !isOrchestratorModelKey(preservedSessionModel)
         ? preservedSessionModel
         : composeModelVariantId(familyKey || DEFAULT_FAMILY, effort)))
     : (isOrchestratorSelected
-      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner)
+      ? resolveUpstreamOrchestratorModelId(allUpstreamItems, selectedOrchPreset?.planner, modelsConfig.data?.orchestrator_planner_model_map)
       : (family?.variants[effort] ?? family?.plain ?? DEFAULT_MODEL.id))
   const sessionModelToPersist = isOrchestratorSelected ? (resolvedFamilyKey || DEFAULT_FAMILY) : model
   const sessionEffortToPersist = toAntiEffort(effort)
